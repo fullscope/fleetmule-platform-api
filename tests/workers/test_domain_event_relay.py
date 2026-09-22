@@ -1,12 +1,12 @@
 """The domain-event outbox relay.
 
 ``fleetmule-core`` writes a ``domain_events`` row inside the transaction that
-made something happen; this is what carries it onward. Nothing subscribes yet
-— the trigger catalog is a later workstream — so what is under test here is the
-machinery around the dispatch rather than any particular subscriber: that a
-pending row is claimed exactly once, that a row the relay is finished with
-leaves the pending set by one door or another, and that a failure is counted,
-explained and retried rather than lost or spun on.
+made something happen; this is what carries it onward. What is under test here
+is the machinery around the dispatch rather than any particular subscriber —
+the trigger catalog has its own tests — so that a pending row is claimed exactly
+once, that a row the relay is finished with leaves the pending set by one door
+or another, and that a failure is counted, explained and retried rather than
+lost or spun on.
 
 The last of those is the one that matters most and is easiest to get wrong. The
 usual reason a dispatch fails is that the broker is unreachable, which fails
@@ -33,12 +33,38 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from celery.exceptions import SoftTimeLimitExceeded
+
+# Skipped, not a collection error, while the ``fleetmule-core`` pin predates
+# the release carrying these models — which is the window this repo ships into
+# by design (the code under test guards for it too). A module-scope
+# ``from fleetmule_core... import`` there is not one skipped file: pytest
+# aborts the *entire run* on a collection error, so nobody can run any of the
+# suite until the pin moves.
+pytest.importorskip(
+    "fleetmule_core.models.domain_event",
+    reason="fleetmule-core pin predates the domain-event outbox",
+)
+pytest.importorskip(
+    "fleetmule_core.models.candidate_step_state",
+    reason="fleetmule-core pin predates candidate_step_states",
+)
+
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.domain_event import DomainEvent
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.workers.tasks import domain_event_relay
+
+# ``domain_events`` is not in any released fleetmule-core yet, and the relay is
+# written to survive that window — it catches the ``ModuleNotFoundError`` and
+# no-ops. A bare import here does not skip in that window: it is a collection
+# error, and pytest aborts the *whole run* on one, so the file written to prove
+# the graceful path is what makes the suite unrunnable for everybody until the
+# pin moves.
+DomainEvent = pytest.importorskip(
+    "fleetmule_core.models.domain_event",
+    reason="fleetmule-core does not carry domain_events at the pinned tag",
+).DomainEvent
 
 _usdot = itertools.count(90_000_001)
 
@@ -138,11 +164,11 @@ class TestPublishing:
     async def test_every_claimed_event_reaches_the_dispatch_seam(
         self, db: AsyncSession
     ):
-        """The seam is the extension point the trigger catalog plugs into.
+        """The seam the trigger catalog plugs into.
 
-        It returns nothing today, so what has to hold now is that it is called
-        once per claimed event with the event itself — a relay that published
-        rows without offering them to subscribers would look identical.
+        Called once per claimed event, with the event itself and in id order: a
+        relay that published rows without offering them to subscribers would
+        look identical from every other angle here.
         """
         carrier = await _carrier(db, name="Relay Carrier")
         first = await _event(db, carrier, event_type="mvr_completed")
@@ -343,7 +369,7 @@ class TestFailures:
         bad = await _event(db, carrier, event_type="mvr_completed")
         good = await _event(db, carrier, event_type="psp_completed")
 
-        async def _dispatch(_db, event):
+        async def _dispatch(_db, event, **_kw):
             if event.id == bad.id:
                 raise RuntimeError("nope")
             return []
@@ -375,7 +401,7 @@ class TestTheSoftTimeLimit:
         first = await _event(db, carrier, event_type="mvr_completed")
         second = await _event(db, carrier, event_type="psp_completed")
 
-        async def _dispatch(_db, event):
+        async def _dispatch(_db, event, **_kw):
             if event.id == second.id:
                 raise SoftTimeLimitExceeded()
             return []
@@ -421,7 +447,7 @@ class TestTheSoftTimeLimit:
             commits.append(None)
             await original_commit()
 
-        async def _dispatch(_db, event):
+        async def _dispatch(_db, event, **_kw):
             if event.id == second.id:
                 raise SoftTimeLimitExceeded()
             return []
@@ -691,3 +717,175 @@ class TestTheTwoStepRelease:
         line executes the outbox is present by construction.
         """
         assert domain_event_relay._outbox_available() is True
+
+
+class TestEnqueuing:
+    """Which Celery task a dispatch becomes, and on what delay.
+
+    The two runners are not interchangeable: one costs a model call against the
+    carrier's allowance and one does not, and they sit on different queues. The
+    mode on the dispatch is the only thing that decides between them.
+    """
+
+    def _dispatch(self, **overrides):
+        from src.services.event_trigger_dispatch import Dispatch
+
+        return Dispatch(
+            **{
+                "task_id": 7,
+                "run_id": 8,
+                "event_id": 9,
+                "mode": "deterministic",
+                "handler": "hiring_step_blocked_post",
+                "countdown": 0,
+                **overrides,
+            }
+        )
+
+    def test_a_deterministic_dispatch_goes_to_the_handler_runner(self):
+        from src.workers.tasks import event_handler_runner
+
+        with patch.object(
+            event_handler_runner.execute_event_handler, "apply_async"
+        ) as send:
+            assert domain_event_relay._send(self._dispatch()) == "execute_event_handler"
+
+        send.assert_called_once_with(args=[7, 8, 9])
+
+    def test_an_llm_dispatch_goes_to_the_agent_runner_after_the_coalescing_delay(self):
+        """The delay is the point: a burst about one candidate should be read by
+        one run that can see all of it, not three each seeing a third."""
+        from src.workers.tasks import event_agent_runner
+
+        with patch.object(
+            event_agent_runner.execute_event_agent, "apply_async"
+        ) as send:
+            assert (
+                domain_event_relay._send(
+                    self._dispatch(mode="llm", handler=None, countdown=120)
+                )
+                == "execute_event_agent"
+            )
+
+        send.assert_called_once_with(args=[7, 8, 9], countdown=120)
+
+    def test_the_deterministic_path_is_not_delayed(self):
+        """A handler that opens a task should not wait out an agent's window."""
+        from src.workers.tasks import event_handler_runner
+
+        with patch.object(
+            event_handler_runner.execute_event_handler, "apply_async"
+        ) as send:
+            domain_event_relay._send(self._dispatch(countdown=120))
+
+        assert "countdown" not in send.call_args.kwargs
+
+
+class TestTheRedisClient:
+    async def test_one_client_serves_the_whole_pass_and_is_closed(
+        self, db: AsyncSession
+    ):
+        """A client per event is a connection pool per event.
+
+        ``dispatch_domain_event`` runs once per row, so building the client
+        there minted up to ``BATCH_SIZE`` of them every 15 seconds and closed
+        none. The pass owns one instead, and releases it however it ends.
+
+        Deliberately does not stub the seam: the call that used to build the
+        extra clients is *inside* it, so a test that patches it over cannot
+        tell one client from four.
+        """
+        carrier = await _carrier(db, name="Relay Carrier")
+        for _ in range(3):
+            await _event(db, carrier)
+
+        client = AsyncMock()
+        with patch.object(
+            domain_event_relay, "_dispatch_redis", return_value=client
+        ) as factory:
+            assert await domain_event_relay.relay_once(db) == 3
+
+        assert factory.call_count == 1
+        client.aclose.assert_awaited_once()
+
+    async def test_that_client_is_what_every_dispatch_receives(self, db: AsyncSession):
+        carrier = await _carrier(db, name="Relay Carrier")
+        for _ in range(3):
+            await _event(db, carrier)
+
+        client = AsyncMock()
+        with (
+            patch.object(domain_event_relay, "_dispatch_redis", return_value=client),
+            patch.object(
+                domain_event_relay,
+                "dispatch_domain_event",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as dispatch,
+        ):
+            assert await domain_event_relay.relay_once(db) == 3
+
+        assert dispatch.call_count == 3
+        assert {call.kwargs["redis"] for call in dispatch.call_args_list} == {client}
+
+    async def test_the_client_is_released_even_when_the_pass_times_out(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, name="Relay Carrier")
+        await _event(db, carrier)
+
+        client = AsyncMock()
+
+        async def _dispatch(_db, _event, **_kw):
+            raise SoftTimeLimitExceeded()
+
+        with (
+            patch.object(domain_event_relay, "_dispatch_redis", return_value=client),
+            patch.object(domain_event_relay, "dispatch_domain_event", _dispatch),
+            pytest.raises(SoftTimeLimitExceeded),
+        ):
+            await domain_event_relay.relay_once(db)
+
+        client.aclose.assert_awaited_once()
+
+    async def test_a_failure_closing_it_does_not_undo_the_pass(self, db: AsyncSession):
+        """By then the events are dispatched and committed. Reporting a
+        closed-socket error as a relay failure would re-deliver every one."""
+        carrier = await _carrier(db, name="Relay Carrier")
+        event = await _event(db, carrier)
+
+        client = AsyncMock()
+        client.aclose.side_effect = OSError("connection reset")
+
+        with (
+            patch.object(domain_event_relay, "_dispatch_redis", return_value=client),
+            patch.object(
+                domain_event_relay,
+                "dispatch_domain_event",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            assert await domain_event_relay.relay_once(db) == 1
+
+        await _reload(db, event)
+        assert event.published_at is not None
+
+    async def test_no_client_is_a_working_state(self, db: AsyncSession):
+        """Redis absent costs coalescing, not correctness — the run row's unique
+        index is the actual guarantee."""
+        carrier = await _carrier(db, name="Relay Carrier")
+        await _event(db, carrier)
+
+        with (
+            patch.object(domain_event_relay, "_dispatch_redis", return_value=None),
+            patch.object(
+                domain_event_relay,
+                "dispatch_domain_event",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as dispatch,
+        ):
+            assert await domain_event_relay.relay_once(db) == 1
+
+        assert dispatch.call_args.kwargs["redis"] is None

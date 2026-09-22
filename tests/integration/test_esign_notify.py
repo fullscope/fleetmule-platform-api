@@ -260,10 +260,7 @@ class TestNotifyAgreement:
         )
 
         mock_svc = _mock_email_service()
-        with (
-            patch(_PATCH_EMAIL, return_value=mock_svc),
-            patch("src.utils.email_compat._SUPPORTS_IDEM", True),
-        ):
+        with patch(_PATCH_EMAIL, return_value=mock_svc):
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/esign/agreements/{agreement.id}/notify",
                 headers={"Authorization": f"Bearer {admin_token}"},
@@ -661,10 +658,7 @@ class TestNotifyPackage:
         )
 
         mock_svc = _mock_email_service()
-        with (
-            patch(_PATCH_EMAIL, return_value=mock_svc),
-            patch("src.utils.email_compat._SUPPORTS_IDEM", True),
-        ):
+        with patch(_PATCH_EMAIL, return_value=mock_svc):
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/esign/packages/{package.id}/notify",
                 headers={"Authorization": f"Bearer {admin_token}"},
@@ -730,10 +724,7 @@ class TestNotifyPackage:
         )
 
         mock_svc = _mock_email_service()
-        with (
-            patch(_PATCH_EMAIL, return_value=mock_svc),
-            patch("src.utils.email_compat._SUPPORTS_IDEM", True),
-        ):
+        with patch(_PATCH_EMAIL, return_value=mock_svc):
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/esign/packages/{package.id}/notify",
                 headers={"Authorization": f"Bearer {admin_token}"},
@@ -950,10 +941,7 @@ class TestNotifyPackage:
             db, package=package, template_id=template.id, order=1
         )
 
-        with (
-            patch(_PATCH_EMAIL, return_value=_mock_email_service()),
-            patch("src.utils.email_compat._SUPPORTS_IDEM", True),
-        ):
+        with patch(_PATCH_EMAIL, return_value=_mock_email_service()):
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/esign/packages/{package.id}/notify",
                 headers={"Authorization": f"Bearer {test_token}"},

@@ -15,6 +15,8 @@ respected.
 
 from __future__ import annotations
 
+import hashlib
+
 import structlog
 from fleetmule_core.models.uc_automation_rule import UcAutomationRule
 from fleetmule_core.services.notification_automation_service import (
@@ -25,11 +27,13 @@ from fleetmule_core.services.telegram_share_service import (
     TelegramShareService,
 )
 
+from src.api.agent_action import APPROVAL_SURFACES_IN_CORE
 from src.services.telegram_destination_service import (
     drop_unconnected_chat_ids,
     get_connected_chat_ids,
 )
 from src.settings import settings
+from src.utils.email_errors import is_idempotency_conflict
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
@@ -39,6 +43,74 @@ logger = structlog.get_logger()
 # ---------------------------------------------------------------------------
 # Email dispatch
 # ---------------------------------------------------------------------------
+
+
+def _notification_email_idempotency_key(
+    *, event_type: str, user_id: int, payload: dict
+) -> str:
+    """Build a Resend idempotency key that is a function of the body.
+
+    ``f"notif:{event_type}:{user_id}:{entity_id}"`` (the previous scheme)
+    omits ``title``/``message``/``ai_summary`` — everything
+    ``build_notification_email_html`` actually renders — so two *different*
+    notifications sharing an event type, user and entity collide on one key
+    with different bodies, which Resend rejects (EMAIL-DELIV-B). Worse,
+    a missing ``entity_id`` fell back to the literal string ``"na"``, so
+    every entity-less notification of that type for that user collapsed
+    onto a single key too.
+
+    Prefers the payload's own ``dedup_key`` when the sender set one
+    (``NotificationPayload.dedup_key`` — already unique to the occurrence and
+    carrier-scoped per fleetmule-core's own notification-dedup contract).
+    Otherwise falls back to a sha256 digest that covers every field
+    ``_send_notification_email_async`` actually renders into the email:
+    ``title``/``message``/``ai_summary`` (the body), ``entity_name`` (in the
+    subject), ``action_url`` (the CTA href) and ``client_id`` (resolves to
+    ``carrier_name``, which prefixes the subject and appears in "on behalf
+    of" copy — hashing the id rather than the resolved name avoids an extra
+    DB call here and is equally distinguishing, since the id determines the
+    name). The same notification content (a genuine retry, since Celery's
+    ``autoretry_for`` redelivers the identical ``payload`` dict) always
+    produces the same key, and any change to anything rendered into the
+    email always produces a different one. ``entity_id`` no longer defaults
+    to a shared sentinel — it simply is not part of the key unless a caller
+    set ``dedup_key`` or it shows up in the content hash below.
+    """
+    dedup_key = payload.get("dedup_key")
+    if dedup_key:
+        basis = f"notif:{event_type}:{user_id}:dedup:{dedup_key}"
+        if len(basis) > 256:
+            # A long sender-supplied dedup_key would otherwise be silently
+            # truncated by the final `basis[:256]` below — two different
+            # long keys that happen to share the same first ~230 characters
+            # would then collide on one Resend key. Hash the dedup_key
+            # itself instead so the whole string participates, not just its
+            # prefix; this only fires for the rare long key (the digest
+            # branch below is already always short).
+            dedup_digest = hashlib.sha256(dedup_key.encode("utf-8")).hexdigest()[:32]
+            basis = f"notif:{event_type}:{user_id}:dk:{dedup_digest}"
+    else:
+        canonical = "\x1f".join(
+            [
+                event_type,
+                str(user_id),
+                str(payload.get("client_id") or ""),
+                str(payload.get("entity_type") or ""),
+                str(
+                    payload.get("entity_id")
+                    if payload.get("entity_id") is not None
+                    else ""
+                ),
+                payload.get("entity_name") or "",
+                payload.get("title") or "",
+                payload.get("message") or "",
+                payload.get("ai_summary") or "",
+                payload.get("action_url") or "",
+            ]
+        )
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        basis = f"notif:{event_type}:{user_id}:{digest}"
+    return basis[:256]
 
 
 @app.task(
@@ -134,8 +206,9 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
             entity_name=payload.get("entity_name"),
         )
 
-        entity_id = payload.get("entity_id", "na")
-        idempotency_key = f"notif:{event_type.value}:{user_id}:{entity_id}"
+        idempotency_key = _notification_email_idempotency_key(
+            event_type=event_type.value, user_id=user_id, payload=payload
+        )
 
         email_service = get_default_email_service()
         try:
@@ -146,6 +219,19 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
                 idempotency_key=idempotency_key,
             )
         except Exception as exc:
+            if is_idempotency_conflict(exc):
+                # A body-mismatch rejection means the email was never sent
+                # and never retried — data loss, not a generic delivery
+                # error. Logged under its own name so it is alertable
+                # separately from every other send failure (EMAIL-DELIV-B).
+                logger.error(
+                    "resend_idempotency_key_collision",
+                    user_id=user_id,
+                    event_type=event_type.value,
+                    idempotency_key=idempotency_key,
+                    error=str(exc),
+                )
+                raise
             # Import ApiError lazily to avoid a hard dependency on agentmail at
             # module-level (provider may be resend or mock in some environments).
             try:
@@ -182,6 +268,114 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
 # ---------------------------------------------------------------------------
 # Telegram dispatch
 # ---------------------------------------------------------------------------
+
+
+def _inline_keyboard(buttons: object, base_url: str) -> dict | None:
+    """Build a Telegram ``inline_keyboard`` from a payload's button rows.
+
+    Two button kinds, and a button must carry exactly one of them:
+
+    * ``url`` — a site-relative value is resolved against the frontend base URL
+      here, because ``fleetmule-core`` builds the payload and has no frontend
+      base URL of its own, exactly as with ``action_url``.
+    * ``callback_data`` — posted back to ``fleetmule-agent-tgbot``, which routes
+      it by prefix. Telegram rejects a value over 64 bytes, so an oversized one
+      is dropped here rather than costing the whole message.
+
+    Returns ``None`` for anything unusable rather than raising: a malformed
+    button must cost the message its keyboard, never its delivery. Telegram
+    rejects the whole ``sendMessage`` call on a bad ``reply_markup``, so a
+    button we cannot build is the difference between a plain alert and no alert.
+    """
+    if not isinstance(buttons, list) or not buttons:
+        return None
+    rows: list[list[dict[str, str]]] = []
+    for row in buttons:
+        if not isinstance(row, list):
+            continue
+        built: list[dict[str, str]] = []
+        for button in row:
+            if not isinstance(button, dict):
+                continue
+            text = button.get("text")
+            if not text:
+                continue
+            url = button.get("url")
+            callback_data = button.get("callback_data")
+            # Exactly one action. Telegram picks a winner when both are set,
+            # and which one is not worth relying on.
+            if bool(url) == bool(callback_data):
+                continue
+            if callback_data:
+                if len(str(callback_data).encode("utf-8")) > 64:
+                    logger.warning(
+                        "telegram_callback_data_too_long",
+                        prefix=str(callback_data)[:24],
+                    )
+                    continue
+                built.append({"text": str(text), "callback_data": str(callback_data)})
+                continue
+            if not isinstance(url, str):
+                # The payload is JSON off a queue, so the type is a claim, not
+                # a guarantee. ``startswith`` on a non-string raises, and this
+                # function's whole contract is that a malformed button costs
+                # the keyboard and never the message.
+                logger.warning(
+                    "telegram_button_url_not_a_string", url_type=type(url).__name__
+                )
+                continue
+            if url.startswith("/"):
+                url = f"{base_url}{url}"
+            elif not url.startswith(("http://", "https://")):
+                # Neither site-relative nor absolute — not something Telegram
+                # will accept, and not something to guess at.
+                continue
+            built.append({"text": str(text), "url": url})
+        if built:
+            rows.append(built)
+    return {"inline_keyboard": rows} if rows else None
+
+
+def _agent_action_keyboard(payload: dict) -> dict | None:
+    """Approve and Reject buttons for a proposal notification, or ``None``.
+
+    Pressed into the Telegram bot, whose callback handler decides the action as
+    the person who pressed (``fleetmule_core.services.agent_actions.telegram``
+    is the encoding both sides share). Always ``None`` at a core without that
+    module, which is imported only past the check.
+    """
+    if (
+        not APPROVAL_SURFACES_IN_CORE
+        or payload.get("event_type") != "agent_action_proposed"
+        or payload.get("entity_type") != "agent_action"
+    ):
+        return None
+    carrier_id = payload.get("client_id")
+    action_id = payload.get("entity_id")
+    if not isinstance(carrier_id, int) or not isinstance(action_id, int):
+        return None
+    from fleetmule_core.services.agent_actions.telegram import (  # noqa: PLC0415
+        decision_callback_data,
+    )
+
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "Approve",
+                    "callback_data": decision_callback_data(
+                        carrier_id, action_id, approve=True
+                    ),
+                },
+                {
+                    "text": "Reject",
+                    "callback_data": decision_callback_data(
+                        carrier_id, action_id, approve=False
+                    ),
+                },
+            ]
+        ]
+    }
 
 
 @app.task(
@@ -283,19 +477,29 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
         message = payload.get("message", "")
         action_url = payload.get("action_url")
         ai_summary = payload.get("ai_summary")
+        base_url = settings.FRONTEND_BASE_URL.rstrip("/")
 
         # Build Telegram Markdown message
         text = f"*{title}*\n\n{message}"
         if ai_summary:
             text += f"\n\n🤖 *Molly Summary:*\n{ai_summary}"
-        if action_url:
-            base_url = settings.FRONTEND_BASE_URL.rstrip("/")
+
+        reply_markup = _inline_keyboard(payload.get("telegram_buttons"), base_url)
+        # The bare link is the fallback for a notification with no buttons. When
+        # there are buttons they carry the same destination, so repeating it in
+        # the body is noise.
+        if action_url and reply_markup is None:
             text += f"\n\n{base_url}{action_url}"
+        # Approve and Reject decide the action rather than open it, so a proposal
+        # keeps its link above and gains these buttons below.
+        if reply_markup is None:
+            reply_markup = _agent_action_keyboard(payload)
 
         service = TelegramShareService(bot_token=bot_token)
         delivered = await service.send_message(
             chat_id=user.telegram_chat_id,
             text=text,
+            reply_markup=reply_markup,
         )
         if not delivered:
             raise RuntimeError(

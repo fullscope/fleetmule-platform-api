@@ -25,7 +25,7 @@ from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
 )
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import get_password_hash
@@ -227,6 +227,168 @@ class TestDriversListEndpoint:
         assert resp_desc.status_code == 200
         desc_numbers = [d["license_number"] for d in resp_desc.json()["items"]]
         assert desc_numbers == ["C300", "B200", "A100"]
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_sort_by_license_expiry_puts_unknown_last(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The web's CDL column sorts by ``license_expiry``.
+
+        It was not an allowed column, so the request fell back to creation
+        order and the table looked sorted by nothing. A driver with no expiry
+        on file goes last either way, rather than heading one of the two.
+        """
+        test_client = Client(
+            name="Sort By Expiry Test",
+            usdot_number="2929293",
+            driver_count=3,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        await UserClientMembership(
+            user_id=admin_user.id, client_id=test_client.id, access_scope="full"
+        ).save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        # Created out of expiry order, so creation order is not the answer.
+        for first_name, expiry in [
+            ("Later", datetime(2029, 1, 23, tzinfo=UTC)),
+            ("Unknown", None),
+            ("Sooner", datetime(2026, 10, 1, tzinfo=UTC)),
+        ]:
+            await Driver(
+                client_id=test_client.id,
+                first_name=first_name,
+                last_name="Sort",
+                license_expiry=expiry,
+                status="active",
+                driver_type="company",
+                lifecycle_stage=LifecycleStage.active,
+            ).save(db)
+
+        orders = {}
+        for direction in ("asc", "desc"):
+            resp = await client.get(
+                f"/api/v1/carriers/{test_client.id}/drivers/",
+                params={"sort_by": "license_expiry", "sort_order": direction},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert resp.status_code == 200
+            orders[direction] = [d["first_name"] for d in resp.json()["items"]]
+
+        assert orders == {
+            "asc": ["Sooner", "Later", "Unknown"],
+            "desc": ["Later", "Sooner", "Unknown"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_sort_by_name_orders_alphabetically(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """sort_by=name orders by first then last name, ignoring case."""
+        test_client = Client(
+            name="Sort Drivers By Name Test",
+            usdot_number="2929293",
+            driver_count=4,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        # Created out of order; lowercase "bravo" sorts after uppercase "Alpha"
+        # only when case is ignored.
+        for i, (first_name, last_name) in enumerate(
+            [
+                ("bravo", "Young"),
+                ("Alpha", "Zulu"),
+                ("Alpha", "adams"),
+                ("Charlie", "Brown"),
+            ]
+        ):
+            driver = Driver(
+                client_id=test_client.id,
+                first_name=first_name,
+                last_name=last_name,
+                email=f"name-sort-{i}@example.com",
+                status="active",
+                driver_type="company",
+                lifecycle_stage=LifecycleStage.active,
+            )
+            await driver.save(db)
+
+        def names(resp: Response) -> list[str]:
+            return [f"{d['first_name']} {d['last_name']}" for d in resp.json()["items"]]
+
+        resp_asc = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            params={"sort_by": "name", "sort_order": "asc"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp_asc.status_code == 200
+        assert names(resp_asc) == [
+            "Alpha adams",
+            "Alpha Zulu",
+            "bravo Young",
+            "Charlie Brown",
+        ]
+
+        resp_desc = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            params={"sort_by": "name", "sort_order": "desc"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp_desc.status_code == 200
+        assert names(resp_desc) == [
+            "Charlie Brown",
+            "bravo Young",
+            "Alpha Zulu",
+            "Alpha adams",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_sort_by_name_same_name_stable_across_pages(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Drivers sharing a name page in id order, so none repeats or goes missing."""
+        test_client = Client(
+            name="Sort Drivers Same Name Test",
+            usdot_number="2929294",
+            driver_count=3,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        driver_ids = []
+        for i in range(3):
+            driver = Driver(
+                client_id=test_client.id,
+                first_name="Sam",
+                last_name="Lee",
+                email=f"same-name-{i}@example.com",
+                status="active",
+                driver_type="company",
+                lifecycle_stage=LifecycleStage.active,
+            )
+            await driver.save(db)
+            driver_ids.append(driver.id)
+
+        seen_ids = []
+        for page in (1, 2, 3):
+            resp = await client.get(
+                f"/api/v1/carriers/{test_client.id}/drivers/",
+                params={
+                    "sort_by": "name",
+                    "sort_order": "asc",
+                    "page": page,
+                    "size": 1,
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert resp.status_code == 200
+            seen_ids.extend(d["id"] for d in resp.json()["items"])
+
+        assert seen_ids == sorted(driver_ids)
 
     @pytest.mark.asyncio
     async def test_list_drivers_co_driver_resolves_current_vehicle(
@@ -568,6 +730,7 @@ class TestDriversGetEndpoint:
         )
 
         assert response.status_code == 404
+        assert response.json()["detail"] == "Driver not found"
 
 
 class TestDriversUpdateEndpoint:
@@ -1905,7 +2068,10 @@ class TestCreateDriverErrorHardening:
         assert response.status_code == 500
         data = response.json()
         assert "detail" in data
-        assert "unexpected DB failure" in data["detail"]
+        # Exact, and deliberately not the exception's own text: ``str(exc)``
+        # on a database error carries the statement and its bound parameters.
+        assert data["detail"] == "Failed to create driver"
+        assert "unexpected DB failure" not in data["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -2020,4 +2186,140 @@ class TestUpdateDriverErrorHardening:
         assert response.status_code == 500
         data = response.json()
         assert "detail" in data
-        assert "integrity constraint violated" in data["detail"]
+        # Exact, and deliberately not the exception's own text: ``str(exc)``
+        # on a database error carries the statement and its bound parameters.
+        assert data["detail"] == "Failed to update driver"
+        assert "integrity constraint violated" not in data["detail"]
+
+
+class TestDriverPossibleDuplicates:
+    """Test GET /api/v1/carriers/{client_id}/drivers/{driver_id}/possible-duplicates"""
+
+    async def _setup_client_with_membership(
+        self, db: AsyncSession, user: User, usdot: str, name: str
+    ) -> Client:
+        test_client = Client(
+            name=name,
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=user, carrier=test_client)
+        return test_client
+
+    async def _create_driver(
+        self, db: AsyncSession, client_id: int, email: str, **overrides
+    ) -> Driver:
+        fields: dict = {
+            "first_name": "Amir",
+            "last_name": "Acosta",
+            "status": "active",
+            "driver_type": "company",
+            "lifecycle_stage": LifecycleStage.active,
+        }
+        fields.update(overrides)
+        driver = Driver(client_id=client_id, email=email, **fields)
+        await driver.save(db)
+        return driver
+
+    @pytest.mark.asyncio
+    async def test_returns_the_other_live_record_holding_the_history(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The split this warns about: one person, two records, half the data each."""
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "PD111111", "Possible Duplicates"
+        )
+        restored = await self._create_driver(db, test_client.id, "amir@example.com")
+        twin = await self._create_driver(
+            db,
+            test_client.id,
+            "Amir@example.com",
+            lifecycle_stage=LifecycleStage.onboarding,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/{restored.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert [d["id"] for d in data] == [twin.id]
+        assert data[0]["match_reasons"] == ["email"]
+        assert data[0]["lifecycle_stage"] == "onboarding"
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_for_a_driver_with_no_twin(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "PD222222", "Possible Duplicates Alone"
+        )
+        alone = await self._create_driver(db, test_client.id, "alone@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/{alone.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == []
+
+    @pytest.mark.asyncio
+    async def test_requires_drivers_view_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Carrier membership alone is not enough — the gate is drivers.view."""
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "PD444444", "Possible Duplicates RBAC"
+        )
+        membership = UserClientMembership(
+            user_id=test_user.id, client_id=test_client.id, access_scope="full"
+        )
+        await membership.save(db)
+        driver = await self._create_driver(db, test_client.id, "rbac@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_archived_twin_is_not_warned_about(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A duplicate the carrier already put away is not a split to act on."""
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "PD333333", "Possible Duplicates Archived"
+        )
+        live = await self._create_driver(db, test_client.id, "arch@example.com")
+        await self._create_driver(
+            db,
+            test_client.id,
+            "arch@example.com",
+            archived_at=datetime.now(UTC),
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/{live.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == []

@@ -87,3 +87,33 @@ class TestApplySorting:
 
         stmt.order_by.assert_not_called()
         assert result is stmt
+
+    def test_nulls_last_applies_only_to_the_named_columns(self):
+        """A listed column gets NULLS LAST in both directions; others do not."""
+        for order in ("asc", "desc"):
+            stmt = MagicMock()
+            col = MagicMock()
+            ordered = getattr(col, order).return_value
+
+            apply_sorting(
+                stmt,
+                SortParams(sort_by="expiry", sort_order=order),
+                {"expiry": col},
+                nulls_last=frozenset({"expiry"}),
+            )
+
+            stmt.order_by.assert_called_once_with(ordered.nulls_last.return_value)
+
+    def test_the_default_column_is_not_given_nulls_last(self):
+        stmt = MagicMock()
+        default = MagicMock()
+
+        apply_sorting(
+            stmt,
+            SortParams(sort_by=None, sort_order="desc"),
+            {"expiry": MagicMock()},
+            default_column=default,
+            nulls_last=frozenset({"expiry"}),
+        )
+
+        stmt.order_by.assert_called_once_with(default.desc.return_value)

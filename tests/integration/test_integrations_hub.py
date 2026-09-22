@@ -141,7 +141,7 @@ class TestIntegrationsHubEndpointEmptyCarrier:
 
         # Every key present, exactly once.
         assert sorted(connectors.keys()) == sorted(HUB_CONNECTOR_KEYS)
-        assert len(body["connectors"]) == len(HUB_CONNECTOR_KEYS) == 20
+        assert len(body["connectors"]) == len(HUB_CONNECTOR_KEYS) == 21
 
         # Telematics — nothing configured.
         for key in ("samsara", "datatruck", "quickmanage", "motive"):

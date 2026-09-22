@@ -83,6 +83,7 @@ async def _make_vehicle(
     make: str | None = None,
     model: str | None = None,
     license_plate: str | None = None,
+    notes: str | None = None,
     status: str = "active",
     archived: bool = False,
 ) -> Vehicle:
@@ -96,6 +97,7 @@ async def _make_vehicle(
         make=make,
         model=model,
         license_plate=license_plate,
+        notes=notes,
         status=status,
         archived_at=datetime.now(UTC) if archived else None,
     )
@@ -461,6 +463,67 @@ class TestSearchBasic:
         data = response.json()
         vehicle_results = [r for r in data["results"] if r["entity_type"] == "vehicle"]
         assert len(vehicle_results) >= 1
+
+    @pytest.mark.asyncio
+    async def test_search_returns_matching_vehicle_by_note(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """ENG-809: a carrier records why a unit came and went in its notes,
+        so the palette has to reach them. The decoy is seeded first and shares
+        nothing with the term, so only the notes predicate can find 541106."""
+        carrier = await _make_carrier(db, usdot="9920031")
+        await _give_carrier_access(db, admin_user, carrier)
+        await _make_vehicle(db, carrier, unit_number="100100")
+        await _make_vehicle(
+            db, carrier, unit_number="541106", notes="Akbar returned unit"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/search/",
+            params={"q": "Akbar returned", "type": "vehicle"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        results = response.json()["results"]
+        assert [r["title"] for r in results] == ["541106"]
+
+    @pytest.mark.asyncio
+    async def test_a_note_match_does_not_return_the_note_text(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """This endpoint carries no carrier-tier permission gate, so it says
+        *which* unit matched and never what the note says. Reading the text
+        needs fleet.view, through the vehicles list or detail."""
+        carrier = await _make_carrier(db, usdot="9920032")
+        await _give_carrier_access(db, admin_user, carrier)
+        note = "Akbar returned unit, owner-operator back on 9/17"
+        await _make_vehicle(db, carrier, unit_number="541106", notes=note)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/search/",
+            params={"q": "owner-operator back", "type": "vehicle"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        (result,) = response.json()["results"]
+        assert result["title"] == "541106"
+        # Asserted per field rather than over the whole body, which echoes the
+        # search term back under ``query`` — any needle from the note would
+        # match there and the check would pass for the wrong reason.
+        assert not [
+            key
+            for key, value in result.items()
+            if isinstance(value, str) and "owner-operator" in value
+        ], f"a result field carried note text: {result}"
 
     @pytest.mark.asyncio
     async def test_search_returns_both_drivers_and_vehicles(

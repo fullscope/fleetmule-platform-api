@@ -6,6 +6,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.contact_resolver import (
     find_contact_for_carrier,
+    find_driver_for_phone,
     normalize_email,
     normalize_phone,
 )
@@ -23,6 +24,10 @@ class ContactInboxBuilder:
     same phone/email is reused — ``resolve_record_inbox`` then redirects the
     conversation onto that carrier's own inbox instead of dropping a guest
     onto the primary inbox.
+
+    A contact that ends up with a phone but no driver link is matched against
+    the carrier's drivers before it is returned, so a driver who texts in is
+    recognized as that driver rather than as a stranger.
     """
 
     def __init__(
@@ -59,6 +64,7 @@ class ContactInboxBuilder:
         if contact_inbox:
             contact = await UcContact.find(self.db, contact_inbox.contact_id)
             if contact:
+                await self._link_driver(contact)
                 return contact, contact_inbox
 
         norm_email = normalize_email(email)
@@ -92,6 +98,8 @@ class ContactInboxBuilder:
                 is_guest=contact.is_guest,
             )
 
+        await self._link_driver(contact)
+
         # Create contact_inbox link
         contact_inbox = UcContactInbox(
             contact_id=contact.id,
@@ -106,3 +114,41 @@ class ContactInboxBuilder:
         )
 
         return contact, contact_inbox
+
+    async def _link_driver(self, contact: UcContact) -> None:
+        """Attach the carrier's driver reachable at this contact's phone.
+
+        An inbound message carries a phone number and nothing else, so without
+        this a driver who texts in lands as an unlinked contact and every
+        consumer of ``contact.driver_id`` — AI conversation analysis, call
+        summary actions, the driver/candidate contact filters — silently sees
+        no driver.
+
+        Only ever fills a NULL link: an operator's explicit assignment is not
+        second-guessed by a phone match. ``contact.carrier_id`` wins over the
+        inbox's own scope so a carrier-claimed contact reached through the
+        platform primary inbox resolves against its real carrier's drivers.
+        """
+        if contact.driver_id is not None or not contact.phone_number:
+            return
+        carrier_id = (
+            contact.carrier_id if contact.carrier_id is not None else self.carrier_id
+        )
+        if carrier_id is None:
+            return
+
+        driver = await find_driver_for_phone(
+            self.db, carrier_id=carrier_id, phone_number=contact.phone_number
+        )
+        if driver is None or driver.id is None:
+            return
+
+        contact.driver_id = driver.id
+        contact.is_guest = False
+        await contact.save(self.db)
+        logger.info(
+            "contact_driver_linked",
+            contact_id=contact.id,
+            driver_id=driver.id,
+            carrier_id=carrier_id,
+        )

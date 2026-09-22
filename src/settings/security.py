@@ -61,6 +61,17 @@ class SecuritySettings(BaseSettings):
     AUTH_RATE_LIMIT_LOGIN: str = "5/minute"
     AUTH_RATE_LIMIT_OAUTH: str = "10/minute"
 
+    # ── Screening-account live test-login (StarPoint, ticket 4) ─────────────
+    # POST .../screening-accounts/{provider}/test-login is the only route that
+    # exercises a live third-party portal login on a user's click. A real
+    # vendor lockout policy is unknown, so this per-IP backstop caps how often
+    # this side can attempt one — on top of, not instead of, the portal
+    # client's own login-cooldown circuit breaker (StarpointConfig).
+    #
+    # Override via env var:
+    #   APP_SCREENING_RATE_LIMIT_TEST_LOGIN=5/minute
+    SCREENING_RATE_LIMIT_TEST_LOGIN: str = "5/minute"
+
     # ── Password reset (self-service "Forgot password" flow) ─────────────────
     # Gates POST /auth/forgot-password and POST /auth/reset-password.  When
     # False both endpoints return 404 so the feature appears absent, mirroring

@@ -29,6 +29,8 @@ from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from tests.conftest import ENG809_IN_CORE, requires_eng809_core
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -415,6 +417,234 @@ class TestVehiclesListEndpoint:
 
 
 # ---------------------------------------------------------------------------
+# TestVehiclesListByNotes — ENG-809
+# ---------------------------------------------------------------------------
+
+
+@requires_eng809_core
+class TestVehiclesListByNotes:
+    """A unit's notes are where a carrier records why it came and went.
+
+    Every assertion below compares the *whole* page, not a membership or an
+    index: the carrier holds two units, so deleting the predicate under test
+    returns both and the equality fails. An `in` check would pass over exactly
+    that, and the list's default order (created_at DESC) puts the noted unit
+    first anyway, so ordering protects nothing here.
+    """
+
+    async def _fleet(self, db, admin_user, usdot: str, name: str) -> Client:
+        """A carrier with one unit carrying a note and one without."""
+        tc = await _make_client(db, usdot, name)
+        await _add_membership(db, admin_user, tc)
+        await _make_vehicle(db, tc.id, "100100")
+        noted = await _make_vehicle(db, tc.id, "541106")
+        noted.notes = "Akbar returned unit"
+        await noted.save(db)
+        return tc
+
+    @pytest.mark.asyncio
+    async def test_search_finds_the_unit_by_its_note(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The reported failure, end to end through the endpoint Molly calls."""
+        tc = await self._fleet(db, admin_user, "VLNOTE01", "Notes Search")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            params={"search": "Akbar returned"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        assert [v["unit_number"] for v in items] == ["541106"]
+
+    @pytest.mark.asyncio
+    async def test_the_matched_note_comes_back_on_the_row(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """VehicleListItem carries the note, so a caller can see why the row
+        matched. Without it the search answers with a bare unit number and no
+        way to tell it apart from a unit-number hit."""
+        tc = await self._fleet(db, admin_user, "VLNOTE02", "Notes On Row")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            params={"search": "Akbar returned"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        (row,) = response.json()["items"]
+        assert row["notes"] == "Akbar returned unit"
+
+    @pytest.mark.asyncio
+    async def test_has_notes_narrows_to_the_units_carrying_one(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The ask itself, as a filter: get me the unit which has notes."""
+        tc = await self._fleet(db, admin_user, "VLNOTE03", "Has Notes")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            params={"has_notes": "true"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert [v["unit_number"] for v in response.json()["items"]] == ["541106"]
+
+    @pytest.mark.asyncio
+    async def test_has_notes_false_returns_the_units_without_one(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The exempt side of the filter. A conditional that is only ever
+        tested in the direction it refuses cannot show which side it is on."""
+        tc = await self._fleet(db, admin_user, "VLNOTE04", "No Notes")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            params={"has_notes": "false"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert [v["unit_number"] for v in response.json()["items"]] == ["100100"]
+
+
+class TestHasNotesInThePinWindow:
+    """Between fm-core's release and this repo's pin bump there is no filter to
+    run, so the schema must not offer one.
+
+    Not tidiness: ``has_notes`` in the schema is what fleetmule-agents keys
+    Molly's notes routing on, so offering it while the service cannot honour it
+    turns the routing on and makes every call fail. These run on both sides of
+    the window — neither skips, so neither can pass by not executing.
+    """
+
+    def test_the_schema_offers_the_filter_exactly_when_it_can_run(self):
+        """One equality across the window, which is why it needs no skip."""
+        from src.main import app
+
+        params = {
+            parameter["name"]
+            for operations in app.openapi()["paths"].values()
+            for operation in operations.values()
+            if operation.get("operationId") == "list_vehicles"
+            for parameter in operation.get("parameters", [])
+        }
+        assert params, "list_vehicles was not found in the schema"
+        assert ("has_notes" in params) is ENG809_IN_CORE
+        # The neighbouring filter is unconditional, so its absence would mean
+        # the probe is reading the wrong operation rather than the right answer.
+        assert "has_chains" in params
+
+    @pytest.mark.asyncio
+    async def test_the_list_still_lists_whichever_core_is_installed(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The half that must not change: a call naming no filter."""
+        tc = await _make_client(db, "VLNOTE07", "Pin Window List")
+        await _add_membership(db, admin_user, tc)
+        await _make_vehicle(db, tc.id, "100100")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert [v["unit_number"] for v in response.json()["items"]] == ["100100"]
+
+
+class TestVehiclesListSortContract:
+    """ENG-809: the sort parameter says what it takes.
+
+    Production has the fleet agent asking for ``updated_at`` against a
+    description reading only "Column to sort by", getting ``created_at``
+    silently, and presenting creation order as recency.
+    """
+
+    def test_the_description_names_every_column_sort_by_accepts(self):
+        """Derived from the mapping the endpoint hands ``apply_sorting``, so a
+        column added to one and not the other fails here."""
+        from src.api.v1.endpoints.vehicles import (
+            _PERMITS_SORT_KEY,
+            _VEHICLE_SORT_COLUMNS,
+            VehicleSortParams,
+        )
+
+        described = VehicleSortParams.__dataclass_fields__[
+            "sort_by"
+        ].default.description
+
+        for name in [*_VEHICLE_SORT_COLUMNS, _PERMITS_SORT_KEY]:
+            assert name in described, (
+                f"{name} is sortable but sort_by's description never names it, "
+                f"so a caller can only guess it exists"
+            )
+        assert "sorts by created_at" in described
+
+    def test_every_nullable_sort_column_orders_its_nulls_last(self):
+        """A nullable sort column without nulls_last leads a descending page
+        on PostgreSQL with the rows that have no value — and SQLite orders the
+        opposite way, so no behavioural test in this suite could show it.
+
+        Compared as sets in both directions: one-way containment passes over
+        exactly the gap that matters, a nullable column nobody listed.
+        """
+        from src.api.v1.endpoints.vehicles import (
+            _VEHICLE_NULLS_LAST,
+            _VEHICLE_SORT_COLUMNS,
+        )
+
+        nullable = {
+            name
+            for name, column in _VEHICLE_SORT_COLUMNS.items()
+            if getattr(column, "nullable", False)
+        }
+        assert nullable, "no column read as nullable — the probe is wrong"
+        assert nullable == set(_VEHICLE_NULLS_LAST)
+
+    @pytest.mark.asyncio
+    async def test_sorting_by_moved_to_active_at_is_accepted(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Answers "which units came back recently" — the structured half of
+        the history a note records."""
+        tc = await _make_client(db, "VLSORT01", "Returned Order")
+        await _add_membership(db, admin_user, tc)
+
+        # The returned unit is created FIRST, so it is the older row: under the
+        # default created_at DESC it comes second, and the assertion below can
+        # only pass if moved_to_active_at was honoured. Created last, this test
+        # would pass with sort_by ignored entirely — the same false positive
+        # test_list_vehicles_with_active_driver_floats_to_top documents above.
+        back = await _make_vehicle(db, tc.id, "CAME-BACK")
+        back.moved_to_active_at = datetime.now(UTC)
+        await back.save(db)
+        never = await _make_vehicle(db, tc.id, "NEVER-LEFT")
+        assert never.moved_to_active_at is None
+
+        default_order = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert [v["unit_number"] for v in default_order.json()["items"]] == [
+            "NEVER-LEFT",
+            "CAME-BACK",
+        ], "the fixture no longer distinguishes the two orders"
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            params={"sort_by": "moved_to_active_at", "sort_order": "desc"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        units = [v["unit_number"] for v in response.json()["items"]]
+        assert units == ["CAME-BACK", "NEVER-LEFT"]
+
+
+# ---------------------------------------------------------------------------
 # TestVehiclesCreateEndpoint
 # ---------------------------------------------------------------------------
 
@@ -751,7 +981,10 @@ class TestGetVehicleDetailErrorHardening:
         assert response.status_code == 500
         data = response.json()
         assert "detail" in data
-        assert "unexpected serialization failure" in data["detail"]
+        # Exact, and deliberately not the exception's own text: ``str(exc)``
+        # on a database error carries the statement and its bound parameters.
+        assert data["detail"] == "Failed to load vehicle"
+        assert "unexpected serialization failure" not in data["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -1161,7 +1394,10 @@ class TestCreateVehicleErrorHardening:
         assert response.status_code == 500
         data = response.json()
         assert "detail" in data
-        assert "DB constraint violation" in data["detail"]
+        # Exact, and deliberately not the exception's own text: ``str(exc)``
+        # on a database error carries the statement and its bound parameters.
+        assert data["detail"] == "Failed to create vehicle"
+        assert "DB constraint violation" not in data["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -1255,7 +1491,10 @@ class TestUpdateVehicleErrorHardening:
         assert response.status_code == 500
         data = response.json()
         assert "detail" in data
-        assert "unexpected DB error" in data["detail"]
+        # Exact, and deliberately not the exception's own text: ``str(exc)``
+        # on a database error carries the statement and its bound parameters.
+        assert data["detail"] == "Failed to update vehicle"
+        assert "unexpected DB error" not in data["detail"]
 
 
 # ---------------------------------------------------------------------------

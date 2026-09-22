@@ -263,6 +263,39 @@ class ScheduledTaskRead(SQLModel):
     def schedule_summary(self) -> str:
         return describe_schedule(self)
 
+    @computed_field(
+        description=(
+            "True when this row's outward effect is additionally gated on the "
+            "carrier's assistant.event_agents_enabled setting — so an 'active' "
+            "row still dispatches nothing while that switch is off. Read-only. "
+            "Only event triggers are ever gated; everything else is False."
+        )
+    )
+    @property
+    def gated_by_event_agents(self) -> bool:
+        """Whether ``assistant.event_agents_enabled`` also has to be on.
+
+        Derived from ``fleetmule-core``'s ``GATED_KEYS`` rather than from a
+        list restated here: the set is a property of the catalog, and a second
+        copy in this repo — or in the frontend, which is where it would
+        otherwise end up — drifts the first time an entry is added. The UI
+        needs it because "Active" on a gated row is only half the story, and
+        nothing else on the page names the switch that decides the other half.
+
+        ``False`` while the pin predates the catalog: the rows do not exist
+        yet either, so nothing is being mislabelled.
+        """
+        catalog_key = (self.config or {}).get("catalog_key")
+        if not catalog_key:
+            return False
+        try:
+            from fleetmule_core.services.agent_trigger_catalog import (  # noqa: PLC0415
+                GATED_KEYS,
+            )
+        except ModuleNotFoundError:
+            return False
+        return catalog_key in GATED_KEYS
+
 
 class ScheduledTaskRunRead(SQLModel):
     id: int
@@ -279,6 +312,12 @@ class ScheduledTaskRunRead(SQLModel):
     output_tokens: int | None
     delivered_channels: list[str] | None
     triggered_by: str
+    # Which domain event caused this run, for the event-driven ones.
+    # ``triggered_by: "event"`` on its own is the least useful of the three
+    # values — the point of this kind of run is that something specific
+    # happened — and the UI names the occurrence beside it. Defaulted rather
+    # than required so a row written before the column existed still reads.
+    trigger_event_id: int | None = None
     created_at: datetime | None
 
     @model_validator(mode="before")

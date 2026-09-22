@@ -54,6 +54,14 @@ _NO_QUERY_TOKENS_ERROR = (
     "more queries in the FMCSA portal."
 )
 
+# fleetmule-core prefixes an error with this when its text was copied verbatim
+# from a warning the FMCSA portal rendered (e.g. "This driver information does
+# not match any entries in the Clearinghouse database..."). That text is FMCSA's
+# own user-facing copy, so it is shown as-is with the prefix removed. Mirrors
+# ``CLEARINGHOUSE_PORTAL_WARNING_PREFIX`` in core's clearinghouse browser; it is
+# not imported so this task keeps working on a core pin that predates it.
+_PORTAL_WARNING_PREFIX = "FMCSA Clearinghouse portal warning: "
+
 # Legitimate business outcomes that are already safe to surface verbatim.
 _WHITELISTED_ERROR_SUBSTRINGS = (
     "does not match any entries in the clearinghouse",
@@ -69,6 +77,8 @@ _EMPLOYER_NOT_FOUND_RE = re.compile(
 def _sanitize_clearinghouse_error(raw: str | None) -> str:
     """Map a raw Clearinghouse automation error to a safe, user-facing message.
 
+    Warnings copied from the FMCSA portal (marked with
+    ``_PORTAL_WARNING_PREFIX``) are passed through with the marker removed.
     Legitimate business outcomes (driver-not-matched, user-cancelled) are
     whitelisted and passed through unchanged. Everything else is mapped to a
     generic, safe message — unrecognized errors default to the generic
@@ -79,6 +89,10 @@ def _sanitize_clearinghouse_error(raw: str | None) -> str:
         return _GENERIC_TECHNICAL_ERROR
 
     text = raw.strip()
+    if text.startswith(_PORTAL_WARNING_PREFIX):
+        portal_text = text[len(_PORTAL_WARNING_PREFIX) :].strip()
+        return portal_text or _GENERIC_TECHNICAL_ERROR
+
     lowered = text.lower()
 
     for allowed in _WHITELISTED_ERROR_SUBSTRINGS:

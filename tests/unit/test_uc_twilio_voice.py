@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -992,18 +992,22 @@ def _mock_transcribe_message(
     carrier_id: int | None = None,
     call_recording_url: str | None = "https://api.twilio.com/rec.mp3",
     recording_url: str | None = None,
+    provider: str | None = None,
     transcript_status: str | None = None,
     dialogue: str | None = None,
 ) -> MagicMock:
-    """Build a UcMessage stub for the transcribe endpoint.
+    """Build a UcMessage stub for the transcribe and recording endpoints.
 
-    ``call_recording_url`` is the Twilio recording field; ``recording_url``
-    is the RingCentral one. The endpoint dispatches a different task per
-    provider, so which field is set decides the task name.
+    Shaped the way each ingest writes the call: Twilio's leaves ``provider``
+    unset and records the call in ``call_recording_url`` and a voicemail in
+    ``recording_url``; RingCentral's stamps ``provider="ringcentral"`` and
+    records the call in ``recording_url``.
     """
     msg = MagicMock()
     msg.carrier_id = carrier_id
     data: dict = {}
+    if provider is not None:
+        data["provider"] = provider
     if call_recording_url is not None:
         data["call_recording_url"] = call_recording_url
     if recording_url is not None:
@@ -1101,11 +1105,12 @@ class TestTriggerCallTranscription:
         )
 
     def test_ringcentral_recording_queues_ringcentral_task(self):
-        """Only the RingCentral ``recording_url`` is set (no Twilio field), so
-        the Gemini-audio RingCentral task is dispatched instead."""
+        """A RingCentral call's recording goes to the Gemini-audio RingCentral
+        task instead."""
         message = _mock_transcribe_message(
             call_recording_url=None,
             recording_url="https://media.ringcentral.com/rec",
+            provider="ringcentral",
         )
         app = _build_summarize_app(_mock_admin_user(), message=message)
 
@@ -1119,6 +1124,25 @@ class TestTriggerCallTranscription:
             "src.workers.tasks.uc_calls.process_ringcentral_call_transcription",
             args=[{"CallSid": "CA_xyz"}],
         )
+
+    def test_twilio_voicemail_is_not_sent_to_ringcentral(self):
+        """A Twilio voicemail sits in ``recording_url``, the field RingCentral
+        uses for its recordings. It is not a call recording either — Voice
+        Intelligence has nothing to reference it by — so it is refused rather
+        than dispatched to either task."""
+        message = _mock_transcribe_message(
+            call_recording_url=None,
+            recording_url="https://api.twilio.com/2010-04-01/Recordings/RE1",
+        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/transcribe")
+
+        assert resp.status_code == 409
+        assert "voicemail" in resp.json()["detail"].lower()
+        mock_celery.send_task.assert_not_called()
 
     def test_cached_ready_transcript_short_circuits(self):
         """An already-ready transcript returns ``ready`` and does not
@@ -1164,3 +1188,85 @@ class TestTriggerCallTranscription:
         assert resp.status_code == 202
         assert resp.json()["transcript_status"] == "queued"
         mock_celery.send_task.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# GET /recording/{call_sid}
+# ---------------------------------------------------------------------------
+
+
+class TestCallRecordingProxy:
+    """``GET /recording/{call_sid}`` serves a call's audio from the provider
+    that recorded it. The provider is the one RingCentral stamps on its call
+    messages, not which recording field is set: a Twilio voicemail uses the
+    same ``recording_url`` field as a RingCentral recording."""
+
+    def _get(self, message: MagicMock, *, twilio_status: int = 200):
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+        twilio_resp = MagicMock(status_code=twilio_status, content=b"RIFFwav")
+        http = AsyncMock()
+        http.get = AsyncMock(return_value=twilio_resp)
+        http_cm = MagicMock()
+        http_cm.__aenter__ = AsyncMock(return_value=http)
+        http_cm.__aexit__ = AsyncMock(return_value=False)
+        ringcentral = AsyncMock(return_value=Response(content=b"rc"))
+        with (
+            patch(
+                f"{_MODULE}.authenticate_request",
+                new=AsyncMock(return_value=_mock_admin_user()),
+            ),
+            patch(
+                f"{_MODULE}.resolve_recording_auth",
+                new=AsyncMock(return_value=("SKsid", "secret")),
+            ),
+            patch(f"{_MODULE}.httpx.AsyncClient", return_value=http_cm),
+            patch(f"{_MODULE}._proxy_ringcentral_recording", new=ringcentral),
+        ):
+            resp = TestClient(app).get("/voice/recording/CA_xyz")
+        return resp, http, ringcentral
+
+    def test_a_twilio_voicemail_is_fetched_from_twilio(self):
+        message = _mock_transcribe_message(
+            call_recording_url=None,
+            recording_url="https://api.twilio.com/2010-04-01/Recordings/RE1",
+        )
+        resp, http, ringcentral = self._get(message)
+
+        assert resp.status_code == 200
+        assert resp.content == b"RIFFwav"
+        ringcentral.assert_not_awaited()
+        http.get.assert_awaited_once()
+        assert http.get.await_args.args[0] == (
+            "https://api.twilio.com/2010-04-01/Recordings/RE1.wav"
+        )
+        assert http.get.await_args.kwargs["auth"] == ("SKsid", "secret")
+
+    def test_a_twilio_call_recording_is_fetched_from_twilio(self):
+        message = _mock_transcribe_message(
+            call_recording_url="https://api.twilio.com/2010-04-01/Recordings/RE2"
+        )
+        resp, http, ringcentral = self._get(message)
+
+        assert resp.status_code == 200
+        ringcentral.assert_not_awaited()
+        assert http.get.await_args.args[0].endswith("/RE2.wav")
+
+    def test_a_ringcentral_recording_goes_through_ringcentral(self):
+        message = _mock_transcribe_message(
+            call_recording_url=None,
+            recording_url="https://media.ringcentral.com/rec",
+            provider="ringcentral",
+        )
+        resp, http, ringcentral = self._get(message)
+
+        assert resp.content == b"rc"
+        ringcentral.assert_awaited_once()
+        http.get.assert_not_awaited()
+
+    def test_a_call_with_no_recording_is_not_found(self):
+        message = _mock_transcribe_message(call_recording_url=None)
+        resp, http, ringcentral = self._get(message)
+
+        assert resp.status_code == 404
+        http.get.assert_not_awaited()
+        ringcentral.assert_not_awaited()

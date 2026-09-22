@@ -49,6 +49,8 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from structlog.testing import capture_logs
 
+from tests.conftest import requires_agent_policy_core
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -223,7 +225,8 @@ async def _make_rule(
 VIDEO_FILES = [("safety_event_camera_1.mp4", b"fake-video-bytes")]
 
 
-def _dispatch_kwargs(db, mock_settings, mock_tg_cls):
+def _dispatch_kwargs(db, mock_settings, mock_tg_cls, video_files=None):
+    files = list(video_files) if video_files is not None else list(VIDEO_FILES)
     return (
         patch(
             "src.workers.tasks.safety_event_video_dispatch.get_async_db",
@@ -236,7 +239,7 @@ def _dispatch_kwargs(db, mock_settings, mock_tg_cls):
         ),
         patch(
             "src.workers.tasks.safety_event_video_dispatch._download_event_videos",
-            new=AsyncMock(return_value=list(VIDEO_FILES)),
+            new=AsyncMock(return_value=files),
         ),
     )
 
@@ -361,6 +364,63 @@ class TestSafetyEventVideoAutomationGroupDelivery:
             == user_with_telegram.telegram_chat_id
         )
         mock_tg_instance.send_video_by_file_id.assert_not_awaited()
+
+    @requires_agent_policy_core
+    async def test_a_service_account_holding_a_safety_role_gets_no_video(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+        user_with_telegram: User,
+        fleet_manager_role: CarrierRole,
+    ):
+        """The recipient query is a hand-written copy of
+        ``notify_client_users_rbac``, so it needs that function's
+        service-account filter as well. Molly with a safety role and a chat id
+        — neither true today — would otherwise start receiving these videos;
+        the person beside her still does."""
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_safety_event_videos,
+        )
+
+        molly = User(
+            email="molly@agents.fleetmule.internal",
+            first_name="Molly",
+            role=SystemRoleEnum.user,
+            is_active=True,
+            is_service=True,
+            telegram_chat_id="999000111",
+        )
+        await molly.save(db)
+        await UserCarrierRole(
+            user_id=molly.id,
+            carrier_id=carrier.id,
+            carrier_role_id=fleet_manager_role.id,
+        ).save(db)
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(return_value="fid")
+        mock_tg_instance.send_video_by_file_id = AsyncMock(return_value="fid")
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        mock_settings = _make_mock_settings()
+
+        p1, p2, p3, p4 = _dispatch_kwargs(db, mock_settings, mock_tg_cls)
+        with p1, p2, p3, p4:
+            await _send_safety_event_videos(
+                carrier.id, [safety_event.id], integration.id
+            )
+
+        sent_to = {
+            call.kwargs["chat_id"]
+            for sender in (
+                mock_tg_instance.send_video,
+                mock_tg_instance.send_video_by_file_id,
+            )
+            for call in sender.await_args_list
+        }
+        assert user_with_telegram.telegram_chat_id in sent_to
+        assert molly.telegram_chat_id not in sent_to
 
     async def test_inactive_rule_no_group_send(
         self,
@@ -1044,7 +1104,9 @@ class TestVideoFilenameLogField:
         )
         file_id_cache: dict[str, str] = {}
 
-        mock_tg_cls = MagicMock()
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
 
         with capture_logs() as logs:
             with patch(
@@ -1052,7 +1114,15 @@ class TestVideoFilenameLogField:
                 mock_tg_cls,
             ):
                 await _send_videos_to_chat(
-                    "123456", [oversized], "caption", "token", file_id_cache
+                    "123456",
+                    [oversized],
+                    "caption",
+                    "token",
+                    file_id_cache,
+                    oversized_links=[
+                        ("safety_event_9_camera_2.mp4", "https://s3.example.com/x")
+                    ],
+                    caption_plain="caption",
                 )
 
         too_large_log = next(
@@ -1090,12 +1160,12 @@ class TestVideoFilenameLogField:
 
 
 # ---------------------------------------------------------------------------
-# Oversized-video caption fallback note (secondary bug 2)
+# Oversized / rate-limit → S3 upload + Telegram download link
 # ---------------------------------------------------------------------------
 
 
-class TestOversizedVideoCaptionFallback:
-    async def test_oversized_video_appends_note_other_video_still_delivered(self):
+class TestOversizedVideoS3LinkFallback:
+    async def test_oversized_video_sends_precomputed_link_other_video_delivered(self):
         from src.workers.tasks.safety_event_video_dispatch import (
             MAX_TELEGRAM_VIDEO_BYTES,
             _send_videos_to_chat,
@@ -1110,6 +1180,7 @@ class TestOversizedVideoCaptionFallback:
 
         mock_tg_instance = MagicMock()
         mock_tg_instance.send_video = AsyncMock(return_value="fid-small")
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
 
         with patch(
@@ -1117,17 +1188,77 @@ class TestOversizedVideoCaptionFallback:
             mock_tg_cls,
         ):
             await _send_videos_to_chat(
-                "123456", [small, big], "Original caption", "token", file_id_cache
+                "123456",
+                [small, big],
+                "*Original caption*",
+                "token",
+                file_id_cache,
+                oversized_links=[
+                    (big[0], "https://s3.example.com/big.mp4?sig=1"),
+                ],
+                caption_plain="Original caption",
             )
 
         mock_tg_instance.send_video.assert_awaited_once()
         call_kwargs = mock_tg_instance.send_video.call_args.kwargs
         assert call_kwargs["filename"] == "safety_event_9_camera_1.mp4"
-        assert call_kwargs["caption"].startswith("Original caption")
-        assert "1 additional video" in call_kwargs["caption"]
-        assert "50MB" in call_kwargs["caption"]
-        # Only the small video was ever uploaded/cached.
+        assert call_kwargs["caption"] == "*Original caption*"
         assert file_id_cache == {"safety_event_9_camera_1.mp4": "fid-small"}
+
+        mock_tg_instance.send_message.assert_awaited_once()
+        link_kwargs = mock_tg_instance.send_message.call_args.kwargs
+        assert link_kwargs.get("parse_mode") is None
+        link_text = link_kwargs["text"]
+        assert "Original caption" in link_text
+        assert "*Original caption*" not in link_text
+        assert "too large for Telegram" in link_text
+        assert "https://s3.example.com/big.mp4?sig=1" in link_text
+
+    async def test_oversized_without_links_raises(self):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            MAX_TELEGRAM_VIDEO_BYTES,
+            _send_videos_to_chat,
+        )
+
+        big = (
+            "safety_event_9_camera_2.mp4",
+            b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
+        )
+        mock_tg_cls = MagicMock()
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            with pytest.raises(RuntimeError, match="oversized video S3 links missing"):
+                await _send_videos_to_chat("123456", [big], "caption", "token", {})
+
+    async def test_oversized_link_send_failure_raises(self):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            MAX_TELEGRAM_VIDEO_BYTES,
+            _send_videos_to_chat,
+        )
+
+        big = (
+            "safety_event_9_camera_2.mp4",
+            b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
+        )
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=False)
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            with pytest.raises(RuntimeError, match="link delivery failed"):
+                await _send_videos_to_chat(
+                    "123456",
+                    [big],
+                    "caption",
+                    "token",
+                    {},
+                    oversized_links=[(big[0], "https://s3.example.com/x")],
+                    caption_plain="caption",
+                )
 
     async def test_no_oversized_video_caption_unchanged(self):
         from src.workers.tasks.safety_event_video_dispatch import (
@@ -1151,22 +1282,449 @@ class TestOversizedVideoCaptionFallback:
 
         call_kwargs = mock_tg_instance.send_video.call_args.kwargs
         assert call_kwargs["caption"] == "Original caption"
+        mock_tg_instance.send_message.assert_not_called()
+
+    async def test_dispatch_uploads_oversized_once_for_multiple_recipients(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+        user_with_telegram: User,
+        fleet_manager_role: CarrierRole,
+    ):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            MAX_TELEGRAM_VIDEO_BYTES,
+            _send_safety_event_videos,
+        )
+
+        user2 = User(
+            email="safety_video_dm_user2@example.com",
+            first_name="Video",
+            last_name="Two",
+            role=SystemRoleEnum.manager,
+            is_active=True,
+            telegram_chat_id="444555666",
+        )
+        await user2.save(db)
+        await UserCarrierRole(
+            user_id=user2.id,
+            carrier_id=carrier.id,
+            carrier_role_id=fleet_manager_role.id,
+        ).save(db)
+        await _make_rule(db, carrier, telegram_chat_ids=["-1001"])
+
+        big = (
+            "safety_event_camera_1.mp4",
+            b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
+        )
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        mock_settings = _make_mock_settings()
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://s3.example.com/big.mp4?sig=1"
+        )
+
+        p1, p2, p3, p4 = _dispatch_kwargs(
+            db, mock_settings, mock_tg_cls, video_files=[big]
+        )
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            await _send_safety_event_videos(
+                carrier.id, [safety_event.id], integration.id
+            )
+
+        mock_s3.upload_file.assert_called_once()
+        key = mock_s3.upload_file.call_args.args[1]
+        assert key.startswith(
+            f"temp/safety-event-videos/{carrier.id}/{safety_event.id}/"
+        )
+        # 2 DMs + 1 group
+        assert mock_tg_instance.send_message.await_count == 3
+
+    async def test_dispatch_oversized_s3_failure_raises(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+        user_with_telegram: User,
+    ):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            MAX_TELEGRAM_VIDEO_BYTES,
+            _send_safety_event_videos,
+        )
+
+        big = (
+            "safety_event_camera_1.mp4",
+            b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
+        )
+        mock_tg_cls = MagicMock()
+        mock_settings = _make_mock_settings()
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = False
+        p1, p2, p3, p4 = _dispatch_kwargs(
+            db, mock_settings, mock_tg_cls, video_files=[big]
+        )
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="oversized S3 upload"):
+                await _send_safety_event_videos(
+                    carrier.id, [safety_event.id], integration.id
+                )
+
+    def test_presign_omits_inline_disposition(self):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _PRESIGNED_LINK_EXPIRATION_SECONDS,
+            _upload_videos_and_presign_links,
+        )
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+        mock_s3.get_presigned_download_url.return_value = "https://s3.example.com/x"
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=mock_s3,
+        ):
+            links = _upload_videos_and_presign_links(
+                client_id=1,
+                event_id=2,
+                video_files=[("clip.mp4", b"bytes")],
+            )
+
+        assert links == [("clip.mp4", "https://s3.example.com/x")]
+        kwargs = mock_s3.get_presigned_download_url.call_args.kwargs
+        assert kwargs["expiration"] == _PRESIGNED_LINK_EXPIRATION_SECONDS
+        assert kwargs["filename"] == "clip.mp4"
+        assert "disposition" not in kwargs
+        assert "content_type" not in kwargs
+
+    async def test_quiet_carrier_skips_oversized_s3_upload(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+        user_with_telegram: User,
+    ):
+        """Opted-out DMs and no group must not persist dashcam clips."""
+        from fleetmule_core.models.notification_preferences import (
+            NotificationChannel,
+            NotificationEventType,
+            UserNotificationPreference,
+        )
+
+        from src.workers.tasks.safety_event_video_dispatch import (
+            MAX_TELEGRAM_VIDEO_BYTES,
+            _send_safety_event_videos,
+        )
+
+        pref = UserNotificationPreference(
+            user_id=user_with_telegram.id,
+            event_type=NotificationEventType.safety_event_created,
+            channel=NotificationChannel.telegram,
+            enabled=False,
+        )
+        db.add(pref)
+        await db.flush()
+
+        big = (
+            "safety_event_camera_1.mp4",
+            b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
+        )
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_video = AsyncMock(return_value="fid")
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        mock_settings = _make_mock_settings()
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://s3.example.com/big.mp4?sig=1"
+        )
+
+        p1, p2, p3, p4 = _dispatch_kwargs(
+            db, mock_settings, mock_tg_cls, video_files=[big]
+        )
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            await _send_safety_event_videos(
+                carrier.id, [safety_event.id], integration.id
+            )
+
+        mock_s3.upload_file.assert_not_called()
+        mock_s3.get_presigned_download_url.assert_not_called()
+        mock_tg_instance.send_message.assert_not_awaited()
+        mock_tg_instance.send_video.assert_not_awaited()
+
+    async def test_group_only_still_uploads_oversized(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+    ):
+        """A group recipient is enough to upload even with zero eligible DMs."""
+        from src.workers.tasks.safety_event_video_dispatch import (
+            MAX_TELEGRAM_VIDEO_BYTES,
+            _send_safety_event_videos,
+        )
+
+        await _make_rule(db, carrier, telegram_chat_ids=["-1001"])
+        big = (
+            "safety_event_camera_1.mp4",
+            b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
+        )
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        mock_settings = _make_mock_settings()
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://s3.example.com/big.mp4?sig=1"
+        )
+
+        p1, p2, p3, p4 = _dispatch_kwargs(
+            db, mock_settings, mock_tg_cls, video_files=[big]
+        )
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            await _send_safety_event_videos(
+                carrier.id, [safety_event.id], integration.id
+            )
+
+        mock_s3.upload_file.assert_called_once()
+        mock_tg_instance.send_message.assert_awaited_once()
+        assert mock_tg_instance.send_message.call_args.kwargs["chat_id"] == "-1001"
 
 
-# ---------------------------------------------------------------------------
-# Telegram rate-limit → S3 stage + Celery retry (client requirement)
-# ---------------------------------------------------------------------------
+class TestSafetyVideoRateLimitS3LinkFallback:
+    async def test_rate_limit_during_dispatch_sends_s3_links_to_pending(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+        user_with_telegram: User,
+    ):
+        from fleetmule_core.services.telegram_share_service import (
+            TelegramRateLimitError,
+        )
 
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_safety_event_videos,
+        )
 
-class TestSafetyVideoRateLimitStaging:
-    async def test_rate_limit_during_send_stages_s3_and_enqueues_retry(self):
+        await _make_rule(db, carrier, telegram_chat_ids=["-1001"])
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(
+            side_effect=TelegramRateLimitError(
+                chat_id=user_with_telegram.telegram_chat_id, retry_after=9
+            )
+        )
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        mock_settings = _make_mock_settings()
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://s3.example.com/clip.mp4?sig=abc"
+        )
+
+        p1, p2, p3, p4 = _dispatch_kwargs(db, mock_settings, mock_tg_cls)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            capture_logs() as logs,
+        ):
+            await _send_safety_event_videos(
+                carrier.id, [safety_event.id], integration.id
+            )
+
+        mock_s3.upload_file.assert_called_once()
+        key = mock_s3.upload_file.call_args.args[1]
+        assert key.startswith(
+            f"temp/safety-event-videos/{carrier.id}/{safety_event.id}/"
+        )
+        assert key.endswith("safety_event_camera_1.mp4")
+
+        # DM user + automation group both still pending → both get the link.
+        assert mock_tg_instance.send_message.await_count == 2
+        for call in mock_tg_instance.send_message.await_args_list:
+            assert call.kwargs.get("parse_mode") is None
+        chat_ids = {
+            c.kwargs["chat_id"] for c in mock_tg_instance.send_message.await_args_list
+        }
+        assert chat_ids == {user_with_telegram.telegram_chat_id, "-1001"}
+        link_text = mock_tg_instance.send_message.await_args_list[0].kwargs["text"]
+        assert "https://s3.example.com/clip.mp4?sig=abc" in link_text
+        assert "rate limit" in link_text.lower()
+        assert "*" not in link_text
+
+        delivered = next(
+            log for log in logs if log["event"] == "safety_video_s3_links_delivered"
+        )
+        assert delivered["event_id"] == safety_event.id
+        assert delivered["link_count"] == 1
+
+    async def test_rate_limit_send_message_failure_raises_for_celery_retry(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+        user_with_telegram: User,
+    ):
+        """S3 links produced but Telegram delivery fails must not look like success."""
+        from fleetmule_core.services.telegram_share_service import (
+            TelegramRateLimitError,
+        )
+
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_safety_event_videos,
+        )
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(
+            side_effect=TelegramRateLimitError(
+                chat_id=user_with_telegram.telegram_chat_id, retry_after=9
+            )
+        )
+        mock_tg_instance.send_message = AsyncMock(return_value=False)
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        mock_settings = _make_mock_settings()
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://s3.example.com/clip.mp4?sig=abc"
+        )
+
+        p1, p2, p3, p4 = _dispatch_kwargs(db, mock_settings, mock_tg_cls)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            capture_logs() as logs,
+        ):
+            with pytest.raises(RuntimeError, match="S3 link fallback failed"):
+                await _send_safety_event_videos(
+                    carrier.id, [safety_event.id], integration.id
+                )
+
+        assert mock_tg_instance.send_message.await_count >= 1
+        assert all(
+            c.kwargs.get("parse_mode") is None
+            for c in mock_tg_instance.send_message.await_args_list
+        )
+        assert not any(
+            log["event"] == "safety_video_s3_links_delivered" for log in logs
+        )
+        assert any(
+            log["event"] == "safety_video_s3_links_delivery_failed" for log in logs
+        )
+
+    async def test_rate_limit_s3_failure_raises_for_celery_retry(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+        user_with_telegram: User,
+    ):
+        from fleetmule_core.services.telegram_share_service import (
+            TelegramRateLimitError,
+        )
+
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_safety_event_videos,
+        )
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(
+            side_effect=TelegramRateLimitError(
+                chat_id=user_with_telegram.telegram_chat_id, retry_after=9
+            )
+        )
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        mock_settings = _make_mock_settings()
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = False
+
+        p1, p2, p3, p4 = _dispatch_kwargs(db, mock_settings, mock_tg_cls)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="S3 link fallback failed"):
+                await _send_safety_event_videos(
+                    carrier.id, [safety_event.id], integration.id
+                )
+
+    async def test_send_videos_propagates_rate_limit_for_caller_fallback(self):
         from fleetmule_core.services.telegram_share_service import (
             TelegramRateLimitError,
         )
 
         from src.workers.tasks.safety_event_video_dispatch import (
             _send_videos_to_chat,
-            _stage_and_enqueue_retry,
         )
 
         video_files = [("safety_event_1_camera_1.mp4", b"clip-bytes")]
@@ -1187,106 +1745,232 @@ class TestSafetyVideoRateLimitStaging:
                     "123", video_files, "caption", "token", file_id_cache
                 )
 
+    async def test_opted_out_user_does_not_receive_rate_limit_link(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+        user_with_telegram: User,
+        fleet_manager_role: CarrierRole,
+    ):
+        from fleetmule_core.models.notification_preferences import (
+            NotificationChannel,
+            NotificationEventType,
+            UserNotificationPreference,
+        )
+        from fleetmule_core.services.telegram_share_service import (
+            TelegramRateLimitError,
+        )
+
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_safety_event_videos,
+        )
+
+        opted_out = User(
+            email="opted_out_video@example.com",
+            first_name="Opted",
+            last_name="Out",
+            role=SystemRoleEnum.manager,
+            is_active=True,
+            telegram_chat_id="999888777",
+        )
+        await opted_out.save(db)
+        await UserCarrierRole(
+            user_id=opted_out.id,
+            carrier_id=carrier.id,
+            carrier_role_id=fleet_manager_role.id,
+        ).save(db)
+        pref = UserNotificationPreference(
+            user_id=opted_out.id,
+            event_type=NotificationEventType.safety_event_created,
+            channel=NotificationChannel.telegram,
+            enabled=False,
+        )
+        db.add(pref)
+        await db.flush()
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(
+            side_effect=TelegramRateLimitError(
+                chat_id=user_with_telegram.telegram_chat_id, retry_after=9
+            )
+        )
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        mock_settings = _make_mock_settings()
         mock_s3 = MagicMock()
         mock_s3.upload_file.return_value = True
-        mock_celery = MagicMock()
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://s3.example.com/clip.mp4?sig=abc"
+        )
 
+        p1, p2, p3, p4 = _dispatch_kwargs(db, mock_settings, mock_tg_cls)
         with (
+            p1,
+            p2,
+            p3,
+            p4,
             patch(
                 "fleetmule_core.integrations.s3.get_s3_service",
                 return_value=mock_s3,
             ),
-            patch("celery.current_app", mock_celery),
-            capture_logs() as logs,
         ):
-            staged = await _stage_and_enqueue_retry(
-                client_id=6,
-                event_id=99,
-                integration_id=1,
-                video_files=video_files,
-                caption="caption",
-                pending_user_ids=[10, 11],
-                pending_group_chat_ids=["-1001"],
-                retry_after=9,
+            await _send_safety_event_videos(
+                carrier.id, [safety_event.id], integration.id
             )
 
-        mock_s3.upload_file.assert_called_once()
-        upload_args = mock_s3.upload_file.call_args.args
-        assert upload_args[0] == b"clip-bytes"
-        assert "temp/safety-event-videos/6/99/" in upload_args[1]
-        assert upload_args[1].endswith("safety_event_1_camera_1.mp4")
+        chat_ids = {
+            c.kwargs["chat_id"] for c in mock_tg_instance.send_message.await_args_list
+        }
+        assert opted_out.telegram_chat_id not in chat_ids
+        assert user_with_telegram.telegram_chat_id in chat_ids
 
-        mock_celery.send_task.assert_called_once()
-        call = mock_celery.send_task.call_args
-        assert call.args[0] == "notifications.retry_safety_event_videos"
-        assert call.kwargs["countdown"] == 60
-        payload = call.kwargs["args"][0]
-        assert payload["event_id"] == 99
-        assert payload["pending_user_ids"] == [10, 11]
-        assert len(payload["staged_videos"]) == 1
-
-        staged_log = next(
-            log for log in logs if log["event"] == "safety_video_staged_for_retry"
+    async def test_partial_link_delivery_raises(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+        user_with_telegram: User,
+    ):
+        from fleetmule_core.services.telegram_share_service import (
+            TelegramRateLimitError,
         )
-        assert staged_log["event_id"] == 99
-        assert staged_log["countdown"] == 60
-        assert staged is True
+
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_safety_event_videos,
+        )
+
+        await _make_rule(db, carrier, telegram_chat_ids=["-1001"])
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(
+            side_effect=TelegramRateLimitError(
+                chat_id=user_with_telegram.telegram_chat_id, retry_after=9
+            )
+        )
+        mock_tg_instance.send_message = AsyncMock(side_effect=[True, False])
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        mock_settings = _make_mock_settings()
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://s3.example.com/clip.mp4?sig=abc"
+        )
+        p1, p2, p3, p4 = _dispatch_kwargs(db, mock_settings, mock_tg_cls)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="S3 link fallback failed"):
+                await _send_safety_event_videos(
+                    carrier.id, [safety_event.id], integration.id
+                )
 
 
-class TestSafetyVideoRetryRechecksGroupDestinations:
-    async def test_group_disconnected_before_the_retry_is_not_sent(
+class TestSendTextToChat:
+    async def test_rate_limit_returns_false_without_sleep(self):
+        from fleetmule_core.services.telegram_share_service import (
+            TelegramRateLimitError,
+        )
+
+        from src.workers.tasks.safety_event_video_dispatch import _send_text_to_chat
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(
+            side_effect=TelegramRateLimitError(chat_id="123", retry_after=30)
+        )
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            with patch("asyncio.sleep", new=AsyncMock()) as sleep:
+                ok = await _send_text_to_chat("123", "hello", "token")
+        assert ok is False
+        sleep.assert_not_awaited()
+
+    async def test_send_message_true_returns_true(self):
+        from src.workers.tasks.safety_event_video_dispatch import _send_text_to_chat
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            ok = await _send_text_to_chat("123", "hello", "token")
+        assert ok is True
+        assert mock_tg_instance.send_message.call_args.kwargs["parse_mode"] is None
+
+
+class TestSendSafetyEventVideosRetryConfig:
+    def test_retry_backoff_is_sixty_seconds(self):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            send_safety_event_videos,
+        )
+
+        assert send_safety_event_videos.retry_backoff == 60
+        assert send_safety_event_videos.max_retries == 3
+
+
+class TestSafetyVideoS3LinkRechecksGroupDestinations:
+    async def test_disconnected_group_does_not_receive_s3_link(
         self,
         db: AsyncSession,
         carrier: Client,
     ):
-        """The retry re-checks group destinations, as it already re-checks
-        each user's role and preference.
+        """The S3-link fallback re-checks group destinations, as it already
+        re-checks each user's role and preference.
 
-        A staged video waits out a rate limit in S3 for minutes; a group
-        disconnected from the carrier in that window must not still be sent
-        the footage.
+        A durable dashcam URL must not go to a group disconnected from the
+        carrier after the first resolve.
         """
+        from fleetmule_core.models.notification_preferences import (
+            NotificationEventType,
+        )
+
         from src.workers.tasks.safety_event_video_dispatch import (
-            _retry_safety_event_videos,
+            _deliver_s3_video_links,
         )
 
         await _connect_group(db, carrier, "-100still_connected")
 
-        sent: list[str] = []
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
 
-        async def _record(chat_id, *args, **kwargs):
-            sent.append(chat_id)
-
-        with (
-            patch(
-                "src.workers.tasks.safety_event_video_dispatch.get_async_db",
-                return_value=_db_ctx(db),
-            ),
-            patch("src.settings.settings", _make_mock_settings()),
-            patch(
-                "src.workers.tasks.safety_event_video_dispatch._load_staged_videos",
-                new=AsyncMock(return_value=list(VIDEO_FILES)),
-            ),
-            patch(
-                "src.workers.tasks.safety_event_video_dispatch._send_videos_to_chat",
-                new=AsyncMock(side_effect=_record),
-            ),
-            patch(
-                "src.workers.tasks.safety_event_video_dispatch._cleanup_staged_videos"
-            ),
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
         ):
-            await _retry_safety_event_videos(
-                {
-                    "client_id": carrier.id,
-                    "event_id": 99,
-                    "staged_videos": [{"key": "temp/whatever.mp4"}],
-                    "pending_user_ids": [],
-                    "pending_group_chat_ids": [
-                        "-100still_connected",
-                        "-100disconnected_since",
-                    ],
-                    "caption": "caption",
-                }
+            delivered = await _deliver_s3_video_links(
+                db=db,
+                client_id=carrier.id,
+                event_id=99,
+                event_type=NotificationEventType.safety_event_created,
+                links=[("clip.mp4", "https://s3.example.com/clip.mp4")],
+                caption_plain="caption",
+                bot_token="token",
+                users_by_id={},
+                pending_user_ids=[],
+                pending_group_chat_ids=[
+                    "-100still_connected",
+                    "-100disconnected_since",
+                ],
+                reason="Telegram rate limit",
             )
 
-        assert sent == ["-100still_connected"]
+        assert delivered is True
+        assert mock_tg_instance.send_message.await_count == 1
+        assert (
+            mock_tg_instance.send_message.call_args.kwargs["chat_id"]
+            == "-100still_connected"
+        )

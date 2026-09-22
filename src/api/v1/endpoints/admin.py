@@ -148,12 +148,14 @@ async def create_user(
     # user id so it's ready when they later become a carrier-owner and subscribe.
     if user_in.role == SystemRoleEnum.user and (
         user_in.custom_price_cents is not None
+        or user_in.custom_quarterly_price_cents is not None
         or user_in.custom_annual_price_cents is not None
     ):
         await subscription_service.set_custom_price(
             db,
             user.id,
             monthly_cents=user_in.custom_price_cents,
+            quarterly_cents=user_in.custom_quarterly_price_cents,
             annual_cents=user_in.custom_annual_price_cents,
             updated_by=current_user.id,
         )
@@ -162,13 +164,11 @@ async def create_user(
         try:
             from fleetmule_core.integrations.email import get_email_service
 
-            from src.utils.email_compat import idem_kwargs
-
             get_email_service().send_user_invite(
                 to_email=user.email,
                 first_name=user.first_name,
                 temporary_password=raw_password,
-                **idem_kwargs(f"admin:invite:{user.id}"),
+                idempotency_key=f"admin:invite:{user.id}",
             )
         except Exception:
             log.exception("user_invite_email_failed", user_id=user.id)
@@ -338,6 +338,15 @@ async def reset_password(
     user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+
+    # Setting a password is the one step that would let a service account sign
+    # in through the ordinary login route. Refused here explicitly — this is an
+    # admin surface, so naming the reason leaks nothing the caller lacks.
+    if getattr(user, "is_service", False):
+        raise HTTPException(
+            status_code=403,
+            detail="Service accounts have no password and cannot be given one.",
+        )
 
     current_is_super_admin = current_user.role == SystemRoleEnum.super_admin
     target_is_admin = user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)

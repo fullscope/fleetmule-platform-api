@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Annotated, Any
 
-from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode
 
 
 class ChatSettings(BaseSettings):
@@ -34,6 +35,65 @@ class ChatSettings(BaseSettings):
     # Turning it on means adding the var to the ECS task's env — the Pydantic
     # default is what runs otherwise.
     AUTOPILOT_ENABLED: bool = False
+
+    # Which carriers Molly may read at all, on top of the platform switch above
+    # and the carrier's own ``CarrierAutopilotConfig.enabled``. All three must
+    # say yes; ``services/autopilot/pilot.py`` owns the question and the reason
+    # each switch exists.
+    #
+    # Empty means **no carrier**, which is what makes it fail closed: an
+    # environment that never sets it spends nothing however many carriers flip
+    # their own switch. Accepts a JSON array or a comma-separated string, since
+    # what an ECS task definition carries is usually the latter.
+    AUTOPILOT_CARRIER_ALLOWLIST: Annotated[set[int], NoDecode] = Field(
+        default_factory=set
+    )
+
+    # Which allowlisted carriers Molly may *act* on. Everyone else in the
+    # allowlist is in shadow mode: classify, record the classification, record
+    # an ``AutopilotActionEvent(status="suggested")`` saying what she would have
+    # done, and stop — whatever the ladder says.
+    #
+    # Empty means **no carrier acts**, in the same direction as the allowlist
+    # and for the same reason: being named once buys a read, acting has to be
+    # asked for separately, so a carrier added to the pilot and forgotten here
+    # stays in shadow. Naming a carrier here without allowlisting it does
+    # nothing — this widens what follows a read, it never authorises one.
+    AUTOPILOT_LIVE_CARRIERS: Annotated[set[int], NoDecode] = Field(default_factory=set)
+
+    @field_validator(
+        "AUTOPILOT_CARRIER_ALLOWLIST", "AUTOPILOT_LIVE_CARRIERS", mode="before"
+    )
+    @classmethod
+    def _parse_carrier_ids(cls, value: Any) -> Any:
+        """Accept ``62,17`` as well as ``[62, 17]``.
+
+        Pydantic parses a ``set[int]`` from JSON only, and an operator setting
+        an ECS environment variable writes the comma form. Without this, the
+        deploy that turns the pilot on refuses to boot over a value that reads
+        as perfectly ordinary — at exactly the moment somebody is enabling a
+        carrier for the first time.
+
+        ``NoDecode`` on the annotation is the half that makes this reachable:
+        the env source decodes JSON for a complex type *before* any validator
+        runs, so without it a comma-separated value raises ``SettingsError``
+        out of the source and this function never sees the string.
+
+        An entry that is not an integer fails the boot rather than being
+        dropped. Skipping it would quietly shrink the allowlist — a carrier out
+        of the pilot, with a log line as the only evidence — and a refusal at
+        startup is read by the person who just typed the value.
+        """
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text:
+            return set()
+        if text.startswith("["):
+            # ``NoDecode`` turned the source's JSON handling off for this
+            # field, so the bracket form is this function's job too.
+            return json.loads(text)
+        return {part.strip() for part in text.split(",") if part.strip()}
 
     # ── UI model picker ──────────────────────────────────────────────────
     CHAT_ALLOWED_MODELS: list[str] = Field(
@@ -76,6 +136,17 @@ class ChatSettings(BaseSettings):
     # Unattended reports benefit from the strongest available reasoning model
     # since there's no user to ask a follow-up if it under-delivers.
     CRON_AGENT_MODEL: str = "google-gla:gemini-3.1-pro-preview"
+    #: Run the hourly Molly digest pass. Off, no digest is built or sent,
+    #: whatever anyone's preferences say; on, everyone who may approve Molly's
+    #: requests gets one daily unless they chose otherwise, by email as well as
+    #: in the app.
+    AGENT_DIGESTS_ENABLED: bool = False
+    #: Rewrite each Molly digest into a few sentences with CRON_AGENT_MODEL
+    #: before it is sent. Off, the digest's own list goes out; on, a rewrite the
+    #: unattended output guard refuses, or a carrier out of credit, still gets
+    #: the list. The rewrite is routed to APP_AGENT_QUEUE_NAME, so turn this on
+    #: where a worker consumes that queue.
+    DIGEST_LLM_POLISH: bool = False
 
     # ── LLM provider API keys ────────────────────────────────────────────
     # Kept as individual fields so secrets managers can inject them as

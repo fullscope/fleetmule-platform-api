@@ -16,8 +16,10 @@ import authlib.deprecate  # noqa: F401
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
+import importlib.util  # noqa: E402
 import os  # noqa: E402
 from datetime import timedelta
+from unittest.mock import AsyncMock, patch
 
 import boto3
 import pytest
@@ -63,6 +65,143 @@ from src.db.models import (  # noqa: F401 — registers UC tables with SQLModel.
 )
 from src.main import app
 from src.settings import Settings, get_settings
+
+#: Whether the pinned ``fleetmule-core`` carries Molly's service identity and the
+#: agent autonomy policy. ``users.is_service``, the identity service and the
+#: policy arrive in one release, so one marker covers every test that needs them.
+#: Keyed on the release having shipped rather than on a symbol a test reads, so a
+#: later rename fails those tests instead of skipping them. Delete it in the
+#: commit that moves the pin past that release.
+AGENT_POLICY_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_policy") is not None
+)
+requires_agent_policy_core = pytest.mark.skipif(
+    not AGENT_POLICY_IN_CORE,
+    reason="fleetmule-core pin predates the agent autonomy policy",
+)
+
+#: Whether the pinned ``fleetmule-core`` carries ENG-677's release: the date
+#: filters on the people lists, ``drivers.license_issue_date``, and a
+#: ``RetryingModel`` that moves on after a timed-out attempt instead of retrying
+#: it. One release, so one marker, keyed on its module having shipped. Delete it
+#: in the commit that moves the pin past that release, with
+#: ``PERSON_DATE_FILTERS_IN_CORE`` in ``src/api/v1/person_date_params.py``.
+ENG677_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.person_date_filters") is not None
+)
+requires_eng677_core = pytest.mark.skipif(
+    not ENG677_IN_CORE,
+    reason="fleetmule-core pin predates ENG-677's release",
+)
+
+#: Whether the pinned ``fleetmule-core`` carries ENG-809's release: the unit
+#: notes search and the ``has_notes`` filter on the vehicle list. The release
+#: adds no module, so this is keyed on the constant it ships rather than on
+#: ``find_spec`` — and derived here rather than imported from
+#: ``src.api.v1.endpoints.vehicles`` (which computes the identical check as
+#: ``VEHICLE_NOTES_IN_CORE`` to decide whether the route takes the filter), for
+#: the same import-order reason as ``PORTAL_LOGIN_IN_CORE`` below. Delete both
+#: in the commit that moves the pin past that release.
+ENG809_IN_CORE = (
+    getattr(
+        importlib.import_module("fleetmule_core.db.utils"),
+        "VEHICLE_SEARCH_DESCRIPTION",
+        None,
+    )
+    is not None
+)
+requires_eng809_core = pytest.mark.skipif(
+    not ENG809_IN_CORE,
+    reason="fleetmule-core pin predates ENG-809's release",
+)
+
+#: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which
+#: is what writes ``ResolvedAgentPolicy.autonomy_lowered``. The schema reads
+#: that field through a ``getattr`` fallback so the endpoint keeps working at an
+#: older pin — and a fallback that answers for a *renamed* field answers ``{}``
+#: for ever with nothing failing. Keyed on the release having shipped rather
+#: than on the attribute a test reads, so once it has, a rename breaks the test
+#: instead of skipping it. Delete it with the pin bump past that release.
+TRUST_LOOP_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_policy.trust_loop")
+    is not None
+)
+requires_trust_loop_core = pytest.mark.skipif(
+    not TRUST_LOOP_IN_CORE,
+    reason="fleetmule-core pin predates the autonomy trust loop",
+)
+
+#: Whether the pinned ``fleetmule-core`` carries agent actions — the table, the
+#: gate and the approvals — which ship in the release after the policy. The same
+#: reasoning as above, and ``src/api/agent_action.py`` keys the app's own
+#: mounting on the same check. Delete it with the pin bump past that release.
+AGENT_ACTIONS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_actions") is not None
+)
+requires_agent_actions_core = pytest.mark.skipif(
+    not AGENT_ACTIONS_IN_CORE,
+    reason="fleetmule-core pin predates agent actions",
+)
+
+#: Whether it also carries the approval surfaces' half — the agent events, the
+#: Telegram decision buttons and the approvals listing — a release after agent
+#: actions. ``src/api/agent_action.py`` keys the app on the same check; delete
+#: it with the pin bump past that release.
+APPROVAL_SURFACES_IN_CORE = AGENT_ACTIONS_IN_CORE and (
+    importlib.util.find_spec("fleetmule_core.services.agent_actions.events") is not None
+)
+requires_approval_surfaces_core = pytest.mark.skipif(
+    not APPROVAL_SURFACES_IN_CORE,
+    reason="fleetmule-core pin predates the agent approval surfaces",
+)
+
+#: Whether it also carries Molly's per-user digest, which ships no earlier than
+#: the activity feed it reports from. ``src/api/agent_action.py`` keys the digest
+#: routes and beat on the same check; delete it with the pin bump past that
+#: release.
+AGENT_DIGEST_IN_CORE = APPROVAL_SURFACES_IN_CORE and all(
+    importlib.util.find_spec(module) is not None
+    for module in (
+        "fleetmule_core.services.agent_activity_service",
+        "fleetmule_core.services.agent_digest",
+    )
+)
+requires_agent_digest_core = pytest.mark.skipif(
+    not AGENT_DIGEST_IN_CORE,
+    reason="fleetmule-core pin predates Molly's digest",
+)
+
+
+#: Whether the installed ``fleetmule-core`` carries the portal-login service —
+#: the vault door behind the single-use setup page and the Telegram prompt.
+#: Same shape, same module and same reason as the three above, and derived here
+#: rather than imported from ``src.api.v1.api`` (which computes the identical
+#: check to decide the mount). Importing it would put that module ahead of
+#: ``src.core.security`` and ``src.db.models`` in this file's import order,
+#: which is load-bearing: doing so fails an OAuth rate-limit test that passes
+#: either way when its file is run alone.
+PORTAL_LOGIN_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.portal_login_service") is not None
+)
+requires_portal_login_core = pytest.mark.skipif(
+    not PORTAL_LOGIN_IN_CORE,
+    reason="fleetmule-core pin predates the portal-login service",
+)
+
+#: Whether the installed ``fleetmule-core`` carries a carrier's own
+#: screening-vendor account vault (``CarrierScreeningAccount`` /
+#: ``screening_account_service`` — StarPoint MVR, tickets 1-3). Same shape as
+#: ``PORTAL_LOGIN_IN_CORE`` above, and ``src/api/v1/api.py`` /
+#: ``src/services/integrations_hub_service.py`` key their own mount/reporting
+#: on the identical check. Delete it with the pin bump past that release.
+SCREENING_ACCOUNTS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.screening_account_service")
+    is not None
+)
+requires_screening_accounts_core = pytest.mark.skipif(
+    not SCREENING_ACCOUNTS_IN_CORE,
+    reason="fleetmule-core pin predates the screening-account vault",
+)
 
 
 @pytest.fixture(scope="session")
@@ -224,6 +363,53 @@ async def db(engine: AsyncEngine):
 
         await async_session.close()
         await transaction.rollback()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_portal_claims():
+    """Keep the permit portal claims off any Redis the developer has running.
+
+    ``claim_enrollment`` reads ``fleetmule_core``'s own settings, whose
+    ``REDIS_URL`` defaults to ``redis://localhost:6379/0`` — so on a machine
+    with Redis up the claim writes real keys with a one-hour TTL. Those outlive
+    the test that made them and even the whole run, so an enrollment test
+    passes once and then 409s for the next hour, and unrelated tests that
+    happen to reuse carrier/vehicle id 1 poison each other.
+
+    The pre-existing cancellation claim (`_claim_cancellation`) has exactly the
+    same problem and is covered here too: its 480s TTL is why the
+    remove-vehicle tests have been flaky, passing or 409-ing depending on how
+    long ago the suite last ran.
+
+    Granting by default matches the production fallback for an unreachable
+    Redis. Tests that are *about* a guard patch its target themselves
+    (`src.api.v1.endpoints.permit_portal.claim_enrollment`), and a patch applied
+    inside the test wins over this one.
+    """
+    with (
+        patch(
+            "src.api.v1.endpoints.permit_portal.claim_enrollment",
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            "src.api.v1.endpoints.permit_portal._claim_cancellation",
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            "src.api.v1.endpoints.permit_portal._release_cancellation_claim",
+            AsyncMock(),
+        ),
+        patch(
+            "fleetmule_core.services.permit_enrollment_service.claim_enrollment",
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            "fleetmule_core.services.permit_enrollment_service."
+            "release_enrollment_claim",
+            AsyncMock(),
+        ),
+    ):
+        yield
 
 
 @pytest_asyncio.fixture(scope="function")
@@ -420,3 +606,46 @@ def mock_s3(test_settings):
 # └── e2e/
 #     ├── __init__.py
 #     └── test_workflows.py
+
+
+# ---------------------------------------------------------------------------
+# Pin-window markers
+# ---------------------------------------------------------------------------
+#
+# This repo lands code before the ``fleetmule-core`` release it needs — that is
+# the protocol — so for a window ``main`` runs against a core without the new
+# enum members, models and helpers. Code guards for it; tests have to as well,
+# or the suite reports a deploy that is working exactly as designed as dozens
+# of failures and buries whatever else broke.
+#
+# Defined once here rather than as a ``skipif`` at each site: the condition is
+# a fact about the deploy, not about any one test, and a copy per file is a
+# copy to update when the pin moves.
+
+
+def _core_has(module: str, name: str | None = None) -> bool:
+    import importlib
+    import importlib.util
+
+    if importlib.util.find_spec(module) is None:
+        return False
+    if name is None:
+        return True
+    return hasattr(importlib.import_module(module), name)
+
+
+requires_event_agents = pytest.mark.skipif(
+    not _core_has("fleetmule_core.models.scheduled_task", "ScheduledTaskType")
+    or not hasattr(
+        __import__(
+            "fleetmule_core.models.scheduled_task", fromlist=["ScheduledTaskType"]
+        ).ScheduledTaskType,
+        "event_agent",
+    ),
+    reason="fleetmule-core pin predates the event_agent scheduled-task type",
+)
+
+requires_domain_events = pytest.mark.skipif(
+    not _core_has("fleetmule_core.models.domain_event"),
+    reason="fleetmule-core pin predates the domain-event outbox",
+)

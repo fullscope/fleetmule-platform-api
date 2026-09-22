@@ -5,8 +5,10 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.dispute import Dispute, Lawyer
+from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.task_attachment import TaskAttachment
@@ -17,6 +19,7 @@ from sqlalchemy import case, func, or_
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -39,7 +42,7 @@ from src.schemas.task import (
     TaskAttachmentRecordRequest,
     TaskBulkStatusRequest,
     TaskBulkStatusResponse,
-    TaskCreate,
+    TaskCreateRequest,
     TaskDetailRead,
     TaskRead,
     TaskUpdate,
@@ -71,6 +74,9 @@ async def _inject_subtask_counts(db: AsyncSessionDep, task: Task) -> None:
 
 
 LINKED_DISPUTE = "dispute"
+LINKED_DRIVER = "driver"
+# A candidate id is a driver id — candidates are drivers in a hiring stage.
+LINKED_CANDIDATE = "candidate"
 
 
 async def _assert_dispute_link_owned(
@@ -146,10 +152,82 @@ async def _inject_dispute_summaries(
         object.__setattr__(task, "dispute_lawyer_name", lawyer_name)
 
 
+async def _inject_linked_entity_labels(
+    db: AsyncSessionDep, client_id: int, tasks: list[Task]
+) -> None:
+    """Stamp a human name for whatever each task is linked to.
+
+    Without this the UI can only render "Driver #121", which names a database
+    row rather than a person — the id is meaningless to a recruiter and is not
+    what they would search for.
+
+    Batched by type: one query for every driver across the whole page, one for
+    every dispute, rather than a lookup per task. A candidate id *is* a driver
+    id (candidates are drivers in a hiring stage — see
+    ``/carriers/{client_id}/candidates/{driver_id}/pev``), so both link types
+    resolve against ``drivers``.
+
+    Every query is scoped by ``client_id`` for the same reason
+    ``_inject_dispute_summaries`` is: a task carrying a foreign id must not be
+    able to pull another carrier's driver name onto this response.
+    """
+    driver_ids = {
+        t.linked_entity_id
+        for t in tasks
+        if t.linked_entity_type in (LINKED_DRIVER, LINKED_CANDIDATE)
+        and t.linked_entity_id is not None
+    }
+    dispute_ids = {
+        t.linked_entity_id
+        for t in tasks
+        if t.linked_entity_type == LINKED_DISPUTE and t.linked_entity_id is not None
+    }
+
+    driver_names: dict[int, str] = {}
+    if driver_ids:
+        rows = await db.execute(
+            select(Driver.id, Driver.first_name, Driver.last_name).where(
+                Driver.client_id == client_id,
+                Driver.id.in_(driver_ids),
+            )
+        )
+        for did, first, last in rows.all():
+            if did is None:
+                continue
+            name = f"{first or ''} {last or ''}".strip()
+            if name:
+                driver_names[did] = name
+
+    dispute_labels: dict[int, str] = {}
+    if dispute_ids:
+        rows = await db.execute(
+            select(Dispute.id, Dispute.violation_code).where(
+                Dispute.client_id == client_id,
+                Dispute.id.in_(dispute_ids),
+            )
+        )
+        for did, code in rows.all():
+            if did is not None and code:
+                dispute_labels[did] = code
+
+    for task in tasks:
+        if task.linked_entity_id is None:
+            continue
+        if task.linked_entity_type in (LINKED_DRIVER, LINKED_CANDIDATE):
+            label = driver_names.get(task.linked_entity_id)
+        elif task.linked_entity_type == LINKED_DISPUTE:
+            label = dispute_labels.get(task.linked_entity_id)
+        else:
+            label = None
+        if label:
+            object.__setattr__(task, "linked_entity_label", label)
+
+
 async def _enrich_task_read(db: AsyncSessionDep, task: Task) -> None:
     """Populate the non-column fields a single-task response serializes."""
     await _inject_subtask_counts(db, task)
     await _inject_dispute_summaries(db, task.client_id, [task])
+    await _inject_linked_entity_labels(db, task.client_id, [task])
 
 
 async def _apply_reply_task_completion(
@@ -309,6 +387,7 @@ async def list_tasks(
             object.__setattr__(item, "subtask_count", total)
             object.__setattr__(item, "subtask_completed_count", completed)
         await _inject_dispute_summaries(db, client.id, result.items)
+        await _inject_linked_entity_labels(db, client.id, result.items)
 
     return result
 
@@ -319,69 +398,88 @@ async def list_tasks(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.create"))],
     operation_id="create_task",
+    openapi_extra=agent_action("create_task"),
 )
 async def create_task(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    task_in: TaskCreate,
+    task_in: TaskCreateRequest,
 ) -> Any:
     """Create a new task under this client."""
-    await _assert_dispute_link_owned(
-        db, client.id, task_in.linked_entity_type, task_in.linked_entity_id
-    )
-    task = Task(
-        client_id=client.id,
-        created_by=current_user.id,
-        **task_in.model_dump(),
-    )
-    # If created directly as done, set completion metadata
-    if task.status == TaskStatus.done:
-        task.completed_at = datetime.now(UTC)
-        task.completed_by = current_user.id
-    await task.save(db)
+    try:
+        await _assert_dispute_link_owned(
+            db, client.id, task_in.linked_entity_type, task_in.linked_entity_id
+        )
+        task = Task(
+            client_id=client.id,
+            created_by=current_user.id,
+            **task_in.model_dump(),
+        )
+        # If created directly as done, set completion metadata
+        if task.status == TaskStatus.done:
+            task.completed_at = datetime.now(UTC)
+            task.completed_by = current_user.id
+        await task.save(db)
 
-    await audit_service.record(
-        db,
-        actor=current_user,
-        action="task.created",
-        target_type="task",
-        target_id=task.id,
-        client_id=task.client_id,
-        metadata={
-            "title": task.title,
-            "priority": task.priority.value,
-            "status": task.status.value,
-            "module": task.module,
-        },
-    )
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="task.created",
+            target_type="task",
+            target_id=task.id,
+            client_id=task.client_id,
+            metadata={
+                "title": task.title,
+                "priority": task.priority.value,
+                "status": task.status.value,
+                "module": task.module,
+            },
+        )
 
-    # Notify each assignee (except the creator self-assigning).
-    # Wrapped in try/except: notification is a side-effect and must not abort task creation.
-    assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
-    for assignee_id in task.assignee_ids:
-        if assignee_id == current_user.id:
-            continue
-        try:
-            await notification_service.notify_task_assigned(
-                client_id=client.id,
-                task_id=task.id,
-                task_title=task.title,
-                assignee_id=assignee_id,
-                assigner_name=assigner_name or current_user.email,
-                db=db,
-            )
-        except Exception:
-            logger.exception(
-                "notify_task_assigned_failed",
-                task_id=task.id,
-                assignee_id=assignee_id,
-            )
+        # Notify each assignee (except the creator self-assigning).
+        # Wrapped in try/except: notification is a side-effect and must not abort task creation.
+        assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
+        for assignee_id in task.assignee_ids:
+            if assignee_id == current_user.id:
+                continue
+            try:
+                await notification_service.notify_task_assigned(
+                    client_id=client.id,
+                    task_id=task.id,
+                    task_title=task.title[:255],
+                    assignee_id=assignee_id,
+                    assigner_name=assigner_name or current_user.email,
+                    db=db,
+                )
+            except Exception:
+                logger.exception(
+                    "notify_task_assigned_failed",
+                    task_id=task.id,
+                    assignee_id=assignee_id,
+                )
 
-    await db.commit()
+        await db.commit()
 
-    await _enrich_task_read(db, task)
-    return task
+        await _enrich_task_read(db, task)
+        return task
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_task_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create task",
+        ) from exc
 
 
 @router.get(
@@ -416,6 +514,7 @@ async def get_task(
         sum(1 for s in subtasks if s.is_completed),
     )
     await _inject_dispute_summaries(db, client.id, [task_detail])
+    await _inject_linked_entity_labels(db, client.id, [task_detail])
     return task_detail
 
 
@@ -424,6 +523,7 @@ async def get_task(
     response_model=TaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="update_task",
+    openapi_extra=agent_action("update_task"),
 )
 async def update_task(
     db: AsyncSessionDep,
@@ -534,7 +634,7 @@ async def update_task(
                 await notification_service.notify_task_assigned(
                     client_id=client.id,
                     task_id=task.id,
-                    task_title=task.title,
+                    task_title=task.title[:255],
                     assignee_id=assignee_id,
                     assigner_name=assigner_name or current_user.email,
                     db=db,
@@ -560,7 +660,7 @@ async def update_task(
             await notify_task_completed(
                 client_id=task.client_id,
                 task_id=task.id,
-                task_title=task.title,
+                task_title=task.title[:255],
                 completed_by_name=_completer_name,
                 db=db,
             )
@@ -579,6 +679,7 @@ async def update_task(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="delete_task",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_task(
     db: AsyncSessionDep,
@@ -587,29 +688,47 @@ async def delete_task(
     task: TaskDep,
 ) -> None:
     """Delete a task."""
-    is_task_admin = await has_carrier_permission(
-        db, current_user, client.id, "tasks.delete"
-    )
-    if task.created_by != current_user.id and not is_task_admin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only the task creator can delete this task",
+    try:
+        is_task_admin = await has_carrier_permission(
+            db, current_user, client.id, "tasks.delete"
         )
-    title = task.title
-    task_id = task.id
-    await audit_service.record(
-        db,
-        actor=current_user,
-        action="task.deleted",
-        target_type="task",
-        target_id=task_id,
-        client_id=task.client_id,
-        metadata={"title": title},
-    )
-    # Use db.delete + single commit to keep audit + delete atomic
-    # (CRUDMixin.delete commits internally, which would split the transaction)
-    await db.delete(task)
-    await db.commit()
+        if task.created_by != current_user.id and not is_task_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the task creator can delete this task",
+            )
+        title = task.title
+        task_id = task.id
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="task.deleted",
+            target_type="task",
+            target_id=task_id,
+            client_id=task.client_id,
+            metadata={"title": title},
+        )
+        # Use db.delete + single commit to keep audit + delete atomic
+        # (CRUDMixin.delete commits internally, which would split the transaction)
+        await db.delete(task)
+        await db.commit()
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "delete_task_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete task",
+        ) from exc
 
 
 @router.post(
@@ -617,6 +736,7 @@ async def delete_task(
     response_model=TaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="complete_task",
+    openapi_extra=agent_action("close_task"),
 )
 async def complete_task(
     db: AsyncSessionDep,
@@ -624,58 +744,78 @@ async def complete_task(
     task: TaskDep,
 ) -> Any:
     """Mark a task as complete."""
-    task.status = TaskStatus.done
-    task.completed_at = datetime.now(UTC)
-    task.completed_by = current_user.id
-
-    # Auto-close all remaining subtasks (Linear-style)
-    sub_stmt = select(Subtask).where(
-        Subtask.task_id == task.id,
-        Subtask.is_completed == False,  # noqa: E712
-    )
-    sub_result = await db.exec(sub_stmt)
-    for subtask in sub_result.all():
-        subtask.is_completed = True
-        subtask.completed_at = datetime.now(UTC)
-        subtask.completed_by = current_user.id
-        db.add(subtask)
-
-    await task.save(db)
-
-    # An email-reply follow-up task completing applies to what it verifies.
-    await _apply_reply_task_completion(db, task, current_user.id)
-
-    await audit_service.record(
-        db,
-        actor=current_user,
-        action="task.completed",
-        target_type="task",
-        target_id=task.id,
-        client_id=task.client_id,
-    )
-
-    # --- Notification: Task Completed ---
     try:
-        from fleetmule_core.services.notification_service import notify_task_completed
+        task.status = TaskStatus.done
+        task.completed_at = datetime.now(UTC)
+        task.completed_by = current_user.id
 
-        _completer_name = (
-            f"{current_user.first_name} {current_user.last_name or ''}".strip()
-            or current_user.email
+        # Auto-close all remaining subtasks (Linear-style)
+        sub_stmt = select(Subtask).where(
+            Subtask.task_id == task.id,
+            Subtask.is_completed == False,  # noqa: E712
         )
-        await notify_task_completed(
+        sub_result = await db.exec(sub_stmt)
+        for subtask in sub_result.all():
+            subtask.is_completed = True
+            subtask.completed_at = datetime.now(UTC)
+            subtask.completed_by = current_user.id
+            db.add(subtask)
+
+        await task.save(db)
+
+        # An email-reply follow-up task completing applies to what it verifies.
+        await _apply_reply_task_completion(db, task, current_user.id)
+
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="task.completed",
+            target_type="task",
+            target_id=task.id,
             client_id=task.client_id,
-            task_id=task.id,
-            task_title=task.title,
-            completed_by_name=_completer_name,
-            db=db,
         )
-    except Exception:
-        logger.exception("task_completed_notification_failed", task_id=task.id)
 
-    await db.commit()
+        # --- Notification: Task Completed ---
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_task_completed,
+            )
 
-    await _enrich_task_read(db, task)
-    return task
+            _completer_name = (
+                f"{current_user.first_name} {current_user.last_name or ''}".strip()
+                or current_user.email
+            )
+            await notify_task_completed(
+                client_id=task.client_id,
+                task_id=task.id,
+                task_title=task.title[:255],
+                completed_by_name=_completer_name,
+                db=db,
+            )
+        except Exception:
+            logger.exception("task_completed_notification_failed", task_id=task.id)
+
+        await db.commit()
+
+        await _enrich_task_read(db, task)
+        return task
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "complete_task_failed",
+            client_id=task.client_id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to complete task",
+        ) from exc
 
 
 @router.post(
@@ -683,6 +823,7 @@ async def complete_task(
     response_model=TaskBulkStatusResponse,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="bulk_update_task_status",
+    openapi_extra=agent_action("update_task"),
 )
 async def bulk_update_task_status(
     db: AsyncSessionDep,
@@ -794,6 +935,7 @@ async def bulk_update_task_status(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="upload_task_attachment",
+    openapi_extra=agent_action("file_document"),
 )
 async def upload_task_attachment(
     db: AsyncSessionDep,
@@ -886,10 +1028,14 @@ async def upload_task_attachment(
     return attachment
 
 
+# NO_SIDE_EFFECT on purpose: this only signs a URL. Nothing is attached until
+# ``record_task_attachment`` records it, and that route is governed as
+# ``file_document``.
 @router.post(
     "/{task_id}/attachments/presign",
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="presign_task_attachment",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def presign_task_attachment(
     db: AsyncSessionDep,
@@ -938,6 +1084,7 @@ async def presign_task_attachment(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="record_task_attachment",
+    openapi_extra=agent_action("file_document"),
 )
 async def record_task_attachment(
     db: AsyncSessionDep,
@@ -1060,6 +1207,7 @@ async def download_task_attachment(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="delete_task_attachment",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_task_attachment(
     db: AsyncSessionDep,
@@ -1119,6 +1267,50 @@ async def _check_auto_close_parent(
         )
 
 
+async def _notify_subtask_assignee(
+    db: AsyncSessionDep,
+    *,
+    task: Task,
+    subtask: Subtask,
+    current_user: CurrentUser,
+) -> None:
+    """Notify a subtask's assignee that this checklist item is now theirs.
+
+    Reuses the ``task_assigned`` event so it lands in the same inbox and obeys
+    the same per-user preference as a whole-task assignment; the notification
+    links to the parent task, which is where the subtask is actually opened.
+    Self-assignment is skipped, and — like the task-level notifications above —
+    a delivery failure must not abort the edit that triggered it.
+    """
+    assignee_id = subtask.assignee_id
+    if assignee_id is None or assignee_id == current_user.id:
+        return
+
+    assigner_name = (
+        f"{current_user.first_name} {current_user.last_name or ''}".strip()
+        or current_user.email
+    )
+    # Both titles allow 500 chars but land in a VARCHAR(255) ``entity_name``,
+    # so cap the composed label before it reaches the insert.
+    label = f"{subtask.title} ({task.title})"[:255]
+    try:
+        await notification_service.notify_task_assigned(
+            client_id=task.client_id,
+            task_id=task.id,
+            task_title=label,
+            assignee_id=assignee_id,
+            assigner_name=assigner_name,
+            db=db,
+        )
+    except Exception:
+        logger.exception(
+            "notify_subtask_assigned_failed",
+            task_id=task.id,
+            subtask_id=subtask.id,
+            assignee_id=assignee_id,
+        )
+
+
 @router.get(
     "/{task_id}/subtasks",
     response_model=list[SubtaskRead],
@@ -1148,6 +1340,7 @@ async def list_subtasks(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="create_subtask",
+    openapi_extra=agent_action("update_task"),
 )
 async def create_subtask(
     db: AsyncSessionDep,
@@ -1157,52 +1350,77 @@ async def create_subtask(
     body: SubtaskCreate,
 ) -> Any:
     """Create a new subtask under a task."""
-    await _ensure_task_visible(db, task, current_user, client.id)
+    try:
+        await _ensure_task_visible(db, task, current_user, client.id)
 
-    # Auto-assign sort_order = max + 1
-    max_stmt = select(func.max(Subtask.sort_order)).where(Subtask.task_id == task.id)
-    max_result = await db.exec(max_stmt)
-    max_order = max_result.one()
-    next_order = (max_order or 0) + 1
+        # Auto-assign sort_order = max + 1
+        max_stmt = select(func.max(Subtask.sort_order)).where(
+            Subtask.task_id == task.id
+        )
+        max_result = await db.exec(max_stmt)
+        max_order = max_result.one()
+        next_order = (max_order or 0) + 1
 
-    subtask = Subtask(
-        task_id=task.id,
-        client_id=client.id,
-        title=body.title,
-        assignee_id=body.assignee_id,
-        sort_order=next_order,
-        created_by=current_user.id,
-    )
-    await subtask.save(db)
+        subtask = Subtask(
+            task_id=task.id,
+            client_id=client.id,
+            title=body.title,
+            assignee_id=body.assignee_id,
+            sort_order=next_order,
+            created_by=current_user.id,
+        )
+        await subtask.save(db)
 
-    # If parent task is done, reopen it (Linear-style)
-    if task.status == TaskStatus.done:
-        task.status = TaskStatus.in_progress
-        task.completed_at = None
-        task.completed_by = None
-        await task.save(db)
+        # If parent task is done, reopen it (Linear-style)
+        if task.status == TaskStatus.done:
+            task.status = TaskStatus.in_progress
+            task.completed_at = None
+            task.completed_by = None
+            await task.save(db)
+            await audit_service.record(
+                db,
+                actor=current_user,
+                action="task.reopened",
+                target_type="task",
+                target_id=task.id,
+                client_id=task.client_id,
+                metadata={"reason": "subtask_added"},
+            )
+
         await audit_service.record(
             db,
             actor=current_user,
-            action="task.reopened",
+            action="subtask.created",
             target_type="task",
             target_id=task.id,
             client_id=task.client_id,
-            metadata={"reason": "subtask_added"},
+            metadata={"subtask_id": subtask.id, "subtask_title": subtask.title},
         )
 
-    await audit_service.record(
-        db,
-        actor=current_user,
-        action="subtask.created",
-        target_type="task",
-        target_id=task.id,
-        client_id=task.client_id,
-        metadata={"subtask_id": subtask.id, "subtask_title": subtask.title},
-    )
-    await db.commit()
+        await _notify_subtask_assignee(
+            db, task=task, subtask=subtask, current_user=current_user
+        )
 
-    return subtask
+        await db.commit()
+
+        return subtask
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_subtask_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create subtask",
+        ) from exc
 
 
 @router.put(
@@ -1210,6 +1428,7 @@ async def create_subtask(
     response_model=SubtaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="update_subtask",
+    openapi_extra=agent_action("update_task"),
 )
 async def update_subtask(
     db: AsyncSessionDep,
@@ -1224,6 +1443,7 @@ async def update_subtask(
     update_data = body.model_dump(exclude_unset=True)
 
     old_completed = subtask.is_completed
+    prior_assignee_id = subtask.assignee_id
 
     for field, value in update_data.items():
         setattr(subtask, field, value)
@@ -1251,6 +1471,11 @@ async def update_subtask(
             "changes": update_data,
         },
     )
+
+    if subtask.assignee_id != prior_assignee_id:
+        await _notify_subtask_assignee(
+            db, task=task, subtask=subtask, current_user=current_user
+        )
 
     # Check if all subtasks done → auto-close parent
     if subtask.is_completed and not old_completed:
@@ -1284,6 +1509,7 @@ async def update_subtask(
     response_model=SubtaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="toggle_subtask",
+    openapi_extra=agent_action("update_task"),
 )
 async def toggle_subtask(
     db: AsyncSessionDep,
@@ -1353,6 +1579,7 @@ async def toggle_subtask(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="delete_subtask",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_subtask(
     db: AsyncSessionDep,
@@ -1381,6 +1608,7 @@ async def delete_subtask(
     response_model=list[SubtaskRead],
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="reorder_subtasks",
+    openapi_extra=agent_action("update_task"),
 )
 async def reorder_subtasks(
     db: AsyncSessionDep,

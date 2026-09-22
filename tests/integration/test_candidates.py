@@ -2,6 +2,7 @@
 Integration tests for the candidate advance endpoint.
 """
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -221,6 +222,68 @@ class TestUndoCandidateStep:
         )
 
         assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# POST /{candidate_id}/restore
+# ---------------------------------------------------------------------------
+
+
+class TestRestoreCandidate:
+    """Test POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/restore"""
+
+    @pytest.mark.asyncio
+    async def test_restores_an_archived_candidate(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        c = await _make_client_with_membership(db, admin_user, usdot="RSC10001")
+        candidate = await _make_candidate(db, c.id)
+        candidate.archived_at = datetime.now(UTC)
+        await candidate.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["archived_at"] is None
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_candidate_is_404(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The lookup raised a domain ``NotFound`` nothing caught, so the route
+        answered 500 where every other candidate route answers 404."""
+        c = await _make_client_with_membership(db, admin_user, usdot="RSC10002")
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/candidates/999999/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Candidate not found"
+
+    @pytest.mark.asyncio
+    async def test_another_carriers_candidate_is_404_and_stays_archived(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        mine = await _make_client_with_membership(db, admin_user, usdot="RSC10003")
+        theirs = await _make_client_with_membership(db, admin_user, usdot="RSC10004")
+        candidate = await _make_candidate(db, theirs.id)
+        candidate.archived_at = datetime.now(UTC)
+        await candidate.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{mine.id}/candidates/{candidate.id}/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Candidate not found"
+        await db.refresh(candidate)
+        assert candidate.archived_at is not None
 
 
 # ---------------------------------------------------------------------------
@@ -706,6 +769,35 @@ class TestApplicationEditEndpoint:
         act = activities[0]
         assert "changes" in act.metadata_
         assert "first_name" in act.metadata_["changes"]
+
+    @pytest.mark.asyncio
+    async def test_patch_application_persists_emergency_contact_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH persists emergency_contact_name and echoes it back (ENG-769)."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="APP100006")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"emergency_contact_name": "Bob Driver"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["emergency_contact_name"] == "Bob Driver"
+
+        get_resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert get_resp.status_code == 200
+        assert get_resp.json()["emergency_contact_name"] == "Bob Driver"
 
     @pytest.mark.asyncio
     async def test_patch_application_requires_permission(
@@ -2751,3 +2843,144 @@ class TestRecordRoadTestResultFormPdf:
         assert resp.status_code == 200
         mock_generate.assert_called_once()
         assert mock_generate.call_args.kwargs["license_number"] == "DL777777"
+
+
+# ---------------------------------------------------------------------------
+# GET /{candidate_id}/possible-duplicates
+# ---------------------------------------------------------------------------
+
+
+class TestCandidatePossibleDuplicates:
+    """The candidates twin of the drivers route, behind hiring.view."""
+
+    async def _make_candidate(
+        self, db: AsyncSession, client_id: int, **overrides
+    ) -> Driver:
+        fields: dict = {
+            "first_name": "Amir",
+            "last_name": "Acosta",
+            "email": "amir@example.com",
+            "lifecycle_stage": LifecycleStage.onboarding,
+        }
+        fields.update(overrides)
+        driver = Driver(client_id=client_id, **fields)
+        await driver.save(db)
+        return driver
+
+    @pytest.mark.asyncio
+    async def test_returns_the_other_live_record(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PDC10001")
+        candidate = await self._make_candidate(db, c.id)
+        twin = await self._make_candidate(
+            db, c.id, email="Amir@example.com", lifecycle_stage=LifecycleStage.active
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert [d["id"] for d in data] == [twin.id]
+        assert data[0]["match_reasons"] == ["email"]
+        assert data[0]["lifecycle_stage"] == "active"
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_when_there_is_no_twin(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PDC10002")
+        candidate = await self._make_candidate(db, c.id, email="alone@example.com")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == []
+
+    @pytest.mark.asyncio
+    async def test_requires_hiring_view_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Carrier membership alone is not enough — the gate is hiring.view."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PDC10003")
+        membership = UserClientMembership(
+            user_id=test_user.id, client_id=c.id, access_scope="full"
+        )
+        await membership.save(db)
+        candidate = await self._make_candidate(db, c.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_other_carriers_candidate_is_not_reachable(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Scoping is the dependency's job; assert it holds for this route too."""
+        mine = await _make_client_with_membership_app(db, admin_user, usdot="PDC10004")
+        theirs = Client(name="Someone Else", usdot_number="PDC10005")
+        await theirs.save(db)
+        stranger = await self._make_candidate(db, theirs.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{mine.id}/candidates/{stranger.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+
+
+class TestCandidateRouteActsOnItsPathRecord:
+    """A candidate route acts on the ``{candidate_id}`` in its path."""
+
+    @pytest.mark.asyncio
+    async def test_a_driver_id_query_does_not_redirect_the_route(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The dependency used to accept ``driver_id`` as well and preferred it
+        to the path, so ``?driver_id=`` moved a candidate route onto another
+        record in the same carrier."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="CPR10001")
+        addressed = await _make_candidate(db, c.id, first_name="Addressed")
+        other = await _make_candidate(db, c.id, first_name="Other")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{addressed.id}",
+            params={"driver_id": other.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["id"] == addressed.id
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_candidate_is_named_as_a_candidate(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Candidate and driver routes share one lookup, which answered "Driver
+        not found" on both — the wrong record for a model reading the detail."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="CPR10002")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/999999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Candidate not found"

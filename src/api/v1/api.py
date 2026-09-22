@@ -1,5 +1,12 @@
+import importlib.util
+
 from fastapi import APIRouter, Depends
 
+from src.api.agent_action import (
+    AGENT_ACTIONS_IN_CORE,
+    AGENT_ACTIVITY_IN_CORE,
+    AGENT_DIGEST_IN_CORE,
+)
 from src.api.v1.endpoints import (
     activity_log,
     admin,
@@ -91,6 +98,49 @@ from src.deps.feature_flags import (
     require_subscription_enabled,
     require_unifiedchat_enabled,
 )
+
+#: Whether the pinned ``fleetmule-core`` carries the autonomy policy.
+#:
+#: This arrives in three merges — the core change and its release tag, then a
+#: pin bump here, then this code — and until the middle one lands the module
+#: does not exist at the version this repo installs. Importing the endpoint
+#: unconditionally would take the whole app down on boot for the length of that
+#: window, and nothing enforces the order: this repo's ``test`` job is
+#: ``if: false``, so a branch landing before the pin bump gets a green tick.
+#:
+#: ``find_spec`` rather than ``try: import`` on purpose — the question is "is
+#: the sibling module there", and catching ImportError around the endpoint
+#: import would also swallow a genuine mistake in the endpoint's *own* imports
+#: and silently unregister the routes.
+_AGENT_POLICY_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_policy") is not None
+)
+if _AGENT_POLICY_IN_CORE:
+    from src.api.v1.endpoints import agent_policy  # noqa: E402
+if AGENT_ACTIONS_IN_CORE:
+    from src.api.v1.endpoints import agent_actions  # noqa: E402
+if AGENT_ACTIVITY_IN_CORE:
+    from src.api.v1.endpoints import agent_activity  # noqa: E402
+if AGENT_DIGEST_IN_CORE:
+    from src.api.v1.endpoints import agent_digests  # noqa: E402
+
+
+#: Same three-merge window, same reasoning, for the single-use page a portal
+#: sign-in is typed into.
+_PORTAL_LOGIN_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.portal_login_service") is not None
+)
+if _PORTAL_LOGIN_IN_CORE:
+    from src.api.v1.endpoints import public_portal_login  # noqa: E402
+
+#: Same three-merge window, same reasoning, for a carrier's own
+#: screening-vendor account (StarPoint MVR, tickets 1-3's core release).
+_SCREENING_ACCOUNTS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.screening_account_service")
+    is not None
+)
+if _SCREENING_ACCOUNTS_IN_CORE:
+    from src.api.v1.endpoints import screening_accounts  # noqa: E402
 
 api_router = APIRouter()
 
@@ -421,6 +471,17 @@ api_router.include_router(
     prefix="/carriers/{client_id}/credentials",
     tags=["credentials"],
 )
+# screening_accounts: a carrier's own screening-vendor login (StarPoint MVR
+# today). Its own prefix rather than a path under /credentials — that
+# router's GET /{credential_id} takes an int path param and would 422 before
+# ever reaching a string ``provider`` segment here. No router-level agent:*
+# tag: only GET .../status opts in per-route (see that module's docstring).
+if _SCREENING_ACCOUNTS_IN_CORE:
+    api_router.include_router(
+        screening_accounts.router,
+        prefix="/carriers/{client_id}/screening-accounts",
+        tags=["screening-accounts"],
+    )
 # carrier memories: Molly-Carrier knowledge (carrier-scoped)
 api_router.include_router(
     carrier_memories.router,
@@ -444,6 +505,53 @@ api_router.include_router(
     prefix="/carriers/{client_id}/autopilot",
     tags=["molly", "autopilot"],
 )
+# agent-policy: what Molly is allowed to do for this carrier. Same read/write
+# split as autopilot above and for a stronger reason — these are the controls
+# over the agent itself. The tagged GET lets her explain her own limits when
+# asked; the untagged writes are the only thing standing between her and
+# raising her own autonomy level or resuming herself after somebody pressed
+# stop, because the agent acts as the signed-in user and no permission check
+# can tell the two apart.
+if _AGENT_POLICY_IN_CORE:
+    api_router.include_router(
+        agent_policy.read_router,
+        prefix="/carriers/{client_id}/agent-policy",
+        tags=["molly", "agent-policy", "agent:settings"],
+    )
+    api_router.include_router(
+        agent_policy.write_router,
+        prefix="/carriers/{client_id}/agent-policy",
+        tags=["molly", "agent-policy"],
+    )
+# agent-actions: what Molly did or asked to do, and the decisions on it. The same
+# split once more, for the most direct reason of the three: an agent that could
+# reach approve would turn every proposal into an action it took on its own. The
+# tagged reads let her say what is waiting on a person.
+if AGENT_ACTIONS_IN_CORE:
+    api_router.include_router(
+        agent_actions.read_router,
+        prefix="/carriers/{client_id}/agent-actions",
+        tags=["molly", "agent-actions", "agent:tasks"],
+    )
+    api_router.include_router(
+        agent_actions.write_router,
+        prefix="/carriers/{client_id}/agent-actions",
+        tags=["molly", "agent-actions"],
+    )
+    api_router.include_router(
+        agent_actions.me_router,
+        prefix="/users",
+        tags=["users", "agent-actions"],
+    )
+# agent-activity: what Molly did, read from every record of it. Reads only, and
+# tagged like the agent-action listing beside it; doing anything about an item
+# is left to the untagged agent-actions and agent-policy write routers above.
+if AGENT_ACTIVITY_IN_CORE:
+    api_router.include_router(
+        agent_activity.read_router,
+        prefix="/carriers/{client_id}/agent-activity",
+        tags=["molly", "agent-activity", "agent:tasks"],
+    )
 # permits: fleet manages vehicle permits
 api_router.include_router(
     permits.router,
@@ -536,6 +644,27 @@ api_router.include_router(
     prefix="/carriers/{client_id}/scheduled-tasks",
     tags=["scheduled-tasks"],
 )
+# compliance_reminders imports three fleetmule-core modules that arrive in a
+# release later than this repo's pin, so it is imported under a guard: at the
+# old pin the feature is simply absent, which is correct — core has no
+# task_type for it either, so no carrier holds a row to configure.
+try:
+    from src.api.v1.endpoints import compliance_reminders
+except ModuleNotFoundError:  # pragma: no cover — the pin window
+    compliance_reminders = None
+
+# compliance_reminders: the reminder setup page. Its own prefix rather than a
+# path under scheduled-tasks, whose router already claims /{scheduled_task_id}
+# and would match this one first. Deliberately NO ``agent:*`` tag: these are
+# recurring outbound messages, and the agent acts as the signed-in user, so an
+# untagged router is the only thing that keeps switching one on a human
+# decision — the same mechanism the daily brief's enablement route uses.
+if compliance_reminders is not None:
+    api_router.include_router(
+        compliance_reminders.router,
+        prefix="/carriers/{client_id}/compliance-reminders",
+        tags=["compliance-reminders"],
+    )
 # notification_automations: carrier-configured "notify_channels" automation
 # rules (Notification Automations Phase 2, fleetmule-core#150)
 api_router.include_router(
@@ -643,6 +772,20 @@ api_router.include_router(
     prefix="/users/me/inbox-channel-notifications",
     tags=["notifications", "agent:user_prefs"],
 )
+# Molly's digest: when a person gets theirs is one more of their own settings,
+# tagged like those above for the same reason. The digest itself is untagged —
+# opening it records the person's click-through, which a tool must not.
+if AGENT_DIGEST_IN_CORE:
+    api_router.include_router(
+        agent_digests.preferences_router,
+        prefix="/users/me/digest-preferences",
+        tags=["notifications", "agent:user_prefs"],
+    )
+    api_router.include_router(
+        agent_digests.me_router,
+        prefix="/users/me/agent-digests",
+        tags=["molly", "agent-digests"],
+    )
 
 # Molly memories (user-scoped, personal AI preferences)
 api_router.include_router(
@@ -669,6 +812,14 @@ api_router.include_router(public.router, prefix="/public", tags=["public"])
 api_router.include_router(
     public_binder.router, prefix="/public/binder", tags=["public"]
 )
+# The single-use page a state permit portal sign-in is typed into.
+# Unauthenticated by design — the setup token IS the credential, it works once
+# and expires in minutes. Deliberately no `agent:*` tag: the request body
+# carries the password this whole feature exists to keep away from a model.
+if _PORTAL_LOGIN_IN_CORE:
+    api_router.include_router(
+        public_portal_login.router, prefix="/public/portal-login", tags=["public"]
+    )
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
 # Motive webhooks — HMAC-SHA1, no agent tag (not an MCP tool).
 api_router.include_router(

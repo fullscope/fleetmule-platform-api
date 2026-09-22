@@ -63,6 +63,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import col, select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     CarrierDep,
@@ -70,7 +71,11 @@ from src.api.deps import (
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
-from src.deps.rbac import require_carrier_permission, require_system_permission
+from src.deps.rbac import (
+    MOLLY_SERVICE_ROLE,
+    require_carrier_permission,
+    require_system_permission,
+)
 from src.schemas.carrier import (
     CarrierCreate,
     CarrierMemberAssignRole,
@@ -107,6 +112,14 @@ router = APIRouter()
 # module maps that specific rejection to a clean 400 pointing callers at the
 # dedicated transfer endpoint instead of a raw 403.
 _OWNER_ROLE_NAME = "carrier_owner"
+_MOLLY_ROLE_ASSIGN_MESSAGE = (
+    "molly_agent is the assistant's own service role and cannot be assigned "
+    "to a person."
+)
+_SERVICE_ACCOUNT_ROLES_MESSAGE = (
+    "That is the assistant's service account. Its access follows Molly's agent "
+    "settings and cannot be changed here."
+)
 _OWNER_ROLE_ASSIGN_MESSAGE = (
     "The Owner role can't be assigned here. Use “Transfer Ownership” in "
     "the carrier's Advanced settings to change who owns this carrier."
@@ -122,6 +135,9 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     """Parse carrier.settings JSON into the API response model."""
     from fleetmule_core.services.assistant_settings import resolve_assistant_settings
     from fleetmule_core.services.chains_season import resolve_chains_settings
+    from fleetmule_core.services.permit_auto_enroll import (
+        resolve_auto_enroll_settings,
+    )
     from fleetmule_core.services.provider_defaults import resolve_default_providers
 
     rd = (
@@ -156,6 +172,10 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     # Winter chains resolves to a complete (disabled) config when unset, so the
     # settings form renders the same shape whether or not the carrier opted in.
     chains = resolve_chains_settings(raw)
+    # Same reasoning as winter chains: resolve to a complete (disabled) config
+    # so the settings form renders without null checks whether or not the
+    # carrier has ever opened it.
+    auto_enroll = resolve_auto_enroll_settings(raw)
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
@@ -166,6 +186,7 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
         default_providers=dp,
         assistant=asst,
         winter_chains=chains,
+        permit_auto_enroll=auto_enroll,
     )
 
 
@@ -512,6 +533,7 @@ async def get_carrier(
     dependencies=[Depends(require_carrier_permission("carriers.edit"))],
     tags=["agent:settings"],
     operation_id="update_carrier",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_carrier(
     db: AsyncSessionDep,
@@ -520,6 +542,7 @@ async def update_carrier(
     carrier: CarrierDep,
 ) -> Any:
     """Update a carrier."""
+    previous_usdot = (carrier.usdot_number or "").strip()
     update_data = carrier_update.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(carrier, field, value)
@@ -530,6 +553,12 @@ async def update_carrier(
         db, carrier.id, pausable=system_automations_pausable(carrier)
     )
     await db.commit()
+
+    new_usdot = (carrier.usdot_number or "").strip()
+    if previous_usdot != new_usdot:
+        from src.api.v1.endpoints.compliance import invalidate_basics_caches
+
+        invalidate_basics_caches(previous_usdot, new_usdot)
 
     return await _build_carrier_read(db, carrier)
 
@@ -767,6 +796,7 @@ async def get_carrier_settings(
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     tags=["agent:settings"],
     operation_id="update_carrier_settings",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_carrier_settings(
     db: AsyncSessionDep,
@@ -839,6 +869,13 @@ async def update_carrier_settings(
                 exclude={"states": {"__all__": {"enforcement", "penalty"}}},
             )
 
+    if "permit_auto_enroll" in update_data:
+        pae_update = update_data["permit_auto_enroll"]
+        if pae_update is None:
+            current_settings.pop("permit_auto_enroll", None)
+        else:
+            current_settings["permit_auto_enroll"] = pae_update
+
     if "default_providers" in update_data:
         dp_update = update_data["default_providers"]
         if dp_update is None:
@@ -874,6 +911,47 @@ async def update_carrier_settings(
             db, carrier.id, is_proactive_followups_enabled(carrier.settings)
         )
 
+        # The shipped event triggers, seeded on the same write. Idempotent, so
+        # a carrier that already has them gets nothing; the handler set is read
+        # off this deploy's own registry rather than listed again, which is
+        # what stops a subscription being seeded for something this release
+        # cannot run.
+        #
+        # Skipped outright until the ``fleetmule-core`` pin carries the
+        # catalog. This lands in three merges — core, then the pin bump, then
+        # this — and nothing enforces that order, so between the first and the
+        # second the import is simply absent. Letting it raise would turn a
+        # carrier saving *any* setting into a 500 for the length of that
+        # window, over an automation they did not ask about; the next settings
+        # save after the pin moves seeds them. ``ModuleNotFoundError`` and not
+        # ``ImportError``: a module that is there and fails to import is a
+        # broken release, and must not be quietly skipped.
+        #
+        # Logged per save rather than once per process, unlike the relay's
+        # equivalent: this line names the carrier that went unseeded, and that
+        # list is what somebody needs after the pin moves. A settings save is a
+        # person clicking a switch, so there is no burst for it to bury.
+        try:
+            from fleetmule_core.services.agent_trigger_catalog import (
+                ensure_default_agent_triggers,
+            )
+
+            from src.workers.tasks.event_handlers import EVENT_HANDLERS
+        except ModuleNotFoundError:
+            log.warning(
+                "agent_trigger_catalog_unavailable",
+                client_id=carrier.id,
+                remedy=(
+                    "bump the fleetmule-core pin in pyproject.toml to a release "
+                    "carrying agent_trigger_catalog; the triggers seed on the "
+                    "next settings save after that"
+                ),
+            )
+        else:
+            await ensure_default_agent_triggers(
+                db, carrier.id, available_handlers=frozenset(EVENT_HANDLERS)
+            )
+
     await carrier.save(db)
 
     return _to_client_settings_read(carrier.settings or {})
@@ -885,6 +963,7 @@ async def update_carrier_settings(
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     tags=["agent:settings"],
     operation_id="reset_required_documents",
+    openapi_extra=agent_action("update_settings"),
 )
 async def reset_required_documents(
     db: AsyncSessionDep,
@@ -951,9 +1030,39 @@ async def invite_member(
     If the user already exists, creates the membership and assigns the role.
     If not, creates a new user, sends an invite email, and assigns the role.
     """
+    # Refusals that depend only on the request come before anything is looked
+    # up or created, as in ``client_users.invite_client_user``. Below them this
+    # route inserts the invitee and queues the invite email, and a check placed
+    # after that does all of it for a request it then refuses.
+    #
+    # Ownership is transfer-only (RBV2.9) — reject before calling the core
+    # service so the caller gets a clean 400 instead of a raw 403.
+    if data.carrier_role_name == _OWNER_ROLE_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_OWNER_ROLE_ASSIGN_MESSAGE,
+        )
+    # Same shape for Molly's service role, and for the same reason: core
+    # refuses it too, but as a raw PermissionDenied rather than a clean 400.
+    if data.carrier_role_name == MOLLY_SERVICE_ROLE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_MOLLY_ROLE_ASSIGN_MESSAGE,
+        )
+
     # Resolve or create the user.
     result = await db.exec(select(User).where(User.email == data.email))
     existing_user = result.one_or_none()
+
+    # A service account is never a member anyone invites. Its address is a
+    # fixed internal one, so refusing it by name leaks nothing — and letting
+    # it through would hand Molly's account whatever role the invite names,
+    # outside the identity service that is the only thing meant to grant one.
+    if existing_user is not None and getattr(existing_user, "is_service", False):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="That address belongs to a service account and cannot be invited.",
+        )
 
     if existing_user:
         target_user = existing_user
@@ -1008,26 +1117,18 @@ async def invite_member(
             try:
                 from fleetmule_core.integrations.email import get_email_service
 
-                from src.utils.email_compat import idem_kwargs
-
                 get_email_service().send_user_invite(
                     to_email=target_user.email,
                     first_name=target_user.first_name,
                     temporary_password=captured_password,
-                    **idem_kwargs(f"carrier:invite:{carrier.id}:user:{target_user.id}"),
+                    idempotency_key=(
+                        f"carrier:invite:{carrier.id}:user:{target_user.id}"
+                    ),
                 )
             except Exception:
                 log.exception("carrier_invite_email_failed", user_id=target_user.id)
 
         background_tasks.add_task(_send_invite)
-
-    # Ownership is transfer-only (RBV2.9) — reject before calling the core
-    # service so the caller gets a clean 400 instead of a raw 403.
-    if data.carrier_role_name == _OWNER_ROLE_NAME:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=_OWNER_ROLE_ASSIGN_MESSAGE,
-        )
 
     # Assign the carrier role (idempotent).
     try:
@@ -1096,6 +1197,14 @@ async def assign_member_role(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
         )
+    # Molly's service account is reachable here by id although the member list
+    # leaves it out, and core refuses to change its roles — so refuse it with
+    # something a person can read instead of core's raw 403.
+    if getattr(target_user, "is_service", False):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_SERVICE_ACCOUNT_ROLES_MESSAGE,
+        )
 
     # Ownership is transfer-only (RBV2.9) — reject before calling the core
     # service so the caller gets a clean 400 instead of a raw 403.
@@ -1103,6 +1212,13 @@ async def assign_member_role(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=_OWNER_ROLE_ASSIGN_MESSAGE,
+        )
+    # Same shape for Molly's service role, and for the same reason: core
+    # refuses it too, but as a raw PermissionDenied rather than a clean 400.
+    if data.carrier_role_name == MOLLY_SERVICE_ROLE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_MOLLY_ROLE_ASSIGN_MESSAGE,
         )
 
     try:
@@ -1169,6 +1285,13 @@ async def revoke_member_role(
     if target_user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
+        )
+    # The revoke half of the rule in ``assign_member_role``: her role goes when
+    # her agent settings switch her off, never from here.
+    if getattr(target_user, "is_service", False):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_SERVICE_ACCOUNT_ROLES_MESSAGE,
         )
 
     try:
@@ -1397,6 +1520,7 @@ async def list_permissions_catalog(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="create_role",
+    openapi_extra=agent_action("update_settings"),
 )
 async def create_role(
     db: AsyncSessionDep,
@@ -1467,6 +1591,7 @@ async def create_role(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="update_role",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_role(
     db: AsyncSessionDep,
@@ -1536,6 +1661,7 @@ async def update_role(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="delete_role",
+    openapi_extra=agent_action("update_settings"),
 )
 async def delete_role(
     db: AsyncSessionDep,

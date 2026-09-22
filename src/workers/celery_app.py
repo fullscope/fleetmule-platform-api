@@ -7,6 +7,7 @@ from celery.signals import (  # noqa: F401 — used by decorators
     worker_process_init,
 )
 
+from src.api.agent_action import AGENT_ACTIONS_IN_CORE, AGENT_DIGEST_IN_CORE
 from src.settings import settings
 
 app = Celery("fleetmule")
@@ -235,6 +236,17 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.autopilot.sweep_claim_deadlines",
         "schedule": 3600.0,
     },
+    # StarPoint MVR has no webhook — this poll *is* the completion path.
+    # Every 10 minutes: recon §1 says most states resolve instantly and a
+    # few are queued, so the first two hours (the task's own backoff, not
+    # this schedule) carry almost every completion. A float rather than a
+    # crontab: at 10 minutes, a deploy restarting beat's ephemeral clock
+    # costs one cycle, which is nothing — the wall-clock rule is for the
+    # daily jobs.
+    "poll-starpoint-mvr-orders": {
+        "task": "src.workers.tasks.starpoint_mvr_poll.poll_starpoint_mvr_orders",
+        "schedule": 600.0,
+    },
 }
 
 # The Clearinghouse consent poll drives a Login.gov browser login every run.
@@ -258,14 +270,50 @@ if settings.PERMIT_HEALTH_CHECK_ENABLED:
         "schedule": crontab(minute=20, hour="*/6"),
     }
 
+# Agent actions: expiring proposals nobody decided, and running the approved
+# ones that should be running. Every minute because the interactive proposals
+# they expire last five. Only once the pinned fleetmule-core carries the table.
+if AGENT_ACTIONS_IN_CORE:
+    app.conf.beat_schedule["expire-agent-actions"] = {
+        "task": "src.workers.tasks.agent_actions.expire_agent_actions",
+        "schedule": 60.0,
+    }
+    app.conf.beat_schedule["run-due-agent-actions"] = {
+        "task": "src.workers.tasks.agent_actions.run_due_agent_actions",
+        "schedule": 60.0,
+    }
+
+# Molly's digests: hourly, because each person's hour is local and the zones
+# are many, at minute five to stay clear of the jobs on the hour. Wall-clock, so
+# a deploy never resets the countdown. Only once the pinned fleetmule-core
+# carries the digest.
+if AGENT_DIGEST_IN_CORE:
+    app.conf.beat_schedule["send-agent-digests"] = {
+        "task": "src.workers.tasks.agent_digests.send_agent_digests",
+        "schedule": crontab(minute=5),
+    }
+
 app.conf.include = [
     "src.workers.tasks.scheduler",
     "src.workers.tasks.automation_runner",
     # Domain-event outbox relay (DB-only; deliberately on the default queue —
     # it is what wakes the agent workers, so it must not queue behind them)
     "src.workers.tasks.domain_event_relay",
+    # Deterministic event handlers. Also the default queue, and for the same
+    # reason: they are milliseconds of DB work, and behind a queue busy with
+    # multi-minute triage runs the task about a blocked candidate would arrive
+    # late for nothing.
+    "src.workers.tasks.event_handler_runner",
+    # The LLM path for event-driven runs. Routed to the agent queue by
+    # AGENT_TASK_GLOBS below — a multi-minute model run, unlike its
+    # deterministic sibling above.
+    "src.workers.tasks.event_agent_runner",
     "src.workers.tasks.agent_runner",
+    # Molly's digests. The hourly pass is DB work and stays on the default
+    # queue; only the optional rewrite is a model call, on the agent queue.
+    "src.workers.tasks.agent_digests",
     "src.workers.tasks.background_agent",
+    "src.workers.tasks.agent_actions",
     "src.workers.tasks.overlay_ai_detect",
     "src.workers.tasks.pev_retry",
     "src.workers.tasks.clearinghouse_consent_poll",
@@ -316,6 +364,8 @@ app.conf.include = [
     "src.workers.tasks.quickmanage_poll",
     # Driver composite score recompute (nightly batch + on-demand single-driver)
     "src.workers.tasks.driver_scoring_sync",
+    # CarrierOK SMS snapshot refresh (lazy, per-DOT; never a fleet sweep)
+    "src.workers.tasks.carrierok_sms_refresh",
     # Billing — topup receipt PDF generation + email
     "src.workers.tasks.topup_receipt",
     # Billing — daily delinquency-flow scan
@@ -329,6 +379,9 @@ app.conf.include = [
     "src.workers.tasks.chains_chase",
     # Prompt evolution — daily telemetry analysis + proposal drafting
     "src.workers.tasks.prompt_evolution_pass",
+    # StarPoint MVR polling — pure httpx, no browser, so it stays on the
+    # default queue (never permits/clearinghouse — see the module docstring).
+    "src.workers.tasks.starpoint_mvr_poll",
 ]
 
 # Task-name globs whose work runs the agent stack. Kept as a named tuple rather
@@ -337,8 +390,11 @@ app.conf.include = [
 # only testable if the membership is something a test can read.
 AGENT_TASK_GLOBS = (
     "src.workers.tasks.agent_runner.*",
+    "src.workers.tasks.event_agent_runner.*",
     "src.workers.tasks.background_agent.*",
     "src.workers.tasks.autopilot.*",
+    "src.workers.tasks.agent_actions.*",
+    "src.workers.tasks.agent_digests.*",
 )
 
 # Exact task names inside those globs that must NOT follow them, routed back to
@@ -354,7 +410,14 @@ AGENT_TASK_GLOBS = (
 # with multi-minute triage runs it is the pass that silently arrives late, and
 # what it protects is measured in hours. Same shape as the permit sweepers and
 # the permit-health orchestrator below.
-AGENT_QUEUE_EXCEPTIONS = ("src.workers.tasks.autopilot.sweep_claim_deadlines",)
+AGENT_QUEUE_EXCEPTIONS = (
+    "src.workers.tasks.autopilot.sweep_claim_deadlines",
+    "src.workers.tasks.agent_actions.expire_agent_actions",
+    "src.workers.tasks.agent_actions.run_due_agent_actions",
+    # The digest's hourly pass reads and notifies and calls no model; behind a
+    # queue busy with agent runs, people's mornings would arrive at lunch.
+    "src.workers.tasks.agent_digests.send_agent_digests",
+)
 
 app.conf.task_routes = {
     # The permit sweepers are DB-only and exist to clean up after a browser

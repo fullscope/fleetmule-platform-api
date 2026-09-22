@@ -68,12 +68,16 @@ async def _sync(integration_id: int) -> dict:
             )
             return {"fetched": 0, "created": 0, "updated": 0, "errors": []}
 
-        result = await quickmanage_sync_service.sync_fleet(
-            db,
-            integration,
-            get_quickmanage_service(),
-            get_encryption_service(),
-        )
+        # ``async with``: the service owns one HTTP connection pool for the
+        # whole run (hydration issues one GET per record), so it has to be
+        # closed when the run ends.
+        async with get_quickmanage_service() as quickmanage_svc:
+            result = await quickmanage_sync_service.sync_fleet(
+                db,
+                integration,
+                quickmanage_svc,
+                get_encryption_service(),
+            )
 
         logger.info(
             "quickmanage_sync_task_complete",

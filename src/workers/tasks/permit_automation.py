@@ -540,7 +540,10 @@ async def _run_automation(permit_id: int) -> dict:
 
         # Load vehicle info
         vehicle = await db.get(Vehicle, permit.vehicle_id)
-        if not vehicle:
+        # Repeats the route's carrier check: a permit written before the route
+        # had one can still name another carrier's vehicle, whose VIN would go
+        # to a portal under this carrier's login.
+        if not vehicle or vehicle.client_id != permit.client_id:
             permit.status = PermitStatus.failed
             permit.error_message = "Vehicle not found"
             await permit.save(db)
@@ -745,7 +748,10 @@ async def _run_automation(permit_id: int) -> dict:
             # portal — not a failure.  Sync the permit and dispatch the
             # document-fetch task to retrieve the existing certificate.
             if automation_result.error in ("duplicate_enrollment", "duplicate_vin"):
+                from fleetmule_core.models.user import User
                 from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+                from src.utils.service_accounts import not_service_account
 
                 permit.status = PermitStatus.synced
                 permit.error_message = None
@@ -756,10 +762,15 @@ async def _run_automation(permit_id: int) -> dict:
                 # Resolve a user_id for the document upload attribution.
                 # VehiclePermit carries no requesting-user field, so look up
                 # the first carrier-member user (deterministic).  Falls back
-                # to 0 (system-initiated).
+                # to 0 (system-initiated). A service account is not a person to
+                # attribute an upload to, so Molly is never "the first member".
                 _ucr_stmt = (
                     select(UserCarrierRole.user_id)
-                    .where(UserCarrierRole.carrier_id == permit.client_id)
+                    .join(User, User.id == UserCarrierRole.user_id)
+                    .where(
+                        UserCarrierRole.carrier_id == permit.client_id,
+                        not_service_account(),
+                    )
                     .order_by(UserCarrierRole.user_id.asc())
                     .limit(1)
                 )

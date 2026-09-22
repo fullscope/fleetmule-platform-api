@@ -184,6 +184,11 @@ async def _execute_automation_async(task_id: int, run_id: int):
 
         run.status = RunStatus.running
         run.started_at = datetime.now(UTC)
+        # A run started over starts clean. A failed attempt's finish and message
+        # would otherwise stay on it, and on a success read as that failure.
+        run.finished_at = None
+        run.duration_ms = None
+        run.error_message = None
         db.add(run)
         await db.commit()
 
@@ -534,10 +539,47 @@ async def _handle_compliance_scan(db, task, run):
 
 
 async def _compliance_scan_system(db, task):
-    """System task: run the compliance scan engine."""
+    """System task: run the compliance scan engine, and the time-based sweeps.
+
+    The two sweeps ride along here rather than getting a beat entry of their
+    own because they answer the same kind of question this scan already asks —
+    what is true today that nobody has been told about — and because both are
+    idempotent per period, so sharing the scan's cadence costs nothing.
+
+    They are the producers for the events nothing else emits: everything else
+    is woken by a change, and "a candidate has been stuck for three days" and
+    "this document expires next month" are both facts about time passing that
+    no state change announces.
+
+    Each is guarded separately. A sweep that fails must not take the alert scan
+    down with it — the alerts are what this task exists for, and the sweeps are
+    what it grew.
+    """
     from fleetmule_core.services.compliance_service import generate_client_alerts
 
     scan_result = await generate_client_alerts(task.client_id, db)
+
+    stalled = 0
+    expiring = 0
+    try:
+        # Imported inside the guard, not above it. ``readiness_sweeps`` arrives
+        # in a ``fleetmule-core`` release later than the pin this ships
+        # against, and an ImportError raised at the top of this function takes
+        # the *alert scan* down with it — the mandatory automation, for every
+        # carrier, until the pin moves. That is the exact opposite of what the
+        # docstring above promises, and it is why the sibling
+        # ``_record_readiness_transitions`` imports inside its guard too.
+        from fleetmule_core.services import readiness_sweeps
+
+        stalled = await readiness_sweeps.emit_stalled_candidates(db, task.client_id)
+        expiring = await readiness_sweeps.notify_expiring_documents(db, task.client_id)
+        await db.commit()
+    except Exception:
+        # Logged and swallowed, deliberately: the alert scan above has already
+        # committed its work, and reporting the whole run failed would hide
+        # that from the automations page.
+        await db.rollback()
+        logger.exception("compliance_scan_sweeps_failed", client_id=task.client_id)
 
     return {
         "output_text": (
@@ -547,7 +589,11 @@ async def _compliance_scan_system(db, task):
             f"Resolved: {scan_result['auto_resolved']}, "
             f"Active: {scan_result['total_active']}."
         ),
-        "output_data": scan_result,
+        "output_data": {
+            **scan_result,
+            "stalled_candidates": stalled,
+            "expiring_documents": expiring,
+        },
     }
 
 
@@ -1875,6 +1921,156 @@ async def _handle_proactive_followup(db, task, _run):
     }
 
 
+async def _handle_permit_inventory_fetch(db, task, _run):
+    """System task: fetch every configured state permit portal's inventory.
+
+    Queues the work; it does not do it.  Each fetch drives a real browser
+    session against a state portal and carries a one-hour hard limit, while the
+    ``permits`` queue is served by a single ``--pool=solo`` worker shared with
+    Clearinghouse — so a handler that waited for its own fetches would hold an
+    automation slot for hours and still finish no sooner.
+
+    Three things keep the nightly sweep from burying that single-slot queue:
+
+    * **The window.** Re-checked here, not just at schedule time: the automation
+      queue can be backed up, or a restarted worker can drain a backlog hours
+      late, and queueing browser work into the working day is exactly what the
+      overnight window exists to prevent.
+    * **The spread.** Carriers do not contend, because each holds a different
+      minute inside the window (``permit_automation_service.sweep_slot``) rather
+      than all becoming due at 23:00.
+    * **The guards the permits screen already applies**, shared through
+      ``permit_fetch_service.prepare_inventory_fetch`` — a portal with a live
+      run, or one fetched in the last ten minutes, is skipped rather than queued
+      a second time.
+
+    A carrier's own portals are queued without delay and simply run in order.
+    They used to be spaced with a Celery ``countdown``, which was wrong twice
+    over: the queue serialises them anyway, so it bought no throughput, and
+    ``fetch_full_inventory`` runs with ``acks_late=False`` — a countdown'd
+    message is acked on receipt and held in the worker's memory, so every
+    not-yet-due fetch was silently lost on a deploy or restart.
+
+    Every row it creates carries ``audit_on_complete``, which is what separates
+    this from a manual fetch: on completion the worker compares the snapshot to
+    the fleet and alerts on — or, for a carrier that opted in, enrols — the
+    in-service tractors the portal is missing.
+    """
+    from fleetmule_core.integrations.permits.registry import (
+        PortalCapability,
+        has_capability,
+    )
+    from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+    from fleetmule_core.services import client_service
+    from fleetmule_core.services.permit_automation_service import in_sweep_window
+    from sqlmodel import select
+
+    from src.services.permit_credential_service import resolve_permit_credential
+    from src.services.permit_fetch_service import (
+        FetchBlocked,
+        dispatch_inventory_fetch,
+        portal_label,
+        prepare_inventory_fetch,
+    )
+
+    if not in_sweep_window():
+        # Ran outside 23:00-07:00 US Eastern — the queue was backed up, or a
+        # worker came back late and drained a backlog. Skip rather than put
+        # hour-limited browser work in front of an operator's own click; the
+        # schedule fires again tonight.
+        logger.info("permit_inventory_sweep_outside_window", client_id=task.client_id)
+        return {
+            "output_text": "Skipped: outside the overnight permit-sweep window.",
+            "output_data": {"status": "skipped", "reason": "outside_window"},
+        }
+
+    # A soft-deleted carrier must never have its state-portal credentials used.
+    client_obj = await client_service.find_by_id(db, task.client_id)
+    if client_obj is None:
+        return {
+            "output_text": "Skipped: client not found or has been deleted.",
+            "output_data": {"status": "skipped", "reason": "client_deleted_or_missing"},
+        }
+
+    result = await db.execute(
+        select(CarrierPermitConfig).where(
+            CarrierPermitConfig.client_id == task.client_id,
+            CarrierPermitConfig.is_active == True,  # noqa: E712
+        )
+    )
+    configs = list(result.scalars().all())
+
+    queued: list[str] = []
+    skipped: dict[str, str] = {}
+
+    for config in configs:
+        permit_type = config.permit_type
+        label = portal_label(str(permit_type))
+
+        if not has_capability(permit_type, PortalCapability.LIST_VEHICLES):
+            skipped[label] = "portal cannot list vehicles"
+            continue
+
+        # Check the credential here rather than letting the worker discover it:
+        # a fetch dispatched without one occupies the browser queue only to fail,
+        # and writes a failure onto the portal card that reads like an outage.
+        credential = await resolve_permit_credential(db, task.client_id, permit_type)
+        if credential is None:
+            skipped[label] = "no credential configured"
+            continue
+        if not config.credential_verified:
+            skipped[label] = "credential not verified"
+            continue
+
+        try:
+            fetch = await prepare_inventory_fetch(
+                db,
+                client_id=task.client_id,
+                permit_type=permit_type,
+                requested_by=None,
+                audit_on_complete=True,
+            )
+        except FetchBlocked as blocked:
+            skipped[label] = (
+                "a fetch is already running"
+                if blocked.reason == "already_running"
+                else "fetched within the last 10 minutes"
+            )
+            continue
+
+        await dispatch_inventory_fetch(db, fetch)
+        queued.append(label)
+
+    if queued:
+        output_text = f"Queued inventory fetch for: {', '.join(queued)}."
+    elif configs:
+        output_text = "No portal was due a fetch."
+    else:
+        output_text = "Skipped: no active permit portal configured."
+    if skipped:
+        output_text += " Skipped " + ", ".join(
+            f"{label} ({why})" for label, why in skipped.items()
+        )
+
+    logger.info(
+        "permit_inventory_sweep_dispatched",
+        client_id=task.client_id,
+        queued=len(queued),
+        skipped=len(skipped),
+        configs=len(configs),
+    )
+
+    return {
+        "output_text": output_text,
+        "output_data": {
+            "status": "success",
+            "queued": queued,
+            "skipped": skipped,
+            "configs": len(configs),
+        },
+    }
+
+
 # Handler registry — maps ScheduledTaskType to async handler functions
 async def _handle_daily_brief(db, task, _run):
     """One deterministic morning summary per carrier, or nothing at all.
@@ -2040,6 +2236,47 @@ async def _last_delivered_run_at(db, task):
     return _ensure_utc(oldest_started_at or oldest_created_at)
 
 
+async def _handle_compliance_reminder(db, task, _run):
+    """One carrier's reminder about one compliance obligation.
+
+    The row names a preset in ``constants/compliance_reminders``; everything
+    about *when* this fires and *what* it says comes from there, so the handler
+    is a lookup, a sweep and a result.
+
+    Reads the lead time off the row rather than the preset. The preset carries
+    the shipped default and the row carries what the carrier chose on the setup
+    page, so using the preset here would leave that field silently doing
+    nothing — the same reason the scheduling helpers take a task.
+    """
+    from fleetmule_core.constants.compliance_reminders import BY_ID
+    from fleetmule_core.schemas.compliance_reminder import ComplianceReminderConfig
+    from pydantic import ValidationError
+
+    from src.services.compliance_reminder_sweep import build_reminder
+
+    try:
+        config = ComplianceReminderConfig.model_validate(task.config or {})
+    except ValidationError as exc:
+        # A row whose config no longer names a shipped preset — a preset
+        # retired from the catalog, or a hand-edited row. Raising is right:
+        # the run records a failure somebody can see, where returning a skip
+        # would leave a reminder that quietly never sends again.
+        raise ValueError(
+            f"compliance_reminder task {task.id} has an unusable config: {exc}"
+        ) from exc
+
+    preset = BY_ID[config.preset_id]
+    lead_days = config.lead_days if config.lead_days is not None else preset.lead_days
+
+    return await build_reminder(
+        db,
+        preset=preset,
+        client_id=task.client_id,
+        lead_days=lead_days,
+        now=datetime.now(UTC),
+    )
+
+
 AUTOMATION_HANDLERS = {
     ScheduledTaskType.compliance_scan: _handle_compliance_scan,
     ScheduledTaskType.fmcsa_auto_sync: _handle_fmcsa_auto_sync,
@@ -2047,5 +2284,15 @@ AUTOMATION_HANDLERS = {
     ScheduledTaskType.weekly_kpi_report: _handle_weekly_kpi_report,
     ScheduledTaskType.document_ai_backfill: _handle_document_ai_backfill,
     ScheduledTaskType.proactive_followup: _handle_proactive_followup,
+    ScheduledTaskType.permit_inventory_fetch: _handle_permit_inventory_fetch,
     ScheduledTaskType.daily_brief: _handle_daily_brief,
 }
+
+# Registered only when this deploy's fleetmule-core carries the type. The
+# member arrives in a release later than the pin, and a dict key naming it
+# unconditionally is an AttributeError at import — which would take down every
+# automation, not just this one. The registry doubles as this app's declaration
+# of what it can run, so at the old pin core correctly seeds no reminder rows.
+_COMPLIANCE_REMINDER_TYPE = getattr(ScheduledTaskType, "compliance_reminder", None)
+if _COMPLIANCE_REMINDER_TYPE is not None:
+    AUTOMATION_HANDLERS[_COMPLIANCE_REMINDER_TYPE] = _handle_compliance_reminder

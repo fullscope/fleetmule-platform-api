@@ -2,12 +2,16 @@ from datetime import datetime
 from typing import Literal
 
 from fleetmule_core.models.carrier import AuthorityStatus
+from fleetmule_core.schemas.permit_auto_enroll import (  # noqa: F401
+    PermitAutoEnrollSettings,
+)
 from fleetmule_core.schemas.pipeline import (
     VALID_STEP_IDS,
     AutoAdvanceConfig,
     HiringPipelineStepConfig,
 )
 from fleetmule_core.schemas.winter_chains import WinterChainsSettings  # noqa: F401
+from fleetmule_core.services import assistant_settings as _assistant_settings
 from fleetmule_core.services.assistant_settings import (
     DEFAULT_ALERT_NUDGE_ENABLED,
     DEFAULT_PROACTIVE_FOLLOWUPS_ENABLED,
@@ -118,6 +122,25 @@ class AssistantSettings(SQLModel):
     alert_nudge_enabled: bool = DEFAULT_ALERT_NUDGE_ENABLED
     proactive_followups_enabled: bool = DEFAULT_PROACTIVE_FOLLOWUPS_ENABLED
 
+    # Every field a caller may set has to be declared here. The update schemas
+    # in this repo carry ``extra="ignore"``, so an undeclared key is dropped in
+    # silence: the PATCH answers 200, the UI re-reads the value it just sent
+    # and finds it unchanged, and the gate it feeds stays shut for ever. The
+    # default matches ``fleetmule-core``'s rather than restating it, so "what
+    # does a carrier that never touched this get" has one answer.
+    #
+    # Read with ``getattr`` because this module is on the router import chain —
+    # ``api.py`` → ``carriers.py`` → here — and the constant arrives in a
+    # ``fleetmule-core`` release later than the pin this ships against. A bare
+    # ``from ... import`` would take the whole API process down on start for
+    # the length of that window, and would do it *above* the deliberate
+    # ``ModuleNotFoundError`` guard in ``carriers.py``, in a module that guard
+    # cannot be reached without importing. ``False`` is the same answer core
+    # gives once it lands, so nothing changes when the pin moves.
+    event_agents_enabled: bool = getattr(
+        _assistant_settings, "DEFAULT_EVENT_AGENTS_ENABLED", False
+    )
+
 
 class InsuranceNotificationSettings(SQLModel):
     """Per-carrier insurance notification configuration."""
@@ -137,7 +160,9 @@ class DefaultProvidersSettings(SQLModel):
     Fleetmule at all; every ordering endpoint for it returns an error.
     """
 
-    mvr: Literal["tazworks", "quest", "accusource", "disabled"] = "tazworks"
+    mvr: Literal["tazworks", "quest", "accusource", "starpoint", "disabled"] = (
+        "tazworks"
+    )
     drug_test: Literal["medstop", "quest", "accusource", "i3screen", "disabled"] = (
         "medstop"
     )
@@ -147,7 +172,9 @@ class DefaultProvidersUpdate(SQLModel):
     """Partial update for screening provider defaults (unset fields ignored)."""
 
     model_config = ConfigDict(extra="ignore")
-    mvr: Literal["tazworks", "quest", "accusource", "disabled"] | None = None
+    mvr: Literal["tazworks", "quest", "accusource", "starpoint", "disabled"] | None = (
+        None
+    )
     drug_test: (
         Literal["medstop", "quest", "accusource", "i3screen", "disabled"] | None
     ) = None
@@ -264,11 +291,24 @@ class ClientSettingsRead(SQLModel):
     default_providers: DefaultProvidersSettings | None = None
     assistant: AssistantSettings | None = None
     winter_chains: WinterChainsSettings | None = None
+    permit_auto_enroll: PermitAutoEnrollSettings | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
     """Partial update schema for client settings."""
 
+    # ``extra="ignore"`` is deliberate for everything except one key. This route
+    # carries an ``agent:settings`` tag, so Molly can call it, and silently
+    # dropping an unrecognised block is the right default for a settings body a
+    # UI assembles — but it is exactly wrong for ``agent``: a model that composed
+    # ``{"agent": {"autonomy": {...}}}`` would get a 200 and a response showing
+    # the settings unchanged, and would reasonably report the change as made.
+    #
+    # The autonomy policy is a table of its own behind an untagged write router
+    # precisely so the governed agent cannot rewrite it. Refusing the key is the
+    # other half of that: 422 says the request did nothing, where "ignored" is
+    # indistinguishable from success. This lives in a comment because OpenAPI
+    # publishes the docstring with an agent-tagged route.
     model_config = ConfigDict(extra="ignore")
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
@@ -281,6 +321,29 @@ class ClientSettingsUpdate(SQLModel):
     #: Whole-block replace (like ``insurance_notification``) — the UI always
     #: sends the complete winter-chains config it just rendered.
     winter_chains: WinterChainsSettings | None = None
+    #: Whole-block replace, same as ``winter_chains``. Absent leaves the stored
+    #: block untouched; ``null`` clears it, which resolves back to disabled.
+    permit_auto_enroll: PermitAutoEnrollSettings | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_agent_block(cls, data):
+        """Refuse an ``agent`` key outright rather than ignoring it.
+
+        Checked in ``before`` mode because ``extra="ignore"`` has already
+        discarded the key by the time an ``after`` validator runs — the value
+        under test is gone, and the validator would pass on every request.
+        """
+        if isinstance(data, dict) and "agent" in data:
+            # Molly reads this message and may repeat it, so it says who can
+            # make the change and names no route.
+            raise ValueError(
+                "Molly's autonomy policy is not part of carrier settings and "
+                "cannot be changed here. Someone with permission to manage her "
+                "settings, usually the owner or an admin, can change it; Molly "
+                "cannot."
+            )
+        return data
 
     @field_validator("hiring_requirements")
     @classmethod

@@ -349,7 +349,13 @@ class TestTheRolloutGate:
                     method,
                     url,
                     headers=_auth(admin_token),
-                    json={"name": "renamed by a tool"},
+                    # Status-only on purpose. A body carrying any other field
+                    # is refused by the generic ``is_system`` guard whatever
+                    # the task type, so a sweep sending one passes without ever
+                    # exercising the brief's own refusal — and ``status`` alone
+                    # is precisely what that guard permits, so it is the
+                    # payload the gate has to hold against.
+                    json={"status": "active"},
                 )
                 result = f"{method} {route.path} -> {response.status_code}"
                 checked.append(result)

@@ -7,9 +7,11 @@ Covers:
 - Duplicate detection
 - Interaction with the existing GET /apply/{token} gate
 - Attribution captured off the public intake body (utm_* / ref)
+- Candidate invites riding that same link rather than a per-candidate token
 """
 
 import secrets
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
@@ -107,6 +109,162 @@ async def _give_owner_access(db: AsyncSession, user: User, carrier: Client) -> N
 # ---------------------------------------------------------------------------
 
 
+class TestInviteUsesTheCarrierApplyLink:
+    """POST /candidates/{id}/send-application invites through the portal link.
+
+    The per-candidate tokenized link into this app is gone: an invited
+    candidate opens the carrier's universal apply link on the driver portal,
+    which adopts the record the carrier already has for them (matched on
+    email) rather than creating a second one.
+    """
+
+    @pytest.mark.asyncio
+    async def test_invite_sends_the_portal_link_not_a_candidate_token(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="AL100020")
+        carrier.public_application_enabled = True
+        await carrier.save(db)
+        await _give_owner_access(db, admin_user, carrier)
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Ada",
+            last_name="Lovelace",
+            email="ada@example.com",
+            phone="+12025550111",
+            lifecycle_stage=LifecycleStage.lead,
+            application_token="per-candidate-token-that-must-not-be-used",
+        )
+        await candidate.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.candidates.hiring_service.send_application_link",
+            new_callable=AsyncMock,
+        ) as mock_send:
+            mock_send.return_value = {"channels": ["email"], "warnings": []}
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}"
+                "/send-application",
+                json={"send_email": True, "send_sms": False},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        apply_url = mock_send.await_args.kwargs["apply_url"]
+
+        settings = get_settings()
+        await db.refresh(carrier)
+        assert apply_url == (
+            f"{settings.DRIVER_PORTAL_BASE_URL.rstrip('/')}/apply/"
+            f"{carrier.public_application_token}"
+        )
+        # The candidate's own token must not leak into the link — that route
+        # is what this change removes.
+        assert candidate.application_token not in apply_url
+        assert not apply_url.startswith(settings.FRONTEND_BASE_URL.rstrip("/"))
+
+    @pytest.mark.asyncio
+    async def test_invite_mints_the_carrier_token_on_first_use(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A carrier that never opened the application-link screen has no token.
+
+        The invite path has to mint one the same way that screen does, or the
+        link would read ``/apply/None``.
+        """
+        carrier = await _make_carrier(db, usdot="AL100021")
+        carrier.public_application_enabled = True
+        await carrier.save(db)
+        assert carrier.public_application_token is None
+        await _give_owner_access(db, admin_user, carrier)
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Grace",
+            last_name="Hopper",
+            email="grace@example.com",
+            lifecycle_stage=LifecycleStage.lead,
+        )
+        await candidate.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.candidates.hiring_service.send_application_link",
+            new_callable=AsyncMock,
+        ) as mock_send:
+            mock_send.return_value = {"channels": ["email"], "warnings": []}
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}"
+                "/send-application",
+                json={"send_email": True, "send_sms": False},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        await db.refresh(carrier)
+        assert carrier.public_application_token
+        assert "None" not in mock_send.await_args.kwargs["apply_url"]
+        assert (
+            carrier.public_application_token
+            in (mock_send.await_args.kwargs["apply_url"])
+        )
+
+    @pytest.mark.asyncio
+    async def test_invite_is_refused_while_the_apply_link_is_off(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The invite rides the public link, so it cannot be sent while it is off.
+
+        The portal would answer such a link with "not accepting applications",
+        so refusing here — where the carrier can fix it — beats mailing a
+        candidate a dead end.
+        """
+        carrier = await _make_carrier(db, usdot="AL100022")
+        assert carrier.public_application_enabled is False
+        await _give_owner_access(db, admin_user, carrier)
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Alan",
+            last_name="Turing",
+            email="alan@example.com",
+            lifecycle_stage=LifecycleStage.lead,
+        )
+        await candidate.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.candidates.hiring_service.send_application_link",
+            new_callable=AsyncMock,
+        ) as mock_send:
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}"
+                "/send-application",
+                json={"send_email": True, "send_sms": False},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 422
+        mock_send.assert_not_awaited()
+
+        # The recruiter has to be told *why* and what to do about it. The web
+        # app surfaces a string ``detail`` verbatim as the error toast, so the
+        # shape matters as much as the wording: a dict or a FastAPI validation
+        # list would degrade to a generic "Validation error".
+        detail = resp.json()["detail"]
+        assert isinstance(detail, str)
+        assert "application link is turned off" in detail
+        assert "Turn the application link on" in detail
+
+
 class TestGetApplicationLink:
     """Tests for GET /api/v1/carriers/{client_id}/candidates/application-link"""
 
@@ -140,33 +298,22 @@ class TestGetApplicationLink:
         assert data["token"] in data["url"]
 
     @pytest.mark.asyncio
-    async def test_link_points_at_this_app_when_the_portal_flow_is_off(
+    async def test_link_never_points_at_the_carrier_app(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
-        monkeypatch: pytest.MonkeyPatch,
     ):
-        """``APP_DRIVER_PORTAL_APPLY_ENABLED=false`` is the kill switch.
+        """There is no second flow to fall back to.
 
-        Flipping it hands carriers this app's own intake form instead of the
-        driver portal — no deploy, no data migration, just a different URL to
-        copy. Links already shared keep working either way, because both
-        routes stay live.
+        The carrier app hosts no application flow any more, so no setting and
+        no carrier state can make this hand out an ``app.fleetmule.com`` apply
+        link. Asserted against ``FRONTEND_BASE_URL`` directly because that is
+        the origin a reintroduced branch would reach for.
         """
         carrier = await _make_carrier(db, usdot="AL100009")
         await _give_owner_access(db, admin_user, carrier)
-
-        # Patch the attribute directly on the shared settings singleton
-        # rather than flipping the env var + clearing the process-wide
-        # get_settings() lru_cache: a cache_clear() here would force every
-        # other `from src.settings import get_settings` call site (which all
-        # share that one cache) to rebuild a brand-new Settings instance
-        # from the environment, silently diverging from the `test_settings`
-        # object other tests monkeypatch attributes onto directly.
-        settings = get_settings()
-        monkeypatch.setattr(settings, "DRIVER_PORTAL_APPLY_ENABLED", False)
 
         resp = await client.get(
             f"/api/v1/carriers/{carrier.id}/candidates/application-link",
@@ -175,8 +322,11 @@ class TestGetApplicationLink:
         assert resp.status_code == 200
         data = resp.json()
 
+        settings = get_settings()
+        assert not data["url"].startswith(settings.FRONTEND_BASE_URL.rstrip("/"))
+        assert "/apply/start/" not in data["url"]
         assert data["url"] == (
-            f"{settings.FRONTEND_BASE_URL.rstrip('/')}/apply/start/{data['token']}"
+            f"{settings.DRIVER_PORTAL_BASE_URL.rstrip('/')}/apply/{data['token']}"
         )
 
     @pytest.mark.asyncio
@@ -186,54 +336,38 @@ class TestGetApplicationLink:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
-        monkeypatch: pytest.MonkeyPatch,
     ):
-        """One switch drives both the link and the route that receives it.
+        """One setting drives both the link and the route that receives it.
 
-        The carrier app's ``/apply/start`` reads ``GET /public/apply/config``
-        rather than carrying its own build-time flag, so this asserts the two
-        answers agree at both settings — that agreement is the whole reason
-        the endpoint exists.
+        The carrier app's legacy ``/apply/start`` reads
+        ``GET /public/apply/config`` rather than carrying its own build-time
+        copy of the portal origin, so this asserts the forward lands where the
+        link already points — that agreement is the whole reason the endpoint
+        exists.
         """
         carrier = await _make_carrier(db, usdot="AL100010")
         await _give_owner_access(db, admin_user, carrier)
 
-        async def _both() -> tuple[dict, dict]:
-            link = await client.get(
-                f"/api/v1/carriers/{carrier.id}/candidates/application-link",
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
-            config = await client.get("/api/v1/public/apply/config")
-            assert link.status_code == 200
-            assert config.status_code == 200
-            return link.json(), config.json()
+        link = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        config = await client.get("/api/v1/public/apply/config")
+        assert link.status_code == 200
+        assert config.status_code == 200
 
-        settings = get_settings()
-
-        monkeypatch.setattr(settings, "DRIVER_PORTAL_APPLY_ENABLED", True)
-        link, config = await _both()
-        assert config["driver_portal_apply_enabled"] is True
-        # The route will forward to the portal, which is where the link
-        # already points — the driver never bounces.
-        assert link["url"].startswith(config["driver_portal_base_url"])
-
-        monkeypatch.setattr(settings, "DRIVER_PORTAL_APPLY_ENABLED", False)
-        link, config = await _both()
-        assert config["driver_portal_apply_enabled"] is False
-        # The route will render the intake form, and the link points at it.
-        assert "/apply/start/" in link["url"]
+        # The route forwards to the portal, which is where the link already
+        # points — the driver never bounces.
+        assert link.json()["url"].startswith(config.json()["driver_portal_base_url"])
 
     @pytest.mark.asyncio
     async def test_apply_config_needs_no_auth_and_names_no_carrier(
         self, client: AsyncClient
     ):
-        """A global kill switch, so it takes no token and leaks nothing."""
+        """A global origin, so it takes no token and leaks nothing."""
         resp = await client.get("/api/v1/public/apply/config")
         assert resp.status_code == 200
-        assert set(resp.json()) == {
-            "driver_portal_apply_enabled",
-            "driver_portal_base_url",
-        }
+        assert set(resp.json()) == {"driver_portal_base_url"}
 
     @pytest.mark.asyncio
     async def test_get_application_link_returns_existing_token(

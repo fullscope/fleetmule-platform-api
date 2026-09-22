@@ -40,6 +40,8 @@ async def _poll() -> None:
     )
     from sqlmodel import select
 
+    from src.workers.tasks._poll_datetimes import as_utc
+
     async with get_async_db() as db:
         result = await db.exec(
             select(CarrierIntegration).where(
@@ -60,14 +62,9 @@ async def _poll() -> None:
 
         for integration in integrations:
             if integration.last_sync_at is not None:
-                last_sync_at = integration.last_sync_at
-                # SQLite (used in tests) does not preserve tz-awareness on
-                # DateTime(timezone=True) columns the way Postgres does —
-                # treat a naive value as UTC (the only timezone ever written
-                # here) so the comparison below never raises TypeError.
-                if last_sync_at.tzinfo is None:
-                    last_sync_at = last_sync_at.replace(tzinfo=UTC)
-                elapsed = (now - last_sync_at).total_seconds()
+                # Naive only under SQLite (tests); Postgres round-trips these
+                # columns tz-aware. See ``_poll_datetimes``.
+                elapsed = (now - as_utc(integration.last_sync_at)).total_seconds()
                 interval_seconds = integration.sync_interval_minutes * 60
                 if elapsed < interval_seconds:
                     skipped += 1

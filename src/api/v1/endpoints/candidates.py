@@ -1,7 +1,9 @@
 import asyncio
+import functools
 import secrets
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from importlib.util import find_spec
 from typing import Any, Never
 
 import structlog
@@ -76,15 +78,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 from starlette.responses import JSONResponse, StreamingResponse
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
+    CandidateDep,
     ClientDep,
     CurrentUser,
-    DriverDep,
     SettingsDep,
     get_uc_dispatcher,
 )
-from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.api.v1.pagination import (
+    FleetPage,
+    apply_sorting,
+    paginate,
+    sort_params_for,
+)
+from src.api.v1.person_date_params import (
+    LICENSE_ISSUE_DATE_COLUMN,
+    PersonDateRangeParams,
+)
 from src.deps.rbac import require_carrier_permission
 from src.schemas.application_link import ApplicationLinkRead, ApplicationLinkUpdate
 from src.schemas.billing import BalanceAlert
@@ -168,6 +180,7 @@ from src.schemas.driver import (
     DriverCreate,
     DriverRead,
     DriverUpdate,
+    PossibleDuplicateRead,
     ScreeningRunResult,
 )
 from src.schemas.driver_application import (
@@ -184,11 +197,27 @@ from src.schemas.driver_application import (
     UnemploymentPeriodCreate,
     ViolationCreate,
 )
-from src.services import attribution_read
+from src.services import attribution_read, duplicate_read
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
 from src.utils.recruiter import resolve_recruiter_assignment
+
+# Pin-window guard (see api.py's _SCREENING_ACCOUNTS_IN_CORE): the StarPoint
+# package arrives with a later fleetmule-core release. Importing it
+# unconditionally inside a route body would 500 *every* provider's
+# ``run-mvr`` until the pin bump lands, so the exception type is resolved
+# once here and the ``except`` clauses below use a tuple that is empty when
+# the package is absent.
+_STARPOINT_IN_CORE = find_spec("fleetmule_core.integrations.starpoint") is not None
+if _STARPOINT_IN_CORE:
+    from fleetmule_core.integrations.starpoint.failures import (
+        StarpointOperationError as _StarpointOperationError,
+    )
+
+    _STARPOINT_ERRORS: tuple[type[Exception], ...] = (_StarpointOperationError,)
+else:  # pragma: no cover - exercised only at a pre-StarPoint core pin
+    _STARPOINT_ERRORS = ()
 
 router = APIRouter()
 internal_router = APIRouter()
@@ -214,6 +243,90 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     if "not configured" in msg:
         raise HTTPException(status_code=503, detail=msg) from exc
     raise HTTPException(status_code=400, detail=msg) from exc
+
+
+def _raise_starpoint_operation_error(exc: Exception) -> Never:
+    """Map a ``StarpointOperationError`` onto an HTTP response.
+
+    Mirrors ``screening_accounts.py``'s login-failure category handling for
+    the categories that can surface mid-order: a login hiccup, a rejected
+    wizard field, or the portal itself being unavailable.
+
+    The Redis-claim / <24h-reorder refusal (category ``already_in_flight``)
+    and the two "something may already exist on the portal" categories
+    (``already_ordered``, ``order_outcome_unknown``) all render as 409 — the
+    web client shows 409/429 as a warning, never a red "failed" toast, which
+    is what a double-tapped button or a retried request deserves. There is no
+    substring match on ``summary.detail`` for any of this any more: a caller
+    (``hiring_service.order_starpoint_mvr`` / ``run_mvr``) that wants 409 must
+    raise ``StarpointOperationError`` with the right category, not a
+    ``DomainValidationError`` whose message happens to say the right words.
+    """
+    summary = exc.summary
+    # The HTTP status alone is what the access log keeps; the portal's own
+    # words and our category are what a support engineer needs afterwards.
+    logger.warning(
+        "starpoint_operation_failed",
+        category=summary.category,
+        title=summary.title,
+        detail=(summary.detail or "")[:300],
+        evidence=summary.evidence,
+    )
+    if summary.category == "login_cooldown":
+        retry_after = (summary.evidence or {}).get("retry_after_seconds")
+        headers = {"Retry-After": str(retry_after)} if retry_after else None
+        raise HTTPException(
+            status_code=429, detail=summary.detail, headers=headers
+        ) from exc
+    if summary.category in (
+        "invalid_credentials",
+        "validation_error",
+        "order_not_found",
+    ):
+        raise HTTPException(status_code=400, detail=summary.detail) from exc
+    if summary.category in (
+        "already_ordered",
+        "order_outcome_unknown",
+        "already_in_flight",
+    ):
+        # A conflict with an order that exists (or may exist) on the portal,
+        # or one this request refused to even ask the portal about — the
+        # operator must look before anyone re-orders; never a gateway error.
+        # suggested_action is folded into the detail (rather than dropped)
+        # since this response has no separate field for it.
+        detail = summary.detail
+        if summary.suggested_action:
+            detail = f"{detail} {summary.suggested_action}"
+        raise HTTPException(status_code=409, detail=detail) from exc
+    raise HTTPException(status_code=502, detail=summary.detail) from exc
+
+
+def _starpoint_redis_client() -> Any | None:
+    """Async Redis client for StarPoint's cookie cache / login-cooldown
+    breaker, or ``None`` when Redis is not configured — mirrors
+    ``screening_accounts.py``'s helper of the same shape. That module builds
+    a raw ``StarpointClient`` directly for a one-off test login;
+    ``build_starpoint_mvr_service`` wants the same async client for its own
+    cookie cache.
+
+    Bounded with a socket timeout so a broken Redis never turns an MVR order
+    into a hung request — the caller is responsible for ``aclose()``-ing the
+    returned client once the portal work it backs is done."""
+    settings = get_settings()
+    if not settings.REDIS_URL:
+        return None
+    from redis.asyncio import Redis
+
+    return Redis.from_url(
+        settings.REDIS_URL, socket_timeout=5, socket_connect_timeout=5
+    )
+
+
+def _starpoint_capsolver_api_key() -> str:
+    """StarPoint's CapSolver key lives in fm-api settings (per-deployment,
+    not per-carrier) — core cannot read it, so every caller of
+    ``build_starpoint_mvr_service`` passes it through explicitly."""
+    return get_settings().CAPSOLVER_API_KEY.get_secret_value().strip()
 
 
 async def _debit_screening(
@@ -460,6 +573,31 @@ def format_remaining_time(seconds: int) -> str:
     return f"{secs} second{'s' if secs > 1 else ''}"
 
 
+# What ``sort_by`` accepts on the list, and — through ``CandidateSortParams`` —
+# what its description tells a caller it accepts.
+_CANDIDATE_SORT_COLUMNS: dict[str, Any] = {
+    "created_at": Driver.created_at,
+    "first_name": Driver.first_name,
+    "last_name": Driver.last_name,
+    "lifecycle_stage": Driver.lifecycle_stage,
+    "source": Driver.source,
+    "archived_at": Driver.archived_at,
+    "date_of_birth": Driver.date_of_birth,
+    "date_of_hire": Driver.date_of_hire,
+    "license_expiry": Driver.license_expiry,
+    **(
+        {"license_issue_date": LICENSE_ISSUE_DATE_COLUMN}
+        if LICENSE_ISSUE_DATE_COLUMN is not None
+        else {}
+    ),
+}
+# The same four dates the list filters on, so one set of names answers both.
+_CANDIDATE_DATE_SORTS = frozenset(
+    {"date_of_birth", "date_of_hire", "license_expiry", "license_issue_date"}
+)
+CandidateSortParams = sort_params_for(_CANDIDATE_SORT_COLUMNS)
+
+
 @router.get(
     "/", response_model=FleetPage[CandidateListItem], operation_id="list_candidates"
 )
@@ -467,7 +605,8 @@ async def list_candidates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    sort: SortParams = Depends(),
+    sort: CandidateSortParams = Depends(),
+    dates: PersonDateRangeParams = Depends(),
     stage: str | None = None,
     status_filter: str | None = None,
     search: str | None = Query(
@@ -490,19 +629,14 @@ async def list_candidates(
         search=search,
         archived_only=archived_only,
         recruiter_user_id=recruiter_user_id,
+        **dates.service_kwargs(),
     )
     stmt = apply_sorting(
         stmt,
         sort,
-        allowed_columns={
-            "created_at": Driver.created_at,
-            "first_name": Driver.first_name,
-            "last_name": Driver.last_name,
-            "lifecycle_stage": Driver.lifecycle_stage,
-            "source": Driver.source,
-            "archived_at": Driver.archived_at,
-        },
+        allowed_columns=_CANDIDATE_SORT_COLUMNS,
         default_column=Driver.created_at,
+        nulls_last=_CANDIDATE_DATE_SORTS,
     )
     return await paginate(db, stmt)
 
@@ -513,6 +647,7 @@ async def list_candidates(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_candidate",
+    openapi_extra=agent_action("create_candidate"),
 )
 async def create_candidate(
     db: AsyncSessionDep,
@@ -521,14 +656,32 @@ async def create_candidate(
     client: ClientDep,
 ) -> Any:
     """Create a new candidate."""
-    data = candidate_in.model_dump()
-    await resolve_recruiter_assignment(db, client.id, data)
-    return await hiring_service.create_candidate(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        data=data,
-    )
+    try:
+        data = candidate_in.model_dump()
+        await resolve_recruiter_assignment(db, client.id, data)
+        return await hiring_service.create_candidate(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            data=data,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_candidate_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create candidate",
+        ) from exc
 
 
 # ──────────────────────────────────────────────
@@ -597,31 +750,29 @@ async def _load_insurance_notifications(
 APPLICATION_LINK_SOURCES_KEY = "application_link_sources"
 
 
+def _carrier_apply_url(carrier: Carrier) -> str:
+    """The carrier's apply link — always on the driver portal.
+
+    The single place an apply URL is built, so the link a carrier copies from
+    the dashboard and the one emailed or texted to a candidate are the same
+    link. The carrier app hosts no application flow of its own.
+    """
+    base = get_settings().DRIVER_PORTAL_BASE_URL.rstrip("/")
+    return f"{base}/apply/{carrier.public_application_token}"
+
+
 def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     """Build the ApplicationLinkRead response from a carrier.
 
-    Which flow the link opens is controlled by
-    ``APP_DRIVER_PORTAL_APPLY_ENABLED``:
+    The link always opens the driver portal, where a candidate keeps one
+    portable profile they can reuse for the next carrier instead of re-typing
+    everything into a per-carrier form. The carrier app hosts no application
+    flow of its own any more.
 
-    * on (default) — the driver portal, where a candidate keeps one portable
-      profile they can reuse for the next carrier instead of re-typing
-      everything into a per-carrier form;
-    * off — this app's own ``/apply/start/<token>`` intake form, which creates
-      a one-off lead whose data stays with this carrier.
-
-    Both routes stay live whichever way the flag is set, so a link already
-    printed on a flyer or sent by SMS keeps working after a flip: the carrier
-    app's ``/apply/start`` forwards to the portal while the flag is on, and the
-    portal's own apply page keeps resolving while it is off. Only *newly
-    copied* links change.
+    Links already printed on a flyer or sent by SMS keep working: the carrier
+    app's legacy ``/apply/start/<token>`` route forwards to the portal.
     """
-    settings = get_settings()
-    if settings.DRIVER_PORTAL_APPLY_ENABLED:
-        base = settings.DRIVER_PORTAL_BASE_URL.rstrip("/")
-        url = f"{base}/apply/{carrier.public_application_token}"
-    else:
-        base = settings.FRONTEND_BASE_URL.rstrip("/")
-        url = f"{base}/apply/start/{carrier.public_application_token}"
+    url = _carrier_apply_url(carrier)
     # ``settings`` is a free-form JSON column, so the saved value is only a
     # list because the writer here made it one. A dict or a bare string under
     # this key — written by an older shape, a fixture, or a hand-edited row —
@@ -664,6 +815,7 @@ async def get_application_link(
     response_model=ApplicationLinkRead,
     dependencies=[Depends(require_carrier_permission("applications.manage_link"))],
     operation_id="update_application_link",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_application_link(
     db: AsyncSessionDep,
@@ -832,7 +984,7 @@ async def list_candidate_readiness(
 async def get_candidate_readiness(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Why one candidate is stuck: reasons with an owner and a next action — never guess.
 
@@ -848,12 +1000,33 @@ async def get_candidate_readiness(
 
 
 @router.get(
+    "/{candidate_id}/possible-duplicates",
+    response_model=list[PossibleDuplicateRead],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="list_candidate_possible_duplicates",
+)
+async def list_candidate_possible_duplicates(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: CandidateDep,
+) -> Any:
+    """Other live records at this carrier that look like the same person.
+
+    Empty for almost every candidate.  A non-empty answer means this person's
+    history is split across two rows — documents, PEV and the application are
+    each keyed to one row id, so one of the two profiles will look partly
+    empty.  Reading this merges nothing.
+    """
+    return await duplicate_read.list_possible_duplicates(db, candidate)
+
+
+@router.get(
     "/{candidate_id}", response_model=CandidateDetailRead, operation_id="get_candidate"
 )
 async def get_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get candidate detail."""
     activities = await hiring_service.get_candidate_activities(db, candidate.id)
@@ -874,12 +1047,13 @@ async def get_candidate(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_candidate",
+    openapi_extra=agent_action("update_driver"),
 )
 async def update_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     candidate_in: DriverUpdate,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
     """Update a candidate."""
@@ -922,11 +1096,12 @@ async def update_candidate(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="archive_candidate",
+    openapi_extra=agent_action("update_driver"),
 )
 async def archive_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> None:
     """Soft-delete: sets ``archived_at = utcnow()``."""
     try:
@@ -937,6 +1112,19 @@ async def archive_candidate(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         ) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "archive_candidate_failed",
+            client_id=candidate.client_id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete candidate",
+        ) from exc
 
 
 @router.post(
@@ -944,15 +1132,15 @@ async def archive_candidate(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="restore_candidate",
+    openapi_extra=agent_action("update_driver"),
 )
 async def restore_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate_id: int,
+    candidate: CandidateDep,
 ) -> Any:
     """Restore an archived candidate by clearing ``archived_at`` and ``archived_reason``."""
-    candidate = await hiring_service.find_by_id_for_client(db, candidate_id, client.id)
     try:
         return await hiring_service.restore_candidate(
             db, actor=current_user, client_id=client.id, candidate=candidate
@@ -971,12 +1159,13 @@ async def restore_candidate(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="transfer_candidate",
+    openapi_extra=agent_action("other"),
 )
 async def transfer_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: CandidateTransferRequest,
 ) -> Any:
     """Copy a candidate to another carrier and archive it here.
@@ -1037,13 +1226,14 @@ async def transfer_candidate(
     response_model=AdvanceResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="advance_stage",
+    openapi_extra=agent_action("advance_stage"),
 )
 async def advance_stage(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     stage_in: StageUpdate,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Advance candidate to next stage (with gating checks).
 
@@ -1126,17 +1316,45 @@ async def advance_stage(
     response_model=SendApplicationResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_application",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_application(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: SendApplicationRequest | None = None,
 ) -> Any:
-    """Send application link to candidate via email and/or SMS."""
+    """Send application link to candidate via email and/or SMS.
+
+    The candidate is invited through the carrier's universal apply link on the
+    driver portal, not a per-candidate tokenized link into this app. When they
+    identify themselves there the portal adopts the record this carrier
+    already has for them rather than creating a second one.
+    """
     send_email = body.send_email if body else True
     send_sms = body.send_sms if body else False
+
+    # The invite now rides the carrier's public link, so it has to be on — an
+    # invite sent while it is off would land the candidate on the portal's
+    # "not accepting applications" page. Fail loudly here instead, since the
+    # carrier can fix it from the same screen.
+    if not client.public_application_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "This carrier's application link is turned off, so an invited "
+                "candidate could not open it. Turn the application link on to "
+                "send applications."
+            ),
+        )
+    # Lazily minted on first use, exactly as GET /application-link does — a
+    # carrier that has never opened that screen still has no token.
+    if client.public_application_token is None:
+        client.public_application_token = secrets.token_urlsafe(32)
+        await client.save(db)
+
+    apply_url = _carrier_apply_url(client)
 
     try:
         result = await hiring_service.send_application_link(
@@ -1145,7 +1363,7 @@ async def send_application(
             client_id=client.id,
             candidate=candidate,
             client_name=client.name,
-            frontend_base_url=get_settings().FRONTEND_BASE_URL,
+            apply_url=apply_url,
             send_email=send_email,
             send_sms=send_sms,
         )
@@ -1154,9 +1372,7 @@ async def send_application(
 
     # Send SMS inline so delivery errors surface as actionable 4xx responses
     if send_sms and "sms_pending" in result.get("channels", []):
-        application_link = (
-            f"{get_settings().FRONTEND_BASE_URL}/apply/{candidate.application_token}"
-        )
+        application_link = apply_url
         sms_service = get_sms_service()
         if sms_service.is_configured():
             try:
@@ -1188,12 +1404,13 @@ async def send_application(
     response_model=SendConsentsResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_consents",
+    openapi_extra=agent_action("send_agreement"),
 )
 async def send_consents(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: SendConsentsRequest | None = None,
 ) -> Any:
     """Send consent request to candidate via email and/or SMS."""
@@ -1248,12 +1465,13 @@ async def send_consents(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="withdraw_application",
+    openapi_extra=agent_action("update_driver"),
 )
 async def withdraw_application(
     db: AsyncSessionDep,
     client: ClientDep,
     user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: WithdrawRequest | None = None,
 ) -> Any:
     """Withdraw/cancel the application link for a candidate."""
@@ -1278,12 +1496,13 @@ async def withdraw_application(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="withdraw_consents",
+    openapi_extra=agent_action("update_driver"),
 )
 async def withdraw_consents(
     db: AsyncSessionDep,
     client: ClientDep,
     user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: WithdrawRequest | None = None,
 ) -> Any:
     """Withdraw/cancel the consent link for a candidate."""
@@ -1308,12 +1527,13 @@ async def withdraw_consents(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="reject_application",
+    openapi_extra=agent_action("advance_stage"),
 )
 async def reject_application(
     db: AsyncSessionDep,
     client: ClientDep,
     user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: RejectApplicationRequest | None = None,
 ) -> Any:
     """Reject a submitted application."""
@@ -1342,7 +1562,7 @@ async def reject_application(
 async def get_candidate_application(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get full driver application data for a candidate."""
 
@@ -1389,7 +1609,7 @@ async def get_psp_pev_comparison(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Compare PSP inspection carriers (last 3 years) to PEV employment history."""
     from fleetmule_core.services.psp_employment_service import (
@@ -1416,11 +1636,12 @@ async def get_psp_pev_comparison(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="add_psp_pev_employer",
+    openapi_extra=agent_action("update_driver"),
 )
 async def add_psp_pev_employer(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: PspPevAddEmployerRequest,
 ) -> Any:
     """Add a missing PSP carrier to employment history and create a PEV request."""
@@ -1512,11 +1733,12 @@ def _build_application_response(app) -> dict:
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_candidate_application",
+    openapi_extra=agent_action("update_driver"),
 )
 async def update_candidate_application(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: DriverApplicationUpdate,
 ) -> Any:
     """Update driver application fields (manager edit)."""
@@ -1600,11 +1822,12 @@ async def update_candidate_application(
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="add_candidate_application_entry",
+    openapi_extra=agent_action("update_driver"),
 )
 async def add_application_entry(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     collection: CollectionName,
     body: dict[str, Any] = Body(...),
 ) -> Any:
@@ -1684,11 +1907,12 @@ async def add_application_entry(
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_candidate_application_entry",
+    openapi_extra=agent_action("update_driver"),
 )
 async def update_application_entry(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     collection: CollectionName,
     entry_id: int,
     body: dict[str, Any] = Body(...),
@@ -1759,11 +1983,12 @@ async def update_application_entry(
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="delete_candidate_application_entry",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_application_entry(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     collection: CollectionName,
     entry_id: int,
 ) -> Any:
@@ -1862,7 +2087,7 @@ async def delete_application_entry(
 async def export_candidate_application_pdf(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Response:
     """Generate and return a PDF of the candidate's application."""
     from fleetmule_core.services.docs.pdf import pdf_service
@@ -1911,7 +2136,7 @@ async def export_candidate_application_pdf(
 async def export_candidate_consent_pdf(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     client: ClientDep,
     consent_type: ConsentType = Query(..., description="Consent form type to export"),
 ) -> StreamingResponse:
@@ -2093,12 +2318,13 @@ async def export_candidate_consent_pdf(
     response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_mvr",
+    openapi_extra=agent_action("order_mvr"),
 )
 async def run_mvr(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Initiate an MVR check using the carrier's configured default provider.
@@ -2119,15 +2345,49 @@ async def run_mvr(
         _raise_domain_error(exc)
 
     mvr_provider = resolve_default_providers(client.settings)["mvr"]
-    return await _run_mvr_and_debit(
-        db,
-        current_user=current_user,
-        client=client,
-        candidate=candidate,
-        order_fn=hiring_service.run_mvr,
-        # AccuSource is vendor-billed; only TazWorks draws prepaid balance.
-        charge=(mvr_provider == "tazworks"),
-    )
+
+    if mvr_provider != "starpoint":
+        # AccuSource/TazWorks never touch Redis or the CapSolver key — both
+        # are StarPoint-only costs (the order claim / cookie cache /
+        # login-cooldown breaker, and the captcha solver), so no other
+        # provider should pay for a Redis connection or a settings read it
+        # never uses.
+        return await _run_mvr_and_debit(
+            db,
+            current_user=current_user,
+            client=client,
+            candidate=candidate,
+            order_fn=hiring_service.run_mvr,
+            # AccuSource/StarPoint are vendor-billed; only TazWorks draws
+            # prepaid balance.
+            charge=(mvr_provider == "tazworks"),
+        )
+
+    if not _STARPOINT_IN_CORE:
+        raise HTTPException(
+            status_code=503,
+            detail="Starpoint MVR ordering is not available on this deployment yet.",
+        )
+
+    starpoint_redis = _starpoint_redis_client()
+    try:
+        return await _run_mvr_and_debit(
+            db,
+            current_user=current_user,
+            client=client,
+            candidate=candidate,
+            order_fn=functools.partial(
+                hiring_service.run_mvr,
+                redis=starpoint_redis,
+                capsolver_api_key=_starpoint_capsolver_api_key(),
+            ),
+            charge=False,
+        )
+    except _STARPOINT_ERRORS as exc:
+        _raise_starpoint_operation_error(exc)
+    finally:
+        if starpoint_redis is not None:
+            await starpoint_redis.aclose()
 
 
 @router.post(
@@ -2135,12 +2395,13 @@ async def run_mvr(
     response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_tazworks_mvr",
+    openapi_extra=agent_action("order_mvr"),
 )
 async def order_tazworks_mvr(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Order an MVR through TazWorks.
 
@@ -2155,6 +2416,64 @@ async def order_tazworks_mvr(
     )
 
 
+@router.post(
+    "/{candidate_id}/mvr/starpoint/order",
+    response_model=ScreeningRunResult,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="order_starpoint_mvr",
+    openapi_extra=agent_action("order_mvr"),
+)
+async def order_starpoint_mvr(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: CandidateDep,
+) -> Any:
+    """Order an MVR through StarPoint Screening.
+
+    Requires carrier ``default_providers.mvr`` to be ``starpoint``.
+    Vendor-billed: StarPoint charges the carrier's own card on file at order
+    time — no Fleetmule prepaid debit, no ``ensure_can_charge`` gate — like
+    ``order_accusource_mvr``.
+
+    No request body: the applicant's name, date of birth, address and
+    driver's license all come from the driver record, and StarPoint's
+    years-of-history is fixed at 3 years (a product decision, not a carrier
+    setting).
+    """
+    if not _STARPOINT_IN_CORE:
+        # Advertised in the agent tool manifest at the current pin, so
+        # degrade cleanly rather than ModuleNotFoundError → 500.
+        raise HTTPException(
+            status_code=503,
+            detail="Starpoint MVR ordering is not available on this deployment yet.",
+        )
+
+    starpoint_redis = _starpoint_redis_client()
+    try:
+        return await _run_mvr_and_debit(
+            db,
+            current_user=current_user,
+            client=client,
+            candidate=candidate,
+            # Redis backs the order claim, the cookie cache and the
+            # login-cooldown breaker; the CapSolver key is per-deployment and
+            # unreachable from core. Without threading both through here the
+            # money path silently runs with none of the three.
+            order_fn=functools.partial(
+                hiring_service.order_starpoint_mvr,
+                redis=starpoint_redis,
+                capsolver_api_key=_starpoint_capsolver_api_key(),
+            ),
+            charge=False,
+        )
+    except _STARPOINT_ERRORS as exc:
+        _raise_starpoint_operation_error(exc)
+    finally:
+        if starpoint_redis is not None:
+            await starpoint_redis.aclose()
+
+
 @router.get(
     "/{candidate_id}/mvr/accusource/prefill",
     response_model=AccuSourceMvrPrefillResponse,
@@ -2165,7 +2484,7 @@ async def get_accusource_mvr_prefill(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return AccuSource MVR order form defaults for a candidate.
 
@@ -2194,12 +2513,13 @@ async def get_accusource_mvr_prefill(
     response_model=AccuSourceMvrOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_accusource_mvr",
+    openapi_extra=agent_action("order_mvr"),
 )
 async def order_accusource_mvr(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: AccuSourceMvrOrderBody | None = Body(default=None),
 ) -> Any:
     """Order an MVR through AccuSource SourceDirect V2.
@@ -2322,12 +2642,13 @@ async def _run_mvr_and_debit(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_background_check",
+    openapi_extra=agent_action("other"),
 )
 async def run_background_check(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Initiate a background check."""
@@ -2380,11 +2701,12 @@ async def run_background_check(
     "/{candidate_id}/run-clearinghouse-check",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="query_clearinghouse_check",
+    openapi_extra=agent_action("run_clearinghouse"),
 )
 async def query_clearinghouse_check(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Run an FMCSA Clearinghouse check for this candidate.
@@ -2508,7 +2830,7 @@ async def query_clearinghouse_check(
 )
 async def get_clearinghouse_check_status(
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     task_id: str,
 ) -> Any:
     """Poll the status of a dispatched Clearinghouse check."""
@@ -2544,11 +2866,12 @@ async def get_clearinghouse_check_status(
     "/{candidate_id}/clearinghouse-retry",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="retry_clearinghouse_check",
+    openapi_extra=agent_action("run_clearinghouse"),
 )
 async def retry_clearinghouse_check(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Retry a failed or stale Clearinghouse check. Returns 202 Accepted."""
@@ -2642,11 +2965,12 @@ async def retry_clearinghouse_check(
     "/{candidate_id}/clearinghouse-cancel",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_clearinghouse_check",
+    openapi_extra=agent_action("other"),
 )
 async def cancel_clearinghouse_check(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Cancel an in-flight Clearinghouse check.
@@ -2710,7 +3034,7 @@ async def cancel_clearinghouse_check(
 async def get_mvr_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get current MVR verification status."""
     return VerificationResult(
@@ -2728,11 +3052,12 @@ async def get_mvr_status(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="refresh_mvr_status",
+    openapi_extra=agent_action("update_driver"),
 )
 async def refresh_mvr_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Poll the MVR provider for the latest order status and update the DB."""
     if not candidate.mvr_order_id:
@@ -2748,9 +3073,74 @@ async def refresh_mvr_status(
         # so the user-initiated poll can retry attaching the PDF.
         return candidate
 
+    provider = (candidate.mvr_provider or "").strip().lower()
+
+    if provider == "tazworks":
+        # Seen live (Sky Express, 2026-09-17): a pending MVRCheck.com order
+        # from before that service became unavailable can no longer be
+        # looked up — the status call answers 403 and this route answered
+        # 502, which the web renders as a red failure with no way out. Say
+        # what happened and what to do instead. The carrier's *current*
+        # provider is what they should re-order with; a carrier still set
+        # to tazworks gets the same guidance.
+        from fleetmule_core.models.carrier import Carrier as _Carrier
+        from fleetmule_core.services.provider_defaults import (
+            resolve_default_providers,
+        )
+
+        carrier = await _Carrier.find(db, candidate.client_id)
+        active = resolve_default_providers(carrier.settings if carrier else None)["mvr"]
+        if active != "tazworks":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This MVR order was placed with MVRCheck.com, which is "
+                    "temporarily unavailable, so its status can no longer be "
+                    "retrieved. Cancel the stale order on the MVR step and "
+                    "re-run the MVR with your current provider."
+                ),
+            )
+
+    if provider == "starpoint":
+        from fleetmule_core.integrations.starpoint.failures import (
+            StarpointOperationError,
+        )
+        from fleetmule_core.services.mvr_service.starpoint_provider import (
+            build_starpoint_mvr_service,
+        )
+        from fleetmule_core.services.screening_account_service import (
+            ScreeningAccountError,
+        )
+
+        from src.services.starpoint_mvr_completion import complete_starpoint_mvr
+
+        starpoint_redis = _starpoint_redis_client()
+        try:
+            try:
+                service = await build_starpoint_mvr_service(
+                    db,
+                    candidate.client_id,
+                    redis=starpoint_redis,
+                    capsolver_api_key=_starpoint_capsolver_api_key(),
+                )
+            except ScreeningAccountError as exc:
+                raise HTTPException(status_code=400, detail=exc.message) from exc
+
+            try:
+                status_row = await service.get_order_status(candidate.mvr_order_id)
+            except StarpointOperationError as exc:
+                _raise_starpoint_operation_error(exc)
+
+            await complete_starpoint_mvr(
+                db, candidate, status_row=status_row, service=service
+            )
+            return candidate
+        finally:
+            if starpoint_redis is not None:
+                await starpoint_redis.aclose()
+
     from fleetmule_core.services.mvr_service import get_mvr_service
 
-    provider = (candidate.mvr_provider or "").strip().lower()
     if provider == "accusource":
         from fleetmule_core.integrations.accusource import (
             AccuSourceCredentialsError,
@@ -2902,7 +3292,7 @@ async def refresh_mvr_status(
 async def get_background_check_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get current background check verification status."""
     report_url = None
@@ -2929,7 +3319,7 @@ async def get_background_check_status(
 async def get_clearinghouse_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get current FMCSA Clearinghouse query status."""
     return VerificationResult(
@@ -2948,12 +3338,13 @@ async def get_clearinghouse_status(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cdl_review",
+    openapi_extra=agent_action("update_driver"),
 )
 async def cdl_review(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: CdlReviewUpdate,
 ) -> Any:
     """Record CDL review result."""
@@ -2978,12 +3369,13 @@ async def cdl_review(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="send_insurance_notification",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_insurance_notification(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Send insurance notification emails for a candidate."""
     try:
@@ -3009,12 +3401,13 @@ async def send_insurance_notification(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="record_insurance_response",
+    openapi_extra=agent_action("update_driver"),
 )
 async def record_insurance_response(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: InsuranceNotificationResponseRequest,
 ) -> Any:
     """Record insurance company's response for a candidate."""
@@ -3045,12 +3438,13 @@ async def record_insurance_response(
     response_model=MedStopLoginTestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="test_medstop_login",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def test_medstop_login(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
 ) -> MedStopLoginTestResponse:
     """Probe MedStop login using carrier credentials.
@@ -3144,12 +3538,13 @@ async def test_medstop_login(
     response_model=MedStopFindApplicantResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="find_medstop_applicant",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def find_medstop_applicant(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
 ) -> MedStopFindApplicantResponse:
     """Login to MedStop, search by last name, and resolve the applicant match.
@@ -3229,7 +3624,7 @@ async def find_medstop_applicant(
 async def get_medstop_registration_prefill(
     db: AsyncSessionDep,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> MedStopRegistrationPrefillResponse:
     """Return FleetMule defaults for the MedStop New Applicant registration form."""
     from fleetmule_core.services.medstop_service import build_registration_prefill
@@ -3277,12 +3672,13 @@ async def get_medstop_registration_prefill(
     response_model=MedStopZipLookupResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="validate_medstop_zip",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def validate_medstop_zip(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopZipLookupRequest,
 ) -> MedStopZipLookupResponse:
@@ -3349,12 +3745,13 @@ async def validate_medstop_zip(
     response_model=MedStopRegisterApplicantResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="register_medstop_applicant",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def register_medstop_applicant(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopRegisterApplicantRequest,
 ) -> MedStopRegisterApplicantResponse:
@@ -3442,11 +3839,12 @@ async def register_medstop_applicant(
     response_model=MedStopSchedulePrefillResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_medstop_schedule_prefill",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def get_medstop_schedule_prefill(
     db: AsyncSessionDep,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: MedStopSchedulePrefillRequest,
 ) -> MedStopSchedulePrefillResponse:
     """Defaults for the MedStop schedule sheet (phone/email/ZIP + applicant id)."""
@@ -3487,12 +3885,13 @@ async def get_medstop_schedule_prefill(
     response_model=MedStopLocationSearchResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="search_medstop_locations",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def search_medstop_locations(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopLocationSearchRequest,
 ) -> MedStopLocationSearchResponse:
@@ -3570,7 +3969,7 @@ async def search_medstop_locations(
 async def get_medstop_location_detail(
     db: AsyncSessionDep,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     location_id: str,
 ) -> MedStopLocationDetailResponse:
@@ -3629,7 +4028,7 @@ async def _create_medstop_test_request_impl(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopCreateTestRequestBody,
 ) -> MedStopCreateTestRequestResponse:
@@ -3738,12 +4137,13 @@ async def _create_medstop_test_request_impl(
     response_model=MedStopCreateTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_medstop_drug_test",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def order_medstop_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopCreateTestRequestBody,
 ) -> MedStopCreateTestRequestResponse:
@@ -3761,12 +4161,13 @@ async def order_medstop_drug_test(
     response_model=MedStopCreateTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_medstop_test_request",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def create_medstop_test_request(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopCreateTestRequestBody,
 ) -> MedStopCreateTestRequestResponse:
@@ -3795,7 +4196,7 @@ async def list_medstop_billing_addresses(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     employer_id: str = Query(..., min_length=1),
 ) -> MedStopBillingAddressListResponse:
@@ -3863,7 +4264,7 @@ async def get_accusource_drug_prefill(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return AccuSource full-profile drug order form defaults for a candidate.
 
@@ -3893,12 +4294,13 @@ async def get_accusource_drug_prefill(
     response_model=AccuSourceDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_accusource_drug_test",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def order_accusource_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: AccuSourceDrugOrderBody | None = Body(default=None),
 ) -> Any:
     """Order an AccuSource SourceDirect V2 drug screen for a candidate.
@@ -3999,7 +4401,7 @@ async def get_quest_drug_prefill(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return Quest ESP admin order form defaults for a candidate."""
     from dataclasses import asdict
@@ -4023,12 +4425,13 @@ async def get_quest_drug_prefill(
     response_model=QuestDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_quest_drug_test",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def order_quest_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: QuestDrugOrderBody | None = Body(default=None),
 ) -> Any:
     """Create a Quest ESP drug order (collection site selected on the order form)."""
@@ -4141,7 +4544,7 @@ async def get_i3screen_drug_prefill(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return i3screen admin order form defaults for a candidate."""
     from dataclasses import asdict
@@ -4167,12 +4570,13 @@ async def get_i3screen_drug_prefill(
     response_model=I3ScreenDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_i3screen_drug_test",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def order_i3screen_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: I3ScreenDrugOrderBody | None = Body(default=None),
 ) -> Any:
     """Create an i3screen drug order. Values are normalized to the Ordering API spec."""
@@ -4281,12 +4685,13 @@ def _i3screen_site_item(site: Any) -> I3ScreenSiteItem:
     response_model=I3ScreenSiteListResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="list_i3screen_collection_sites",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def list_i3screen_collection_sites(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: I3ScreenSiteSearchBody | None = Body(default=None),
 ) -> Any:
     """Search i3screen collection sites for this candidate's open case.
@@ -4337,12 +4742,13 @@ async def list_i3screen_collection_sites(
     response_model=I3ScreenScheduleResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_i3screen_drug_test",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def schedule_i3screen_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: I3ScreenScheduleBody = Body(...),
 ) -> Any:
     """Book the candidate's i3screen case at the chosen collection site.
@@ -4420,12 +4826,13 @@ async def schedule_i3screen_drug_test(
     response_model=QuestUiUrlResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_quest_drug_ui_url",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def get_quest_drug_ui_url(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return a short-lived Quest DisplayURL (open immediately in the browser).
 
@@ -4510,7 +4917,7 @@ async def get_quest_drug_document(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     doc_type: str,
 ) -> Any:
     """Stream a Quest document (e.g. QPassport) via GetDocument."""
@@ -4574,12 +4981,13 @@ async def get_quest_drug_document(
     response_model=QuestDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_quest_drug_test",
+    openapi_extra=agent_action("other"),
 )
 async def cancel_quest_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Cancel a Quest order while Ordered/Scheduled (CancelOrder SOAP)."""
     from fleetmule_core.integrations.quest_esp import QuestEspError
@@ -4652,7 +5060,7 @@ async def list_quest_collection_sites(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     is_dot: bool = True,
     state: str | None = None,
     q: str | None = None,
@@ -4783,12 +5191,13 @@ async def list_quest_collection_sites(
     response_model=MedStopCancelTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_medstop_test_request",
+    openapi_extra=agent_action("other"),
 )
 async def cancel_medstop_test_request(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopCancelTestRequestBody,
 ) -> MedStopCancelTestRequestResponse:
@@ -4831,12 +5240,13 @@ async def cancel_medstop_test_request(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_drug_test",
+    openapi_extra=agent_action("update_driver"),
 )
 async def schedule_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: DrugTestScheduleRequest,
     background_tasks: BackgroundTasks,
 ) -> Any:
@@ -4868,12 +5278,13 @@ async def schedule_drug_test(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="record_drug_test_result",
+    openapi_extra=agent_action("update_driver"),
 )
 async def record_drug_test_result(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: DrugTestResultRequest,
 ) -> Any:
     """Record drug test result (passed/failed/cancelled).
@@ -4902,12 +5313,13 @@ async def record_drug_test_result(
     response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_psp",
+    openapi_extra=agent_action("order_psp"),
 )
 async def run_psp(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check."""
     await ensure_can_charge(db, client.id)
@@ -5088,12 +5500,13 @@ async def run_psp(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="regenerate_psp_pdf",
+    openapi_extra=agent_action("file_document"),
 )
 async def regenerate_psp_pdf(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Regenerate the PSP PDF report.
 
@@ -5105,11 +5518,19 @@ async def regenerate_psp_pdf(
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
-    if candidate.psp_raw_response is None:
-        raise HTTPException(
-            status_code=400,
-            detail="No stored PSP response — re-run PSP to generate a fresh report.",
-        )
+    # Which FMCSA payload to render from. A PSP run started through Molly
+    # before the raw response was persisted has none, and refusing those was
+    # the bug 940e715d fixed: the summary counts and driver identity are enough
+    # for a report, and the detail tables simply render empty. Refuse only when
+    # no PSP has ever been run — then there is nothing to report at all.
+    raw_response = candidate.psp_raw_response
+    if raw_response is None:
+        if not candidate.psp_status and not candidate.psp_order_id:
+            raise HTTPException(
+                status_code=400,
+                detail="No PSP check on record — run PSP to generate a report.",
+            )
+        raw_response = {}
 
     order = PspOrderResult(
         status=candidate.psp_status or "",
@@ -5119,7 +5540,7 @@ async def regenerate_psp_pdf(
         violation_count=candidate.psp_violation_count,
         crash_count=candidate.psp_crash_count,
         oos_rate=candidate.psp_oos_rate,
-        raw=candidate.psp_raw_response,
+        raw=raw_response,
         auth_code=None,
     )
 
@@ -5131,7 +5552,7 @@ async def regenerate_psp_pdf(
         _PSP_REPORT_EXPIRY_HOURS = 120
         from fleetmule_core.services.psp_service.fmcsa_provider import extract_auth_code
 
-        auth_code = extract_auth_code(candidate.psp_raw_response)
+        auth_code = extract_auth_code(raw_response)
         if auth_code and candidate.psp_ordered_at:
             ordered_at = candidate.psp_ordered_at
             # SQLite returns naive datetimes; treat them as UTC.
@@ -5168,7 +5589,7 @@ async def regenerate_psp_pdf(
         # Fallback: build from the stored JSON response.
         if not pdf_bytes:
             pdf_bytes = await asyncio.to_thread(
-                build_psp_pdf, candidate, candidate.psp_raw_response, order
+                build_psp_pdf, candidate, raw_response, order
             )
 
         filename = f"PSP_{candidate.last_name or 'driver'}_{candidate.psp_order_id or 'unknown'}.pdf"
@@ -5217,12 +5638,13 @@ async def regenerate_psp_pdf(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="backfill_mvr_pdf",
+    openapi_extra=agent_action("file_document"),
 )
 async def backfill_mvr_pdf(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Backfill the MVR PDF for a previously-completed order (per stored provider)."""
     from fleetmule_core.integrations.accusource import (
@@ -5243,6 +5665,7 @@ async def backfill_mvr_pdf(
         return candidate
 
     provider = (candidate.mvr_provider or "").strip().lower()
+    starpoint_redis: Any | None = None
     if provider == "tazworks":
         mvr_service = get_tazworks_mvr_service()
         unavailable_detail = (
@@ -5258,61 +5681,131 @@ async def backfill_mvr_pdf(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         unavailable_detail = "AccuSource report not available yet — try again shortly."
         service_label = "AccuSource"
+    elif provider == "starpoint":
+        from fleetmule_core.services.mvr_service.starpoint_provider import (
+            build_starpoint_mvr_service,
+        )
+        from fleetmule_core.services.screening_account_service import (
+            ScreeningAccountError,
+        )
+
+        if candidate.mvr_status in (None, "pending"):
+            # The order has not been marked complete yet — StarPoint's own
+            # report view still returns the "STATE IS DOWN / DO NOT
+            # RE-ORDER" placeholder for anything short of Complete, and
+            # filing that as the driver's MVR report is exactly what this
+            # route exists to prevent. Wait for the poller or a manual
+            # refresh-mvr to resolve a real status before backfilling.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "StarPoint MVR report is not ready yet — do not "
+                    "re-order. Wait for the order to complete and try again."
+                ),
+            )
+
+        starpoint_redis = _starpoint_redis_client()
+        try:
+            mvr_service = await build_starpoint_mvr_service(
+                db,
+                client.id,
+                redis=starpoint_redis,
+                capsolver_api_key=_starpoint_capsolver_api_key(),
+            )
+        except ScreeningAccountError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+        unavailable_detail = "StarPoint report not available yet — try again shortly."
+        service_label = "StarPoint"
     else:
         raise HTTPException(
             status_code=400,
             detail=(
                 "Unknown or missing MVR provider on this order; cannot backfill PDF. "
-                "Expected 'tazworks' or 'accusource'."
+                "Expected 'tazworks', 'accusource' or 'starpoint'."
             ),
         )
 
     try:
-        pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
-    except Exception as exc:
-        logger.error(
-            "mvr_report_fetch_failed",
-            candidate_id=candidate.id,
-            provider=provider,
-            error=str(exc),
+        try:
+            pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+        except Exception as exc:
+            logger.error(
+                "mvr_report_fetch_failed",
+                candidate_id=candidate.id,
+                provider=provider,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"{service_label} MVR report service is unavailable. Please try again later.",
+            ) from None
+
+        if pdf_bytes is None:
+            raise HTTPException(status_code=502, detail=unavailable_detail)
+
+        if provider == "starpoint":
+            from fleetmule_core.integrations.starpoint.failures import (
+                StarpointOperationError,
+            )
+            from fleetmule_core.integrations.starpoint.parse import parse_mvr_pdf
+
+            try:
+                report = parse_mvr_pdf(pdf_bytes)
+            except StarpointOperationError as exc:
+                logger.error(
+                    "starpoint_backfill_pdf_parse_failed",
+                    candidate_id=candidate.id,
+                    order_id=candidate.mvr_order_id,
+                    exc_info=True,
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=exc.summary.detail,
+                ) from exc
+
+            if report.is_pending_placeholder:
+                # "Complete" per Search.aspx but the report generator has not
+                # caught up — never file this as the driver's MVR report.
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "StarPoint MVR report is not ready yet — do not "
+                        "re-order. Try again shortly."
+                    ),
+                )
+
+        filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
+        _, doc_id = await attach_screening_report(
+            db,
+            candidate,
+            pdf_bytes,
+            document_type=MVR_REPORT_DOC_TYPE,
+            filename=filename,
+            uploaded_by_id=str(current_user.id),
         )
-        raise HTTPException(
-            status_code=502,
-            detail=f"{service_label} MVR report service is unavailable. Please try again later.",
-        ) from None
 
-    if pdf_bytes is None:
-        raise HTTPException(status_code=502, detail=unavailable_detail)
+        candidate.mvr_report_document_id = doc_id
+        await candidate.save(db)
 
-    filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
-    _, doc_id = await attach_screening_report(
-        db,
-        candidate,
-        pdf_bytes,
-        document_type=MVR_REPORT_DOC_TYPE,
-        filename=filename,
-        uploaded_by_id=str(current_user.id),
-    )
+        activity = CandidateActivity(
+            driver_id=candidate.id,
+            type="mvr_pdf_backfilled",
+            description=(
+                f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
+            ),
+            metadata_={
+                "order_guid": candidate.mvr_order_id,
+                "document_id": doc_id,
+                "provider": provider,
+            },
+            actor_id=str(current_user.id),
+        )
+        await activity.save(db)
 
-    candidate.mvr_report_document_id = doc_id
-    await candidate.save(db)
-
-    activity = CandidateActivity(
-        driver_id=candidate.id,
-        type="mvr_pdf_backfilled",
-        description=(
-            f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
-        ),
-        metadata_={
-            "order_guid": candidate.mvr_order_id,
-            "document_id": doc_id,
-            "provider": provider,
-        },
-        actor_id=str(current_user.id),
-    )
-    await activity.save(db)
-
-    return candidate
+        return candidate
+    finally:
+        if starpoint_redis is not None:
+            await starpoint_redis.aclose()
 
 
 @router.post(
@@ -5320,12 +5813,13 @@ async def backfill_mvr_pdf(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="backfill_drug_pdf",
+    openapi_extra=agent_action("file_document"),
 )
 async def backfill_drug_pdf(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Backfill drug-report PDF explicitly per provider (AccuSource only today)."""
     from fleetmule_core.integrations.accusource import (
@@ -5437,7 +5931,7 @@ async def backfill_drug_pdf(
 async def get_psp_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get current PSP verification status and aggregate stats."""
     return VerificationResult(
@@ -5459,9 +5953,10 @@ async def get_psp_status(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="refresh_psp",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def refresh_psp(
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return the cached PSP result without issuing a new FMCSA order.
 
@@ -5482,12 +5977,13 @@ async def refresh_psp(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="complete_step_manually",
+    openapi_extra=agent_action("advance_stage"),
 )
 async def complete_step_manually(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: MarkStepCompleteRequest,
 ) -> Any:
     """Manually mark any hiring pipeline step as complete."""
@@ -5506,6 +6002,20 @@ async def complete_step_manually(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         ) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "complete_step_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            step=body.step,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to complete step",
+        ) from exc
 
 
 @router.post(
@@ -5513,12 +6023,13 @@ async def complete_step_manually(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="undo_step_completion",
+    openapi_extra=agent_action("advance_stage"),
 )
 async def undo_step_completion(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: MarkStepCompleteRequest,
 ) -> Any:
     """Clear a hiring pipeline step's completion marker."""
@@ -5544,12 +6055,13 @@ async def undo_step_completion(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_orientation",
+    openapi_extra=agent_action("update_driver"),
 )
 async def schedule_orientation(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: OrientationScheduleRequest,
 ) -> Any:
     """Schedule orientation for a candidate."""
@@ -5568,12 +6080,13 @@ async def schedule_orientation(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="record_orientation_result",
+    openapi_extra=agent_action("update_driver"),
 )
 async def record_orientation_result(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: OrientationResultRequest,
 ) -> Any:
     """Record orientation result (completed or no_show).
@@ -5663,12 +6176,13 @@ async def record_orientation_result(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_road_test",
+    openapi_extra=agent_action("update_driver"),
 )
 async def schedule_road_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: RoadTestScheduleRequest,
 ) -> Any:
     """Schedule road test for a candidate."""
@@ -5687,12 +6201,13 @@ async def schedule_road_test(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="record_road_test_result",
+    openapi_extra=agent_action("update_driver"),
 )
 async def record_road_test_result(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: RoadTestResultRequest,
 ) -> Any:
     """Record road test result (passed or failed).
@@ -5774,12 +6289,13 @@ async def record_road_test_result(
     "/{candidate_id}/send-sms",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_sms",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_sms(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: SendSmsRequest,
 ) -> Any:
     """Send an SMS to the candidate using a hiring template."""
@@ -5828,12 +6344,13 @@ async def send_sms(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_flag",
+    openapi_extra=agent_action("add_note"),
 )
 async def create_flag(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     flag_in: HiringFlagCreate,
 ) -> Any:
     """Flag a candidate with a reason."""
@@ -5874,6 +6391,7 @@ MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
     response_model=CDLScanResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="scan_candidate_cdl",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def scan_cdl(
     current_user: CurrentUser,
@@ -5941,6 +6459,7 @@ async def scan_cdl(
         license_state=cdl_data.state,
         license_class=cdl_data.cdl_class,
         license_expiry=str(exp) if exp else None,
+        license_issue_date=(str(cdl_data.issue_date) if cdl_data.issue_date else None),
         endorsements=cdl_data.endorsements,
         confidence_score=cdl_data.confidence_score,
         document_type=doc_validation.document_type,
@@ -5966,7 +6485,7 @@ _CANDIDATE_STAGES = {"lead", "screening", "background_check", "offer", "onboardi
 async def get_cdl_documents(
     db: AsyncSessionDep,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return CDL Front/Back document presigned view URLs for the candidate."""
     from fleetmule_core.integrations.s3.s3_service import get_s3_service
@@ -6022,12 +6541,13 @@ async def get_cdl_documents(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="ai_cdl_review",
+    openapi_extra=agent_action("spend_credits"),
 )
 async def ai_cdl_review(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Run AI review of candidate's CDL documents. Returns structured review."""
     from fleetmule_core.integrations.s3.s3_service import get_s3_service
@@ -6191,12 +6711,13 @@ _STEP_DOC_TYPES: dict[str, list[str]] = {
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="ai_review_step",
+    openapi_extra=agent_action("spend_credits"),
 )
 async def ai_review_step(
     step_id: str,
     db: AsyncSessionDep,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Trigger async AI review for a screening step (MVR, PSP, Clearinghouse).
 

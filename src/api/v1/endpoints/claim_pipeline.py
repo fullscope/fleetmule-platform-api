@@ -27,6 +27,7 @@ from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.services import claim_matter_service
 from sqlmodel import select
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.incident import (
@@ -301,6 +302,7 @@ async def get_claim_pipeline(
     response_model=IncidentClaimRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_claim_pipeline",
+    openapi_extra=agent_action("other"),
 )
 async def update_claim_pipeline(
     incident_id: int,
@@ -524,6 +526,7 @@ async def list_claim_events(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_claim_event",
+    openapi_extra=agent_action("add_note"),
 )
 async def create_claim_event(
     incident_id: int,
@@ -605,6 +608,7 @@ async def create_claim_event(
     response_model=ClaimEventRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_claim_event",
+    openapi_extra=agent_action("add_note"),
 )
 async def update_claim_event(
     incident_id: int,
@@ -681,6 +685,7 @@ async def update_claim_event(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_claim_event",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_claim_event(
     incident_id: int,
@@ -763,6 +768,7 @@ async def list_claim_stakeholders(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_claim_stakeholder",
+    openapi_extra=agent_action("other"),
 )
 async def create_claim_stakeholder(
     incident_id: int,
@@ -793,6 +799,7 @@ async def create_claim_stakeholder(
     response_model=ClaimStakeholderRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_claim_stakeholder",
+    openapi_extra=agent_action("other"),
 )
 async def update_claim_stakeholder(
     incident_id: int,
@@ -839,6 +846,7 @@ async def update_claim_stakeholder(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_claim_stakeholder",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_claim_stakeholder(
     incident_id: int,
@@ -906,6 +914,7 @@ async def list_claim_estimates(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_claim_estimate",
+    openapi_extra=agent_action("other"),
 )
 async def create_claim_estimate(
     incident_id: int,
@@ -936,6 +945,7 @@ async def create_claim_estimate(
     response_model=ClaimEstimateRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_claim_estimate",
+    openapi_extra=agent_action("other"),
 )
 async def update_claim_estimate(
     incident_id: int,
@@ -982,6 +992,7 @@ async def update_claim_estimate(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_claim_estimate",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_claim_estimate(
     incident_id: int,
@@ -1025,6 +1036,7 @@ async def delete_claim_estimate(
     response_model=ClaimAnalysisRead,
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="analyze_claim_pipeline",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def analyze_claim_pipeline(
     incident_id: int,

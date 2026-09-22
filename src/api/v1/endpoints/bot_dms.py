@@ -6,6 +6,7 @@ from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.bot_allowed_dm import (
@@ -84,6 +85,7 @@ async def list_bot_dms(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="add_bot_dm",
+    openapi_extra=agent_action("update_settings"),
 )
 async def add_bot_dm(
     db: AsyncSessionDep,
@@ -150,6 +152,7 @@ async def add_bot_dm(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="add_bot_dm_from_member",
+    openapi_extra=agent_action("update_settings"),
 )
 async def add_bot_dm_from_member(
     db: AsyncSessionDep,
@@ -231,6 +234,7 @@ async def add_bot_dm_from_member(
     response_model=BotAllowedDMRead,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="update_bot_dm",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_bot_dm(
     db: AsyncSessionDep,
@@ -290,6 +294,7 @@ async def update_bot_dm(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="delete_bot_dm",
+    openapi_extra=agent_action("update_settings"),
 )
 async def delete_bot_dm(
     db: AsyncSessionDep,

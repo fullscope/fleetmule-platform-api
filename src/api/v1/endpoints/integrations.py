@@ -29,6 +29,7 @@ from fleetmule_core.services import (
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.integration import (
@@ -395,6 +396,7 @@ async def update_integration(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="delete_integration",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_integration(
     db: AsyncSessionDep,
@@ -494,9 +496,8 @@ async def validate_integration(
                     valid=False,
                     error="quickmanage_client_id missing from integration settings",
                 )
-            valid = await get_quickmanage_service().validate_credentials(
-                qm_client_id, token
-            )
+            async with get_quickmanage_service() as quickmanage_svc:
+                valid = await quickmanage_svc.validate_credentials(qm_client_id, token)
         else:
             samsara_svc = get_samsara_service()
             # Scope-aware validation: probe all 3 required scopes
@@ -595,6 +596,7 @@ async def validate_integration(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="trigger_integration_sync",
+    openapi_extra=agent_action("other"),
 )
 async def trigger_sync(
     db: AsyncSessionDep,
@@ -641,10 +643,13 @@ async def trigger_sync(
             }
 
         if integration.provider == TelematicsProvider.quickmanage:
-            quickmanage_svc = get_quickmanage_service()
-            result = await quickmanage_sync_service.sync_fleet(
-                db, integration, quickmanage_svc, encryption_svc
-            )
+            # ``async with`` so the service's connection pool is closed when
+            # the sync ends — it holds one client across the whole hydration
+            # fan-out rather than opening one per record.
+            async with get_quickmanage_service() as quickmanage_svc:
+                result = await quickmanage_sync_service.sync_fleet(
+                    db, integration, quickmanage_svc, encryption_svc
+                )
             logger.info(
                 "integration_sync_triggered",
                 integration_id=integration.id,
@@ -795,6 +800,7 @@ async def trigger_sync(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="register_integration_webhook",
+    openapi_extra=agent_action("update_settings"),
 )
 async def register_webhook(
     db: AsyncSessionDep,
@@ -917,6 +923,7 @@ async def register_webhook(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="deregister_integration_webhook",
+    openapi_extra=agent_action("update_settings"),
 )
 async def deregister_webhook(
     db: AsyncSessionDep,

@@ -204,6 +204,16 @@ class TestEmailSend:
             client_id=carrier.id,
             entity_id=42,
         )
+        # A second, materially different notification sharing the same
+        # (event_type, user_id, entity_id) triple — the exact shape the old
+        # ``notif:{event_type}:{user_id}:{entity_id}`` scheme collided on.
+        other_payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=carrier.id,
+            entity_id=42,
+            title="A completely different notice",
+            message="With completely different content.",
+        )
 
         mock_email_service = MagicMock()
         mock_email_service.send_notification_email = MagicMock()
@@ -214,7 +224,10 @@ class TestEmailSend:
         with (
             patch(
                 "src.workers.tasks.notification_dispatch.get_async_db",
-                return_value=_db_ctx(db),
+                # A fresh context manager per call — the async-generator-backed
+                # one `_db_ctx` returns is single-use, and this test sends
+                # twice.
+                side_effect=lambda: _db_ctx(db),
             ),
             patch(
                 "fleetmule_core.integrations.email.get_default_email_service",
@@ -228,16 +241,24 @@ class TestEmailSend:
             patch("src.workers.tasks.notification_dispatch.settings", mock_settings),
         ):
             await _send_notification_email_async(user_with_email.id, payload)
+            await _send_notification_email_async(user_with_email.id, other_payload)
 
-        mock_email_service.send_notification_email.assert_called_once()
-        call_kwargs = mock_email_service.send_notification_email.call_args
-        # Verify idempotency_key format: notif:{event_type}:{user_id}:{entity_id}
-        expected_key = f"notif:candidate_application_submitted:{user_with_email.id}:42"
-        assert call_kwargs.kwargs["idempotency_key"] == expected_key, (
-            f"Expected idempotency_key={expected_key!r}, "
-            f"got: {call_kwargs.kwargs['idempotency_key']!r}"
-        )
-        assert call_kwargs.kwargs["to"] == user_with_email.email
+        assert mock_email_service.send_notification_email.call_count == 2
+        call1, call2 = mock_email_service.send_notification_email.call_args_list
+
+        # No dedup_key on either payload, so the key is a content hash of the
+        # body-affecting fields (EMAIL-DELIV-B) rather than the coarse
+        # ``notif:{event_type}:{user_id}:{entity_id}`` scheme — assert the
+        # documented prefix rather than recomputing the hash with the
+        # function under test (that would be tautological).
+        prefix = f"notif:candidate_application_submitted:{user_with_email.id}:"
+        assert call1.kwargs["idempotency_key"].startswith(prefix)
+        assert call2.kwargs["idempotency_key"].startswith(prefix)
+        # Two different notifications on the same (event_type, user_id,
+        # entity_id) triple must never share a key.
+        assert call1.kwargs["idempotency_key"] != call2.kwargs["idempotency_key"]
+        assert call1.kwargs["to"] == user_with_email.email
+        assert call2.kwargs["to"] == user_with_email.email
 
     async def test_email_skips_when_preference_disabled_at_delivery_time(
         self,

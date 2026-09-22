@@ -43,6 +43,7 @@ from fleetmule_core.services.sms_clean_rate import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -74,6 +75,7 @@ from src.schemas.compliance import (
     CsaTrendResponse,
     DocumentSlotCountsRead,
     DocumentStatusSummary,
+    InspectionCsaImpact,
     InspectionDriverAssign,
     InspectionKpiStats,
     InspectionRead,
@@ -82,10 +84,12 @@ from src.schemas.compliance import (
     InsuranceRecordRead,
     LinkingResultRead,
     ManualInspectionCreate,
+    OutOfServiceTier,
     SyncResponse,
     SyncStatusRead,
     VinBasicImpactItem,
     ViolationRead,
+    ViolationWithBasic,
 )
 
 logger = structlog.get_logger(__name__)
@@ -137,6 +141,102 @@ def _get_fresh_basics_cache(dot: str, now: float) -> ComplianceBasicsResponse | 
         _basics_cache.pop(dot, None)
         return None
     return cached.data
+
+
+def invalidate_basics_caches(*dot_numbers: str) -> None:
+    """Drop in-process BASIC / SMS Output / SearchMule caches for these USDOTs."""
+    from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
+        clear_sms_output_cache,
+    )
+    from fleetmule_core.integrations.searchmule import (
+        clear_basics_percentiles_cache,
+    )
+
+    seen: set[str] = set()
+    for raw in dot_numbers:
+        dot = (raw or "").strip()
+        if not dot or dot in seen:
+            continue
+        seen.add(dot)
+        _basics_cache.pop(dot, None)
+        clear_sms_output_cache(dot)
+        clear_basics_percentiles_cache(dot)
+
+
+async def _with_carrierok_sms_overlay(
+    db: AsyncSession,
+    dot: str,
+    response: ComplianceBasicsResponse,
+) -> ComplianceBasicsResponse:
+    """Overlay cached CarrierOK measures/percentiles/ISS; enqueue a lazy refresh.
+
+    Peer group, inspections, and violations on ``basic_scores`` are unchanged.
+    The in-process FMCSA cache is *not* mutated — overlay is applied per request
+    so a background refresh is visible without waiting for the 30m TTL.
+    """
+    from fleetmule_core.services.carrierok_sms_service import (
+        enqueue_refresh_if_needed,
+        get_snapshot_record,
+        is_carrierok_enabled,
+        overlay_carrierok_basics,
+        snapshot_from_record,
+    )
+
+    if not is_carrierok_enabled():
+        return response
+
+    record = await get_snapshot_record(db, dot)
+    await enqueue_refresh_if_needed(db, dot, record)
+    parsed = snapshot_from_record(record)
+    if parsed is None:
+        return response
+
+    overlaid_scores = overlay_carrierok_basics(response.basic_scores, parsed)
+    overview = response.carrier_overview
+    iss_update: dict[str, object] = {}
+    if parsed.iss_value is not None:
+        iss_update["iss_score"] = parsed.iss_value
+    if parsed.iss_recommendation is not None:
+        iss_update["iss_recommendation"] = parsed.iss_recommendation
+    if parsed.iss_recommendation_reason is not None:
+        iss_update["iss_recommendation_reason"] = parsed.iss_recommendation_reason
+    # The threshold is a published FMCSA constant, so it ships whenever the
+    # vendor gave us any ISS value at all — the UI needs it to draw the bar.
+    if parsed.iss_numeric is not None:
+        iss_update["iss_numeric"] = parsed.iss_numeric
+        iss_update["iss_threshold"] = parsed.iss_threshold
+        iss_update["iss_band"] = parsed.iss_band_key
+        iss_update["iss_band_label"] = parsed.iss_band_label
+        iss_update["iss_band_meaning"] = parsed.iss_band_meaning
+        iss_update["iss_exceeds_threshold"] = parsed.iss_exceeds_threshold
+    if overview is None and iss_update:
+        overview = CarrierSafetyOverview(**iss_update)
+    elif overview is not None and iss_update:
+        overview = overview.model_copy(update=iss_update)
+    oos_tiers = [
+        OutOfServiceTier(
+            tier_key=row.tier_key,
+            label=row.label,
+            rate=row.rate,
+            national_average=row.national_average,
+            above_national_average=row.above_national_average,
+            oos_count=row.oos_count,
+            inspection_count=row.inspection_count,
+        )
+        for row in parsed.oos.values()
+    ]
+
+    update: dict[str, object] = {
+        "basic_scores": overlaid_scores,
+        "carrier_overview": overview,
+        "source": "mixed",
+        "sms_snapshot_date": parsed.snapshot_date,
+    }
+    # Leave the FMCSA-derived tiers in place when CarrierOK reported none,
+    # rather than blanking a card that currently has data.
+    if oos_tiers:
+        update["oos_tiers"] = oos_tiers
+    return response.model_copy(update=update)
 
 
 # ---------- Alerts ----------
@@ -443,6 +543,7 @@ async def acknowledge_alert(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="reopen_alert",
+    openapi_extra=agent_action("acknowledge_alert"),
 )
 async def reopen_alert(
     alert_id: int,
@@ -472,6 +573,7 @@ async def reopen_alert(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="acknowledge_alerts_bulk",
+    openapi_extra=agent_action("acknowledge_alert"),
 )
 async def acknowledge_alerts_bulk(
     body: AlertBulkAcknowledge,
@@ -538,6 +640,7 @@ async def get_alert_acknowledgments(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="add_alert_comment",
+    openapi_extra=agent_action("add_note"),
 )
 async def add_alert_comment(
     alert_id: int,
@@ -590,14 +693,14 @@ async def get_basic_scores(
 
     hit = _get_fresh_basics_cache(dot, now)
     if hit is not None:
-        return hit
+        return await _with_carrierok_sms_overlay(db, dot, hit)
 
     async with _basics_lock_for(dot):
         # Another waiter may have filled the cache while we awaited the lock.
         now = time.monotonic()
         hit = _get_fresh_basics_cache(dot, now)
         if hit is not None:
-            return hit
+            return await _with_carrierok_sms_overlay(db, dot, hit)
 
         stale = _basics_cache.get(dot)
         try:
@@ -626,7 +729,7 @@ async def get_basic_scores(
                         dot=dot,
                         error=str(carrier_res),
                     )
-                    return stale.data
+                    return await _with_carrierok_sms_overlay(db, dot, stale.data)
                 logger.error("Failed to fetch BASIC scores", error=str(carrier_res))
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
@@ -718,7 +821,7 @@ async def get_basic_scores(
                 expires_at=time.monotonic() + _BASICS_CACHE_TTL_SECONDS,
                 shape_version=_BASICS_CACHE_SHAPE_VERSION,
             )
-            return response
+            return await _with_carrierok_sms_overlay(db, dot, response)
         except HTTPException:
             raise
         except Exception as e:
@@ -726,7 +829,7 @@ async def get_basic_scores(
                 logger.warning(
                     "fmcsa_fetch_failed_returning_stale", dot=dot, error=str(e)
                 )
-                return stale.data
+                return await _with_carrierok_sms_overlay(db, dot, stale.data)
             logger.error("Failed to fetch BASIC scores", error=str(e))
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -743,12 +846,13 @@ async def get_basic_scores(
 async def get_basic_percentiles(
     current_user: CurrentUser,
     client: ClientDep,
+    db: AsyncSessionDep,
 ) -> ComplianceBasicsPercentilesResponse:
-    """SearchMule SMS BASIC percentiles + intervention thresholds.
+    """SMS BASIC percentiles + intervention thresholds.
 
-    Kept separate from ``GET /basics`` because SearchMule often takes 3–4s.
-    The UI loads measure cards from ``/basics`` immediately, then overlays
-    these percentiles asynchronously. Results are cached in-process (30m).
+    Prefer a persisted CarrierOK snapshot when one exists. SearchMule remains
+    the fallback. CarrierOK HTTP is never on this path — a miss enqueues a
+    background refresh.
     """
     if not client.usdot_number:
         raise HTTPException(
@@ -757,6 +861,36 @@ async def get_basic_percentiles(
         )
 
     from fleetmule_core.integrations.searchmule import fetch_basics_percentiles
+    from fleetmule_core.services.carrierok_sms_service import (
+        basics_percentiles_from_snapshot,
+        enqueue_refresh_if_needed,
+        get_snapshot_record,
+        is_carrierok_enabled,
+        snapshot_from_record,
+    )
+
+    if is_carrierok_enabled():
+        record = await get_snapshot_record(db, client.usdot_number)
+        await enqueue_refresh_if_needed(db, client.usdot_number, record)
+        parsed = snapshot_from_record(record)
+        if parsed is not None:
+            cok_result = basics_percentiles_from_snapshot(parsed)
+            if cok_result.basics:
+                return ComplianceBasicsPercentilesResponse(
+                    basics=[
+                        BasicPercentileScore(
+                            category=item.label,
+                            category_key=item.category_key,
+                            percentile=item.percentile,
+                            threshold=item.threshold,
+                            exceeds_threshold=item.exceeds_threshold,
+                        )
+                        for item in cok_result.basics
+                    ],
+                    source=cok_result.source,
+                    snapshot_month=cok_result.snapshot_month,
+                    available=True,
+                )
 
     result = await fetch_basics_percentiles(client.usdot_number)
     if result is None or not result.basics:
@@ -788,6 +922,7 @@ async def get_basic_percentiles(
     response_model=BasicPredictionResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="predict_basic_scores",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def predict_basic_scores(
     current_user: CurrentUser,
@@ -829,6 +964,7 @@ async def predict_basic_scores(
             months_ahead=months_ahead,
             total_power_units=pu,
             mcs150_mileage=mileage,
+            dot_number=client.usdot_number,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -889,7 +1025,10 @@ async def get_basics_by_vin(
     snap_date = datetime.now(UTC).date()
     try:
         rows = await compute_basic_impacts_by_vin(
-            db, client_id=client.id, snap_date=snap_date
+            db,
+            client_id=client.id,
+            snap_date=snap_date,
+            dot_number=client.usdot_number,
         )
     except Exception as exc:
         logger.error(
@@ -1295,6 +1434,7 @@ async def get_inspections(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="create_manual_inspection",
+    openapi_extra=agent_action("other"),
 )
 async def create_manual_inspection(
     body: ManualInspectionCreate,
@@ -1499,6 +1639,7 @@ async def get_inspection_detail(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="update_inspection",
+    openapi_extra=agent_action("other"),
 )
 async def update_inspection(
     inspection_id: int,
@@ -1548,6 +1689,7 @@ async def update_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="link_driver_to_inspection",
+    openapi_extra=agent_action("link_record"),
 )
 async def link_driver_to_inspection(
     inspection_id: int,
@@ -1612,6 +1754,7 @@ async def link_driver_to_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="unlink_driver_from_inspection",
+    openapi_extra=agent_action("link_record"),
 )
 async def unlink_driver_from_inspection(
     inspection_id: int,
@@ -1665,6 +1808,7 @@ async def unlink_driver_from_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="link_vehicle_to_inspection",
+    openapi_extra=agent_action("link_record"),
 )
 async def link_vehicle_to_inspection(
     inspection_id: int,
@@ -1715,6 +1859,7 @@ async def link_vehicle_to_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="unlink_vehicle_from_inspection",
+    openapi_extra=agent_action("link_record"),
 )
 async def unlink_vehicle_from_inspection(
     inspection_id: int,
@@ -1750,6 +1895,7 @@ async def unlink_vehicle_from_inspection(
     response_model=LinkingResultRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="relink_inspection",
+    openapi_extra=agent_action("link_record"),
 )
 async def relink_inspection(
     inspection_id: int,
@@ -1812,6 +1958,94 @@ async def get_inspection_violations(
     )
     result = await db.exec(stmt.offset(offset).limit(limit))
     return result.all()
+
+
+@router.get(
+    "/inspections/{inspection_id}/csa-impact",
+    response_model=InspectionCsaImpact,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_inspection_csa_impact",
+)
+async def get_inspection_csa_impact(
+    inspection_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Which BASIC categories one inspection affects, and by how much.
+
+    The linked driver and vehicle, every violation with its BASIC category and
+    out-of-service flag, and the distinct BASICs touched — what the inspection
+    detail sheet shows under "CSA impact".
+    """
+    stmt = (
+        select(
+            FmcsaInspection,
+            Driver.first_name,
+            Driver.last_name,
+            Vehicle.unit_number,
+        )
+        .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
+        .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
+        .where(
+            FmcsaInspection.id == inspection_id,
+            FmcsaInspection.client_id == client.id,
+        )
+    )
+    row = (await db.execute(stmt)).one_or_none()
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        )
+    insp, first_name, last_name, unit_number = row
+
+    viol_result = await db.exec(
+        select(FmcsaViolation).where(FmcsaViolation.inspection_id == inspection_id)
+    )
+    violations = viol_result.all()
+
+    is_manual = bool(insp.raw_payload and insp.raw_payload.get("source") == "manual")
+
+    viol_items: list[ViolationWithBasic] = [
+        ViolationWithBasic(
+            id=v.id,
+            violation_code=v.violation_code,
+            violation_description=v.violation_description,
+            violation_type=v.violation_type,
+            oos_status=v.oos_status,
+            basic_category=v.basic_category,
+            severity=v.severity,
+            citation_number=v.citation_number,
+            unit_number=v.unit_number,
+        )
+        for v in violations
+    ]
+
+    affected_basics = sorted({v.basic_category for v in viol_items if v.basic_category})
+    oos_count = sum(1 for v in viol_items if v.oos_status)
+
+    # Blank names are as absent as missing ones: the join returns "" for a
+    # driver row with empty columns, and " ".strip() would make that an empty
+    # string the sheet renders as a driver with no name rather than no driver.
+    driver_name = f"{first_name or ''} {last_name or ''}".strip() or None
+
+    return InspectionCsaImpact(
+        inspection_id=insp.id,
+        inspection_date=insp.inspection_date,
+        report_number=insp.report_number,
+        state=insp.state,
+        oos_driver=insp.oos_driver,
+        oos_vehicle=insp.oos_vehicle,
+        driver_id=insp.driver_id,
+        driver_name=driver_name,
+        vehicle_id=insp.vehicle_id,
+        vehicle_unit_number=unit_number,
+        violations=viol_items,
+        affected_basics=affected_basics,
+        has_oos_violation=oos_count > 0,
+        oos_violation_count=oos_count,
+        is_manual=is_manual,
+    )
 
 
 @router.get(
@@ -2131,6 +2365,7 @@ async def get_sync_status(
     response_model=SyncResponse,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="sync_compliance_data",
+    openapi_extra=agent_action("other"),
 )
 async def sync_compliance_data(
     db: AsyncSessionDep,
@@ -2220,16 +2455,16 @@ async def sync_compliance_data(
     basics_result: dict | None = None
     try:
         # Drop in-process basics + SMS Output + SearchMule caches so next GET recomputes.
-        _basics_cache.pop(client.usdot_number, None)
-        from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
-            clear_sms_output_cache,
-        )
-        from fleetmule_core.integrations.searchmule import (
-            clear_basics_percentiles_cache,
+        invalidate_basics_caches(client.usdot_number)
+        from fleetmule_core.services.carrierok_sms_service import (
+            enqueue_refresh_if_needed,
+            get_snapshot_record,
+            is_carrierok_enabled,
         )
 
-        clear_sms_output_cache(client.usdot_number)
-        clear_basics_percentiles_cache(client.usdot_number)
+        if is_carrierok_enabled():
+            cok_record = await get_snapshot_record(db, client.usdot_number)
+            await enqueue_refresh_if_needed(db, client.usdot_number, cok_record)
         get_fmcsa_service().cache = type(get_fmcsa_service().cache)(
             ttl_seconds=get_fmcsa_service().cache.ttl
         )

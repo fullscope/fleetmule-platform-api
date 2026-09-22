@@ -70,8 +70,14 @@ async def login(
     result = await db.exec(statement)
     user = result.one_or_none()
 
-    if not user or not security.verify_password(
-        form_data.password, user.hashed_password
+    # A service account (Molly) answers exactly like a wrong password: it has
+    # no credential to sign in with, and a distinct response would confirm the
+    # account exists. ``getattr`` because the pinned core may predate the
+    # column, and a bare attribute access would break every login.
+    if (
+        not user
+        or getattr(user, "is_service", False)
+        or not security.verify_password(form_data.password, user.hashed_password)
     ):
         logger.warning(
             "login_failed", email=form_data.username, reason="invalid_credentials"
@@ -131,7 +137,13 @@ async def login_verify(
         ) from None
 
     user = await User.find(db, user_id)
-    if not user or not user.is_active or not user.totp_enabled or not user.totp_secret:
+    if (
+        not user
+        or getattr(user, "is_service", False)
+        or not user.is_active
+        or not user.totp_enabled
+        or not user.totp_secret
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired verification session. Please sign in again.",
@@ -187,7 +199,10 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
     # Auto-provisioning is disabled. Unknown emails or deactivated accounts
     # are bounced back to the frontend with an error code so the SPA can
     # show a friendly message instead of a raw JSON 403.
-    if user is None:
+    # A service account bounces exactly like an unknown address: it has no
+    # Google identity to sign in with, and a distinct error would confirm it
+    # exists.
+    if user is None or getattr(user, "is_service", False):
         return RedirectResponse(
             url=f"{settings.FRONTEND_BASE_URL}/login?error=access_denied"
         )
@@ -278,7 +293,15 @@ async def forgot_password(
     # Skip Google-OAuth-only accounts (no hashed_password) so we do not silently
     # create a password-auth path they never opted into.  Skip inactive accounts
     # — those go through support.
-    if user is None or not user.is_active or not user.hashed_password:
+    # Service accounts get the same silent acknowledgement as an unknown
+    # address — never a reset link, which is the first step to giving one a
+    # password.
+    if (
+        user is None
+        or getattr(user, "is_service", False)
+        or not user.is_active
+        or not user.hashed_password
+    ):
         logger.info(
             "password_reset_requested_no_send",
             email=body.email,
@@ -295,12 +318,21 @@ async def forgot_password(
         f"?token={urllib.parse.quote(token, safe='')}"
     )
     try:
+        import hashlib
+
         from fleetmule_core.integrations.email import get_email_service
 
+        # Each call mints a brand-new token (embeds its own `exp`), so this
+        # key is effectively unique per request — it exists to stop
+        # `resend_send_missing_idempotency_key` from firing here, not to
+        # dedupe retries (there is nothing stable to dedupe on: a resend on
+        # retry is the intended behavior for "forgot password").
+        token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
         get_email_service().send_notification_email(
             to=user.email,
             subject="Reset your Fleetmule password",
             html=_password_reset_email_html(user.first_name, reset_url),
+            idempotency_key=f"pwreset:{user.id}:{token_fingerprint}",
         )
         logger.info("password_reset_email_sent", user_id=user.id)
     except Exception as exc:
@@ -330,7 +362,7 @@ async def reset_password(
         raise HTTPException(400, _BAD_RESET_LINK) from None
 
     user = await User.find(db, user_id)
-    if not user or not user.is_active:
+    if not user or getattr(user, "is_service", False) or not user.is_active:
         logger.warning("password_reset_user_missing_or_inactive", user_id=user_id)
         raise HTTPException(400, _BAD_RESET_LINK)
 

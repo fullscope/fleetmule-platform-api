@@ -6,6 +6,8 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from src.utils.service_accounts import not_service_account
+
 
 async def resolve_recruiter_assignment(
     db: AsyncSession, carrier_id: int, data: dict
@@ -33,10 +35,16 @@ async def resolve_recruiter_assignment(
         data["recruiter_assigned"] = None
         return
 
+    # A service account holds a carrier role, so "is a member" alone admits
+    # Molly as somebody's recruiter — by id, although no picker offers her.
     result = await db.exec(
         select(User)
         .join(UserCarrierRole, UserCarrierRole.user_id == User.id)
-        .where(User.id == rid, UserCarrierRole.carrier_id == carrier_id)
+        .where(
+            User.id == rid,
+            UserCarrierRole.carrier_id == carrier_id,
+            not_service_account(),
+        )
         .limit(1)
     )
     member = result.first()
