@@ -3097,6 +3097,8 @@ class TestBasicsMeasureHistoryEndpoint:
             "carrier_id": carrier.id,
             "window_months": 12,
             "points": [],
+            # Nobody answered: CarrierOK had no snapshot and the fallback is
+            # stubbed to None, so there is no source to name.
             "source": None,
             "provenance": None,
             "available": False,
@@ -3358,7 +3360,11 @@ class TestBasicsMeasureHistoryFallback:
         with (
             patch(f"{self.SERVICE}.is_carrierok_enabled", return_value=True),
             patch(f"{self.SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock),
-            patch(self.FALLBACK, new_callable=AsyncMock, return_value=None),
+            patch(
+                self.FALLBACK,
+                new_callable=AsyncMock,
+                return_value=self._searchmule_result(),
+            ),
         ):
             response = await client.get(
                 f"/api/v1/carriers/{carrier.id}/compliance/basics/history",
@@ -3370,6 +3376,9 @@ class TestBasicsMeasureHistoryFallback:
         assert body["available"] is False
         assert body["provenance"] is None
         assert body["points"] == []
+        # The fallback answered, with nothing — say which upstream that was,
+        # the way /basics/percentiles does on its own unavailable path.
+        assert body["source"] == "searchmule"
 
     @pytest.mark.asyncio
     async def test_upstream_failure_degrades_to_empty_not_500(

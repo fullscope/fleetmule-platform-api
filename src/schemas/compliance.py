@@ -702,7 +702,14 @@ class BasicsMeasureHistoryResponse(BaseModel):
     ``provenance`` rather than matching on a vendor name."""
 
     provenance: Literal["published", "computed"] | None = None
-    """``published`` = FMCSA's own measures, relayed. ``computed`` = re-derived
+    """Narrower than core, deliberately: ``basics_history_window`` types these
+    as plain ``str``, so this schema is the enforcement point for that
+    constant. A third provenance added core-side surfaces here as a 500
+    ``ResponseValidationError`` rather than a degraded field — add it to this
+    Literal in the same change. ``test_source_constants_are_stable`` pins the
+    pair core-side.
+
+    ``published`` = FMCSA's own measures, relayed. ``computed`` = re-derived
     from FMCSA inputs by a third party, and must be labelled as such: the two
     are on the same scale but will not always agree, and they label months by
     different conventions, so a series of one kind is never comparable

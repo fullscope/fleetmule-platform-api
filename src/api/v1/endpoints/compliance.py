@@ -1113,9 +1113,13 @@ async def get_basics_measure_history(
         months=months,
     )
     if not history.points:
+        # Echo the source that came back empty, as ``/basics/percentiles``
+        # does — "which upstream said nothing" is the first question asked
+        # when a carrier's History tab is blank.
         return BasicsMeasureHistoryResponse(
             carrier_id=client.id,
             window_months=months,
+            source=history.source,
         )
 
     return BasicsMeasureHistoryResponse(
