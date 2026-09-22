@@ -1,8 +1,9 @@
 """
-Integration tests for the UC messages list endpoint.
+Integration tests for the UC messages endpoints.
 
 Endpoints tested:
   GET    /api/v1/unifiedchat/conversations/{conversation_id}/messages/
+  POST   /api/v1/unifiedchat/conversations/{conversation_id}/messages/ (refusals)
 """
 
 from datetime import timedelta
@@ -397,3 +398,79 @@ class TestListMessages:
                 assert "access denied" in response.json()["detail"].lower()
         finally:
             app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# TestSendRefusesPlatformAttributes
+# ---------------------------------------------------------------------------
+
+
+class TestSendRefusesPlatformAttributes:
+    """``POST .../messages/`` stores what it is given, so it refuses what the
+    platform writes itself — before anything is sent or stored."""
+
+    async def _send(self, uc_client: tuple, db: AsyncSession, body: dict):
+        ac, token = uc_client
+        carrier = await _make_carrier(db, usdot="7770091")
+        inbox = await _make_inbox(db, carrier_id=carrier.id)
+        contact = await _make_contact(db, carrier_id=carrier.id)
+        conversation = await _make_conversation(
+            db, inbox.id, contact.id, carrier_id=carrier.id
+        )
+        with patch(
+            "src.api.v1.endpoints.uc_messages._create_email_message",
+            new=AsyncMock(),
+        ) as send:
+            response = await ac.post(
+                f"/api/v1/unifiedchat/conversations/{conversation.id}/messages/",
+                json=body,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        stored = (
+            await db.exec(
+                select(UcMessage).where(UcMessage.conversation_id == conversation.id)
+            )
+        ).all()
+        return response, send, stored
+
+    async def test_a_cached_download_url_is_refused(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        # The email attachment proxy would fetch it and return the body.
+        response, send, stored = await self._send(
+            uc_client,
+            db,
+            {
+                "content": "see attached",
+                "channel_type": "email",
+                "content_attributes": {
+                    "attachments": [
+                        {
+                            "attachment_id": "a1",
+                            "cached_download_url": "http://169.254.169.254/",
+                            "cached_expires_at": "2099-01-01T00:00:00+00:00",
+                        }
+                    ]
+                },
+            },
+        )
+        assert response.status_code == 422
+        assert "content_attributes accepts only" in response.text
+        send.assert_not_awaited()
+        assert stored == []
+
+    async def test_an_inbound_message_cannot_be_filed_as_sent(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        response, send, stored = await self._send(
+            uc_client,
+            db,
+            {
+                "content": "I crashed",
+                "channel_type": "email",
+                "message_type": "incoming",
+            },
+        )
+        assert response.status_code == 422
+        send.assert_not_awaited()
+        assert stored == []

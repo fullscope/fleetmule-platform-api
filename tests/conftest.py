@@ -94,6 +94,27 @@ requires_eng677_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates ENG-677's release",
 )
 
+#: Whether the pinned ``fleetmule-core`` carries ENG-809's release: the unit
+#: notes search and the ``has_notes`` filter on the vehicle list. The release
+#: adds no module, so this is keyed on the constant it ships rather than on
+#: ``find_spec`` — and derived here rather than imported from
+#: ``src.api.v1.endpoints.vehicles`` (which computes the identical check as
+#: ``VEHICLE_NOTES_IN_CORE`` to decide whether the route takes the filter), for
+#: the same import-order reason as ``PORTAL_LOGIN_IN_CORE`` below. Delete both
+#: in the commit that moves the pin past that release.
+ENG809_IN_CORE = (
+    getattr(
+        importlib.import_module("fleetmule_core.db.utils"),
+        "VEHICLE_SEARCH_DESCRIPTION",
+        None,
+    )
+    is not None
+)
+requires_eng809_core = pytest.mark.skipif(
+    not ENG809_IN_CORE,
+    reason="fleetmule-core pin predates ENG-809's release",
+)
+
 #: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which
 #: is what writes ``ResolvedAgentPolicy.autonomy_lowered``. The schema reads
 #: that field through a ``getattr`` fallback so the endpoint keeps working at an

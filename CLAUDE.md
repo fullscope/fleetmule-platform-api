@@ -290,9 +290,31 @@ read. `…/messages?tail=true` returns the newest page, still oldest first.
 A list route that sorts should take `sort_params_for(<its allowed_columns>)`
 rather than the bare `SortParams`, so the `sort_by` description a caller
 reads — and the tool schema a model reads — names exactly the columns it
-accepts; any other value still falls back silently to the default. The driver
-and candidate lists do; the rest still carry the bare `SortParams` and a
-description that names nothing.
+accepts; any other value still falls back silently to the default. The driver,
+candidate and vehicle lists do; the rest still carry the bare `SortParams` and a
+description that names nothing. The vehicle list is what that costs when it is
+missing: production has the fleet agent asking it to sort by `updated_at`, a
+column the bare description named neither way, getting `created_at` without
+being told, and reporting creation order as recency (ENG-809).
+
+A nullable column in such a mapping also belongs in the route's `nulls_last`
+set. PostgreSQL leads a descending sort with the rows that have no value and
+SQLite leads an ascending one, so the suite orders the opposite way from
+production and no behavioural test can show it — `test_vehicles.py`'s
+`test_every_nullable_sort_column_orders_its_nulls_last` compares the two sets
+in both directions instead.
+
+The vehicle list's `search` reaches a unit's notes and its `has_notes` filter
+selects the units carrying one, both from fleetmule-core. At a pin that
+predates them, `VEHICLE_NOTES_IN_CORE` (`endpoints/vehicles.py`) leaves
+`search` describing itself as it did and swaps `VehicleNotesParams` for a
+dependency with no fields, so the route offers no `has_notes` at all. Absence
+rather than a refusal, because that parameter is what `fleetmule-agents` keys
+Molly's notes routing on (`platform/fleet.py::unit_notes_in_manifest`): a
+schema offering a filter the service cannot run would turn the routing on and
+make every call fail. The guard, `VehicleNotesParams` and
+`requires_eng809_core` all go with the pin bump — the comment on the guard
+lists them.
 
 The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
 ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
@@ -662,6 +684,34 @@ hierarchy views each join `users` and filter with `not_service_account()` from
 spends a seat. A new query over `user_carrier_roles` that means "people" does
 the same. Nor is she invited like one: both invite routes refuse her address,
 and they and the member-role route refuse to give a person `molly_agent`.
+
+### A sent message's attributes are its sender's
+
+The UnifiedChat send services store the `content_attributes` they are given, and
+the platform later reads a message's attributes as its own word: the attachment
+and recording proxies fetch the S3 keys, cached download URLs and recording URLs
+named there — some with provider credentials — and return the bytes. So what a
+sender may write is an allowlist, `SENDER_CONTENT_ATTRIBUTES` in
+`src/schemas/uc_message.py`: `POST .../messages/` refuses any other key, and any
+`message_type` but `outgoing` or `content_type` but `text`. A new key a sender
+needs goes there; a new key the platform writes must not. An empty `sender_id`
+marks a message that arrived from a provider — ingest leaves it unset, every send
+path records the sender — which is how code tells the two kinds apart on rows
+written before the allowlist existed.
+
+Code that fetches what the attributes name still checks it, because rows
+written before the allowlist carry whatever their sender wrote, and a new write
+path is one forgotten check away from the same:
+
+- **Provider credentials go only to the provider's own hosts.** The recording
+  proxy and `RingCentralService.fetch_recording_media` check the URL
+  (`calls/recording_auth.is_twilio_media_url`, `_is_own_media_url`) before
+  attaching Basic auth or a bearer token. Without that check a message naming
+  its own `call_recording_url` received the Twilio keys — the platform's, for
+  an inbox with none of its own.
+- **The inbox voice pipeline listens only where `sender_id is None`**
+  (`conversation/voice_transcription.py`), for the recordings it fetches and
+  for the transcription record it trusts.
 
 ### MCP Server (src/mcp/)
 

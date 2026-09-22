@@ -17321,6 +17321,19 @@
             "type": "integer",
             "x-param-in": "query"
           },
+          "q": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Q",
+            "x-param-in": "query"
+          },
           "status_filter": {
             "anyOf": [
               {
@@ -22213,6 +22226,19 @@
             "title": "Has Chains",
             "x-param-in": "query"
           },
+          "has_notes": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Filter by whether the unit carries a note (true = has one). A note is where a carrier records why a unit came or went, so this is how to list the units something has been written about. A note that is blank or only whitespace counts as none.",
+            "title": "Has Notes",
+            "x-param-in": "query"
+          },
           "page": {
             "default": 1,
             "description": "Page number",
@@ -22231,6 +22257,7 @@
                 "type": "null"
               }
             ],
+            "description": "Free-text search over units. Matches unit number, VIN and the unit's notes. Make, model and license plate are not matched.",
             "title": "Search",
             "x-param-in": "query"
           },
@@ -22251,7 +22278,7 @@
                 "type": "null"
               }
             ],
-            "description": "Column to sort by",
+            "description": "Column to sort by: created_at, updated_at, unit_number, type, status, vin, odometer_miles, archived_at, has_chains, moved_to_active_at, permits. Any other value sorts by created_at.",
             "title": "Sort By",
             "x-param-in": "query"
           },
@@ -27975,7 +28002,7 @@
             "x-param-in": "query"
           },
           "q": {
-            "description": "Search term. For people, matches first name, last name, full name, email, phone number, CDL number, and — when the term parses as a calendar date — an exact date of birth. Dates are read as YYYY-MM-DD, MM/DD/YYYY, MM-DD-YYYY — where two numbers could each be a month or a day the month comes first, and the year must be four digits. Middle name is not matched. For vehicles, matches unit number, VIN, make, model, and license plate.",
+            "description": "Search term. For people, matches first name, last name, full name, email, phone number, CDL number, and — when the term parses as a calendar date — an exact date of birth. Dates are read as YYYY-MM-DD, MM/DD/YYYY, MM-DD-YYYY — where two numbers could each be a month or a day the month comes first, and the year must be four digits. Middle name is not matched. For vehicles, matches unit number, VIN, make, model, license plate, and the unit's notes.",
             "maxLength": 200,
             "minLength": 2,
             "title": "Q",

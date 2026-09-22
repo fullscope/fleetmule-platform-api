@@ -17,26 +17,35 @@ Flow:
    it are fed to the model (fallback: the last N when there is no prior
    summary). Both incoming and outgoing messages count as new content — an
    operator reply can carry a commitment that becomes a task.
-3. Build one chronological transcript from those new messages, extracting
-   voice-call dialogue and annotating messages that carry files with an
-   ``[ATTACHMENTS ...]`` marker. Pre-resolve a small entity context — the
-   owning carrier and the conversation's default linked driver/candidate — into
-   the prompt, and expose the carrier's wider driver/candidate rosters as
-   on-demand tools (``AnalysisDeps``) so the model can link a task to whichever
-   person the message names without inlining the whole roster every run. Also
-   load the conversation's staff members (the people working it) — these are the
-   candidate assignees for any task the run creates, listed in the prompt so the
-   model can pick the best one.
+3. Listen to any voice message or voicemail among them, or among the day's
+   older ones, that has not been listened to yet (``voice_transcription``),
+   and raise a review task for each incoming one Molly could not follow,
+   pointing at that message — urgent and under ``safety`` where the recording
+   suggests a safety issue. That step is deterministic, not the model's call,
+   and runs before the transcript is built and before step 4, so neither an
+   empty transcript nor a failing model call can cost a review. Then build one
+   chronological transcript from the new messages, extracting voice-call
+   dialogue, reading each recording as what was heard in it, and annotating
+   messages that carry files with an ``[ATTACHMENTS ...]`` marker. Pre-resolve
+   a small entity context — the owning carrier and the conversation's default
+   linked driver/candidate — into the prompt, and expose the carrier's wider
+   driver/candidate rosters as on-demand tools (``AnalysisDeps``) so the model
+   can link a task to whichever person the message names without inlining the
+   whole roster every run. Also load the conversation's staff members (the
+   people working it) — these are the candidate assignees for any task the run
+   creates, listed in the prompt so the model can pick the best one.
 4. Run the combined agent (capped at one tool-call round, then output).
 5. Persist the summary activity — only when the conversation is driver-linked
    and the model marked it significant. Persist each non-duplicate proposed
    task (+ assignee + subtasks + downloaded files). The assignee the model
    chooses is validated against the actual member set here (authoritative, like
    dedup): a hallucinated id is dropped and a fallback member chosen.
-6. Track the single call's LLM token usage (under the conversation-analysis
-   category) and emit a ``CONVERSATION_UPDATED`` event carrying both
-   ``summary_added`` and ``tasks_created`` so the frontend can refresh the
-   driver's activities, the conversation's task list, and the Tasks screen.
+6. Track the call's LLM token usage (under the conversation-analysis
+   category; listening to a recording is tracked the same way, one record per
+   recording, in step 3) and emit a ``CONVERSATION_UPDATED`` event carrying
+   ``summary_added``, ``tasks_created`` and ``voice_messages_processed`` so
+   the frontend can refresh the driver's activities, the conversation's task
+   list and messages, and the Tasks screen.
 
 De-duplication is enforced authoritatively here (not just in the prompt): a
 proposed task is skipped when an open AI task with the same ``ai_dedup_key``
@@ -55,12 +64,18 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_memory import CarrierMemory, CarrierMemorySource
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.subtask import Subtask
-from fleetmule_core.models.task import Task, TaskCreatedSource, TaskStatus
+from fleetmule_core.models.task import (
+    Task,
+    TaskCreatedSource,
+    TaskPriority,
+    TaskStatus,
+)
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
-from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.uc_message import ContentType, UcMessage
 from fleetmule_core.models.user import User
 from fleetmule_core.services import (
+    agent_task_service,
     audit_service,
     carrier_memory_service,
     driver_service,
@@ -72,6 +87,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
+from src.services.unifiedchat_service.conversation import voice_transcription
 from src.services.unifiedchat_service.conversation.analysis import (
     AnalysisDeps,
     ConversationAnalysisOutput,
@@ -113,6 +129,32 @@ _GROUP_TELEGRAM_CHAT_TYPES = {"group", "supergroup", "channel"}
 # history reads "Molly (AI Assistant) created/closed this task".
 _AI_ACTOR_NAME = "Molly (AI Assistant)"
 
+# The ``content`` Telegram ingest writes for an uncaptioned voice note or audio
+# file. Anything else there — a caption, an audio file's own title, an MMS
+# body — says something the transcript does not, so it is kept.
+_AUDIO_STAND_IN_LABELS = frozenset({"voice message", "audio"})
+
+# A recording Molly could not follow, where it may be about safety, is due the
+# day it arrives; one that is merely unclear waits a day.
+VOICE_SAFETY_REVIEW_DUE_DAYS = 0
+VOICE_REVIEW_DUE_DAYS = 1
+
+# How long a recording stays Molly's to flag. A pass runs within a minute or so
+# of a recording arriving, so one a day old without a review has had its
+# chance: it predates this feature — the first pass over a thread after it
+# ships reads the thread's last messages, whatever their age — or the passes
+# meant to raise it did not run for a day. A review about last month's voice
+# note is noise, not a flag.
+VOICE_REVIEW_WINDOW = timedelta(hours=24)
+
+# Messages that can carry a recording — audio messages and calls — that a pass
+# looks at beyond the messages it reads. A pass reads the newest
+# MAX_MESSAGES_FOR_PROMPT, so a burst longer than that pushes a voice note out
+# of every pass's window — never listened to, never flagged. Newest first,
+# within VOICE_REVIEW_WINDOW: it takes more than this many audio messages and
+# calls inside one burst to push a recording past it.
+MAX_VOICE_BACKLOG = 20
+
 # When the model proposes an AI task with no derivable due date, fall back to
 # this many days out — AI tasks always carry a deadline (drives the Overdue
 # grouping and keeps them from lingering without a date).
@@ -151,6 +193,11 @@ _CANDIDATE_STAGES = frozenset(
 # exceeds it we log and truncate rather than blow up the context. Revisit with
 # a search tool if real carriers routinely run past this.
 _ROSTER_LIMIT = 200
+
+
+def _as_utc(value: datetime) -> datetime:
+    """``value`` as an aware UTC instant; a naive one is taken to be UTC."""
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
 
 
 class ConversationAnalysisService:
@@ -220,6 +267,36 @@ class ConversationAnalysisService:
                 conversation_id=conversation_id,
             )
             return
+
+        # Voice messages are listened to before the transcript is built from
+        # them; until then each one reads as the word "Voice message". Those
+        # the window above left out are listened to and flagged as well, but
+        # not read into the prompt.
+        voice_messages = [
+            *await self._load_voice_backlog(conversation_id, messages),
+            *messages,
+        ]
+        voice_processed = await voice_transcription.ensure_transcribed(
+            self.db,
+            voice_messages,
+            carrier_id=carrier_id,
+            conversation=conversation,
+            driver_id=driver.id if driver else None,
+        )
+
+        # --- Voice reviews: a task per voice message Molly could not follow.
+        # Not the model's to decide — it cannot judge a recording nobody could
+        # hear — and raised ahead of every early return below and of the model
+        # call, so neither an empty window nor a failing model can cost one.
+        voice_reviews = 0
+        if tasks_enabled:
+            voice_reviews = await self._raise_voice_reviews(
+                conversation=conversation,
+                carrier_id=carrier_id,
+                driver=driver,
+                contact=contact,
+                messages=voice_messages,
+            )
 
         transcript = self._build_transcript(messages, contact, driver)
         if not transcript.strip():
@@ -371,15 +448,23 @@ class ConversationAnalysisService:
             usage=usage,
         )
 
-        if activity is not None or created_count or closed_count or mem_changed:
+        tasks_created = created_count + voice_reviews
+        if (
+            activity is not None
+            or tasks_created
+            or closed_count
+            or mem_changed
+            or voice_processed
+        ):
             await self._dispatch_updated(
                 conversation=conversation,
                 carrier_id=carrier_id,
                 driver=driver,
                 activity=activity,
-                created_count=created_count,
+                created_count=tasks_created,
                 closed_count=closed_count,
                 memories_changed=mem_changed,
+                voice_messages_processed=voice_processed,
             )
 
         logger.info(
@@ -391,6 +476,8 @@ class ConversationAnalysisService:
             summary_added=activity is not None,
             proposed_tasks=1 if output.task is not None else 0,
             tasks_created=created_count,
+            voice_messages_processed=voice_processed,
+            voice_reviews_raised=voice_reviews,
             tasks_closed=closed_count,
             skipped_group_unassignable=skipped_group_unassignable,
             task_assignee_id=assigned_to,
@@ -452,6 +539,30 @@ class ConversationAnalysisService:
         result = await self.db.exec(stmt)
         newest_first = list(result.all())
         return list(reversed(newest_first))
+
+    async def _load_voice_backlog(
+        self, conversation_id: int, window: Sequence[UcMessage]
+    ) -> list[UcMessage]:
+        """Recent messages that can carry a recording outside *window*, oldest first.
+
+        Returned whether or not they have been dealt with: listening and raising
+        a review both skip a message already done, so what is left to do is
+        decided there rather than guessed at here.
+        """
+        in_window = {m.id for m in window}
+        result = await self.db.exec(
+            select(UcMessage)
+            .where(UcMessage.conversation_id == conversation_id)
+            .where(
+                UcMessage.content_type.in_(  # type: ignore[attr-defined]
+                    (ContentType.audio, ContentType.voice_call)
+                )
+            )
+            .where(UcMessage.created_at > datetime.now(UTC) - VOICE_REVIEW_WINDOW)
+            .order_by(desc(UcMessage.created_at), desc(UcMessage.id))
+            .limit(MAX_VOICE_BACKLOG)
+        )
+        return [m for m in reversed(result.all()) if m.id not in in_window]
 
     def _resolve_trigger(
         self, messages: Sequence[UcMessage], trigger_message_id: int | None
@@ -818,7 +929,17 @@ class ConversationAnalysisService:
         now = datetime.now(UTC)
         closed = 0
         for task in result.all():
-            if self._normalize_key(task.ai_dedup_key) not in wanted:
+            key = self._normalize_key(task.ai_dedup_key)
+            if key not in wanted:
+                continue
+            # Somebody has to listen to the recording: a later message that
+            # seems to cover it is not evidence that anyone did.
+            if voice_transcription.is_review_task_key(key):
+                logger.info(
+                    "conversation_analysis_voice_review_not_autoclosed",
+                    conversation_id=conversation_id,
+                    task_id=task.id,
+                )
                 continue
             task.status = TaskStatus.done
             task.completed_at = now
@@ -867,6 +988,198 @@ class ConversationAnalysisService:
             )
         return closed
 
+    async def _raise_voice_reviews(
+        self,
+        *,
+        conversation: UcConversation,
+        carrier_id: int,
+        driver: Driver | None,
+        contact: UcContact | None,
+        messages: Sequence[UcMessage],
+    ) -> int:
+        """Raise a task for each incoming recording Molly could not follow.
+
+        One task per message, pointing at it, so a person can go straight to
+        the recording. A message that may be about safety is filed under the
+        safety module as urgent. Only recordings inside VOICE_REVIEW_WINDOW
+        qualify. Returns how many tasks were created.
+
+        Raised once per message, ever: the task id is stamped on the message's
+        transcription record, and a stamped message is skipped. The task's own
+        key cannot carry that — it is released when the task closes, and a
+        group thread re-reads its last twelve messages on every pass, so a
+        review somebody finished would be raised again on the next message.
+
+        Assigned like any other task here, with one exception to the group
+        rule. A group task nobody can be picked for is dropped, because a group
+        is where Molly would otherwise file every passing remark as work. That
+        is the right trade for an unclear message and the wrong one for a
+        possible accident: a safety review is raised unassigned rather than
+        not at all.
+        """
+        cutoff = datetime.now(UTC) - VOICE_REVIEW_WINDOW
+        owed = [
+            (m, record)
+            for m in messages
+            if m.message_type == "incoming"
+            and _as_utc(m.created_at) > cutoff
+            and (record := voice_transcription.transcription_of(m)) is not None
+            and voice_transcription.needs_review(record)
+            and record.get("review_task_id") is None
+        ]
+        if not owed:
+            return 0
+
+        # Loaded here: the caller loads members further down, behind early
+        # returns this step must not wait on.
+        member_ids = {
+            u.id for u in await self._load_conversation_members(conversation.id)
+        }
+        conversation_kind = self._conversation_kind(conversation)
+        default_name = self._default_sender_name(contact, driver)
+        raised = 0
+        for m, record in owed:
+            safety = bool(record.get("safety_concern"))
+            assignee_id = self._resolve_assignee(
+                None, member_ids, conversation, conversation_kind
+            )
+            if assignee_id is None and conversation_kind == "group" and not safety:
+                logger.info(
+                    "conversation_analysis_skip_voice_review_no_assignee",
+                    conversation_id=conversation.id,
+                    message_id=m.id,
+                )
+                continue
+
+            sender = m.sender_name or default_name
+            noun = voice_transcription.voice_noun(m)
+            where = self._chat_label(conversation, conversation_kind)
+            due_days = VOICE_SAFETY_REVIEW_DUE_DAYS if safety else VOICE_REVIEW_DUE_DAYS
+            linked_type, linked_id = self._driver_link(driver)
+            task, created = await agent_task_service.create_or_touch(
+                self.db,
+                client_id=carrier_id,
+                dedup_key=voice_transcription.review_task_key(m.id),
+                title=self._voice_review_title(sender, noun, where, safety=safety),
+                description=self._voice_review_description(
+                    record, sender=sender, noun=noun, where=where, message=m
+                ),
+                module="safety" if safety else "unifiedchat",
+                priority=TaskPriority.urgent if safety else TaskPriority.normal,
+                due_date=datetime.now(UTC).date() + timedelta(days=due_days),
+                linked_entity_type=linked_type,
+                linked_entity_id=linked_id,
+                assignee_ids=[assignee_id] if assignee_id is not None else [],
+                source_row=f"uc_message:{m.id}",
+            )
+            # ``create_or_touch`` takes no origin, and the origin is the point:
+            # without it the task has no way back to the recording. Set on a
+            # task found rather than created too, which repairs one whose run
+            # stopped between the two commits. Committed with the stamp.
+            task.source_conversation_id = conversation.id
+            task.source_message_id = m.id
+            self.db.add(task)
+            await voice_transcription.write_transcription(
+                self.db, m, {**record, "review_task_id": task.id}
+            )
+            if not created:
+                continue
+            raised += 1
+            logger.info(
+                "conversation_analysis_voice_review_raised",
+                conversation_id=conversation.id,
+                message_id=m.id,
+                task_id=task.id,
+                safety_concern=safety,
+                status=record.get("status"),
+                clarity=record.get("clarity"),
+                assignee_id=assignee_id,
+            )
+            if assignee_id is not None:
+                await self._notify_assigned(task, carrier_id, assignee_id)
+        return raised
+
+    @staticmethod
+    def _chat_label(conversation: UcConversation, conversation_kind: str) -> str | None:
+        """The group's name, which is how people know which chat to open."""
+        if conversation_kind == "group":
+            return conversation.telegram_chat_title or None
+        return None
+
+    @staticmethod
+    def _driver_link(driver: Driver | None) -> tuple[str | None, int | None]:
+        if driver is None:
+            return None, None
+        if driver.lifecycle_stage in _CANDIDATE_STAGES:
+            return "candidate", driver.id
+        return "driver", driver.id
+
+    @staticmethod
+    def _voice_review_title(
+        sender: str, noun: str, where: str | None, *, safety: bool
+    ) -> str:
+        in_chat = f" in {where}" if where else ""
+        if safety:
+            return f"Possible safety issue: listen to {sender}'s {noun}{in_chat}"
+        return f"Listen to {sender}'s {noun}{in_chat}"
+
+    @staticmethod
+    def _voice_review_description(
+        record: dict,
+        *,
+        sender: str,
+        noun: str,
+        where: str | None,
+        message: UcMessage,
+    ) -> str:
+        if record.get("status") == "transcribed":
+            lead = (
+                f"Molly could not understand this {noun} clearly. Someone needs "
+                "to listen to it."
+            )
+        else:
+            lead = (
+                f"Molly could not process this {noun}, so she does not know what "
+                "it says. Someone needs to listen to it."
+            )
+        lines = [lead, "", f"From: {sender}"]
+        if where:
+            lines.append(f"Chat: {where}")
+        lines.append(f"Sent: {_as_utc(message.created_at):%Y-%m-%d %H:%M} UTC")
+        if record.get("language"):
+            lines.append(f"Language: {record['language']}")
+        if record.get("transcript"):
+            lines.append(f'Molly made out: "{record["transcript"]}"')
+        if record.get("english_summary"):
+            lines.append(f"Possible meaning: {record['english_summary']}")
+        if record.get("safety_concern"):
+            note = record.get("safety_note") or "no detail given"
+            lines.append(f"Possible safety concern: {note}")
+        return "\n".join(lines)
+
+    async def _notify_assigned(
+        self, task: Task, carrier_id: int, assignee_id: int
+    ) -> None:
+        """Tell the assignee Molly gave them a task — best-effort."""
+        try:
+            await notification_service.notify_task_assigned(
+                client_id=carrier_id,
+                task_id=task.id,
+                # ``entity_name`` is VARCHAR(255); task titles allow 500.
+                task_title=task.title[:255],
+                assignee_id=assignee_id,
+                assigner_name=_AI_ACTOR_NAME,
+                db=self.db,
+            )
+            await self.db.commit()
+        except Exception:
+            logger.warning(
+                "conversation_analysis_task_assigned_notify_failed",
+                task_id=task.id,
+                assignee_id=assignee_id,
+                exc_info=True,
+            )
+
     def _build_transcript(
         self,
         messages: Sequence[UcMessage],
@@ -911,13 +1224,29 @@ class ConversationAnalysisService:
         message repeat the ones before it — six real messages arrive as one
         matter told six times, and the agent starts reasoning about copies.
         """
+        voice = voice_transcription.transcription_of(m)
         if m.content_type == "voice_call":
             data = (m.content_attributes or {}).get("data") or {}
             transcript = data.get("transcript") or {}
             dialogue = (transcript.get("dialogue") or "").strip()
-            if not dialogue:
-                return ""
-            return f"(call transcript)\n{dialogue}"
+            if dialogue:
+                return f"(call transcript)\n{dialogue}"
+            # A missed call has no dialogue; the voicemail left on it may.
+            if voice is not None:
+                return voice_transcription.transcript_text(
+                    voice, voice_transcription.voice_noun(m)
+                )
+            return ""
+        if voice is not None:
+            heard = voice_transcription.transcript_text(
+                voice, voice_transcription.voice_noun(m)
+            )
+            # A voice note's content is the ingest's stand-in label, which says
+            # nothing the line does not; anything else there is kept.
+            caption = (m.content or "").strip()
+            if caption and caption.lower() not in _AUDIO_STAND_IN_LABELS:
+                return f"{caption}\n{heard}"
+            return heard
         return strip_quoted_reply(m.content or "")
 
     def _attachment_marker(self, m: UcMessage) -> str:
@@ -996,6 +1325,17 @@ class ConversationAnalysisService:
         due_date = proposed.due_date or (
             datetime.now(UTC).date() + timedelta(days=DEFAULT_AI_TASK_DUE_DAYS)
         )
+        # The model names the message by id, and it can name one it was never
+        # shown — another thread's, or none at all, which the foreign key
+        # rejects and fails the run. Only a message this run read is kept.
+        source_message_id = proposed.source_message_id
+        if source_message_id is not None and source_message_id not in message_by_id:
+            logger.info(
+                "conversation_analysis_source_message_not_in_batch",
+                conversation_id=conversation.id,
+                proposed_source_message_id=source_message_id,
+            )
+            source_message_id = None
         task = Task(
             client_id=carrier_id,
             title=proposed.title,
@@ -1011,7 +1351,7 @@ class ConversationAnalysisService:
             created_by=None,
             created_source=TaskCreatedSource.ai_agent,
             source_conversation_id=conversation.id,
-            source_message_id=proposed.source_message_id,
+            source_message_id=source_message_id,
             ai_dedup_key=dedup_key or None,
         )
         await task.save(self.db)
@@ -1071,24 +1411,7 @@ class ConversationAnalysisService:
         # Molly picked the owner — without this the assignee has no way of
         # learning the task exists short of opening the board.
         if assignee_id is not None:
-            try:
-                await notification_service.notify_task_assigned(
-                    client_id=carrier_id,
-                    task_id=task.id,
-                    # ``entity_name`` is VARCHAR(255); task titles allow 500.
-                    task_title=task.title[:255],
-                    assignee_id=assignee_id,
-                    assigner_name=_AI_ACTOR_NAME,
-                    db=self.db,
-                )
-                await self.db.commit()
-            except Exception:
-                logger.warning(
-                    "conversation_analysis_task_assigned_notify_failed",
-                    task_id=task.id,
-                    assignee_id=assignee_id,
-                    exc_info=True,
-                )
+            await self._notify_assigned(task, carrier_id, assignee_id)
 
         return task
 
@@ -1130,6 +1453,7 @@ class ConversationAnalysisService:
         created_count: int,
         closed_count: int = 0,
         memories_changed: int = 0,
+        voice_messages_processed: int = 0,
     ) -> None:
         payload: dict = {
             "carrier_id": carrier_id,
@@ -1146,4 +1470,11 @@ class ConversationAnalysisService:
             payload["tasks_closed"] = closed_count
         if memories_changed:
             payload["memories_changed"] = memories_changed
+        # What was heard — or that a recording could not be processed — is
+        # written onto the messages themselves, so an open thread has to
+        # refetch them to show it. Announced here rather than as
+        # MESSAGE_UPDATED: that event re-schedules this analysis and the
+        # autopilot triage, and neither has anything new to read.
+        if voice_messages_processed:
+            payload["voice_messages_processed"] = voice_messages_processed
         await self.dispatcher.dispatch(UcEventType.CONVERSATION_UPDATED, payload)

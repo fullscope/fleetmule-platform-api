@@ -652,6 +652,10 @@ class PermitPortalVehicleRead(SQLModel):
     # Unit number of the matched fleet vehicle (by VIN), if any. Lets the UI show
     # the carrier's own unit number instead of the portal's for matched units.
     matched_unit_number: str | None = None
+    # Type of the matched fleet vehicle. The screen's reverse count
+    # (``fleet_tractors_missing``) is tractors only, so the UI needs this to
+    # say how many of the "in fleet" rows are trailers and make the two agree.
+    matched_vehicle_type: str | None = None
     is_matched: bool = False
 
 

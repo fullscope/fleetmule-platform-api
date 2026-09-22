@@ -822,21 +822,67 @@ async def get_inventory_snapshot(
 
     # Resolve the carrier's own unit number for each VIN-matched unit so the UI
     # can surface the fleet unit number rather than the portal's.
-    from fleetmule_core.models.driver import Vehicle
+    #
+    # A match is re-checked against the fleet *as it is now*, not trusted as
+    # stored. ``is_matched`` is written at fetch time, while the reverse count
+    # below is live — so a truck set inactive or archived after the fetch (or a
+    # snapshot taken before matching was narrowed to in-service units) stayed
+    # "in fleet" on one side of the screen and "not a fleet tractor" on the
+    # other, and the footer's numbers stopped adding up. Same in-service scope
+    # as ``_persist_portal_inventory``.
+    from fleetmule_core.models.driver import Vehicle, VehicleStatus
 
     matched_ids = {v.matched_vehicle_id for v in vehicles if v.matched_vehicle_id}
-    fleet_unit_by_id: dict[int, str | None] = {}
+    fleet_by_id: dict[int, tuple[str | None, str | None, str]] = {}
     if matched_ids:
-        unit_result = await db.execute(
-            select(Vehicle.id, Vehicle.unit_number).where(Vehicle.id.in_(matched_ids))
+        fleet_result = await db.execute(
+            select(Vehicle.id, Vehicle.unit_number, Vehicle.vin, Vehicle.type).where(
+                Vehicle.id.in_(matched_ids),
+                Vehicle.client_id == client.id,
+                Vehicle.archived_at.is_(None),
+                Vehicle.status == VehicleStatus.active,
+            )
         )
-        fleet_unit_by_id = dict(unit_result.all())
+        fleet_by_id = {
+            vid: (unit, vin, vtype) for vid, unit, vin, vtype in fleet_result.all()
+        }
+
+    def _vin_key(vin: str | None) -> str:
+        return (vin or "").strip().upper()
+
+    # One fleet vehicle is "in fleet" for one portal row. Snapshots written
+    # before the unit-number fallback stopped double-claiming can hold two rows
+    # pointing at the same truck; the row that names it by VIN keeps it.
+    claim_order = sorted(
+        vehicles,
+        key=lambda v: (
+            not (
+                v.matched_vehicle_id in fleet_by_id
+                and _vin_key(v.vin)
+                and _vin_key(v.vin) == _vin_key(fleet_by_id[v.matched_vehicle_id][1])
+            ),
+        ),
+    )
+    owner_row: dict[int, int] = {}
+    for v in claim_order:
+        if v.matched_vehicle_id in fleet_by_id:
+            owner_row.setdefault(v.matched_vehicle_id, v.id)
 
     vehicle_reads: list[PermitPortalVehicleRead] = []
     for v in vehicles:
         read = PermitPortalVehicleRead.model_validate(v, from_attributes=True)
-        read.matched_unit_number = fleet_unit_by_id.get(v.matched_vehicle_id)
+        if owner_row.get(v.matched_vehicle_id) == v.id:
+            unit, _vin, vtype = fleet_by_id[v.matched_vehicle_id]
+            read.is_matched = True
+            read.matched_unit_number = unit
+            read.matched_vehicle_type = str(vtype) if vtype is not None else None
+        else:
+            read.is_matched = False
+            read.matched_vehicle_id = None
         vehicle_reads.append(read)
+    # Re-sorted because a match can have lapsed since the query ordered them;
+    # stable, so the unit-number order within each group is the query's.
+    vehicle_reads.sort(key=lambda r: r.is_matched)
 
     # Reverse view: active fleet tractors that never surfaced in the portal
     # snapshot (missing from the permits). Trailers are excluded per product ask.

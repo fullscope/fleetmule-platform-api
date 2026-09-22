@@ -49,7 +49,8 @@ PALETTE_SEARCH_DESCRIPTION = (
     "email, phone number, CDL number, and — when the term parses as a "
     f"calendar date — an exact date of birth. {DATE_SEARCH_TERM_HELP} "
     "Middle name is not matched. "
-    "For vehicles, matches unit number, VIN, make, model, and license plate."
+    "For vehicles, matches unit number, VIN, make, model, license plate, "
+    "and the unit's notes."
 )
 
 
@@ -137,7 +138,19 @@ def _driver_search_conditions(term: str) -> list[ColumnElement[bool]]:
 
 
 def _vehicle_search_conditions(term: str) -> list[ColumnElement[bool]]:
-    """Columns a palette query matches on a vehicle — see above for why one place."""
+    """Columns a palette query matches on a vehicle — see above for why one place.
+
+    ``notes`` is free text, and matching it widens what both palettes answer,
+    neither of which carries a carrier-tier permission gate: a carrier member
+    without ``fleet.view`` cannot read a unit's notes through the fleet list,
+    but can learn from a palette that some unit of a carrier they belong to
+    has a note containing a given substring. Accepted rather than overlooked —
+    a note is the only place a carrier records why a unit came and went, so a
+    palette that skips it sends the user to a page with no such filter. What
+    it never does is quote the note: ``_build_vehicle_result`` composes the
+    row from the unit number, specs and plate, and only ``list_vehicles`` and
+    ``get_vehicle`` — both behind ``fleet.view`` — return the text itself.
+    """
     pattern = _ilike_pattern(term)
     return [
         Vehicle.unit_number.ilike(pattern),
@@ -145,6 +158,7 @@ def _vehicle_search_conditions(term: str) -> list[ColumnElement[bool]]:
         Vehicle.make.ilike(pattern),
         Vehicle.model.ilike(pattern),
         Vehicle.license_plate.ilike(pattern),
+        Vehicle.notes.ilike(pattern),
     ]
 
 
