@@ -1189,3 +1189,185 @@ class TestIntegrationsSyncEndpoint:
         )
 
         assert response.status_code in (403, 404)
+
+
+class TestScreeningRowsAreNotTelematicsIntegrations:
+    """``carrier_integrations`` holds two provider families; this router owns one.
+
+    Screening providers (AccuSource, Quest, MedStop) moved onto this table, but
+    every route here assumes the telematics shape — one opaque API token, a
+    provider dispatch that falls through to Samsara, webhook management. These
+    tests pin the boundary so a screening row can never be driven through it.
+    """
+
+    async def _connect_screening(
+        self,
+        client: AsyncClient,
+        carrier_id: int,
+        token: str,
+        provider: str,
+        values: dict,
+    ) -> None:
+        response = await client.put(
+            f"/api/v1/carriers/{carrier_id}/integrations/screening/{provider}",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"values": values},
+        )
+        assert response.status_code == 200, response.text
+
+    async def _screening_row(self, db: AsyncSession, carrier_id: int):
+        from sqlmodel import select
+
+        return (
+            await db.exec(
+                select(CarrierIntegration).where(
+                    CarrierIntegration.client_id == carrier_id,
+                    CarrierIntegration.provider == "medstop",
+                )
+            )
+        ).first()
+
+    @pytest.mark.asyncio
+    async def test_list_excludes_screening_rows(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """This route is agent:safety-tagged — screening rows must not appear."""
+        carrier = await _make_carrier(db, admin_user, usdot="7010001")
+        await self._connect_screening(
+            client,
+            carrier.id,
+            admin_token,
+            "accusource",
+            {"client_id": "AS-ID", "client_secret": "AS-SECRET"},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert [i["provider"] for i in response.json()] == []
+
+    @pytest.mark.asyncio
+    async def test_list_still_returns_telematics_rows(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The filter must not be so broad it hides real integrations."""
+        carrier = await _make_carrier(db, admin_user, usdot="7010002")
+        await _make_integration(db, carrier, provider=TelematicsProvider.samsara)
+        await self._connect_screening(
+            client,
+            carrier.id,
+            admin_token,
+            "medstop",
+            {"username": "a@b.com", "password": "pw"},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert [i["provider"] for i in response.json()] == ["samsara"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider", ["accusource", "quest", "medstop"])
+    async def test_create_rejects_a_screening_provider(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        provider: str,
+    ):
+        """This route writes none of the fields a screening provider needs."""
+        carrier = await _make_carrier(db, admin_user, usdot=f"70103{provider[:2]}")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"provider": provider, "api_token": "would-never-resolve"},
+        )
+
+        assert response.status_code == 400
+        assert "screening provider" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_by_id_routes_do_not_resolve_a_screening_row(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="7010004")
+        await self._connect_screening(
+            client,
+            carrier.id,
+            admin_token,
+            "medstop",
+            {"username": "a@b.com", "password": "pw"},
+        )
+        row = await self._screening_row(db, carrier.id)
+        assert row is not None
+        base = f"/api/v1/carriers/{carrier.id}/integrations/{row.id}"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        for method, url in (
+            ("GET", base),
+            ("PATCH", base),
+            ("DELETE", base),
+            ("POST", f"{base}/validate"),
+            ("POST", f"{base}/sync"),
+        ):
+            response = await client.request(
+                method, url, headers=headers, json={} if method == "PATCH" else None
+            )
+            assert response.status_code == 404, (
+                f"{method} {url} -> {response.status_code}"
+            )
+
+    @pytest.mark.asyncio
+    async def test_validate_never_hands_a_screening_secret_to_samsara(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """The regression this guard exists for.
+
+        ``validate_integration`` dispatches motive → datatruck → quickmanage →
+        *else Samsara*. Before the family check in ``_get_integration``, a
+        screening id reached that ``else``, so the carrier's MedStop password
+        was decrypted and sent to Samsara as a bearer token.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="7010005")
+        await self._connect_screening(
+            client,
+            carrier.id,
+            admin_token,
+            "medstop",
+            {"username": "a@b.com", "password": "MEDSTOP-PASSWORD"},
+        )
+        row = await self._screening_row(db, carrier.id)
+
+        seen: dict = {}
+
+        class _RecordingSamsara:
+            async def check_scopes(self, token, *args, **kwargs):
+                seen["token"] = token
+                return {}
+
+        import src.api.v1.endpoints.integrations as integrations_module
+
+        monkeypatch.setattr(
+            integrations_module, "get_samsara_service", lambda: _RecordingSamsara()
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/{row.id}/validate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+        assert "token" not in seen, "screening secret reached the Samsara client"
