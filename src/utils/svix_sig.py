@@ -17,6 +17,8 @@ import hashlib
 import hmac
 import time
 
+from src.utils.secret_compare import secrets_equal
+
 # Reject deliveries whose timestamp is more than this many seconds off from
 # now, to prevent replay attacks.
 SVIX_TOLERANCE_SECONDS = 300  # 5 minutes
@@ -69,7 +71,7 @@ def verify_svix_signature(
     for entry in svix_signature.split(" "):
         parts = entry.split(",", 1)
         if len(parts) == 2 and parts[0] == "v1":
-            if hmac.compare_digest(expected, parts[1]):
+            if secrets_equal(parts[1], expected):
                 return True
     return False
 

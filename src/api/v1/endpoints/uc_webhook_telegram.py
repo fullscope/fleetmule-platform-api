@@ -1,10 +1,9 @@
-import hmac
-
 import structlog
 from fastapi import APIRouter, Header, HTTPException, Request, status
 
 from src.api.v1.endpoints.auth import limiter
 from src.settings import get_settings
+from src.utils.secret_compare import secrets_equal
 from src.workers.celery_app import app as celery_app
 
 logger = structlog.get_logger(__name__)
@@ -29,9 +28,7 @@ async def receive_update(
     expected_secret = settings.unifiedchat.telegram.webhook_secret.get_secret_value()
 
     if expected_secret:
-        if not hmac.compare_digest(
-            x_telegram_bot_api_secret_token or "", expected_secret
-        ):
+        if not secrets_equal(x_telegram_bot_api_secret_token, expected_secret):
             logger.warning(
                 "telegram_webhook_auth_failed",
                 has_token=x_telegram_bot_api_secret_token is not None,

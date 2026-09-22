@@ -813,6 +813,23 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 - A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
 - uvicorn's access line and slowapi's rate-limit warning log the path through loggers of their own. `RedactLoggedPaths`, installed by `setup_global_logging`, redacts them the same way and withholds the query string; a library found logging a request path joins `_PATH_LOGGING_LIBRARIES`.
 
+### Comparing secrets
+
+Never call `hmac.compare_digest` on two `str`. It raises `TypeError` unless both
+are ASCII, and one side is always something a caller wrote — a header, a webhook
+signature, the plus-tag of an address someone emailed — so a single byte above
+0x7F turns "wrong credential" into a 500 out of an auth check.
+`src/utils/secret_compare.py::secrets_equal` compares the UTF-8 encodings
+instead — with `surrogatepass`, because plain `encode()` raises on a lone
+surrogate and `json.loads` makes one from a literal `\ud800`, so simplifying
+that away just trades one exception for another — and treats an absent or empty
+half as never equal.
+`TestNoOneReintroducesTheStringComparison` walks `src/` and fails on any
+`compare_digest` call whose arguments are not plainly bytes, so a thirteenth
+call site cannot be written the way the first twelve were. Keep the helper
+here rather than importing one from `fleetmule-core`: this repo consumes that
+package by pinned release, so the import would land days after the fix.
+
 ### Linting (Ruff)
 - Line length: 88, target: py312
 - Basic linting enough
