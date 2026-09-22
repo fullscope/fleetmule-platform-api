@@ -63,7 +63,7 @@ from src.schemas.subscription import (
     SubscriptionPaymentMetrics,
     SubscriptionPaymentsResponse,
 )
-from src.services import subscription_billing
+from src.services import subscription_billing, subscription_webhook
 
 log = structlog.get_logger()
 
@@ -268,6 +268,12 @@ async def list_subscription_clients(
     )
 
     rows = (await db.exec(stmt)).all()
+
+    # Self-heal renew dates lost to the pre-basil webhook read: only this
+    # page's Stripe-backed rows that are missing a period hit Stripe.
+    await subscription_webhook.refill_missing_periods(
+        db, [r[1] for r in rows if r[1] is not None]
+    )
 
     # Enrich the page: batched truck counts + tier catalog for MRR.
     page_owner_ids = [r[0].id for r in rows]
