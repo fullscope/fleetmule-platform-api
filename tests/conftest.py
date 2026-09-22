@@ -17,6 +17,7 @@ import authlib.deprecate  # noqa: F401
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 import importlib.util  # noqa: E402
+import inspect  # noqa: E402
 import os  # noqa: E402
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
@@ -113,6 +114,27 @@ ENG809_IN_CORE = (
 requires_eng809_core = pytest.mark.skipif(
     not ENG809_IN_CORE,
     reason="fleetmule-core pin predates ENG-809's release",
+)
+
+#: Whether the pinned ``fleetmule-core`` carries ENG-615's release: the vehicle
+#: listing's ``exclude_status``, which is what lets the fleet list's "Active"
+#: tab ask for every unit that is not ``inactive`` rather than for ``active``
+#: alone. That release ships no module and no constant, only a keyword on
+#: ``list_vehicles_stmt``, so this reads the signature — and reads it here
+#: rather than importing ``VEHICLE_EXCLUDE_STATUS_IN_CORE`` from the endpoint,
+#: for the same import-order reason as ``ENG809_IN_CORE`` above. Delete both in
+#: the commit that moves the pin past that release.
+ENG615_IN_CORE = (
+    "exclude_status"
+    in inspect.signature(
+        importlib.import_module(
+            "fleetmule_core.services.fleet_service"
+        ).list_vehicles_stmt
+    ).parameters
+)
+requires_eng615_core = pytest.mark.skipif(
+    not ENG615_IN_CORE,
+    reason="fleetmule-core pin predates ENG-615's release",
 )
 
 #: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which
