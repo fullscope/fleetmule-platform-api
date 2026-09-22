@@ -1613,6 +1613,59 @@ class TestAdminClientList:
         assert row["current_mrr_cents"] == 70_000
         assert row["total_collected_cents"] == 70_000
 
+    async def test_refills_a_missing_renew_date_from_stripe(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token: str,
+        monkeypatch,
+    ):
+        carrier = await _make_carrier(db, usdot="8881009")
+        await give_carrier_access(db, test_user, carrier)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_lost_period",
+        )
+        await sub.save(db)
+        now = datetime.now(UTC)
+        period_end = int((now + timedelta(days=20)).timestamp())
+        fetched: list[str] = []
+
+        class _PeriodStripe:
+            configured = True
+
+            def get_subscription(self, subscription_id):
+                fetched.append(subscription_id)
+                return {
+                    "items": {
+                        "data": [
+                            {
+                                "current_period_start": int(now.timestamp()),
+                                "current_period_end": period_end,
+                            }
+                        ]
+                    }
+                }
+
+        monkeypatch.setattr(
+            subscription_webhook, "get_stripe_service", lambda: _PeriodStripe()
+        )
+        headers = {"Authorization": f"Bearer {super_admin_token}"}
+
+        res = await client.get("/api/v1/admin/subscription/clients", headers=headers)
+        assert res.status_code == 200
+        row = next(r for r in res.json()["items"] if r["user_id"] == test_user.id)
+        assert row["current_period_end"] is not None
+        assert fetched == ["sub_lost_period"]
+
+        # Repaired rows no longer qualify — the next load makes no Stripe call.
+        res = await client.get("/api/v1/admin/subscription/clients", headers=headers)
+        assert res.status_code == 200
+        assert fetched == ["sub_lost_period"]
+
     async def test_filters_and_search(
         self,
         client: AsyncClient,
@@ -2919,9 +2972,16 @@ class TestLapsedFreeUseCatchup:
             configured = True
 
             def get_subscription(self, subscription_id):
+                # Current API versions carry the period on the item only.
                 return {
-                    "current_period_start": period_start,
-                    "current_period_end": period_end,
+                    "items": {
+                        "data": [
+                            {
+                                "current_period_start": period_start,
+                                "current_period_end": period_end,
+                            }
+                        ]
+                    }
                 }
 
         monkeypatch.setattr(
@@ -2950,6 +3010,42 @@ class TestLapsedFreeUseCatchup:
         sub = await subscription_service.get_subscription(db, test_user.id)
         assert str(sub.status) == "active"
         # Stripe's own period, kept as-is (SQLite drops tzinfo on the round-trip).
+        assert int(sub.current_period_end.replace(tzinfo=UTC).timestamp()) == period_end
+
+    async def test_subscription_updated_reads_the_period_off_the_item(
+        self, db: AsyncSession, test_user
+    ):
+        # A subscription.updated payload has no top-level period on current API
+        # versions — the renew date must come from the item, never be wiped.
+        now = datetime.now(UTC)
+        sub = await subscription_service.get_or_create_subscription(db, test_user.id)
+        sub.stripe_subscription_id = "sub_items_period"
+        sub.status = SubscriptionStatus.active
+        sub.current_period_end = now + timedelta(days=5)
+        await sub.save(db)
+        period_end = int((now + timedelta(days=30)).timestamp())
+
+        event = {
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_items_period",
+                    "status": "active",
+                    "items": {
+                        "data": [
+                            {
+                                "current_period_start": int(now.timestamp()),
+                                "current_period_end": period_end,
+                                "price": {"id": "price_unknown"},
+                            }
+                        ]
+                    },
+                }
+            },
+        }
+        await subscription_webhook.process_stripe_event(db, event)
+
+        sub = await subscription_service.get_subscription(db, test_user.id)
         assert int(sub.current_period_end.replace(tzinfo=UTC).timestamp()) == period_end
 
 
