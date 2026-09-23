@@ -757,7 +757,28 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - Table names: plural lowercase (`users`, `clients`, `drivers`)
 - Schema changes: Alembic migrations only, never `create_all()` in app code. All migrations live in `fleetmule-core/alembic/` — do not create migrations in this repo.
 - All DB operations must be async
-- Session uses `expire_on_commit=False` — objects remain usable after commit
+- Session uses `expire_on_commit=False` — objects remain usable after commit.
+  **A rollback expires them anyway**, whatever that setting says, and a failed
+  flush rolls back on its own. So once a write has raised, every ORM attribute
+  is a reload rather than a read: `PendingRollbackError` until something rolls
+  back, `MissingGreenlet` after. An `except` clause logging `client.id` or
+  `vehicle.id` is the shape this bites — it raises from inside the handler, so
+  the caller gets the *unhandled* 500 instead of the handled one and the line
+  naming the cause never runs. Read the ids into locals **before** the write
+  (`endpoints/vehicles.py`). Neither half of the obvious test catches it: a
+  mocked service raising a plain error leaves the session healthy, and a
+  patched logger never runs the real logging call.
+  **Only `vehicles.py` is fixed.** The same shape — a `try` whose body writes
+  through a service or commits, and an `except` logging an ORM attribute — is
+  still live at roughly 45 sites in 10 files, `fleet_maintenance.py` (14),
+  `tasks.py` (9) and `candidates.py` (8) worst. Whether each one bites depends
+  on its service flushing before it raises, so the count is an upper bound, not
+  a defect list. Reproduce with an AST walk over `endpoints/*.py` for
+  `Try` nodes whose body contains `_service.<verb>` or `db.<verb>` for a
+  writing verb (create/update/delete/add/save/commit/flush/record/…) and whose
+  handlers read `.id`, `.client_id` or `.uuid` off a name other than the
+  exception.
+  Fixing them is its own change; do not fold it into a feature branch.
 
 ### Endpoints
 - Use typed dependencies: `CurrentUser`, `ClientDep`, `DriverDep` (driver routes) / `CandidateDep` (candidate routes), `AsyncSessionDep`

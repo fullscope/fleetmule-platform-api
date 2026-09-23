@@ -7,6 +7,7 @@ unassign driver, registration/cab card scan — all routed under
 """
 
 import asyncio
+import logging
 import threading
 from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, patch
@@ -84,6 +85,44 @@ async def _make_driver(
     )
     await d.save(db)
     return d
+
+
+def _fail_the_flush(carrier_id: int):
+    """Return a service stand-in that fails at the database on its own session.
+
+    ``unit_number`` is NOT NULL and ``Vehicle`` is a table model, so SQLModel
+    runs no validation on it: this passes Python and fails the flush, which is
+    the shape the over-length VIN had in production (ENG-849). Not the VIN
+    itself, because SQLite ignores VARCHAR widths and the truncation that
+    PostgreSQL raises cannot be reproduced here at all — what has to be
+    reproduced is the *session* a failed flush leaves behind, and any failed
+    flush leaves the same one. A mocked ``RuntimeError`` will not do it: that
+    leaves the session healthy, which is the one thing it must not be.
+    """
+
+    async def _side_effect(session: AsyncSession, **kwargs):
+        session.add(Vehicle(client_id=carrier_id, unit_number=None))
+        await session.commit()
+
+    return _side_effect
+
+
+def _logged_event(caplog: pytest.LogCaptureFixture, event: str) -> dict:
+    """The one structlog record named *event*, as the event dict it built.
+
+    structlog is wired to stdlib logging here, so ``record.msg`` is that dict,
+    ``exception`` included. Callers read the real logger through this rather
+    than patching it, on purpose: a patched logger shows the arguments were
+    computable and says nothing about whether the logging call itself survives
+    a broken session, which is the other half of what those tests are for.
+    """
+    found = [
+        r.msg
+        for r in caplog.records
+        if isinstance(r.msg, dict) and r.msg.get("event") == event
+    ]
+    assert len(found) == 1, f"expected one {event!r} record, got {len(found)}"
+    return found[0]
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +731,62 @@ class TestVehiclesCreateEndpoint:
         )
 
         assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_vehicle_bounds_the_scanned_vin_and_normalises_the_state(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The values from the ENG-849 incident, at the route that 500d on them.
+
+        The bounds themselves are fleetmule-core's, and pinned there against
+        ``Vehicle.__table__``. This is here because they reach production
+        through a *pin*: the route is what the incident was reported against,
+        and nothing in this repo would notice the day that pin moved back.
+        It drives what the fleet agent actually sent. An over-length VIN is
+        now a 422 naming ``vin`` — which the agent's own error mapping reads
+        as a retryable ``[ERROR:VALIDATION]`` rather than the
+        ``[ERROR:INTERNAL]`` its prompt tells it never to retry — and the full
+        state name it retried with is stored as its 2-letter code instead of
+        overrunning VARCHAR(5).
+        """
+        tc = await _make_client(db, "CEH555555", "Scanned Values")
+        await _add_membership(db, admin_user, tc)
+        carrier_id = tc.id
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        # 20, 19 and 18 characters against a VARCHAR(17).
+        for i, vin in enumerate(
+            ("3AKJHHDR4SSVP5396r23", "1M1AW07Y7GM05652111", "3AKJGLD57GSGV09141")
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier_id}/vehicles/",
+                headers=headers,
+                json={"unit_number": f"SCAN-{i}", "vin": vin},
+            )
+            assert response.status_code == 422, vin
+            assert any(
+                "vin" in err.get("loc", []) for err in response.json()["detail"]
+            ), response.json()
+
+        # The other direction, on the retry the agent actually sent: the VIN
+        # corrected to 17 characters is accepted rather than swept up by the
+        # bound, and the full state name is stored as its code.
+        response = await client.post(
+            f"/api/v1/carriers/{carrier_id}/vehicles/",
+            headers=headers,
+            json={
+                "unit_number": "SCAN-STATE",
+                "vin": "3AKJHHDR4SSVP5396",
+                "license_plate_state": "Tennessee",
+            },
+        )
+        assert response.status_code == 201, response.json()
+        assert response.json()["vin"] == "3AKJHHDR4SSVP5396"
+        assert response.json()["license_plate_state"] == "TN"
 
 
 # ---------------------------------------------------------------------------
@@ -1399,6 +1494,62 @@ class TestCreateVehicleErrorHardening:
         assert data["detail"] == "Failed to create vehicle"
         assert "DB constraint violation" not in data["detail"]
 
+    @pytest.mark.asyncio
+    async def test_create_vehicle_database_failure_returns_handled_500_and_logs(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """A failed *flush* still returns the handled 500, with the line why.
+
+        ``test_create_vehicle_generic_exception_returns_500_json`` raises
+        ``RuntimeError`` from a mock, which leaves the session healthy, so it
+        passes whether or not the handler survives the failure that actually
+        happens. A failed flush rolls the transaction back and expires every
+        instance in the session, so reading ``client.id`` in the handler is a
+        reload, and an ORM reload inside an ``except`` clause raises there.
+        The caller then gets the *unhandled* 500 and nothing is logged — which
+        is why ENG-849's requests are in Logfire with no
+        ``create_vehicle_failed`` behind any of them.
+        """
+        tc = await _make_client(db, "CEH444444", "Create Error DB")
+        await _add_membership(db, admin_user, tc)
+        # Read the ids now: the failure below expires every instance in the
+        # shared session, so reading them afterwards is the thing under test.
+        carrier_id, actor_id = tc.id, admin_user.id
+
+        with (
+            patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet,
+            caplog.at_level(logging.ERROR),
+        ):
+            mock_fleet.create_vehicle = AsyncMock(
+                side_effect=_fail_the_flush(carrier_id)
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier_id}/vehicles/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"unit_number": "CEH-DB", "type": "tractor", "status": "active"},
+            )
+
+        assert response.status_code == 500
+        assert response.json()["detail"] == "Failed to create vehicle"
+
+        logged = _logged_event(caplog, "create_vehicle_failed")
+        assert logged["client_id"] == carrier_id
+        assert logged["user_id"] == actor_id
+        # The cause reaches the operator, and the rendered traceback is what
+        # says the whole logging call ran on the broken session rather than
+        # only its arguments being computable.
+        assert "unit_number" in logged["error"]
+        assert "IntegrityError" in logged["exception"]
+
+        # The request left the shared session needing one.
+        await db.rollback()
+
 
 # ---------------------------------------------------------------------------
 # TestUpdateVehicleErrorHardening
@@ -1495,6 +1646,53 @@ class TestUpdateVehicleErrorHardening:
         # on a database error carries the statement and its bound parameters.
         assert data["detail"] == "Failed to update vehicle"
         assert "unexpected DB error" not in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_update_vehicle_database_failure_returns_handled_500_and_logs(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """The write path's other half of ENG-849.
+
+        ``update_vehicle`` reads ``vehicle.id`` in its handler, which a failed
+        flush expires exactly as it expires ``client.id`` on create. See
+        ``test_create_vehicle_database_failure_returns_handled_500_and_logs``
+        for why a mocked ``RuntimeError`` cannot show it.
+        """
+        tc = await _make_client(db, "UEH444444", "Update Error DB")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "UEH-004")
+        carrier_id, vehicle_id, actor_id = tc.id, vehicle.id, admin_user.id
+
+        with (
+            patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet,
+            caplog.at_level(logging.ERROR),
+        ):
+            mock_fleet.update_vehicle = AsyncMock(
+                side_effect=_fail_the_flush(carrier_id)
+            )
+
+            response = await client.patch(
+                f"/api/v1/carriers/{carrier_id}/vehicles/{vehicle_id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"notes": "trigger error"},
+            )
+
+        assert response.status_code == 500
+        assert response.json()["detail"] == "Failed to update vehicle"
+
+        logged = _logged_event(caplog, "update_vehicle_failed")
+        assert logged["vehicle_id"] == vehicle_id
+        assert logged["user_id"] == actor_id
+        assert "unit_number" in logged["error"]
+        assert "IntegrityError" in logged["exception"]
+
+        # The request left the shared session needing one.
+        await db.rollback()
 
 
 # ---------------------------------------------------------------------------
