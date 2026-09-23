@@ -667,13 +667,23 @@ async def list_candidates(
     operation_id="create_candidate",
     openapi_extra=agent_action("create_candidate"),
 )
+# ``hiring_service.create_candidate`` takes the application-backed keys out of
+# the payload before building the ``Driver`` row — see
+# ``schemas.driver.APPLICATION_BACKED_FIELDS``.  Kept out of the docstring: that
+# goes to the MCP tool description in full, and this is for the next maintainer.
 async def create_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     candidate_in: DriverCreate,
     client: ClientDep,
 ) -> Any:
-    """Create a new candidate."""
+    """Create a new candidate. Address (street_address, city, state_province,
+    zip_postal) and endorsements are stored on the candidate's application
+    record, so the response does not echo them; a 200 means they were
+    saved. Send the address as those four separate parts, never as one line
+    — an MVR or drug-screen order reads it from there and is refused naming
+    whichever part is missing.
+    """
     try:
         data = candidate_in.model_dump()
         await resolve_recruiter_assignment(db, client.id, data)
@@ -1074,7 +1084,16 @@ async def update_candidate(
     candidate: CandidateDep,
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Update a candidate."""
+    """Update a candidate. Address (street_address, city, state_province,
+    zip_postal) and endorsements are stored on the candidate's application
+    record, so the response does not echo them; a 200 means they were
+    saved. Send the address as those four separate parts, never as one line
+    — an MVR or drug-screen order reads it from there and is refused naming
+    whichever part is missing.
+
+    An explicit null on any of those five clears the stored value, if one is
+    stored; omitting the key leaves it alone.
+    """
     from src.services.unifiedchat_service.driver_contact_sync import (
         driver_contact_fields_changed,
         sync_driver_to_contact,

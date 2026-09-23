@@ -4657,6 +4657,14 @@ _CDL_ENDORSEMENT_LABELS: dict[str, list[str]] = {
 }
 
 
+# This is the driver portal's own copy of fleetmule-core's
+# ``docs.field_mapping.map_cdl_to_fields``, and the two now differ: ENG-845 gave
+# ``ExtractedCDLData`` the holder's address (AAMVA field 8) and mapped it there,
+# not here. Deliberate rather than missed — reading ``cdl.address_street`` at a
+# fleetmule-core pin that predates those fields is an AttributeError inside this
+# live handler, so carrying it would mean a compatibility shim on the portal's
+# upload path for a prefill that only starts working once the pin moves. The
+# portal keeps asking for the address on the form until its own ticket.
 def _map_cdl_to_fields(cdl: "ExtractedCDLData") -> dict[str, Any]:
     """Map extracted CDL data to DriverApplication field names (review payload)."""
     fields: dict[str, Any] = {}
