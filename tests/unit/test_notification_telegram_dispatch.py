@@ -70,8 +70,19 @@ def _patch_dependencies(
     mock_settings.TELEGRAM_BOT_TOKEN = mock_secret
     mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
 
-    # send_message AsyncMock — tests set return_value / side_effect on this
+    # send_message AsyncMock — tests set return_value / side_effect on this.
+    #
+    # Patched through the class *as notification_dispatch imported it*, not as
+    # `TelegramShareService.send_message` on the fleetmule-core module. That
+    # module attribute is itself patched by
+    # `tests/workers/test_safety_event_video_dispatch.py`, and this module's
+    # `from ... import TelegramShareService` runs at first import — which, in a
+    # run where those tests come first, happens inside their patch window and
+    # binds the mock for the rest of the session. Patching where the name is
+    # used makes that ordering irrelevant.
     send_message_mock = AsyncMock()
+    telegram_service = MagicMock()
+    telegram_service.send_message = send_message_mock
 
     import contextlib
 
@@ -97,9 +108,8 @@ def _patch_dependencies(
                 new=AsyncMock(return_value=should_notify),
             ),
             patch(
-                "fleetmule_core.services.telegram_share_service"
-                ".TelegramShareService.send_message",
-                new=send_message_mock,
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                MagicMock(return_value=telegram_service),
             ),
         ):
             yield {"send_message": send_message_mock, "db": mock_db}
