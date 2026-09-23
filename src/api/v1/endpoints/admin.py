@@ -24,6 +24,7 @@ from src.schemas.admin import (
     UserClientAssign,
     UserClientMembershipRead,
 )
+from src.utils.telegram_link import telegram_link_fields
 
 log = structlog.get_logger()
 
@@ -90,7 +91,7 @@ async def list_users(
         for u in items:
             u_dict = u.model_dump()
             u_dict["has_google_login"] = u.google_id is not None
-            u_dict["has_telegram"] = u.telegram_chat_id is not None
+            u_dict.update(telegram_link_fields(u))
             ret.append(UserAdminRead(**u_dict))
         return ret
 
@@ -184,7 +185,7 @@ async def create_user(
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
-    u_dict["has_telegram"] = user.telegram_chat_id is not None
+    u_dict.update(telegram_link_fields(user))
     # RBAC v2: system role is authoritative on users.system_role (user.role attr).
     u_dict["role"] = user.role.value if user.role else user_in.role.value
     return UserAdminRead(**u_dict)
@@ -270,7 +271,7 @@ async def update_user(
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
-    u_dict["has_telegram"] = user.telegram_chat_id is not None
+    u_dict.update(telegram_link_fields(user))
     # RBAC v2: system role is authoritative on users.system_role (user.role attr).
     u_dict["role"] = user.role.value if user.role else None
     return UserAdminRead(**u_dict)

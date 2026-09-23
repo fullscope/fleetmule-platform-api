@@ -179,9 +179,29 @@ async def update_user_me(
             ) from exc
         current_user.hashed_password = get_password_hash(update_data["password"])
 
+    previous_telegram_chat_id = current_user.telegram_chat_id
+
     for field, value in update_data.items():
         if field not in ["password", "current_password"]:
             setattr(current_user, field, value)
+
+    # The deep-link flow clears the dead-link marker in
+    # ``user_service.consume_telegram_link_token``; this is the other writer of
+    # ``telegram_chat_id``, so it has to clear it too — otherwise a chat id
+    # entered here comes back reported as disconnected and nothing sends to it.
+    #
+    # On a *changed* id only. ``exclude_unset`` drops the keys the client never
+    # sent, not the ones it re-sent unchanged, and a partial-update client has
+    # no single request shape: a form that reloads the profile and PUTs it back
+    # re-sends the same dead id, which would clear the marker and start
+    # notifications firing at the dead chat again until the next failure
+    # re-marks it — ENG-850's loop, reopened by a write that changed nothing.
+    if (
+        "telegram_chat_id" in update_data
+        and update_data["telegram_chat_id"] != previous_telegram_chat_id
+    ):
+        current_user.telegram_disconnected_at = None
+        current_user.telegram_disconnected_reason = None
 
     await current_user.save(db)
 
