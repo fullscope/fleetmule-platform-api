@@ -7497,6 +7497,7 @@
           "body_class": {
             "anyOf": [
               {
+                "maxLength": 100,
                 "type": "string"
               },
               {
@@ -7525,6 +7526,7 @@
           "color": {
             "anyOf": [
               {
+                "maxLength": 50,
                 "type": "string"
               },
               {
@@ -7536,6 +7538,7 @@
           "engine_type": {
             "anyOf": [
               {
+                "maxLength": 100,
                 "type": "string"
               },
               {
@@ -7565,6 +7568,7 @@
           "fuel_type": {
             "anyOf": [
               {
+                "maxLength": 20,
                 "type": "string"
               },
               {
@@ -7576,6 +7580,7 @@
           "gvwr": {
             "anyOf": [
               {
+                "maxLength": 50,
                 "type": "string"
               },
               {
@@ -7616,6 +7621,7 @@
           "license_plate": {
             "anyOf": [
               {
+                "maxLength": 20,
                 "type": "string"
               },
               {
@@ -7627,6 +7633,7 @@
           "license_plate_state": {
             "anyOf": [
               {
+                "maxLength": 5,
                 "type": "string"
               },
               {
@@ -7649,6 +7656,7 @@
           "make": {
             "anyOf": [
               {
+                "maxLength": 50,
                 "type": "string"
               },
               {
@@ -7660,6 +7668,7 @@
           "model": {
             "anyOf": [
               {
+                "maxLength": 50,
                 "type": "string"
               },
               {
@@ -7704,6 +7713,7 @@
           "registered_address": {
             "anyOf": [
               {
+                "maxLength": 255,
                 "type": "string"
               },
               {
@@ -7745,6 +7755,7 @@
             "type": "string"
           },
           "unit_number": {
+            "maxLength": 50,
             "title": "Unit Number",
             "type": "string"
           },
@@ -7762,6 +7773,7 @@
           "vin": {
             "anyOf": [
               {
+                "maxLength": 17,
                 "type": "string"
               },
               {
@@ -19831,7 +19843,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/",
-      "summary": "List all integrations for this carrier."
+      "summary": "List this carrier's telematics/TMS integrations."
     },
     {
       "agent_domains": [
@@ -32731,7 +32743,7 @@
                 "description": "Per-client Telegram bot behavior settings.",
                 "properties": {
                   "read_all_messages": {
-                    "default": false,
+                    "default": true,
                     "title": "Read All Messages",
                     "type": "boolean"
                   }
@@ -37815,6 +37827,7 @@
           "body_class": {
             "anyOf": [
               {
+                "maxLength": 100,
                 "type": "string"
               },
               {
@@ -37843,6 +37856,7 @@
           "color": {
             "anyOf": [
               {
+                "maxLength": 50,
                 "type": "string"
               },
               {
@@ -37854,6 +37868,7 @@
           "engine_type": {
             "anyOf": [
               {
+                "maxLength": 100,
                 "type": "string"
               },
               {
@@ -37883,6 +37898,7 @@
           "fuel_type": {
             "anyOf": [
               {
+                "maxLength": 20,
                 "type": "string"
               },
               {
@@ -37894,6 +37910,7 @@
           "gvwr": {
             "anyOf": [
               {
+                "maxLength": 50,
                 "type": "string"
               },
               {
@@ -37950,6 +37967,7 @@
           "license_plate": {
             "anyOf": [
               {
+                "maxLength": 20,
                 "type": "string"
               },
               {
@@ -37961,6 +37979,7 @@
           "license_plate_state": {
             "anyOf": [
               {
+                "maxLength": 5,
                 "type": "string"
               },
               {
@@ -37983,6 +38002,7 @@
           "make": {
             "anyOf": [
               {
+                "maxLength": 50,
                 "type": "string"
               },
               {
@@ -37994,6 +38014,7 @@
           "model": {
             "anyOf": [
               {
+                "maxLength": 50,
                 "type": "string"
               },
               {
@@ -38038,6 +38059,7 @@
           "registered_address": {
             "anyOf": [
               {
+                "maxLength": 255,
                 "type": "string"
               },
               {
@@ -38093,6 +38115,7 @@
           "unit_number": {
             "anyOf": [
               {
+                "maxLength": 50,
                 "type": "string"
               },
               {
@@ -38120,6 +38143,7 @@
           "vin": {
             "anyOf": [
               {
+                "maxLength": 17,
                 "type": "string"
               },
               {

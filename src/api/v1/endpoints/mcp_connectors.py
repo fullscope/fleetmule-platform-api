@@ -13,7 +13,6 @@ user — a browser JWT alone is rejected, so a user can never read a stored
 secret back out through the API.
 """
 
-import hmac
 from typing import Annotated, Any
 
 import structlog
@@ -36,6 +35,7 @@ from src.schemas.mcp_connector import (
     McpConnectorUpdate,
 )
 from src.settings import get_settings
+from src.utils.secret_compare import secrets_equal
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -91,11 +91,7 @@ def require_bot_key(
     key is required in addition to the resolved user, not as an alternative.
     """
     expected = get_settings().BOT_API_KEY.get_secret_value()
-    if (
-        not expected
-        or not x_bot_api_key
-        or not hmac.compare_digest(x_bot_api_key, expected)
-    ):
+    if not secrets_equal(x_bot_api_key, expected):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Bot credentials required",

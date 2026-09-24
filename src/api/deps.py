@@ -1,4 +1,3 @@
-import hmac
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -28,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
+from src.utils.secret_compare import secrets_equal
 
 # ── In-process MCP identity injection ─────────────────────────────────────────
 # Set by InProcessMCPTransport via the hook configured in _configure_agents.
@@ -208,9 +208,7 @@ async def get_current_user(
     if effective_user_id and x_bot_api_key:
         # Use constant-time comparison to prevent timing attacks when
         # checking the shared bot API key.
-        if not hmac.compare_digest(
-            x_bot_api_key, settings.BOT_API_KEY.get_secret_value()
-        ):
+        if not secrets_equal(x_bot_api_key, settings.BOT_API_KEY.get_secret_value()):
             logger.warning("bot_auth_invalid_key")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

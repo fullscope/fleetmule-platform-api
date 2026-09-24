@@ -47,6 +47,7 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         # weaponized to lock legitimate admins out.
         "create_carrier",
         "delete_carrier",
+        "archive_carrier",
         "transfer_carrier_ownership",
         "invite_member",
         "assign_member_role",

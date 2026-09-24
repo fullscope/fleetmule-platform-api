@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 
+from src.utils.secret_compare import secrets_equal
+
 
 def verify_motive_signature(
     raw_body: bytes, signature: str | None, secret: str
@@ -13,4 +15,4 @@ def verify_motive_signature(
     if not signature or not secret:
         return False
     expected = hmac.new(secret.encode(), raw_body, hashlib.sha1).hexdigest()
-    return hmac.compare_digest(expected, signature.strip())
+    return secrets_equal(signature.strip(), expected)

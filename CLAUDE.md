@@ -757,7 +757,28 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - Table names: plural lowercase (`users`, `clients`, `drivers`)
 - Schema changes: Alembic migrations only, never `create_all()` in app code. All migrations live in `fleetmule-core/alembic/` — do not create migrations in this repo.
 - All DB operations must be async
-- Session uses `expire_on_commit=False` — objects remain usable after commit
+- Session uses `expire_on_commit=False` — objects remain usable after commit.
+  **A rollback expires them anyway**, whatever that setting says, and a failed
+  flush rolls back on its own. So once a write has raised, every ORM attribute
+  is a reload rather than a read: `PendingRollbackError` until something rolls
+  back, `MissingGreenlet` after. An `except` clause logging `client.id` or
+  `vehicle.id` is the shape this bites — it raises from inside the handler, so
+  the caller gets the *unhandled* 500 instead of the handled one and the line
+  naming the cause never runs. Read the ids into locals **before** the write
+  (`endpoints/vehicles.py`). Neither half of the obvious test catches it: a
+  mocked service raising a plain error leaves the session healthy, and a
+  patched logger never runs the real logging call.
+  **Only `vehicles.py` is fixed.** The same shape — a `try` whose body writes
+  through a service or commits, and an `except` logging an ORM attribute — is
+  still live at roughly 45 sites in 10 files, `fleet_maintenance.py` (14),
+  `tasks.py` (9) and `candidates.py` (8) worst. Whether each one bites depends
+  on its service flushing before it raises, so the count is an upper bound, not
+  a defect list. Reproduce with an AST walk over `endpoints/*.py` for
+  `Try` nodes whose body contains `_service.<verb>` or `db.<verb>` for a
+  writing verb (create/update/delete/add/save/commit/flush/record/…) and whose
+  handlers read `.id`, `.client_id` or `.uuid` off a name other than the
+  exception.
+  Fixing them is its own change; do not fold it into a feature branch.
 
 ### Endpoints
 - Use typed dependencies: `CurrentUser`, `ClientDep`, `DriverDep` (driver routes) / `CandidateDep` (candidate routes), `AsyncSessionDep`
@@ -811,7 +832,25 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 - Use `structlog.get_logger()` throughout — JSON in prod, colored console in dev
 - User context auto-bound via `structlog.contextvars.bind_contextvars()` in auth dependencies
 - A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
+- That list has a second reader. `tests/unit/test_public_routes_are_keyed.py` treats a path `redact_path` redacts as a path carrying a credential, and so as proof that the public route holding it is reachable only by someone who has one. Every `/api/v1/public/` route must be either that or named in `_KEYED_ON_NOTHING` because it reads no stored record — `apply/config` and `process-media` are the two. Deleting a `_SECRET_PATH_SEGMENTS` entry therefore reds two tests, and the second one is the one that matters: `GET /public/telegram/session/{telegram_chat_id}` was keyed on a Telegram chat id and returned the driver's `application_token` to anyone who could name one (ENG-840).
 - uvicorn's access line and slowapi's rate-limit warning log the path through loggers of their own. `RedactLoggedPaths`, installed by `setup_global_logging`, redacts them the same way and withholds the query string; a library found logging a request path joins `_PATH_LOGGING_LIBRARIES`.
+
+### Comparing secrets
+
+Never call `hmac.compare_digest` on two `str`. It raises `TypeError` unless both
+are ASCII, and one side is always something a caller wrote — a header, a webhook
+signature, the plus-tag of an address someone emailed — so a single byte above
+0x7F turns "wrong credential" into a 500 out of an auth check.
+`src/utils/secret_compare.py::secrets_equal` compares the UTF-8 encodings
+instead — with `surrogatepass`, because plain `encode()` raises on a lone
+surrogate and `json.loads` makes one from a literal `\ud800`, so simplifying
+that away just trades one exception for another — and treats an absent or empty
+half as never equal.
+`TestNoOneReintroducesTheStringComparison` walks `src/` and fails on any
+`compare_digest` call whose arguments are not plainly bytes, so a thirteenth
+call site cannot be written the way the first twelve were. Keep the helper
+here rather than importing one from `fleetmule-core`: this repo consumes that
+package by pinned release, so the import would land days after the fix.
 
 ### Linting (Ruff)
 - Line length: 88, target: py312
