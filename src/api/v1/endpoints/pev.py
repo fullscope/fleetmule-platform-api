@@ -21,13 +21,16 @@ from fleetmule_core.models.esign import EsignAgreement, EsignArtifactType
 from fleetmule_core.models.pev import (
     PevAttempt,
     PevAttemptMethod,
+    PevConversationLink,
     PevRequest,
     PevRequestStatus,
     PevResponse,
+    PevResponseChannel,
     PevScheduledSend,
     PevScheduledSendStatus,
 )
 from fleetmule_core.models.task import Task
+from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.services.pev_service import pev_service
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,16 +48,31 @@ from src.schemas.common import DownloadUrlResponse
 from src.schemas.pev import (
     PevAttemptRead,
     PevBulkSendResponse,
+    PevCallHistoryRead,
     PevCallLogCreateRequest,
+    PevContactSummaryRead,
+    PevConversationLinkRead,
     PevCreateRequest,
+    PevLinkConversationRequest,
     PevRequestDetailRead,
     PevRequestRead,
     PevResponseRead,
     PevScheduleCreateRequest,
     PevScheduledSendRead,
     PevSendRequest,
+    PevSmsMessageRead,
+    PevSmsThreadRead,
     PevTimelineEventRead,
     PevUpdateRequest,
+)
+from src.services.pev_contact_history import (
+    PevCallRecord,
+    PevCallScope,
+    PevContactHistory,
+    PevSmsThreadRecord,
+    effective_employer_phone,
+    load_pev_contact_history,
+    refresh_pev_summary,
 )
 
 logger = structlog.get_logger(__name__)
@@ -82,6 +100,7 @@ async def _enrich_pev_request(
     preloaded_scheduled_sends: list[PevScheduledSend] | None = None,
     preloaded_responses: list[PevResponse] | None = None,
     tasks_by_id: dict[int, Task] | None = None,
+    preloaded_history: PevContactHistory | None = None,
 ) -> PevRequestRead:
     """Add esign_agreement_status, esign_signing_url, employer_phone, and retry_interval_days.
 
@@ -94,6 +113,11 @@ async def _enrich_pev_request(
     pre-filtered lists for the current PEV request.  When supplied (list
     endpoint bulk-fetch), the function skips the per-record DB queries.  When
     omitted (detail / mutation endpoints), it falls back to per-record queries.
+
+    ``preloaded_history`` follows the same convention for the Inbox contact
+    history — calls and text exchanges — which is matched on the employer phone
+    rather than stored against the PEV request. See
+    :mod:`src.services.pev_contact_history`.
     """
     data = PevRequestRead.model_validate(pev_req, from_attributes=True)
     if pev_req.esign_agreement_id:
@@ -106,8 +130,12 @@ async def _enrich_pev_request(
                 data.esign_signing_url = pev_service.get_signing_url(
                     str(agreement.uuid), str(signer.token)
                 )
-    # Resolve employer_phone from linked EmploymentHistory.
-    # Use the pre-loaded map when available to avoid N+1 queries in the list endpoint.
+    # Resolve the employer's number: the PEV's own copy wins, the linked
+    # application's is the fallback. One definition, shared with the matcher —
+    # the number shown and dialled has to be the number a reply is matched
+    # against. Use the pre-loaded map when available to avoid N+1 queries in
+    # the list endpoint.
+    employment: EmploymentHistory | None = None
     if pev_req.employment_history_id:
         if emp_histories is not None:
             employment = emp_histories.get(pev_req.employment_history_id)
@@ -118,8 +146,7 @@ async def _enrich_pev_request(
                 )
             )
             employment = result.first()
-        if employment:
-            data.employer_phone = employment.employer_phone
+    data.employer_phone = effective_employer_phone(pev_req, employment)
     # Load PEV-local timeline rows directly so same-session updates are reflected
     # even when SQLAlchemy has an older PevRequest instance in the identity map.
     # Use pre-loaded data when available (list endpoint bulk-fetch); fall back to
@@ -174,13 +201,277 @@ async def _enrich_pev_request(
     data.responses = [
         PevResponseRead.model_validate(r, from_attributes=True) for r in responses
     ]
+
+    # Calls are matched live off the Inbox, not stored here, so a single-record
+    # caller resolves them the same way the list endpoint does — just for one
+    # scope. Skipped entirely when no employer phone is known and nothing has
+    # been verified by phone, since the phone is the whole of the live match.
+    calls_by_message = _call_responses_by_message(responses)
+    sms_by_conversation = _sms_responses_by_conversation(responses)
+    if preloaded_history is None:
+        history = await load_pev_contact_history(
+            db,
+            carrier_id=pev_req.client_id,
+            scopes=[_pev_call_scope(pev_req, data.employer_phone)],
+            pinned_messages={pev_req.id: set(calls_by_message)},
+            pinned_conversations={pev_req.id: set(sms_by_conversation)},
+            linked_conversations={
+                pev_req.id: await pev_service.linked_conversation_ids(db, pev_req.id)
+            },
+        )
+        contact_history = history.get(pev_req.id) or PevContactHistory()
+    else:
+        contact_history = preloaded_history
+
+    # The PEV's one summary and one task. The task's status is resolved here so
+    # the Summary tab can offer "Complete task" without a second request.
+    summary_task = None
+    if pev_req.contact_task_id:
+        summary_task = tasks_by_id.get(pev_req.contact_task_id) or await Task.find(
+            db, pev_req.contact_task_id
+        )
+    data.verification_summary = PevContactSummaryRead(
+        summary=pev_req.contact_summary,
+        verdict=pev_req.contact_verdict,
+        recommend_complete=pev_req.contact_recommend_complete,
+        suggested_actions=[
+            a for a in (pev_req.contact_suggested_actions or []) if isinstance(a, str)
+        ],
+        generated_at=pev_req.contact_summary_at,
+        task_id=pev_req.contact_task_id,
+        task_status=(
+            getattr(summary_task.status, "value", None) if summary_task else None
+        ),
+        contact_count=(
+            len(attempts)
+            + len(contact_history.calls)
+            + sum(t.message_count for t in contact_history.sms_threads)
+            + len([r for r in responses if r.channel == PevResponseChannel.email])
+        ),
+    )
+
+    data.calls = [_to_call_read(c, calls_by_message) for c in contact_history.calls]
+    data.sms_threads = [
+        _to_sms_read(t, sms_by_conversation) for t in contact_history.sms_threads
+    ]
     data.timeline_events = _build_pev_timeline_events(
         attempts=attempts,
         scheduled_sends=scheduled_sends,
         responses=responses,
         tasks_by_id=tasks_by_id,
+        calls=contact_history.calls,
+        sms_threads=contact_history.sms_threads,
     )
     return data
+
+
+async def _links_by_pev(db: AsyncSession, pev_ids: list[int]) -> dict[int, set[int]]:
+    """Conversations explicitly opened for each of these PEV requests.
+
+    Bulk form of ``pev_service.linked_conversation_ids`` — one query for the
+    whole candidate rather than one per request.
+    """
+    if not pev_ids:
+        return {}
+    result = await db.exec(
+        select(
+            PevConversationLink.pev_request_id,
+            PevConversationLink.uc_conversation_id,
+        ).where(PevConversationLink.pev_request_id.in_(pev_ids))
+    )
+    links: dict[int, set[int]] = {pev_id: set() for pev_id in pev_ids}
+    for pev_request_id, conversation_id in result.all():
+        links.setdefault(pev_request_id, set()).add(conversation_id)
+    return links
+
+
+def _sms_responses_by_conversation(
+    responses: list[PevResponse],
+) -> dict[int, PevResponse]:
+    """Text-channel responses keyed by the conversation each was recorded from.
+
+    One per exchange, which is what makes a three-text answer one task rather
+    than three.
+    """
+    return {
+        r.uc_conversation_id: r
+        for r in responses
+        if r.channel == PevResponseChannel.sms and r.uc_conversation_id is not None
+    }
+
+
+def _to_sms_read(
+    record: PevSmsThreadRecord,
+    sms_by_conversation: dict[int, PevResponse] | None = None,
+) -> PevSmsThreadRead:
+    response = (sms_by_conversation or {}).get(record.conversation_id)
+    return PevSmsThreadRead(
+        response_id=response.id if response else None,
+        conversation_id=record.conversation_id,
+        inbox_id=record.inbox_id,
+        contact_name=record.contact_name,
+        phone_number=record.phone_number,
+        started_at=record.started_at,
+        occurred_at=record.occurred_at,
+        message_count=record.message_count,
+        inbound_count=record.inbound_count,
+        last_direction=record.last_direction,
+        last_preview=record.last_preview,
+        messages=[
+            PevSmsMessageRead(
+                message_id=m.message_id,
+                occurred_at=m.occurred_at,
+                direction=m.direction,
+                body=m.body,
+            )
+            for m in record.messages
+        ],
+    )
+
+
+def _sms_title(record: PevSmsThreadRecord) -> str:
+    if record.inbound_count == 0:
+        return "Texted employer"
+    return "Employer replied by text"
+
+
+def _sms_description(record: PevSmsThreadRecord) -> str | None:
+    """The preview line, attributed so it is clear who said it."""
+    if not record.last_preview:
+        return None
+    who = "Employer" if record.last_direction == "inbound" else "You"
+    return f"{who}: {record.last_preview}"
+
+
+def _call_responses_by_message(
+    responses: list[PevResponse],
+) -> dict[int, PevResponse]:
+    """Phone-channel responses keyed by the call message each was recorded from.
+
+    Only these rows have a ``uc_message_id``, and it is how a stored verdict
+    and its follow-up task find their way onto the right entry in the call log.
+    """
+    return {
+        r.uc_message_id: r
+        for r in responses
+        if r.channel == PevResponseChannel.call and r.uc_message_id is not None
+    }
+
+
+def _pev_call_scope(pev_req: PevRequest, employer_phone: str | None) -> PevCallScope:
+    """The window of time a PEV request may claim calls to its employer in.
+
+    Opens when the request was created and closes when it was verified: one
+    employer phone can serve two drivers' requests, and an unbounded match
+    would show every call ever placed to that employer on both pages.
+    """
+    return PevCallScope(
+        pev_request_id=pev_req.id,
+        phone=employer_phone,
+        since=pev_req.created_at,
+        until=pev_req.completed_at,
+    )
+
+
+def _to_call_read(
+    record: PevCallRecord,
+    calls_by_message: dict[int, PevResponse] | None = None,
+) -> PevCallHistoryRead:
+    response = (calls_by_message or {}).get(record.message_id)
+    return PevCallHistoryRead(
+        response_id=response.id if response else None,
+        message_id=record.message_id,
+        conversation_id=record.conversation_id,
+        inbox_id=record.inbox_id,
+        call_sid=record.call_sid,
+        occurred_at=record.occurred_at,
+        direction=record.direction,
+        status=record.status,
+        duration_seconds=record.duration_seconds,
+        is_voicemail=record.is_voicemail,
+        contact_name=record.contact_name,
+        phone_number=record.phone_number,
+        has_recording=record.has_recording,
+        transcript_status=record.transcript_status,
+        summary_status=record.summary_status,
+        summary=record.summary,
+        key_points=record.key_points,
+    )
+
+
+def _format_call_duration(seconds: int | None) -> str | None:
+    if not seconds:
+        return None
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def _call_title(record: PevCallRecord) -> str:
+    if record.is_voicemail:
+        return "Voicemail from employer"
+    if record.status in ("no-answer", "busy"):
+        return "Call not answered"
+    if record.status in ("failed", "canceled"):
+        return "Call failed"
+    return "Called employer" if record.direction == "outbound" else "Employer called"
+
+
+def _call_status_note(record: PevCallRecord) -> str | None:
+    """Why this entry has no summary yet, when it has none."""
+    if record.summary_status == "processing":
+        return "Summary in progress"
+    if record.transcript_status == "processing":
+        return "Transcribing the recording"
+    if record.summary_status == "failed":
+        return "Summary unavailable"
+    if not record.has_recording:
+        return "No recording was kept for this call"
+    return None
+
+
+def _call_description(record: PevCallRecord) -> str | None:
+    """The line that stands in for the note a recruiter used to have to type.
+
+    The AI summary when there is one, and otherwise why there is not one yet,
+    so the entry is never blank while the transcript and summary catch up. It
+    carries neither the duration nor the number: both are fields of their own
+    on the event, and every reader already shows them beside this line.
+    """
+    return record.summary or _call_status_note(record)
+
+
+_VERDICT_LABELS = {
+    "confirmed": "Employment confirmed",
+    "not_confirmed": "Employer did not confirm",
+    "unclear": "Inconclusive",
+}
+
+
+def _call_report_note(record: PevCallRecord, response: PevResponse | None) -> str:
+    """The PDF log's Notes cell for a matched call.
+
+    Unlike the timeline event, the report has no field of its own for how long
+    the call ran, so the duration is folded in here. Molly's verdict is folded
+    in too where the call was recorded as a verification: whether the employer
+    confirmed is the fact an auditor reads this row for.
+    """
+    duration = _format_call_duration(record.duration_seconds)
+    head = f"{_call_title(record)} ({duration})" if duration else _call_title(record)
+    detail = _call_description(record)
+    note = f"{head} — {detail}" if detail else head
+    label = _VERDICT_LABELS.get(response.ai_verdict) if response else None
+    return f"{note} [{label}]" if label else note
+
+
+def _sms_report_note(thread: PevSmsThreadRecord, response: PevResponse | None) -> str:
+    """The PDF log's Notes cell for a text exchange."""
+    counted = (
+        f"{thread.message_count} message{'' if thread.message_count == 1 else 's'}"
+    )
+    head = f"Text exchange ({counted})"
+    detail = _sms_description(thread)
+    note = f"{head} — {detail}" if detail else head
+    label = _VERDICT_LABELS.get(response.ai_verdict) if response else None
+    return f"{note} [{label}]" if label else note
 
 
 def _build_pev_timeline_events(
@@ -189,6 +480,8 @@ def _build_pev_timeline_events(
     scheduled_sends: list[PevScheduledSend],
     responses: list[PevResponse] | None = None,
     tasks_by_id: dict[int, Task] | None = None,
+    calls: list[PevCallRecord] | None = None,
+    sms_threads: list[PevSmsThreadRecord] | None = None,
 ) -> list[PevTimelineEventRead]:
     events: list[PevTimelineEventRead] = []
     tasks_by_id = tasks_by_id or {}
@@ -241,7 +534,14 @@ def _build_pev_timeline_events(
             )
         )
 
+    calls_by_message = _call_responses_by_message(list(responses or []))
+
     for response in responses or []:
+        # A phone or text answer is a PevResponse too, but each belongs on its
+        # own entry — rendering it here as well would show the verification
+        # twice.
+        if response.channel != PevResponseChannel.email:
+            continue
         task = tasks_by_id.get(response.task_id) if response.task_id else None
         task_status = getattr(task.status, "value", None) if task else None
         preview = (response.body_text or "").strip()
@@ -261,6 +561,34 @@ def _build_pev_timeline_events(
                 ai_verdict=response.ai_verdict,
                 ai_recommend_complete=response.ai_recommend_complete,
                 ai_summary=response.ai_summary,
+            )
+        )
+
+    for record in calls or []:
+        events.append(
+            PevTimelineEventRead(
+                id=f"call-{record.message_id}",
+                type="call_history",
+                occurred_at=record.occurred_at,
+                status=record.status,
+                title=_call_title(record),
+                description=_call_description(record),
+                call=_to_call_read(record, calls_by_message),
+            )
+        )
+
+    sms_by_conversation = _sms_responses_by_conversation(list(responses or []))
+
+    for thread in sms_threads or []:
+        events.append(
+            PevTimelineEventRead(
+                id=f"sms-{thread.conversation_id}",
+                type="sms_thread",
+                occurred_at=thread.occurred_at,
+                status="received" if thread.inbound_count else "sent",
+                title=_sms_title(thread),
+                description=_sms_description(thread),
+                sms=_to_sms_read(thread, sms_by_conversation),
             )
         )
 
@@ -523,6 +851,33 @@ async def list_pev_requests(
         tasks_result = await db.exec(select(Task).where(Task.id.in_(response_task_ids)))
         tasks_by_id = {t.id: t for t in tasks_result.all()}
 
+    links_by_pev = await _links_by_pev(db, pev_ids)
+
+    # Bulk-match the Inbox call history for every request in one pass, using
+    # the employer phones already loaded above, and pin the calls that have
+    # already been recorded as verifications so an edited phone number cannot
+    # drop one off the log.
+    history_by_pev = await load_pev_contact_history(
+        db,
+        carrier_id=client_id_val,
+        scopes=[
+            _pev_call_scope(
+                p,
+                effective_employer_phone(p, emp_histories.get(p.employment_history_id)),
+            )
+            for p in pev_requests
+        ],
+        pinned_messages={
+            p.id: set(_call_responses_by_message(responses_by_pev.get(p.id, [])))
+            for p in pev_requests
+        },
+        pinned_conversations={
+            p.id: set(_sms_responses_by_conversation(responses_by_pev.get(p.id, [])))
+            for p in pev_requests
+        },
+        linked_conversations=links_by_pev,
+    )
+
     enriched = []
     for pev_req in pev_requests:
         enriched.append(
@@ -534,6 +889,7 @@ async def list_pev_requests(
                 preloaded_scheduled_sends=schedules_by_pev.get(pev_req.id, []),
                 preloaded_responses=responses_by_pev.get(pev_req.id, []),
                 tasks_by_id=tasks_by_id,
+                preloaded_history=history_by_pev.get(pev_req.id),
             )
         )
     return enriched
@@ -624,6 +980,7 @@ async def send_pev_request(
                 pev_request=pev_req,
                 triggered_by_user_id=current_user.id,
             )
+            await refresh_pev_summary(db, pev_req.id)
             await db.refresh(pev_req)
             return await _enrich_pev_request(db, pev_req)
 
@@ -633,6 +990,9 @@ async def send_pev_request(
         method=PevAttemptMethod.manual,
         triggered_by_user_id=current_user.id,
     )
+    # A send changes where the verification stands ("sent twice, no reply"), so
+    # the summary is re-read before the response is built.
+    await refresh_pev_summary(db, pev_req.id)
     await db.refresh(pev_req)
     return await _enrich_pev_request(db, pev_req)
 
@@ -652,12 +1012,17 @@ async def update_pev_request(
     pev_id: int,
     body: PevUpdateRequest,
 ) -> Any:
-    """Update employer email and/or retry interval on a PEV request.
+    """Update employer contact details and/or retry interval on a PEV request.
 
     PEV records are independent of the Driver Application — changes here
     do NOT sync back to the linked EmploymentHistory record.  When the
     retry interval is updated and the PEV has been sent, ``next_retry_at``
     is recalculated relative to the last successful attempt.
+
+    ``employer_phone`` is the number the page's call and text actions dial and
+    the number a reply is matched against, so correcting it here immediately
+    changes what the contact log matches. Sending an empty string clears the
+    override and restores the fallback to the application's number.
     """
     pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
 
@@ -666,6 +1031,14 @@ async def update_pev_request(
 
     if "employer_email" in updated_fields:
         pev_req.employer_email = updated_fields["employer_email"]
+        needs_save = True
+
+    if "employer_phone" in updated_fields:
+        raw = updated_fields["employer_phone"]
+        # Blank means "no override" rather than "no phone": the application's
+        # number comes back, which is what a recruiter clearing the field is
+        # asking for.
+        pev_req.employer_phone = (raw or "").strip() or None
         needs_save = True
 
     if "retry_interval_days" in updated_fields:
@@ -815,6 +1188,65 @@ async def cancel_pev_schedule(
 
 
 @router.post(
+    "/{pev_id}/conversations",
+    response_model=PevConversationLinkRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="link_pev_conversation",
+    openapi_extra=agent_action("NO_SIDE_EFFECT"),
+)
+async def link_pev_conversation(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    pev_id: int,
+    body: PevLinkConversationRequest,
+) -> Any:
+    """Record that a UnifiedChat conversation was opened for this PEV.
+
+    Called by the PEV screen the moment it starts a call or a text. Every other
+    tie between a PEV and a thread is inferred from the employer's phone number
+    and the carrier stamped on the message — and a conversation opened on the
+    shared platform inbox carries no carrier at all, so without this the call
+    would reach the Inbox and nothing else. Stating the link also survives the
+    employer's number later being corrected.
+
+    Idempotent: linking the same thread twice returns the existing row.
+    """
+    pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
+
+    conversation = await UcConversation.find(db, body.conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    # A conversation on the shared platform inbox has no carrier of its own, and
+    # that is the case this route exists for — so only a conversation claimed by
+    # *another* carrier is refused.
+    if conversation.carrier_id is not None and conversation.carrier_id != client.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    link = await pev_service.link_conversation(
+        db,
+        pev_req.id,
+        conversation.id,
+        created_by_user_id=current_user.id,
+    )
+    if link is None:
+        raise HTTPException(status_code=404, detail="PEV request not found")
+
+    # The thread is now part of this PEV's history, so the summary that reads
+    # that history is stale.
+    await refresh_pev_summary(db, pev_req.id)
+
+    logger.info(
+        "pev_conversation_link_created",
+        pev_request_id=pev_req.id,
+        conversation_id=conversation.id,
+        user_id=current_user.id,
+    )
+    return link
+
+
+@router.post(
     "/{pev_id}/call-logs",
     response_model=PevAttemptRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
@@ -850,6 +1282,9 @@ async def create_pev_call_log(
         note=note,
     )
     await attempt.save(db)
+
+    # A logged note is contact too: it moves the count the summary quotes.
+    await refresh_pev_summary(db, pev_id)
 
     logger.info(
         "pev_call_log_created",
@@ -911,6 +1346,7 @@ async def send_all_pev_requests(
                 method=PevAttemptMethod.manual,
                 triggered_by_user_id=current_user.id,
             )
+            await refresh_pev_summary(db, pev_req.id)
             sent += 1
         except Exception as exc:
             error_msg = f"Failed for pev_request_id={pev_req.id}"
@@ -1118,6 +1554,52 @@ async def generate_pev_report(
     for attempt in all_attempts:
         attempts_by_pev[attempt.pev_request_id].append(attempt)
 
+    # Calls placed from the platform belong in the log the DOT auditor reads,
+    # the same as the ones a recruiter typed a note for. They are matched off
+    # the Inbox at report time for the same reason the page matches them live.
+    emp_hist_ids = [
+        p.employment_history_id
+        for p in pev_requests
+        if p.employment_history_id is not None
+    ]
+    employments: dict[int, EmploymentHistory] = {}
+    if emp_hist_ids:
+        eh_result = await db.exec(
+            select(EmploymentHistory).where(EmploymentHistory.id.in_(emp_hist_ids))
+        )
+        employments = {e.id: e for e in eh_result.all()}
+
+    verified_by_pev: dict[int, list[PevResponse]] = defaultdict(list)
+    if pev_ids:
+        phone_responses_result = await db.exec(
+            select(PevResponse).where(
+                PevResponse.pev_request_id.in_(pev_ids),
+                PevResponse.channel != PevResponseChannel.email,
+            )
+        )
+        for response in phone_responses_result.all():
+            verified_by_pev[response.pev_request_id].append(response)
+
+    history_by_pev = await load_pev_contact_history(
+        db,
+        carrier_id=client_id_val,
+        scopes=[
+            _pev_call_scope(
+                p, effective_employer_phone(p, employments.get(p.employment_history_id))
+            )
+            for p in pev_requests
+        ],
+        pinned_messages={
+            p.id: set(_call_responses_by_message(verified_by_pev.get(p.id, [])))
+            for p in pev_requests
+        },
+        pinned_conversations={
+            p.id: set(_sms_responses_by_conversation(verified_by_pev.get(p.id, [])))
+            for p in pev_requests
+        },
+        linked_conversations=await _links_by_pev(db, pev_ids),
+    )
+
     # Load carrier name for the report header
     carrier = await Client.find(db, client_id_val)
     carrier_name = carrier.name if carrier else f"Carrier #{client_id_val}"
@@ -1139,6 +1621,44 @@ async def generate_pev_report(
             }
             for a in attempts_by_pev.get(pev_req.id, [])
         ]
+        verified = verified_by_pev.get(pev_req.id, [])
+        call_responses_by_message = _call_responses_by_message(verified)
+        sms_responses_by_conversation = _sms_responses_by_conversation(verified)
+        history = history_by_pev.get(pev_req.id) or PevContactHistory()
+        attempt_dicts.extend(
+            {
+                "sent_at": record.occurred_at,
+                "method": PevAttemptMethod.phone_call.value,
+                "success": record.status == "completed",
+                "email_sent_to": None,
+                "phone_number": record.phone_number,
+                "note": _call_report_note(
+                    record, call_responses_by_message.get(record.message_id)
+                ),
+                "error_message": None,
+            }
+            for record in history.calls
+        )
+        # A text exchange is one row in the log, the way it is one entry on the
+        # page. ``phone_call`` is reused as the method because the report's
+        # legend has no SMS label and the note says which it was — adding a
+        # value to that native enum is a migration this feature does not need.
+        attempt_dicts.extend(
+            {
+                "sent_at": thread.occurred_at,
+                "method": PevAttemptMethod.phone_call.value,
+                "success": thread.inbound_count > 0,
+                "email_sent_to": None,
+                "phone_number": thread.phone_number,
+                "note": _sms_report_note(
+                    thread,
+                    sms_responses_by_conversation.get(thread.conversation_id),
+                ),
+                "error_message": None,
+            }
+            for thread in history.sms_threads
+        )
+        attempt_dicts.sort(key=lambda a: _as_aware_utc(a["sent_at"]))
         pev_request_dicts.append(
             {
                 "employer_name": pev_req.employer_name or "Unknown Employer",

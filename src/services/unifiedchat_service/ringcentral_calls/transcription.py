@@ -27,6 +27,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
+from src.services.pev_contact_history import handle_pev_call_transcript
 from src.services.unifiedchat_service.calls.audio_transcription import (
     TRANSCRIPTION_MODEL_SPEC,
     transcribe_audio,
@@ -128,6 +129,11 @@ class RingCentralTranscriptionService:
             await message.save(self.db)
 
             await self._dispatch_message_updated(message, attrs)
+
+            # Same rule as the Twilio path: a PEV call is an employer
+            # response, so it raises the recruiter's follow-up task and does
+            # not leave its summary on demand.
+            await handle_pev_call_transcript(self.db, message)
 
             duration_seconds = 0
             try:

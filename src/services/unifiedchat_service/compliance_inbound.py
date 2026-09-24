@@ -153,6 +153,11 @@ async def capture_compliance_reply(
             db, match.record_id, **reply
         )
         if pev_response is not None:
+            # The reply is recorded; now re-read the whole history it is part of
+            # so the PEV's one summary and one task reflect it.
+            from src.services.pev_contact_history import refresh_pev_summary
+
+            await refresh_pev_summary(db, pev_response.pev_request_id)
             logger.info(
                 "email_task_captured_pev_reply",
                 to_address=to_address,

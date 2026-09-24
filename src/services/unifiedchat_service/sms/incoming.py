@@ -10,6 +10,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
+from src.services.pev_contact_history import handle_pev_sms
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
     ContactInboxBuilder,
 )
@@ -158,6 +159,12 @@ class SmsIncomingMessageService:
                 "event": UcEventType.INBOX_UPDATED.value,
             },
         )
+
+        # A text from a PEV employer is that employer answering a verification
+        # request, so it raises the recruiter's follow-up task exactly as an
+        # emailed reply does. Reads the whole exchange, not this one message:
+        # the answer commonly arrives across several texts.
+        await handle_pev_sms(self.db, message)
 
     async def _set_contact(self, phone_number: str, name: str | None):
         builder = ContactInboxBuilder(

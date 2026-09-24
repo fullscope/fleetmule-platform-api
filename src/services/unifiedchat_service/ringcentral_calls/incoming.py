@@ -433,6 +433,13 @@ class RingCentralCallStatusService:
             message.status = MessageStatus.delivered
         await message.save(self.db)
 
+        # Same as the Twilio path: an unanswered call still moves the PEV
+        # summary, and it never reaches the transcript path.
+        if is_terminal:
+            from src.services.pev_contact_history import handle_pev_call_outcome
+
+            await handle_pev_call_outcome(self.db, message)
+
         # Re-emit the caller identity on every transition so the UI's terminal
         # toast ("Call with … ended") and modal can render the contact instead
         # of falling back to "Unknown". ``from``/``to`` were stamped on the

@@ -8,6 +8,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
+from src.services.pev_contact_history import handle_pev_call_outcome
 from src.services.unifiedchat_service.usage_tracking import track_call_completed
 
 logger = structlog.get_logger(__name__)
@@ -142,6 +143,13 @@ class CallStatusService:
                 UcEventType.INBOX_UPDATED,
                 inbox_updated_event,
             )
+
+        # A call to a PEV employer moves that verification's summary whether or
+        # not anybody picked up: "called at 14:05, no answer" is the thing the
+        # recruiter needs to read, and an unanswered call leaves no recording
+        # and so never reaches the transcript path.
+        if call_status in _TERMINAL_STATUSES:
+            await handle_pev_call_outcome(self.db, message)
 
         if call_status == "completed" and duration_int and message.inbox_id:
             inbox = await UcInbox.find(self.db, message.inbox_id)

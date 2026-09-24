@@ -23,6 +23,20 @@ def _make_mock_db():
     return _fake_get_async_db, mock_session
 
 
+def _patch_reconcile(count: int = 0):
+    """Stub the summary-reconcile pass the worker also runs.
+
+    It issues real queries against the session, which these tests mock. What
+    they cover is the worker awaiting its two services and logging the result;
+    the reconcile itself is covered against a real database in
+    ``tests/integration/test_pev_contact_history.py``.
+    """
+    return patch(
+        "src.services.pev_contact_history.reconcile_stale_pev_summaries",
+        AsyncMock(return_value=count),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -48,6 +62,7 @@ class TestProcessPevRetries:
                 "fleetmule_core.services.pev_service.pev_service",
                 mock_pev_service,
             ),
+            _patch_reconcile(),
         ):
             from src.workers.tasks.pev_retry import _process_pev_retries
 
@@ -74,6 +89,7 @@ class TestProcessPevRetries:
                 mock_pev_service,
             ),
             patch("src.workers.tasks.pev_retry.logger") as mock_logger,
+            _patch_reconcile(),
         ):
             from src.workers.tasks.pev_retry import _process_pev_retries
 
@@ -83,6 +99,7 @@ class TestProcessPevRetries:
             "pev_followups_processed",
             retry_count=3,
             scheduled_count=2,
+            summaries_reconciled=0,
         )
 
     async def test_process_pev_retries_logs_when_only_retries_nonzero(self):
@@ -103,6 +120,7 @@ class TestProcessPevRetries:
                 mock_pev_service,
             ),
             patch("src.workers.tasks.pev_retry.logger") as mock_logger,
+            _patch_reconcile(),
         ):
             from src.workers.tasks.pev_retry import _process_pev_retries
 
@@ -128,6 +146,7 @@ class TestProcessPevRetries:
                 mock_pev_service,
             ),
             patch("src.workers.tasks.pev_retry.logger") as mock_logger,
+            _patch_reconcile(),
         ):
             from src.workers.tasks.pev_retry import _process_pev_retries
 
@@ -158,6 +177,7 @@ class TestProcessPevRetries:
                 "fleetmule_core.services.pev_service.pev_service",
                 mock_pev_service,
             ),
+            _patch_reconcile(),
         ):
             from src.workers.tasks.pev_retry import _process_pev_retries
 
@@ -183,6 +203,7 @@ class TestProcessPevRetries:
                 "fleetmule_core.services.pev_service.pev_service",
                 mock_pev_service,
             ),
+            _patch_reconcile(),
         ):
             from src.workers.tasks.pev_retry import _process_pev_retries
 

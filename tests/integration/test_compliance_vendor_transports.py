@@ -286,7 +286,13 @@ class TestPevThreadCorrelation:
             )
         ).first()
         assert response is not None
-        assert response.task_id is not None
+        # What this test is about: the reply correlated to *this* request on the
+        # mailbox's own thread id. The follow-up task is deliberately not
+        # asserted here — it belongs to the PEV rather than to the reply, and it
+        # is raised by the summary refresh, which needs a model call this test
+        # does not stub. ``test_pev_reply.py`` covers that end.
+        assert response.provider_thread_id == GMAIL_THREAD_ID
+        assert response.from_email == "verifications@oldtrucking.example.com"
 
 
 class TestThreadIdStaysInTenant:

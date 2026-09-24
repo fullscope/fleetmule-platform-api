@@ -36,6 +36,7 @@ from twilio.base.exceptions import TwilioRestException
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
+from src.services.pev_contact_history import handle_pev_call_transcript
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
 from src.services.unifiedchat_service.providers.twilio_provider import (
     build_twilio_client_for_inbox,
@@ -527,6 +528,13 @@ class CallTranscriptCompletedService:
             await message.save(self.db)
 
             await self._dispatch_message_updated(message, attrs)
+
+            # A call to a PEV employer is an employer's answer to a
+            # verification request: it gets its summary now rather than waiting
+            # for an operator to open the Call Summary tab, and the transcript
+            # is recorded, read and turned into the recruiter's follow-up task
+            # exactly as an emailed reply would be.
+            await handle_pev_call_transcript(self.db, message)
 
             # Usage tracking — duration covers the recording the transcript
             # ran on (uses the call_duration captured by the status webhook).

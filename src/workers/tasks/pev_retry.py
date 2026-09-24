@@ -30,9 +30,22 @@ async def _process_pev_retries():
     async with get_async_db() as db:
         retry_count = await pev_service.process_retries(db)
         scheduled_count = await pev_service.process_scheduled_sends(db)
-        if retry_count or scheduled_count:
+
+        # Both passes report counts rather than the ids they sent to, so the
+        # summaries they moved are picked up here by comparing each request's
+        # summary against its newest attempt. Also the backstop for any contact
+        # surface that forgets to refresh: the result is a summary one beat
+        # behind rather than one that is silently wrong.
+        from src.services.pev_contact_history import (
+            reconcile_stale_pev_summaries,
+        )
+
+        reconciled = await reconcile_stale_pev_summaries(db)
+
+        if retry_count or scheduled_count or reconciled:
             logger.info(
                 "pev_followups_processed",
                 retry_count=retry_count,
                 scheduled_count=scheduled_count,
+                summaries_reconciled=reconciled,
             )
