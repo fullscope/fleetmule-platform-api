@@ -170,6 +170,134 @@ class TestCreateCarrier:
         assert get_resp.json()["id"] == carrier_id
 
     @pytest.mark.asyncio
+    async def test_create_carrier_duplicate_usdot_names_the_field(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A USDOT collision returns 409 and says which number is taken."""
+        user = await _make_user(
+            db, email="dupdot@example.com", role=SystemRoleEnum.user
+        )
+        existing = await _make_carrier(db, name="Incumbent Carrier")
+        await db.commit()
+        token = _token_for(user)
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={"name": "Duplicate DOT", "usdot_number": existing.usdot_number},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert "USDOT number" in detail
+        assert existing.usdot_number in detail
+        # The incumbent carrier is membership-scoped — never name it.
+        assert "Incumbent Carrier" not in detail
+
+    @pytest.mark.asyncio
+    async def test_create_carrier_duplicate_mc_names_the_field(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """An MC collision returns 409 and points at the MC number, not USDOT."""
+        import uuid
+
+        user = await _make_user(db, email="dupmc@example.com", role=SystemRoleEnum.user)
+        existing = await _make_carrier(db, name="MC Incumbent")
+        existing.mc_number = "MC-654321"
+        await existing.save(db)
+        await db.commit()
+        token = _token_for(user)
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={
+                "name": "Duplicate MC",
+                "usdot_number": uuid.uuid4().hex[:7],
+                "mc_number": "MC-654321",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert "MC number" in detail
+        assert "MC-654321" in detail
+        assert "USDOT" not in detail
+
+    @pytest.mark.asyncio
+    async def test_create_carrier_number_of_closed_carrier_says_closed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A number held by a closed carrier is not answered "ask to be added"."""
+        from datetime import UTC, datetime
+
+        user = await _make_user(db, email="dupclosed@example.com")
+        existing = await _make_carrier(db, name="Closed Incumbent")
+        existing.deleted_at = datetime.now(UTC)
+        await existing.save(db)
+        await db.commit()
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={"name": "Reuse DOT", "usdot_number": existing.usdot_number},
+            headers={"Authorization": f"Bearer {_token_for(user)}"},
+        )
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert "closed" in detail
+        assert "add you" not in detail
+
+    @pytest.mark.asyncio
+    async def test_create_carrier_usdot_race_past_precheck_names_the_field(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A duplicate that slips past the pre-check still 409s naming USDOT."""
+        from src.api.v1.endpoints import carriers as carriers_module
+
+        async def _nobody_holds_it(*_args, **_kwargs):
+            return None
+
+        monkeypatch.setattr(carriers_module, "_find_number_holder", _nobody_holds_it)
+        user = await _make_user(db, email="duprace@example.com")
+        existing = await _make_carrier(db, name="Race Incumbent")
+        await db.commit()
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={"name": "Race DOT", "usdot_number": existing.usdot_number},
+            headers={"Authorization": f"Bearer {_token_for(user)}"},
+        )
+
+        assert response.status_code == 409
+        assert "USDOT number" in response.json()["detail"]
+
+    def test_usdot_violation_matches_postgres_constraint_name_exactly(self):
+        """asyncpg reports the index name; only the USDOT index counts."""
+        from sqlalchemy.exc import IntegrityError
+
+        from src.api.v1.endpoints.carriers import _is_usdot_violation
+
+        def pg_error(constraint: str) -> IntegrityError:
+            driver = Exception("duplicate key value violates unique constraint")
+            driver.constraint_name = constraint
+            adapted = Exception(str(driver))
+            adapted.__cause__ = driver
+            return IntegrityError("INSERT ...", {}, adapted)
+
+        assert _is_usdot_violation(pg_error("ix_carriers_usdot_number"))
+        assert not _is_usdot_violation(pg_error("uq_carriers_usdot_alias"))
+
+    @pytest.mark.asyncio
     async def test_create_carrier_unauthenticated_returns_401(
         self,
         client: AsyncClient,

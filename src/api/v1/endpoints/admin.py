@@ -37,6 +37,7 @@ async def list_users(
     sort: SortParams = Depends(),
     search: str | None = Query(None, max_length=200),
     role: list[SystemRoleEnum] | None = Query(None),
+    is_active: bool | None = Query(None),
 ) -> Any:
     """List all users (admin only).
 
@@ -46,6 +47,9 @@ async def list_users(
     ``role`` restricts results to the given system roles (repeatable, e.g.
     ``?role=admin&role=super_admin``). The super_admin visibility rule below
     still applies on top of it.
+
+    ``is_active`` restricts results to active or to deactivated accounts;
+    omitted, both are listed.
     """
     stmt = select(User)
     # Non-super-admins cannot see super_admin users (RBV2.7: filter via users.role column).
@@ -54,6 +58,9 @@ async def list_users(
 
     if role:
         stmt = stmt.where(col(User.role).in_(role))
+
+    if is_active is not None:
+        stmt = stmt.where(col(User.is_active).is_(is_active))
 
     if search:
         search_term = f"%{escape_ilike(search)}%"

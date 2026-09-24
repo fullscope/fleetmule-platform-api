@@ -13,7 +13,7 @@ support the new member-management endpoints.
 
 from datetime import datetime
 
-from fleetmule_core.models.carrier import AuthorityStatus
+from fleetmule_core.models.carrier import AuthorityStatus, CarrierLifecycleStatus
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
@@ -114,10 +114,25 @@ class CarrierTransferOwnership(BaseModel):
     new_owner_user_id: int
 
 
+class CarrierClosedRead(BaseModel):
+    """What archiving or deleting a carrier did to its members.
+
+    ``caller_deactivated`` is set when the caller was one of them — a carrier
+    owner closing their only carrier — so the client can sign them out rather
+    than wait for the next request to 401.
+    """
+
+    deactivated_user_ids: list[int]
+    caller_deactivated: bool
+
+
 class AdminCarrierRead(CarrierRead):
     """Extended carrier schema for admin listing with member count."""
 
     member_count: int = 0
+    status: CarrierLifecycleStatus = CarrierLifecycleStatus.active
+    archived_at: datetime | None = None
+    deleted_at: datetime | None = None
 
 
 # ---------------------------------------------------------------------------
