@@ -232,13 +232,23 @@ async def list_drivers(
     operation_id="create_driver",
     openapi_extra=agent_action("create_candidate"),
 )
+# ``driver_service.create_driver`` takes the application-backed keys out of the
+# payload before building the ``Driver`` row — see
+# ``schemas.driver.APPLICATION_BACKED_FIELDS``.  Kept out of the docstring: that
+# goes to the MCP tool description in full, and this is for the next maintainer.
 async def create_driver(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     driver_in: DriverCreate,
     client: ClientDep,
 ) -> Any:
-    """Create a new driver under this client."""
+    """Create a new driver under this client. Address (street_address, city,
+    state_province, zip_postal) and endorsements are stored on the driver's
+    application record, so the response does not echo them; a 200 means
+    they were saved. Send the address as those four separate parts, never
+    as one line — an MVR or drug-screen order reads it from there and is
+    refused naming whichever part is missing.
+    """
     try:
         data = driver_in.model_dump()
         await resolve_recruiter_assignment(db, client.id, data)
@@ -341,7 +351,16 @@ async def update_driver(
     driver: DriverDep,
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Update a driver."""
+    """Update a driver. Address (street_address, city, state_province, zip_postal)
+    and endorsements are stored on the driver's application record, so the
+    response does not echo them; a 200 means they were saved. Send the
+    address as those four separate parts, never as one line — an MVR or
+    drug-screen order reads it from there and is refused naming whichever
+    part is missing.
+
+    An explicit null on any of those five clears the stored value, if one is
+    stored; omitting the key leaves it alone.
+    """
     try:
         from fleetmule_core.services.driver_service import CDL_FIELDS, COMPLIANCE_FIELDS
 

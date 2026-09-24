@@ -404,6 +404,106 @@ class TestGeneratedManifestIsClean:
                     f"({len(summary)} chars) — it fell below the truncation."
                 )
 
+    def test_the_address_steering_survives_the_summary_truncation(self):
+        """ENG-845: the four person-write tools take an address, in four parts.
+
+        Each thing named here fails differently if it falls below the cut.
+        The field names are how a model knows the parameters exist at all on
+        the sub-agent surface; "four separate parts" is what stops it sending
+        the one-line address a CDL prints, which lands entirely in
+        ``street_address`` and leaves the MVR refusing on city and ZIP; and
+        the note that the response does not echo them is what stops a correct
+        write being reported as a failed one, since ``DriverRead`` is built
+        from the ``drivers`` row and these live on the application.
+
+        Read off the committed file rather than the source docstring, because
+        the file is what ``fm-agents`` builds its tools from — and these four
+        summaries sit close to the cap, so a sentence added to any of them
+        pushes an earlier one out.
+        """
+        import json  # noqa: PLC0415
+
+        manifest_path = (
+            Path(__file__).resolve().parents[2]
+            / "artifacts"
+            / "agent_tool_manifest.json"
+        )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        by_id = {t["operation_id"]: t for t in manifest["tools"]}
+
+        phrases = [
+            "street_address",
+            "city",
+            "state_province",
+            "zip_postal",
+            "endorsements",
+            "four separate parts",
+            "does not echo them",
+        ]
+        for operation_id in (
+            "create_driver",
+            "update_driver",
+            "create_candidate",
+            "update_candidate",
+        ):
+            tool = by_id.get(operation_id)
+            assert tool is not None, f"{operation_id} left the manifest"
+            summary = tool["summary"]
+            assert not summary.endswith("..."), (
+                f"{operation_id}: the summary was truncated ({len(summary)} "
+                "chars) — shorten the docstring's lead paragraph."
+            )
+            for phrase in phrases:
+                assert phrase in summary, (
+                    f"{operation_id}: {phrase!r} is not in the shipped summary "
+                    f"({len(summary)} chars) — it fell below the truncation."
+                )
+
+    def test_the_address_parameters_carry_their_own_descriptions(self):
+        """The summary has 400 characters; the parameters have their own text.
+
+        The residence state is the one a model gets wrong: a CDL prints both
+        the issuing state and the holder's, and sending the issuing one orders
+        the MVR against the wrong state's records. That distinction does not
+        fit in the summary, so it lives on ``state_province`` itself, which is
+        what a model reads when filling the argument.
+        """
+        import json  # noqa: PLC0415
+
+        manifest_path = (
+            Path(__file__).resolve().parents[2]
+            / "artifacts"
+            / "agent_tool_manifest.json"
+        )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        by_id = {t["operation_id"]: t for t in manifest["tools"]}
+
+        for operation_id in (
+            "create_driver",
+            "update_driver",
+            "create_candidate",
+            "update_candidate",
+        ):
+            props = by_id[operation_id]["parameters_json_schema"]["properties"]
+            for name in (
+                "street_address",
+                "city",
+                "state_province",
+                "zip_postal",
+                "endorsements",
+            ):
+                assert props[name].get("description"), (
+                    f"{operation_id}.{name} ships with no description — a model "
+                    "filling it has only the parameter name to go on"
+                )
+
+            state = props["state_province"]["description"]
+            assert "not the state that issued the licence" in state
+            assert "license_state" in state
+            # Restrictions have no field anywhere; without this the model puts
+            # them in whichever parameter looks closest.
+            assert "notes" in props["endorsements"]["description"]
+
     def test_committed_manifest_publishes_the_marker(self):
         """Consumers read the marker from the file, so the file must carry it."""
         import json  # noqa: PLC0415

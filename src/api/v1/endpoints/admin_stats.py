@@ -14,9 +14,14 @@ tag, so the ``TagFilter`` prefix allowlist hides it automatically (precedent:
 from typing import Any
 
 import structlog
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from fleetmule_core.models.billing import UserBillingAccount
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import (
+    CarrierLifecycleStatus,
+    carrier_status,
+    carrier_status_clause,
+)
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import (
     Driver,
@@ -27,7 +32,7 @@ from fleetmule_core.models.driver import (
 )
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
-from sqlalchemy import distinct, func
+from sqlalchemy import distinct, func, or_
 from sqlmodel import col, select
 
 from src.api.deps import AsyncSessionDep, SuperAdminUser
@@ -114,14 +119,18 @@ async def _activity_counts(
 async def get_admin_hierarchy(
     db: AsyncSessionDep,
     current_user: SuperAdminUser,
+    lifecycle: list[CarrierLifecycleStatus] | None = Query(None, alias="status"),
 ) -> Any:
     """Return the full users<->carriers hierarchy (super_admin only).
 
-    Bulk queries only — no N+1. Soft-deleted carriers (``deleted_at IS NOT
-    NULL``) are excluded, so membership edges are scoped to the surviving
-    carrier set. Balances come from ``UserBillingAccount`` and are mapped to
-    users directly and to carriers via ``owner_id``.
+    Bulk queries only — no N+1. Only carriers whose status is in ``status``
+    (repeatable; ``active`` when omitted) are returned, and membership edges
+    are scoped to that carrier set. Users are returned whether active or not,
+    so an archived carrier still lists the members its archive deactivated.
+    Balances come from ``UserBillingAccount`` and are mapped to users directly
+    and to carriers via ``owner_id``.
     """
+    statuses = lifecycle or [CarrierLifecycleStatus.active]
     # Service accounts are left out here as in the member counts below, so a
     # carrier's member count equals the membership edges it is listed with.
     users = (
@@ -129,7 +138,13 @@ async def get_admin_hierarchy(
     )
 
     carriers = (
-        (await db.execute(select(Client).where(Client.deleted_at.is_(None))))
+        (
+            await db.execute(
+                select(Client).where(
+                    or_(*(carrier_status_clause(st) for st in set(statuses)))
+                )
+            )
+        )
         .scalars()
         .all()
     )
@@ -144,10 +159,9 @@ async def get_admin_hierarchy(
             )
             .join(CarrierRole, UserCarrierRole.carrier_role_id == CarrierRole.id)
             .join(User, User.id == UserCarrierRole.user_id)
-            # Scope membership edges to the surviving (non-soft-deleted)
-            # carrier set — otherwise a membership row for a soft-deleted
-            # carrier would leak in even though the carrier itself is
-            # excluded above.
+            # Scope membership edges to the carrier set returned above —
+            # otherwise a membership row for a filtered-out carrier would leak
+            # in even though the carrier itself is excluded.
             .where(
                 col(UserCarrierRole.carrier_id).in_(carrier_ids),
                 not_service_account(),
@@ -204,6 +218,7 @@ async def get_admin_hierarchy(
             member_count=member_counts.get(c.id, 0),
             owner_balance_cents=balances.get(c.owner_id) if c.owner_id else None,
             created_at=c.created_at,
+            status=carrier_status(c),
         )
         for c in carriers
     ]
