@@ -87,6 +87,8 @@ import structlog
 from fastmcp.server.auth import AccessToken, TokenVerifier
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from src.utils.secret_compare import secrets_equal
+
 if TYPE_CHECKING:
     from src.mcp.jti_cache import JtiCache
 
@@ -158,7 +160,7 @@ def _verify_bot_token(token: str, bot_api_key: str) -> str | None:
         telegram_user_id.encode(),
         hashlib.sha256,
     ).hexdigest()
-    if not hmac.compare_digest(provided_sig, expected_sig):
+    if not secrets_equal(provided_sig, expected_sig):
         return None
     return telegram_user_id
 

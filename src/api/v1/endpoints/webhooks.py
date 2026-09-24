@@ -20,6 +20,7 @@ from src.api.deps import AsyncSessionDep
 from src.api.v1.endpoints.auth import limiter
 from src.services import subscription_webhook
 from src.settings import get_settings
+from src.utils.secret_compare import secrets_equal
 from src.utils.svix_sig import verify_svix_signature
 
 if TYPE_CHECKING:
@@ -45,7 +46,7 @@ def _verify_checkr_signature(body: bytes, header: str, secret: str) -> bool:
         return False
     expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     received = header[len("sha256=") :]
-    return hmac.compare_digest(expected, received)
+    return secrets_equal(received, expected)
 
 
 @router.post("/checkr")
@@ -1518,7 +1519,7 @@ def _verify_samsara_signature(
         return False
     message = f"v1:{timestamp}:".encode() + body
     expected = "v1=" + hmac.new(secret, message, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    return secrets_equal(signature, expected)
 
 
 def _extract_samsara_condition_identity(payload: dict) -> dict[str, str | int | None]:
