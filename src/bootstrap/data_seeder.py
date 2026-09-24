@@ -1,6 +1,7 @@
 from datetime import UTC, date, datetime, timedelta
 
 import structlog
+from fleetmule_core.constants.required_documents import new_carrier_settings
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import (
     CandidateActivity,
@@ -520,7 +521,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             logger.info("seed_client_exists", name=name)
             continue
 
-        client = Client(**client_data)
+        client = Client(**client_data, settings=new_carrier_settings())
         db.add(client)
         await db.flush()
         await db.refresh(client)

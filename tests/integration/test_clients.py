@@ -1005,3 +1005,111 @@ class TestAssistantSettings:
         )
 
         assert response.status_code == 403
+
+
+class TestRequiredDocumentsBaseline:
+    """New carriers get the current default list; existing carriers keep theirs."""
+
+    async def _required_types(self, client: AsyncClient, token: str, carrier_id: int):
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier_id}/documents/required-types",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        return resp.json()
+
+    @pytest.mark.asyncio
+    async def test_new_carrier_gets_current_baseline_and_keeps_it_on_reset(
+        self, client: AsyncClient, db: AsyncSession, admin_token: str
+    ):
+        from fleetmule_core.constants.required_documents import (
+            CURRENT_REQUIRED_DOCUMENTS_BASELINE,
+            DEFAULT_REQUIRED_DOCUMENTS,
+            REQUIRED_DOCUMENTS_BASELINE_KEY,
+        )
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"name": "Baseline Fleet", "usdot_number": "9200001"},
+        )
+        assert response.status_code == 201
+        carrier_id = response.json()["id"]
+
+        carrier = await db.get(Client, carrier_id)
+        await db.refresh(carrier)
+        assert (
+            carrier.settings[REQUIRED_DOCUMENTS_BASELINE_KEY]
+            == CURRENT_REQUIRED_DOCUMENTS_BASELINE
+        )
+        # Resolved from the baseline, not copied: the section still reads as
+        # "Default" rather than "Custom" in the settings UI.
+        settings = await client.get(
+            f"/api/v1/carriers/{carrier_id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert settings.json()["required_documents"] is None
+        assert (
+            await self._required_types(client, admin_token, carrier_id)
+            == DEFAULT_REQUIRED_DOCUMENTS
+        )
+
+        # Customise, then Reset to Defaults: back to this carrier's baseline.
+        await client.patch(
+            f"/api/v1/carriers/{carrier_id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"required_documents": {"driver": ["Custom Doc"]}},
+        )
+        reset = await client.delete(
+            f"/api/v1/carriers/{carrier_id}/settings/required-documents",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert reset.status_code == 204
+        assert (
+            await self._required_types(client, admin_token, carrier_id)
+            == DEFAULT_REQUIRED_DOCUMENTS
+        )
+
+    @pytest.mark.asyncio
+    async def test_existing_carrier_keeps_legacy_lists_including_after_reset(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from fleetmule_core.constants.required_documents import (
+            LEGACY_REQUIRED_DOCUMENTS,
+        )
+
+        # A carrier row as it exists today: no baseline stamp.
+        existing = Client(name="Existing Fleet", usdot_number="9200002")
+        await existing.save(db)
+        db.add(
+            UserClientMembership(
+                user_id=admin_user.id, client_id=existing.id, access_scope="full"
+            )
+        )
+        await db.commit()
+        from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=existing)
+
+        assert (
+            await self._required_types(client, admin_token, existing.id)
+            == LEGACY_REQUIRED_DOCUMENTS
+        )
+
+        await client.patch(
+            f"/api/v1/carriers/{existing.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"required_documents": {"driver": ["Custom Doc"]}},
+        )
+        await client.delete(
+            f"/api/v1/carriers/{existing.id}/settings/required-documents",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert (
+            await self._required_types(client, admin_token, existing.id)
+            == LEGACY_REQUIRED_DOCUMENTS
+        )
