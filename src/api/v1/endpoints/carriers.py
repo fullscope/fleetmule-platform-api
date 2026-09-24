@@ -137,6 +137,33 @@ _OWNER_ROLE_ASSIGN_MESSAGE = (
 # ---------------------------------------------------------------------------
 
 
+def _resolve_telegram_bot_settings(raw: dict) -> dict:
+    """``fleetmule-core``'s telegram-bot resolver, with a pin-window fallback.
+
+    The resolver lands in a core release later than the pin this ships against,
+    and until it does there is nothing to call. The fallback hands the stored
+    block through and lets ``TelegramBotSettings`` fill the default in — the
+    same constant reached the same way — so for every value the settings
+    endpoint can store, the switch reads alike either side of the bump.
+
+    What it does not carry is the resolver's reading of a value that is not a
+    boolean, which only a writer bypassing that endpoint can leave behind:
+    ``model_validate`` coerces ``0`` and ``"false"`` to ``False`` and raises on
+    what it cannot coerce, where the resolver reads either as unset. That is
+    today's behaviour, held for the length of the window. The bump settles it
+    and retires this function; call core's resolver from the import block below
+    instead.
+    """
+    try:
+        from fleetmule_core.services.telegram_bot_settings import (
+            resolve_telegram_bot_settings,
+        )
+    except ModuleNotFoundError:
+        block = raw.get("telegram_bot")
+        return dict(block) if isinstance(block, dict) else {}
+    return dict(resolve_telegram_bot_settings(raw))
+
+
 def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     """Parse carrier.settings JSON into the API response model."""
     from fleetmule_core.services.assistant_settings import resolve_assistant_settings
@@ -149,11 +176,6 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     rd = (
         RequiredDocumentsSettings.model_validate(raw["required_documents"])
         if "required_documents" in raw
-        else None
-    )
-    tb = (
-        TelegramBotSettings.model_validate(raw["telegram_bot"])
-        if "telegram_bot" in raw
         else None
     )
     hp = (
@@ -175,6 +197,11 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     resolved = resolve_default_providers(raw)
     dp = DefaultProvidersSettings.model_validate(resolved)
     asst = AssistantSettings.model_validate(resolve_assistant_settings(raw))
+    # ENG-870: this answered null for a carrier that had never touched the
+    # switch, and the UI's own default for that null said off while
+    # ``admin_service.resolve_group`` — what the bot reads on every group
+    # message — said on.
+    tb = TelegramBotSettings.model_validate(_resolve_telegram_bot_settings(raw))
     # Winter chains resolves to a complete (disabled) config when unset, so the
     # settings form renders the same shape whether or not the carrier opted in.
     chains = resolve_chains_settings(raw)

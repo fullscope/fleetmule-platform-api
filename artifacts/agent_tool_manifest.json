@@ -32743,7 +32743,7 @@
                 "description": "Per-client Telegram bot behavior settings.",
                 "properties": {
                   "read_all_messages": {
-                    "default": false,
+                    "default": true,
                     "title": "Read All Messages",
                     "type": "boolean"
                   }
