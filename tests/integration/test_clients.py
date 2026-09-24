@@ -483,8 +483,9 @@ class TestClientSettingsEndpoints:
         # Blocks the carrier has never written come back null. Blocks that
         # resolve a product default are asserted by their own tests — listing
         # every key here is what let this assertion rot behind the schema.
+        # ``telegram_bot`` left this list when it started resolving; see
+        # TestClientTelegramBotSettings.
         assert data["required_documents"] is None
-        assert data["telegram_bot"] is None
         assert data["hiring_pipeline"] is None
         assert data["hiring_requirements"] is None
         assert data["insurance_notification"] is None
@@ -581,7 +582,6 @@ class TestClientSettingsEndpoints:
         assert clear_response.status_code == 200
         clear_data = clear_response.json()
         assert clear_data["required_documents"] is None
-        assert clear_data["telegram_bot"] is None
         assert clear_data["hiring_pipeline"] is None
         assert clear_data["hiring_requirements"] is None
         assert clear_data["insurance_notification"] is None
@@ -595,7 +595,6 @@ class TestClientSettingsEndpoints:
         assert get_response.status_code == 200
         reset_data = get_response.json()
         assert reset_data["required_documents"] is None
-        assert reset_data["telegram_bot"] is None
         assert reset_data["hiring_pipeline"] is None
         assert reset_data["hiring_requirements"] is None
         assert reset_data["insurance_notification"] is None
@@ -635,7 +634,6 @@ class TestClientSettingsEndpoints:
         assert get_response.status_code == 200
         reset_data = get_response.json()
         assert reset_data["required_documents"] is None
-        assert reset_data["telegram_bot"] is None
         assert reset_data["hiring_pipeline"] is None
         assert reset_data["hiring_requirements"] is None
         assert reset_data["insurance_notification"] is None
@@ -712,14 +710,22 @@ class TestClientTelegramBotSettings:
         return test_client
 
     @pytest.mark.asyncio
-    async def test_telegram_bot_settings_default_none(
+    async def test_telegram_bot_settings_default_read_all_on(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """GET settings on a fresh carrier returns telegram_bot: null (default)."""
+        """GET on a fresh carrier returns the effective value, not null.
+
+        This route used to answer ``telegram_bot: null`` for a carrier that had
+        never touched the switch, leaving the UI to supply the default itself —
+        as off, while ``admin_service.resolve_group`` was reading it as on. The
+        page showed the switch off while Molly was reading every group message
+        and answering the ones triage picked, and the only way to turn it off
+        was to turn it on and off again.
+        """
         test_client = await self._make_client(db, admin_user, usdot="9200001")
 
         response = await client.get(
@@ -729,7 +735,34 @@ class TestClientTelegramBotSettings:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["telegram_bot"] is None
+        assert data["telegram_bot"] is not None
+        assert data["telegram_bot"]["read_all_messages"] is True
+
+    @pytest.mark.asyncio
+    async def test_telegram_bot_explicit_false_survives_the_default(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The carrier that deliberately turned it off stays off.
+
+        The other direction of the test above: with the default on, an explicit
+        ``false`` is the only spelling of "off" left, so a default that swallows
+        it switches a carrier back on without anybody touching the switch.
+        """
+        test_client = await self._make_client(db, admin_user, usdot="9200005")
+        test_client.settings = {"telegram_bot": {"read_all_messages": False}}
+        await test_client.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["telegram_bot"]["read_all_messages"] is False
 
     @pytest.mark.asyncio
     async def test_set_telegram_bot_read_all_messages(
@@ -772,7 +805,7 @@ class TestClientTelegramBotSettings:
         admin_user: User,
         admin_token: str,
     ):
-        """PATCH to set telegram_bot, then PATCH telegram_bot: null clears it."""
+        """PATCH telegram_bot: null clears the block, leaving the default."""
         test_client = await self._make_client(db, admin_user, usdot="9200003")
 
         # Set telegram_bot first
@@ -789,17 +822,24 @@ class TestClientTelegramBotSettings:
             json={"telegram_bot": None},
         )
 
+        # Clearing removes the stored block, so the response resolves back to
+        # the default rather than to null — the same shape ``winter_chains``
+        # and ``permit_auto_enroll`` already return. "Cleared" now means "back
+        # to on", which is what it means to the bot as well.
         assert clear_response.status_code == 200
         clear_data = clear_response.json()
-        assert clear_data["telegram_bot"] is None
+        assert clear_data["telegram_bot"]["read_all_messages"] is True
 
-        # Confirm GET also returns null
+        # Confirm the stored block is gone, not merely overwritten
+        await db.refresh(test_client)
+        assert "telegram_bot" not in (test_client.settings or {})
+
         get_response = await client.get(
             f"/api/v1/carriers/{test_client.id}/settings",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_response.status_code == 200
-        assert get_response.json()["telegram_bot"] is None
+        assert get_response.json()["telegram_bot"]["read_all_messages"] is True
 
     @pytest.mark.asyncio
     async def test_telegram_bot_does_not_clobber_required_documents(
