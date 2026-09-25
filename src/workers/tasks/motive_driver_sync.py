@@ -143,16 +143,85 @@ async def _sync(integration_id: int) -> dict:
         )
         await db.commit()
 
-        integration.last_sync_at = datetime.now(UTC)
-        integration.last_sync_error = None
-        integration.last_sync_summary = format_sync_summary(
-            {
-                "Drivers matched": {
-                    "new": result.get("matched", 0),
-                    "updated": result.get("events_backfilled", 0),
-                }
-            }
+        from fleetmule_core.services.driver_safety_score_service import (
+            sync_motive_live_scores,
+            sync_motive_monthly_scores,
         )
+
+        score_sync_error: str | None = None
+        score_result: dict = {}
+        live_result: dict = {}
+        try:
+            score_result = await sync_motive_monthly_scores(
+                db,
+                integration,
+                motive_svc,
+                encryption_svc,
+                api_key=access_token,
+                update_live_driver=False,
+            )
+            live_result = await sync_motive_live_scores(
+                db,
+                integration,
+                motive_svc,
+                encryption_svc,
+                api_key=access_token,
+            )
+            await db.commit()
+        except Exception:
+            logger.warning(
+                "motive_score_sync_failed",
+                integration_id=integration_id,
+                exc_info=True,
+            )
+            await db.rollback()
+            score_result = {}
+            live_result = {}
+            score_sync_error = (
+                "Motive scorecard sync failed; driver mappings were saved."
+            )
+            integration = await CarrierIntegration.find(db, integration_id)
+            if integration is None:
+                return result
+
+        recompute_ids = list(
+            dict.fromkeys(
+                (score_result.get("updated_driver_ids") or [])
+                + (live_result.get("updated_driver_ids") or [])
+            )
+        )
+        for driver_id in recompute_ids:
+            try:
+                app.send_task(
+                    "src.workers.tasks.driver_scoring_sync.recompute_driver_score",
+                    args=[driver_id],
+                )
+            except Exception:
+                logger.warning(
+                    "motive_score_recompute_dispatch_failed",
+                    integration_id=integration_id,
+                    driver_id=driver_id,
+                    exc_info=True,
+                )
+
+        integration.last_sync_at = datetime.now(UTC)
+        integration.last_sync_error = score_sync_error
+        summary: dict = {
+            "Drivers matched": {
+                "new": result.get("matched", 0),
+                "updated": result.get("events_backfilled", 0),
+            },
+        }
+        if score_sync_error:
+            summary["Safety scores"] = {"error": "failed"}
+        else:
+            summary["Safety scores"] = {
+                "updated": (
+                    score_result.get("updated", 0) + live_result.get("updated", 0)
+                ),
+                "snapshots": score_result.get("snapshots", 0),
+            }
+        integration.last_sync_summary = format_sync_summary(summary)
         await integration.save(db)
 
         logger.info(
@@ -161,5 +230,9 @@ async def _sync(integration_id: int) -> dict:
             matched=result.get("matched", 0),
             unmatched=result.get("unmatched", 0),
             events_backfilled=result.get("events_backfilled", 0),
+            scores_updated=(
+                score_result.get("updated", 0) + live_result.get("updated", 0)
+            ),
+            score_sync_error=score_sync_error,
         )
-        return result
+        return {**result, "scores": {**score_result, "live": live_result}}

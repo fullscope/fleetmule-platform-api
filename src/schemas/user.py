@@ -68,6 +68,12 @@ class UserPublic(UserBase):
     permissions: list[str] = []
     system_permissions: list[str] = []
     telegram_chat_id: str | None = None
+    # Set when Telegram refused a send permanently — the account is gone, the
+    # bot is blocked, the chat does not exist. ``telegram_chat_id`` is still
+    # populated, so a screen keyed on it alone shows "Connected" over a channel
+    # that has been silent for weeks; this is what says otherwise.
+    telegram_disconnected_at: datetime | None = None
+    telegram_disconnected_reason: str | None = None
     client_memberships: list[UserClientMembershipRead] = []
     carriers: list[CarrierMembershipRead] = []
     # DP.7b: junction-computed fields — authoritative source for role checks.

@@ -24,6 +24,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.conftest import telegram_send_outcome
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -53,11 +55,22 @@ def _make_mock_user(
     user_id: int = 1,
     email: str | None = "user@example.com",
     telegram_chat_id: str | None = None,
+    telegram_disconnected_at=None,
 ) -> MagicMock:
+    """A stand-in ``User``.
+
+    ``telegram_disconnected_at`` is set explicitly: a bare ``MagicMock`` has
+    every attribute, so it would answer truthily and
+    ``user_service.telegram_delivery_target`` would read every user here as a
+    dead Telegram link — skipping the send the test is about, silently, and
+    only at a fleetmule-core pin that carries the column.
+    """
     user = MagicMock()
     user.id = user_id
     user.email = email
     user.telegram_chat_id = telegram_chat_id
+    user.telegram_disconnected_at = telegram_disconnected_at
+    user.telegram_disconnected_reason = None
     return user
 
 
@@ -760,7 +773,7 @@ class TestSendNotificationTelegramAsync:
 
         mock_tg_cls = MagicMock()
         mock_tg_instance = MagicMock()
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
         mock_tg_cls.return_value = mock_tg_instance
 
         mock_settings = _make_mock_settings(

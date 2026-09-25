@@ -35,6 +35,8 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from tests.conftest import telegram_send_outcome
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -419,7 +421,7 @@ class TestTelegramSend:
         )
 
         mock_tg_instance = MagicMock()
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
 
         mock_settings = MagicMock()
         mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
@@ -460,7 +462,7 @@ class TestTelegramSend:
         )
 
         mock_tg_instance = MagicMock()
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
 
         mock_settings = MagicMock()
         mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"

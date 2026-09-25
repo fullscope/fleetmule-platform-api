@@ -9,7 +9,10 @@ Endpoints under test:
   DELETE /api/v1/carriers/{client_id}/bot-dms/{dm_id}
 """
 
+from datetime import UTC, datetime
+
 import pytest
+from fleetmule_core.constants.telegram import TelegramDisconnectReason
 from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -735,7 +738,97 @@ class TestBotDmsFromMember:
         )
 
         assert response.status_code == 400
-        assert "Telegram" in response.json()["detail"]
+        # Not just "Telegram": the dead-link refusal below says that too, and
+        # the point of the branch is that the two are told apart.
+        assert response.json()["detail"] == "User has not linked their Telegram account"
+
+    @pytest.mark.asyncio
+    async def test_from_member_dead_telegram_link_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A chat id Telegram has since refused is not a link.
+
+        The row still carries ``telegram_chat_id``, so every pre-ENG-850 read
+        called this user linked — whitelisting them registers a chat the bot
+        can never answer in. The refusal has to name the state, because
+        "reconnect it" and "link it" are different things for the reader.
+        """
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6200011"
+        )
+        target_user = await _make_user_with_telegram(
+            db, email="deadlink_222@example.com", telegram_chat_id="tg_dead_222"
+        )
+        target_user.telegram_disconnected_at = datetime.now(UTC)
+        target_user.telegram_disconnected_reason = TelegramDisconnectReason.bot_blocked
+        await target_user.save(db)
+        membership = UserClientMembership(
+            user_id=target_user.id,
+            client_id=fleet_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=target_user, carrier=fleet_client)
+
+        response = await client.post(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/from-member",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"user_id": target_user.id},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == (
+            "This user's Telegram connection is no longer reachable — "
+            "they need to reconnect it"
+        )
+
+    @pytest.mark.asyncio
+    async def test_from_member_reconnected_link_is_accepted_again(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The other arm: clearing the marker makes the same row whitelistable.
+
+        Without this the refusal above would pass just as well for a gate that
+        refuses every member, which is the shape that would take the feature
+        out entirely.
+        """
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6200012"
+        )
+        target_user = await _make_user_with_telegram(
+            db, email="reconnected_222@example.com", telegram_chat_id="tg_alive_222"
+        )
+        target_user.telegram_disconnected_at = datetime.now(UTC)
+        target_user.telegram_disconnected_reason = TelegramDisconnectReason.bot_blocked
+        await target_user.save(db)
+        membership = UserClientMembership(
+            user_id=target_user.id,
+            client_id=fleet_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=target_user, carrier=fleet_client)
+
+        target_user.telegram_disconnected_at = None
+        target_user.telegram_disconnected_reason = None
+        await target_user.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/from-member",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"user_id": target_user.id},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["telegram_user_id"] == "tg_alive_222"
 
     @pytest.mark.asyncio
     async def test_from_member_not_a_member_returns_400(

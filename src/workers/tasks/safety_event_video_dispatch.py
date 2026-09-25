@@ -13,17 +13,23 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from typing import TYPE_CHECKING
 
 import structlog
 from fleetmule_core.services.telegram_share_service import TelegramRateLimitError
 
 from src.services.telegram_destination_service import drop_unconnected_chat_ids
+from src.utils.telegram_link import dead_link_reason, telegram_delivery_target
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 from src.workers.tasks.safety_event_sync import (
     _format_behavior_labels,
     _format_event_time,
 )
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from fleetmule_core.models.user import User
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger(__name__)
 
@@ -506,14 +512,20 @@ async def _resolve_automation_telegram_chat_ids(
 
 
 async def _user_is_telegram_eligible(db, user, client_id: int, event_type) -> bool:
-    """True when the user still has the role, a chat id, and telegram opted in."""
+    """True when the user still has a live link, the role, and telegram opted in.
+
+    "Live link" is ``utils.telegram_link.telegram_delivery_target``, the same
+    predicate the notification task asks — a chat id whose account is gone is
+    still truthy, so reading ``telegram_chat_id`` here would keep sending clips
+    into a chat that has been refusing them for weeks.
+    """
     from fleetmule_core.models.notification_preferences import NotificationChannel
     from fleetmule_core.services.notification_preferences_service import (
         should_notify_user,
         user_has_role_for_event,
     )
 
-    if not getattr(user, "telegram_chat_id", None):
+    if not telegram_delivery_target(user):
         return False
     if not await user_has_role_for_event(db, user.id, client_id, event_type):
         return False
@@ -749,6 +761,7 @@ async def _send_text_to_chat(
     *,
     user_id: int | None = None,
     automation_delivery: bool = False,
+    unlink_on_dead_chat: tuple[AsyncSession, User] | None = None,
 ) -> bool:
     """Send a plain-text message to ``chat_id``.
 
@@ -756,7 +769,28 @@ async def _send_text_to_chat(
     Telegram Markdown parsing. Returns True on successful delivery. HTTP 429
     is not slept here — the caller fails closed so Celery retries with
     ``retry_backoff=60``.
+
+    Pass ``unlink_on_dead_chat=(db, user)`` when ``chat_id`` is that user's
+    personal link: a terminal refusal then unlinks it, so the next safety event
+    skips them at ``_user_is_telegram_eligible`` rather than posting into a
+    dead chat again. Session and row travel as one argument because half of
+    them unlinks nobody, silently.
+
+    Left out, a terminal refusal is logged and nothing else. That is right for
+    an automation group chat, which is nobody's link.
+
+    It is not a choice on the video paths, and the reason is not the missing
+    session: ``_send_telegram_with_video`` holds the row and could pass it.
+    ``TelegramShareService.send_video`` and ``send_video_by_file_id`` return
+    ``str | None`` and raise on failure — no outcome, so there is nothing to
+    classify and ``dead_link_reason`` has no argument to take. Marking on a
+    refused video needs those two to report a cause first, which is
+    fleetmule-core's to do (ENG-850's core PR gave ``send_message`` an outcome
+    and left the video sends alone). Until then those recipients are marked by
+    the notification task, which reaches them through the same preference
+    check.
     """
+    from fleetmule_core.services import user_service
     from fleetmule_core.services.telegram_share_service import TelegramShareService
 
     log_fields: dict = {}
@@ -768,9 +802,30 @@ async def _send_text_to_chat(
 
     service = TelegramShareService(bot_token=bot_token)
     try:
-        ok = await service.send_message(chat_id=chat_id, text=message, parse_mode=None)
-        if not ok:
-            logger.warning("safety_video_link_message_failed", **log_fields)
+        outcome = await service.send_message(
+            chat_id=chat_id,
+            text=message,
+            parse_mode=None,
+            return_outcome=True,
+        )
+        if not outcome.delivered:
+            reason = dead_link_reason(outcome)
+            logger.warning(
+                "safety_video_link_message_failed",
+                status_code=outcome.status_code,
+                # Absent where the chat is still reachable and the message was
+                # what failed.
+                disconnect_reason=reason.value if reason else None,
+                **log_fields,
+            )
+            if reason is not None and unlink_on_dead_chat is not None:
+                db, user = unlink_on_dead_chat
+                if await user_service.mark_telegram_unreachable(db, user, reason):
+                    logger.warning(
+                        "safety_video_telegram_link_dead",
+                        disconnect_reason=reason.value,
+                        **log_fields,
+                    )
             return False
         return True
     except TelegramRateLimitError as exc:
@@ -845,6 +900,7 @@ async def _deliver_s3_video_links(
             message,
             bot_token,
             user_id=user_id,
+            unlink_on_dead_chat=(db, user),
         )
         if not ok:
             logger.error(

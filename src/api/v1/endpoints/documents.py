@@ -68,6 +68,10 @@ from src.utils.filenames import (
     sanitize_s3_segment,
     storage_headers,
 )
+from src.utils.telegram_link import (
+    telegram_delivery_target,
+    telegram_link_is_dead,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -1568,15 +1572,27 @@ def _validate_telegram_config(
 ) -> tuple[str, str]:
     """Return (chat_id, bot_token) or raise HTTPException(400).
 
-    Validates that the current user has a Telegram chat ID configured on
-    their profile and that the server has a bot token set. Raises HTTP 400
-    with a descriptive message on the first missing value.
+    Validates that the current user has a *reachable* Telegram link — a chat
+    id whose account was deleted or that blocked the bot counts as no link —
+    and that the server has a bot token set. Raises HTTP 400 with a
+    descriptive message on the first missing value.
     """
-    if not current_user.telegram_chat_id:
+    chat_id = telegram_delivery_target(current_user)
+    if not chat_id:
+        # Two states, two next steps: somebody who never connected has to, and
+        # somebody whose link went dead has to reconnect — and may need to
+        # unblock the bot first. Saying "not configured" to the second sends
+        # them looking for a setting that is already set.
+        if telegram_link_is_dead(current_user):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Your Telegram connection is no longer reachable. "
+                "Reconnect Telegram in your account settings.",
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No Telegram chat ID configured on your profile. "
-            "Set telegram_chat_id in your account settings first.",
+            detail="No Telegram account connected to your profile. "
+            "Connect Telegram in your account settings first.",
         )
     bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
     if not bot_token:
@@ -1584,7 +1600,7 @@ def _validate_telegram_config(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Telegram document sharing is not configured on this server.",
         )
-    return current_user.telegram_chat_id, bot_token
+    return chat_id, bot_token
 
 
 @router.post(
@@ -1606,8 +1622,11 @@ async def send_documents_to_telegram(
     documents shown on the Documents page). Driver and vehicle documents
     have their own dedicated send-telegram endpoints.
 
-    Requires the user to have a telegram_chat_id set on their profile and
-    APP_TELEGRAM_BOT_TOKEN to be configured.
+    Requires the user to have a working Telegram connection on their profile
+    and APP_TELEGRAM_BOT_TOKEN to be configured. A connection Telegram has
+    permanently refused — a deleted account, a blocked bot — counts as no
+    connection, and answers 400 asking them to reconnect rather than sending
+    into a chat that cannot receive it.
     """
     settings = get_settings()
     chat_id, bot_token = _validate_telegram_config(current_user, settings)
@@ -1674,7 +1693,9 @@ async def send_driver_documents_to_telegram(
     Telegram chat associated with the authenticated user's account.
 
     Requires:
-    - The user must have a telegram_chat_id set on their profile.
+    - The user must have a working Telegram connection on their profile.
+      One Telegram has permanently refused answers 400 asking them to
+      reconnect, rather than sending into a chat that cannot receive it.
     - APP_TELEGRAM_BOT_TOKEN must be configured on the server.
     - The driver must belong to the client identified by client_id.
 
@@ -1745,7 +1766,9 @@ async def send_vehicle_documents_to_telegram(
     Telegram chat associated with the authenticated user's account.
 
     Requires:
-    - The user must have a telegram_chat_id set on their profile.
+    - The user must have a working Telegram connection on their profile.
+      One Telegram has permanently refused answers 400 asking them to
+      reconnect, rather than sending into a chat that cannot receive it.
     - APP_TELEGRAM_BOT_TOKEN must be configured on the server.
     - The vehicle must belong to the client identified by client_id.
 

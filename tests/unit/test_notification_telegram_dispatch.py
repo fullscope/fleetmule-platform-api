@@ -1,21 +1,41 @@
-"""Unit tests for Telegram notification dispatch — delivery failure → retry path."""
+"""Unit tests for ``notifications.send_telegram``: what each failure ends in."""
 
 from __future__ import annotations
 
 import sys
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.services.telegram_share_service import TelegramRateLimitError
 
-from tests.conftest import requires_approval_surfaces_core
+from tests.conftest import (
+    requires_approval_surfaces_core,
+    telegram_dead_chat,
+    telegram_delivered,
+    telegram_message_refused,
+    telegram_transient_failure,
+)
 
 
-def _make_mock_user(*, telegram_chat_id: str = "chat_123") -> MagicMock:
-    """Return a minimal mock User with a telegram_chat_id."""
+def _make_mock_user(
+    *,
+    telegram_chat_id: str = "chat_123",
+    telegram_disconnected_at=None,
+    user_id: int = 1,
+) -> MagicMock:
+    """Return a minimal mock User with a Telegram link.
+
+    ``telegram_disconnected_at`` is set explicitly rather than left to
+    ``MagicMock``: a bare attribute answers truthily, which would make every
+    user read as disconnected and every test below skip its send silently.
+    """
     user = MagicMock()
+    user.id = user_id
     user.telegram_chat_id = telegram_chat_id
+    user.telegram_disconnected_at = telegram_disconnected_at
+    user.telegram_disconnected_reason = None
     return user
 
 
@@ -52,7 +72,7 @@ def _patch_dependencies(
     Usage::
 
         with _patch_dependencies(...) as patches:
-            patches["send_message"].return_value = True
+            patches["send_message"].return_value = telegram_delivered()
             await _send_notification_telegram_async(user_id, payload)
     """
     # Async context manager for get_async_db()
@@ -70,8 +90,19 @@ def _patch_dependencies(
     mock_settings.TELEGRAM_BOT_TOKEN = mock_secret
     mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
 
-    # send_message AsyncMock — tests set return_value / side_effect on this
+    # send_message AsyncMock — tests set return_value / side_effect on this.
+    #
+    # Patched through the class *as notification_dispatch imported it*, not as
+    # `TelegramShareService.send_message` on the fleetmule-core module. That
+    # module attribute is itself patched by
+    # `tests/workers/test_safety_event_video_dispatch.py`, and this module's
+    # `from ... import TelegramShareService` runs at first import — which, in a
+    # run where those tests come first, happens inside their patch window and
+    # binds the mock for the rest of the session. Patching where the name is
+    # used makes that ordering irrelevant.
     send_message_mock = AsyncMock()
+    telegram_service = MagicMock()
+    telegram_service.send_message = send_message_mock
 
     import contextlib
 
@@ -97,9 +128,8 @@ def _patch_dependencies(
                 new=AsyncMock(return_value=should_notify),
             ),
             patch(
-                "fleetmule_core.services.telegram_share_service"
-                ".TelegramShareService.send_message",
-                new=send_message_mock,
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                MagicMock(return_value=telegram_service),
             ),
         ):
             yield {"send_message": send_message_mock, "db": mock_db}
@@ -111,11 +141,11 @@ class TestSendNotificationTelegramAsync:
     """Tests for _send_notification_telegram_async delivery outcome handling."""
 
     @pytest.mark.asyncio
-    async def test_send_message_false_raises_runtime_error(self):
-        """When send_message() returns False, RuntimeError is raised.
+    async def test_a_transient_failure_raises_so_celery_retries(self):
+        """A 5xx is the one failure worth sending again.
 
-        This propagates out of run_async() and is caught by Celery's
-        autoretry_for=(Exception,) mechanism — triggering up to 3 retries.
+        The RuntimeError propagates out of run_async() and is caught by
+        Celery's autoretry_for=(Exception,) — up to 3 retries.
         """
         from src.workers.tasks.notification_dispatch import (
             _send_notification_telegram_async,
@@ -125,14 +155,115 @@ class TestSendNotificationTelegramAsync:
         payload = _make_valid_payload()
 
         with _patch_dependencies(mock_user=user) as patches:
-            patches["send_message"].return_value = False
+            patches["send_message"].return_value = telegram_transient_failure()
 
             with pytest.raises(RuntimeError, match="Telegram delivery failed"):
                 await _send_notification_telegram_async(1, payload)
 
     @pytest.mark.asyncio
-    async def test_send_message_true_logs_sent(self):
-        """When send_message() returns True, no exception is raised."""
+    async def test_a_dead_chat_unlinks_and_does_not_raise(self):
+        """ENG-850: the 403 that used to buy three retries, every notification.
+
+        Telegram answers a deactivated account the same way for ever, so the
+        task records the link as dead and returns. Raising is what turned each
+        notification into four Telegram calls and left the next one to start
+        over — the two together are why one dead chat could be tried dozens of
+        times and never reported.
+        """
+        from fleetmule_core.constants.telegram import TelegramDisconnectReason
+
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        user = _make_mock_user(telegram_chat_id="8194506808")
+
+        with (
+            _patch_dependencies(mock_user=user) as patches,
+            patch(
+                "fleetmule_core.services.user_service.mark_telegram_unreachable",
+                new=AsyncMock(return_value=True),
+            ) as mark,
+        ):
+            patches["send_message"].return_value = telegram_dead_chat()
+
+            # Must not raise: raising is the retry.
+            await _send_notification_telegram_async(1, _make_valid_payload())
+
+        mark.assert_awaited_once()
+        db_arg, user_arg, reason_arg = mark.await_args.args
+        # Whose link, and why — a mark against the wrong row disconnects
+        # somebody whose Telegram is fine.
+        assert user_arg is user
+        assert db_arg is patches["db"]
+        assert reason_arg == TelegramDisconnectReason.user_deactivated
+
+    @pytest.mark.asyncio
+    async def test_a_dead_link_is_skipped_before_anything_is_sent(self):
+        """Once marked, the next notification never reaches Telegram at all.
+
+        ``telegram_chat_id`` is still set — the check that reads it alone is
+        exactly the one this replaces.
+        """
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        user = _make_mock_user(
+            telegram_chat_id="8194506808",
+            telegram_disconnected_at=datetime(2026, 9, 21, tzinfo=UTC),
+        )
+
+        with _patch_dependencies(mock_user=user) as patches:
+            await _send_notification_telegram_async(1, _make_valid_payload())
+
+        patches["send_message"].assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_non_retryable_failure_does_not_raise(self):
+        """A 400 about our own markup cannot succeed on a retry either.
+
+        The same bytes go to the same chat, so spending the three retries on it
+        buys nothing.
+        """
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        user = _make_mock_user(telegram_chat_id="chat_999")
+
+        with _patch_dependencies(mock_user=user) as patches:
+            patches["send_message"].return_value = telegram_message_refused()
+
+            await _send_notification_telegram_async(1, _make_valid_payload())
+
+        patches["send_message"].assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_message_leaves_the_link_alone(self):
+        """Refusing one message must not disconnect the person who got it."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        user = _make_mock_user(telegram_chat_id="chat_999")
+
+        with (
+            _patch_dependencies(mock_user=user) as patches,
+            patch(
+                "fleetmule_core.services.user_service.mark_telegram_unreachable",
+                new=AsyncMock(return_value=True),
+            ) as mark,
+        ):
+            patches["send_message"].return_value = telegram_message_refused()
+
+            await _send_notification_telegram_async(1, _make_valid_payload())
+
+        mark.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_delivered_send_raises_nothing(self):
+        """The happy path: one call to Telegram, no exception, no unlinking."""
         from src.workers.tasks.notification_dispatch import (
             _send_notification_telegram_async,
         )
@@ -141,12 +272,13 @@ class TestSendNotificationTelegramAsync:
         payload = _make_valid_payload()
 
         with _patch_dependencies(mock_user=user) as patches:
-            patches["send_message"].return_value = True
+            patches["send_message"].return_value = telegram_delivered()
 
             # Must not raise
             await _send_notification_telegram_async(1, payload)
 
         patches["send_message"].assert_awaited_once()
+        assert patches["send_message"].await_args.kwargs["chat_id"] == "chat_456"
 
     @pytest.mark.asyncio
     async def test_rate_limit_error_propagates(self):
@@ -184,7 +316,7 @@ class TestAgentActionKeyboard:
         )
 
         with _patch_dependencies(mock_user=_make_mock_user()) as patches:
-            patches["send_message"].return_value = True
+            patches["send_message"].return_value = telegram_delivered()
             await _send_notification_telegram_async(1, _make_valid_payload())
 
         assert patches["send_message"].await_args.kwargs["reply_markup"] is None
@@ -219,7 +351,7 @@ class TestAgentActionKeyboard:
         )
 
         with _patch_dependencies(mock_user=_make_mock_user()) as patches:
-            patches["send_message"].return_value = True
+            patches["send_message"].return_value = telegram_delivered()
             await _send_notification_telegram_async(1, _make_proposal_payload())
 
         markup = patches["send_message"].await_args.kwargs["reply_markup"]

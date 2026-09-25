@@ -48,6 +48,7 @@ from src.schemas.admin import (
 )
 from src.schemas.carrier import AdminCarrierRead, CarrierMemberRead
 from src.services.system_automations import seed_system_automations
+from src.utils.telegram_link import telegram_link_fields
 
 log = structlog.get_logger()
 
@@ -219,7 +220,7 @@ async def admin_list_carrier_members(
             first_name=u.first_name,
             last_name=u.last_name,
             roles=[r.name for r in roles],
-            has_telegram=u.telegram_chat_id is not None,
+            **telegram_link_fields(u),
         )
         for u, roles in members
     ]
