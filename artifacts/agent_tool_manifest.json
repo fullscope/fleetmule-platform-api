@@ -11377,6 +11377,13 @@
             ],
             "title": "Env",
             "x-param-in": "query"
+          },
+          "include_adjusted": {
+            "default": false,
+            "description": "Include dispute-adjusted measures from resolved DataQs. Off by default so existing callers keep today's numbers.",
+            "title": "Include Adjusted",
+            "type": "boolean",
+            "x-param-in": "query"
           }
         },
         "required": [
@@ -24860,6 +24867,13 @@
               }
             ],
             "title": "Env",
+            "x-param-in": "query"
+          },
+          "include_adjusted": {
+            "default": false,
+            "description": "Include dispute-adjusted series from resolved DataQs alongside the current trajectory.",
+            "title": "Include Adjusted",
+            "type": "boolean",
             "x-param-in": "query"
           },
           "months_ahead": {

@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -122,11 +123,11 @@ class _CachedBasics:
     shape_version: int = 1
 
 
-# DOT number → cached response; single-process.
+# DOT|client_id|include_adjusted|dispute_version → cached response; single-process.
 _basics_cache: dict[str, _CachedBasics] = {}
 _BASICS_CACHE_TTL_SECONDS: int = 30 * 60  # 30 minutes; cleared on Sync
 # Bump when BASIC response enrichment shape changes (forces rebuild).
-_BASICS_CACHE_SHAPE_VERSION: int = 3  # perf: parallel fetch + SMS TTL + lean enrich
+_BASICS_CACHE_SHAPE_VERSION: int = 4  # dispute-adjusted fields + composite cache key
 # Per-DOT locks prevent stampede on cold cache misses.
 _basics_locks: dict[str, asyncio.Lock] = {}
 
@@ -139,14 +140,148 @@ def _basics_lock_for(dot: str) -> asyncio.Lock:
     return lock
 
 
-def _get_fresh_basics_cache(dot: str, now: float) -> ComplianceBasicsResponse | None:
-    cached = _basics_cache.get(dot)
+def _basics_cache_key(
+    dot: str,
+    client_id: int,
+    include_adjusted: bool,
+    dispute_version: str,
+) -> str:
+    return f"{dot}|{client_id}|{int(include_adjusted)}|{dispute_version}"
+
+
+def _parse_basics_cache_key(key: str) -> tuple[str, str, str, str] | None:
+    parts = key.split("|")
+    if len(parts) != 4:
+        return None
+    return parts[0], parts[1], parts[2], parts[3]
+
+
+def invalidate_basics_cache(
+    *, usdot_number: str | None = None, client_id: int | None = None
+) -> None:
+    """Drop in-process BASIC cache entries for a carrier (all flags/versions)."""
+    if not usdot_number and client_id is None:
+        return
+    stale: list[str] = []
+    for key in _basics_cache:
+        parsed = _parse_basics_cache_key(key)
+        if parsed is None:
+            # Legacy DOT-only keys from shape_version < 4.
+            if usdot_number and key == usdot_number:
+                stale.append(key)
+            continue
+        k_dot, k_cid, _flag, _ver = parsed
+        if usdot_number and k_dot == usdot_number:
+            stale.append(key)
+        elif client_id is not None and k_cid == str(client_id):
+            stale.append(key)
+    for key in stale:
+        _basics_cache.pop(key, None)
+
+
+def _get_fresh_basics_cache(key: str, now: float) -> ComplianceBasicsResponse | None:
+    cached = _basics_cache.get(key)
     if cached is None or cached.expires_at <= now:
         return None
     if cached.shape_version != _BASICS_CACHE_SHAPE_VERSION:
-        _basics_cache.pop(dot, None)
+        _basics_cache.pop(key, None)
         return None
     return cached.data
+
+
+def _stale_basics_cache(
+    dot: str, client_id: int, include_adjusted: bool
+) -> _CachedBasics | None:
+    """Best-effort fallback when FMCSA is unreachable.
+
+    Only a same-flag entry is eligible. Serving an adjusted payload to a
+    caller that opted out (or the reverse) would break the include_adjusted
+    contract. A different dispute_version of the same flag is fine.
+    """
+    flag = str(int(include_adjusted))
+    candidates: list[_CachedBasics] = []
+    for key, cached in _basics_cache.items():
+        parsed = _parse_basics_cache_key(key)
+        if parsed is None:
+            continue
+        k_dot, k_cid, k_flag, _ver = parsed
+        if k_dot == dot and k_cid == str(client_id) and k_flag == flag:
+            candidates.append(cached)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda cached: cached.expires_at)
+
+
+def _supports_include_dispute_adjustments(fn: Any) -> bool:
+    """Return True when callable accepts include_dispute_adjustments kwarg."""
+    try:
+        return "include_dispute_adjustments" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _attach_include_dispute_adjustments(
+    kwargs: dict[str, Any],
+    fn: Any,
+    *,
+    include_adjusted: bool,
+    client_id: int,
+    unsupported_log_event: str,
+) -> dict[str, Any]:
+    """Pass ``include_dispute_adjustments`` only when the pinned core supports it.
+
+    Merge-order guard: fleetmule-api can land before a core pin bump. Calling
+    ``resolve_basic_scores(..., include_dispute_adjustments=...)`` against an
+    older core raises ``TypeError`` and the broad handler turns that into a 502
+    for every ``/basics`` caller — including the default ``include_adjusted=
+    false`` path. Skip the kwarg when unsupported so today's callers stay up.
+    """
+    if _supports_include_dispute_adjustments(fn):
+        kwargs["include_dispute_adjustments"] = include_adjusted
+    elif include_adjusted:
+        logger.warning(unsupported_log_event, client_id=client_id)
+    return kwargs
+
+
+def _drop_superseded_basics_cache_entries(
+    *,
+    dot: str,
+    client_id: int,
+    include_adjusted: bool,
+) -> None:
+    """Drop same-flag siblings before storing a fresher dispute_version entry."""
+    cache_prefix = _basics_cache_key(dot, client_id, include_adjusted, "")
+    stale_keys = [key for key in _basics_cache if key.startswith(cache_prefix)]
+    for key in stale_keys:
+        _basics_cache.pop(key, None)
+
+
+async def _dispute_adjustment_cache_version(db: AsyncSession, client_id: int) -> str:
+    """Cheap invalidation token: resolved-dispute count + latest timestamp."""
+    try:
+        result = await db.execute(
+            select(
+                func.count(Dispute.id),
+                func.max(Dispute.resolved_at),
+                func.max(Dispute.updated_at),
+            ).where(
+                Dispute.client_id == client_id,
+                Dispute.status == DisputeStatus.resolved,
+                Dispute.resolution.is_not(None),
+            )
+        )
+        count, resolved_at, updated_at = result.one()
+        stamp = updated_at or resolved_at
+        iso = stamp.isoformat() if stamp is not None else "0"
+        return f"{int(count or 0)}:{iso}"
+    except Exception:
+        await db.rollback()
+        logger.warning(
+            "basics_dispute_version_failed",
+            client_id=client_id,
+            exc_info=True,
+        )
+        return "0"
 
 
 def invalidate_basics_caches(*dot_numbers: str) -> None:
@@ -165,7 +300,8 @@ def invalidate_basics_caches(*dot_numbers: str) -> None:
         if not dot or dot in seen:
             continue
         seen.add(dot)
-        _basics_cache.pop(dot, None)
+        # Keys are dot|client_id|flag|version now; this also drops legacy DOT keys.
+        invalidate_basics_cache(usdot_number=dot)
         clear_sms_output_cache(dot)
         clear_basics_percentiles_cache(dot)
         # Held for 30 minutes like the percentile cache, so a sync that skips
@@ -683,6 +819,13 @@ async def get_basic_scores(
     current_user: CurrentUser,
     client: ClientDep,
     db: AsyncSessionDep,
+    include_adjusted: bool = Query(
+        False,
+        description=(
+            "Include dispute-adjusted measures from resolved DataQs. "
+            "Off by default so existing callers keep today's numbers."
+        ),
+    ),
 ) -> Any:
     """Get BASIC scores for this client from FMCSA SMS.
 
@@ -700,20 +843,26 @@ async def get_basic_scores(
         )
 
     dot = client.usdot_number
+    dispute_version = (
+        await _dispute_adjustment_cache_version(db, client.id)
+        if include_adjusted
+        else "0"
+    )
+    cache_key = _basics_cache_key(dot, client.id, include_adjusted, dispute_version)
     now = time.monotonic()
 
-    hit = _get_fresh_basics_cache(dot, now)
+    hit = _get_fresh_basics_cache(cache_key, now)
     if hit is not None:
         return await _with_carrierok_sms_overlay(db, dot, hit)
 
     async with _basics_lock_for(dot):
         # Another waiter may have filled the cache while we awaited the lock.
         now = time.monotonic()
-        hit = _get_fresh_basics_cache(dot, now)
+        hit = _get_fresh_basics_cache(cache_key, now)
         if hit is not None:
             return await _with_carrierok_sms_overlay(db, dot, hit)
 
-        stale = _basics_cache.get(dot)
+        stale = _stale_basics_cache(dot, client.id, include_adjusted)
         try:
             from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
                 fetch_sms_output_scores,
@@ -786,17 +935,27 @@ async def get_basic_scores(
             if mileage is None and profile is not None:
                 mileage = profile.mcs150_mileage
 
-            basic_scores, source = await resolve_basic_scores(
-                db,
+            resolve_kwargs = _attach_include_dispute_adjustments(
+                {
+                    "db": db,
+                    "client_id": client.id,
+                    "dot_number": dot,
+                    "qcmobile_basics": carrier.basics,
+                    "is_passenger_carrier": carrier.is_passenger_carrier or False,
+                    "fmcsa_service": fmcsa_service,
+                    "total_power_units": pu,
+                    "mcs150_mileage": mileage,
+                    "sms_scores": sms_scores,
+                },
+                resolve_basic_scores,
+                include_adjusted=include_adjusted,
                 client_id=client.id,
-                dot_number=dot,
-                qcmobile_basics=carrier.basics,
-                is_passenger_carrier=carrier.is_passenger_carrier or False,
-                fmcsa_service=fmcsa_service,
-                total_power_units=pu,
-                mcs150_mileage=mileage,
-                sms_scores=sms_scores,
+                unsupported_log_event=(
+                    "adjusted_basics_requested_but_core_does_not_support_it"
+                ),
             )
+
+            basic_scores, source = await resolve_basic_scores(**resolve_kwargs)
 
             carrier_overview = CarrierSafetyOverview(
                 safety_rating=carrier.safety_rating,
@@ -827,7 +986,12 @@ async def get_basic_scores(
                 source=source,
             )
 
-            _basics_cache[dot] = _CachedBasics(
+            _drop_superseded_basics_cache_entries(
+                dot=dot,
+                client_id=client.id,
+                include_adjusted=include_adjusted,
+            )
+            _basics_cache[cache_key] = _CachedBasics(
                 data=response,
                 expires_at=time.monotonic() + _BASICS_CACHE_TTL_SECONDS,
                 shape_version=_BASICS_CACHE_SHAPE_VERSION,
@@ -940,6 +1104,13 @@ async def predict_basic_scores(
     client: ClientDep,
     db: AsyncSessionDep,
     months_ahead: int = 12,
+    include_adjusted: bool = Query(
+        False,
+        description=(
+            "Include dispute-adjusted series from resolved DataQs alongside "
+            "the current trajectory."
+        ),
+    ),
 ) -> BasicPredictionResponse:
     """Project local SMS BASIC measures for the next N months.
 
@@ -969,14 +1140,23 @@ async def predict_basic_scores(
     mileage = profile.mcs150_mileage if profile is not None else None
 
     try:
-        projections = await project_basic_measures_monthly(
-            db,
+        predict_kwargs = _attach_include_dispute_adjustments(
+            {
+                "db": db,
+                "client_id": client.id,
+                "months_ahead": months_ahead,
+                "total_power_units": pu,
+                "mcs150_mileage": mileage,
+                "dot_number": client.usdot_number,
+            },
+            project_basic_measures_monthly,
+            include_adjusted=include_adjusted,
             client_id=client.id,
-            months_ahead=months_ahead,
-            total_power_units=pu,
-            mcs150_mileage=mileage,
-            dot_number=client.usdot_number,
+            unsupported_log_event=(
+                "adjusted_prediction_requested_but_core_does_not_support_it"
+            ),
         )
+        projections = await project_basic_measures_monthly(**predict_kwargs)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -2536,6 +2716,7 @@ async def sync_compliance_data(
     basics_result: dict | None = None
     try:
         # Drop in-process basics + SMS Output + SearchMule caches so next GET recomputes.
+        invalidate_basics_cache(usdot_number=client.usdot_number, client_id=client.id)
         invalidate_basics_caches(client.usdot_number)
         from fleetmule_core.services.carrierok_sms_service import (
             enqueue_refresh_if_needed,
