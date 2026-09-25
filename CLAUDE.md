@@ -819,15 +819,19 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - Partial updates: `model_dump(exclude_unset=True)` then `setattr` loop
 - Nested routes: `/api/v1/carriers/{client_id}/drivers/{driver_id}`
 - Tag each route with `agent:<domain>` where applicable so it appears on the MCP surface for the matching tgbot sub-agent. Routes without any `agent:*` tag are excluded automatically — that is the mechanism for keeping a specific handler off the agent tool surface.
-- **A body whose fields are all optional must itself be optional** — give the
-  parameter a default (`data: ArchiveReason = ArchiveReason()`). FastAPI makes
-  a bare Pydantic parameter required even when nothing in it is, and the agent
-  surface then cannot call the route at all: its generated tool schema lists no
-  required body field, so it sends no body and gets
+- **An action whose body fields are all optional takes an optional body** —
+  give the parameter a default (`data: ArchiveReason = ArchiveReason()`) when a
+  bare call is a complete action: archive, reopen, complete, cancel. FastAPI
+  makes a bare Pydantic parameter required even when nothing in it is, so the
+  agent surface, which sends no body when the model has nothing for one, gets
   `422 {"loc": ["body"], "msg": "Field required"}` — seen in production on
-  `archive_vehicle` and `start_inventory_fetch`. Where a bare call genuinely
-  should not be allowed, mark the fields that matter `required` instead; do not
-  leave the route uncallable.
+  `archive_vehicle` and `start_inventory_fetch`. Partial updates and creates
+  keep a required body: an update with no fields changes nothing, and a create
+  with none makes an empty record. For those the generator writes
+  `"x-body-required": true` beside `properties` in `parameters_json_schema`
+  (it does so for every operation whose body is required), and a
+  `fleetmule-agents` release that reads it refuses a call with no body field
+  before sending it and names the fields — it never sends `{}`.
 - **Every `{placeholder}` in a tagged route's path is a declared parameter, and
   no body field shares a parameter's name.** The manifest flattens body fields
   over parameters, so a clash strips the parameter's location and the agent
