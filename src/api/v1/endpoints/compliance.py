@@ -694,10 +694,12 @@ async def acknowledge_alert(
 )
 async def reopen_alert(
     alert_id: int,
-    body: AlertAcknowledge,
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    # Defaulted because every field is optional, so a bare call is a valid
+    # one; required, a bare call was a 422 naming only the body.
+    body: AlertAcknowledge = AlertAcknowledge(),
 ) -> Any:
     """Undo an acknowledgment, returning the alert to the active list."""
     alert = await _get_alert_or_404(db, alert_id, client.id)

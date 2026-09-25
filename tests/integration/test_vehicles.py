@@ -1140,6 +1140,26 @@ class TestVehiclesArchiveEndpoint:
         assert data["archived_reason"] == "decommissioned"
         assert data["status"] == "inactive"
 
+    @pytest.mark.asyncio
+    async def test_archive_vehicle_without_a_body(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """No body at all is a valid call: the reason is optional, and the agent
+        surface sends nothing when it has none."""
+        tc = await _make_client(db, "VA111112", "Archive Vehicle Bare")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "ARCH-002")
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/archive",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["archived_at"] is not None
+        assert data["archived_reason"] is None
+
 
 # ---------------------------------------------------------------------------
 # TestVehiclesRestoreEndpoint

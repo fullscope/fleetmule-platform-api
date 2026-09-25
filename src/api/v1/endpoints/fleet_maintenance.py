@@ -658,7 +658,9 @@ async def complete_work_order(
     wo: WorkOrderDep,
     current_user: CurrentUser,
     db: AsyncSessionDep,
-    data: WorkOrderCompleteRequest,
+    # Defaulted because every field is optional, so a bare call is a valid
+    # one; required, a bare call was a 422 naming only the body.
+    data: WorkOrderCompleteRequest = WorkOrderCompleteRequest(),
 ):
     try:
         wo_data = await fleet_service.complete_work_order(
