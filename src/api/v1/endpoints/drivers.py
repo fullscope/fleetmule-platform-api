@@ -377,6 +377,7 @@ async def list_driver_evaluation_resets(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
     operation_id="create_driver_evaluation_reset",
+    openapi_extra=agent_action("update_driver"),
 )
 async def create_driver_evaluation_reset(
     driver: DriverDep,
