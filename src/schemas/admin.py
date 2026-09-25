@@ -18,7 +18,11 @@ class UserAdminRead(SQLModel):
     last_active_at: datetime | None = None
     # Surfaced for the admin user table: avatar, linked agent channels, 2FA.
     google_picture: str | None = None
+    # Reachable, not merely linked — see ``CarrierMemberRead``. Fill all three
+    # with ``utils.telegram_link.telegram_link_fields``.
     has_telegram: bool = False
+    telegram_disconnected: bool = False
+    telegram_disconnected_reason: str | None = None
     totp_enabled: bool = False
 
 

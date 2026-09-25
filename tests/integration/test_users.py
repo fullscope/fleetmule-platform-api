@@ -5,6 +5,7 @@ Integration tests for user endpoints.
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fleetmule_core.constants.telegram import TelegramDisconnectReason
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
@@ -19,6 +20,88 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import create_access_token, get_password_hash
+
+
+class TestUpdateMeAndTheDeadLinkMarker:
+    """``PATCH /users/me`` is the second writer of ``telegram_chat_id``.
+
+    It has to clear the dead-link marker when the id really changes — a user
+    who re-links by hand must become reachable — and it must not clear it on a
+    write that changed nothing, because that silently resurrects a chat
+    Telegram has already refused.
+    """
+
+    @staticmethod
+    async def _dead_linked(db: AsyncSession, user: User, chat_id: str) -> User:
+        user.telegram_chat_id = chat_id
+        user.telegram_disconnected_at = datetime.now(UTC)
+        user.telegram_disconnected_reason = TelegramDisconnectReason.bot_blocked
+        await user.save(db)
+        return user
+
+    @pytest.mark.asyncio
+    async def test_resending_the_same_dead_chat_id_does_not_revive_it(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """``exclude_unset`` drops keys the client never sent, not keys it
+        re-sent unchanged — so a profile form that reloads and PUTs the object
+        back would otherwise clear the marker and start notifications firing at
+        the dead chat again until the next failure re-marked it."""
+        await self._dead_linked(db, test_user, "tg_dead_me")
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"first_name": "Same", "telegram_chat_id": "tg_dead_me"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["first_name"] == "Same"
+        await db.refresh(test_user)
+        assert test_user.telegram_disconnected_at is not None
+        assert test_user.telegram_disconnected_reason is not None
+        # UserPublic reports the raw columns, not a derived flag.
+        assert response.json()["telegram_disconnected_at"] is not None
+
+    @pytest.mark.asyncio
+    async def test_a_genuinely_new_chat_id_clears_the_marker(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """The other arm. Without it the guard above is satisfied by a handler
+        that never clears the marker at all, which strands anyone who re-links
+        by hand on a link the API keeps calling dead."""
+        await self._dead_linked(db, test_user, "tg_dead_me")
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"telegram_chat_id": "tg_fresh_me"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        await db.refresh(test_user)
+        assert test_user.telegram_chat_id == "tg_fresh_me"
+        assert test_user.telegram_disconnected_at is None
+        assert test_user.telegram_disconnected_reason is None
+        assert response.json()["telegram_disconnected_at"] is None
+        assert response.json()["telegram_chat_id"] == "tg_fresh_me"
+
+    @pytest.mark.asyncio
+    async def test_a_patch_that_never_names_the_field_leaves_the_marker(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """The ordinary profile edit — the shape fleetmule-web sends today."""
+        await self._dead_linked(db, test_user, "tg_dead_me")
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"first_name": "Renamed"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        await db.refresh(test_user)
+        assert test_user.telegram_disconnected_at is not None
 
 
 class TestUserEndpoints:

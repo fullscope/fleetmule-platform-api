@@ -15,6 +15,10 @@ from src.schemas.bot_allowed_dm import (
     BotAllowedDMRead,
     BotAllowedDMUpdate,
 )
+from src.utils.telegram_link import (
+    telegram_delivery_target,
+    telegram_link_is_dead,
+)
 
 router = APIRouter()
 
@@ -185,12 +189,16 @@ async def add_bot_dm_from_member(
             detail="User is not a member of this carrier",
         )
 
-    # 3. Check telegram link
-    if not user.telegram_chat_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="User has not linked their Telegram account",
+    # 3. Check telegram link. A dead link is not a link: whitelisting it
+    #    registers a chat id the bot can never answer in.
+    if not telegram_delivery_target(user):
+        detail = (
+            "This user's Telegram connection is no longer reachable — "
+            "they need to reconnect it"
+            if telegram_link_is_dead(user)
+            else "User has not linked their Telegram account"
         )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
     # 4. Check for duplicates
     dup_result = await db.exec(

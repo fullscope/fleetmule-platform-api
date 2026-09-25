@@ -204,6 +204,62 @@ requires_screening_accounts_core = pytest.mark.skipif(
 )
 
 
+def telegram_send_outcome(
+    *, delivered: bool = True, status_code: int | None = None, kind=None, reason=None
+):
+    """Build what ``send_message(return_outcome=True)`` returns.
+
+    Every caller in this repo that can act on a failure passes
+    ``return_outcome=True``, so a double handing back a bare ``True``/``False``
+    is a shape the producer never sends — and one the code reads attributes
+    off. Prefer the named builders below; this is the one that knows how
+    to spell an outcome.
+    """
+    from fleetmule_core.services.telegram_share_service import TelegramSendOutcome
+
+    if status_code is None:
+        status_code = 200 if delivered else 400
+    return TelegramSendOutcome(
+        delivered=delivered, status_code=status_code, kind=kind, reason=reason
+    )
+
+
+def telegram_delivered():
+    """Telegram accepted the message."""
+    return telegram_send_outcome(delivered=True, status_code=200)
+
+
+def telegram_transient_failure():
+    """A 5xx — the one failure worth sending again."""
+    from fleetmule_core.services.telegram_share_service import TelegramFailureKind
+
+    return telegram_send_outcome(
+        delivered=False, status_code=502, kind=TelegramFailureKind.transient
+    )
+
+
+def telegram_message_refused():
+    """A 4xx about the message itself. Never worth retrying, never a dead chat."""
+    from fleetmule_core.services.telegram_share_service import TelegramFailureKind
+
+    return telegram_send_outcome(
+        delivered=False, status_code=400, kind=TelegramFailureKind.rejected
+    )
+
+
+def telegram_dead_chat(reason=None):
+    """A 403 for a chat that is gone."""
+    from fleetmule_core.constants.telegram import TelegramDisconnectReason
+    from fleetmule_core.services.telegram_share_service import TelegramFailureKind
+
+    return telegram_send_outcome(
+        delivered=False,
+        status_code=403,
+        kind=TelegramFailureKind.chat_unreachable,
+        reason=reason or TelegramDisconnectReason.user_deactivated,
+    )
+
+
 @pytest.fixture(scope="session")
 def test_settings():
     old_env = dict(os.environ)

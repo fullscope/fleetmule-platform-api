@@ -19,11 +19,13 @@ import hashlib
 
 import structlog
 from fleetmule_core.models.uc_automation_rule import UcAutomationRule
+from fleetmule_core.services import user_service
 from fleetmule_core.services.notification_automation_service import (
     deliver_to_custom_channels,
 )
 from fleetmule_core.services.telegram_share_service import (
     TelegramRateLimitError,
+    TelegramSendOutcome,
     TelegramShareService,
 )
 
@@ -34,6 +36,11 @@ from src.services.telegram_destination_service import (
 )
 from src.settings import settings
 from src.utils.email_errors import is_idempotency_conflict
+from src.utils.telegram_link import (
+    dead_link_reason,
+    telegram_delivery_target,
+    telegram_link_is_dead,
+)
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
@@ -393,8 +400,15 @@ def _agent_action_keyboard(payload: dict) -> dict | None:
 def send_notification_telegram(self, user_id: int, payload: dict) -> None:
     """Deliver a Telegram notification message to *user_id*.
 
-    Skips silently when the user has no ``telegram_chat_id`` configured.
-    Re-checks the user's telegram preference at delivery time.
+    Skips silently when the user has no Telegram link, or the link they had is
+    dead — Telegram answers a deleted account or a blocked bot with the same
+    permanent error for ever, so the first such failure unlinks it rather than
+    leaving every later notification to retry it.
+
+    Re-checks the user's telegram preference at delivery time. Of the ways a
+    send can fail, only a transient one is raised for ``autoretry_for``; HTTP
+    429 takes the ``self.retry`` path below with Telegram's own backoff, and
+    the permanent ones are recorded and dropped.
     """
     try:
         run_async(_send_notification_telegram_async(user_id, payload))
@@ -419,10 +433,16 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
             logger.debug("notification_telegram_skip_no_user", user_id=user_id)
             return
 
-        if not user.telegram_chat_id:
+        # Not `user.telegram_chat_id`: a chat id whose account is gone is still
+        # truthy, and sending to it is what this task used to retry three times
+        # per notification, for ever.
+        chat_id = telegram_delivery_target(user)
+        if not chat_id:
             logger.debug(
                 "notification_telegram_skip_no_chat_id",
                 user_id=user_id,
+                # The second is a person who should be asked to reconnect.
+                disconnected=telegram_link_is_dead(user),
             )
             return
 
@@ -496,15 +516,21 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
             reply_markup = _agent_action_keyboard(payload)
 
         service = TelegramShareService(bot_token=bot_token)
-        delivered = await service.send_message(
-            chat_id=user.telegram_chat_id,
+        outcome = await service.send_message(
+            chat_id=chat_id,
             text=text,
             reply_markup=reply_markup,
+            return_outcome=True,
         )
-        if not delivered:
-            raise RuntimeError(
-                f"Telegram delivery failed for chat_id={user.telegram_chat_id!r}"
+        if not outcome.delivered:
+            await _handle_telegram_failure(
+                db,
+                user=user,
+                chat_id=chat_id,
+                outcome=outcome,
+                event_type=event_type.value,
             )
+            return
         logger.debug(
             "notification_telegram_sent",
             user_id=user_id,
@@ -512,6 +538,61 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
             client_id=payload["client_id"],
             outcome="sent",
         )
+
+
+async def _handle_telegram_failure(
+    db,
+    *,
+    user,
+    chat_id: str,
+    outcome: TelegramSendOutcome,
+    event_type: str,
+) -> None:
+    """Act on a failed Telegram send, then either raise for Celery or stop.
+
+    Three endings, because a failed send has three meanings and this task used
+    to give all of them the same one — raise, and let ``autoretry_for`` spend
+    three retries on it:
+
+    * **the chat is gone** — the account is deleted, the bot is blocked, the
+      chat never existed. Unlink it so nothing schedules another send, and
+      return: raising would retry a send Telegram refuses identically for ever.
+    * **any other permanent failure** — Telegram refused this message. The
+      same bytes to the same chat cannot succeed, so record it and stop rather
+      than burn the retries.
+    * **transient** — raise. The retry is the point.
+    """
+    reason = dead_link_reason(outcome)
+    if reason is not None:
+        newly_marked = await user_service.mark_telegram_unreachable(db, user, reason)
+        logger.warning(
+            "notification_telegram_link_dead",
+            user_id=user.id,
+            chat_id=chat_id,
+            event_type=event_type,
+            status_code=outcome.status_code,
+            disconnect_reason=reason.value,
+            # Two notifications failing at once hold separate sessions and can
+            # both read True, so this is "probably the send that ended
+            # delivery", not a guarantee.
+            newly_marked=newly_marked,
+        )
+        return
+
+    if not outcome.retryable:
+        # Named for what was done rather than a cause: ``retryable`` is false
+        # for every permanent failure the classification does not call a dead
+        # chat, and "rejected" would claim more about each than it knows.
+        logger.error(
+            "notification_telegram_delivery_abandoned",
+            user_id=user.id,
+            chat_id=chat_id,
+            event_type=event_type,
+            status_code=outcome.status_code,
+        )
+        return
+
+    raise RuntimeError(f"Telegram delivery failed for chat_id={chat_id!r}")
 
 
 # ---------------------------------------------------------------------------
