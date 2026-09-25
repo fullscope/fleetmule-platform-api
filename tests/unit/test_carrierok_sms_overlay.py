@@ -155,12 +155,18 @@ def test_invalidate_basics_caches_drops_both_dots() -> None:
         patch(
             "fleetmule_core.integrations.searchmule.clear_basics_percentiles_cache"
         ) as percentiles,
+        patch(
+            "fleetmule_core.integrations.searchmule.clear_basics_history_cache"
+        ) as history,
     ):
         invalidate_basics_caches("111", "222", "", "111")
     assert "111" not in _basics_cache
     assert "222" not in _basics_cache
     assert sms.call_count == 2
     assert percentiles.call_count == 2
+    # A sync that refreshes every other tab must not leave History serving
+    # pre-sync numbers for up to 30 minutes.
+    assert history.call_count == 2
     _basics_cache.clear()
 
 

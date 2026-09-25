@@ -82,7 +82,7 @@ async def get_accusource_credentials_status(
 ) -> AccuSourceCredentialsStatusResponse:
     """Return this carrier's AccuSource vault status and catalog ids.
 
-    Credentials come from Settings → Integrations → Credentials. When
+    Credentials come from Settings → Integrations → AccuSource. When
     present, calls ``company/details`` and ``company/accountingCodes`` so
     the frontend can confirm MVR / drug service ids are resolvable.
     """

@@ -29,7 +29,6 @@ also goes through, to the authentication that refuses it today.
 
 from __future__ import annotations
 
-import hmac
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -51,6 +50,7 @@ from src.events.types import AgentEventType
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES
 from src.services.agent_actions.realtime import publish_from_app
 from src.settings import get_settings
+from src.utils.secret_compare import secrets_equal
 
 logger = structlog.get_logger(__name__)
 
@@ -238,7 +238,7 @@ def _governed_route(
     if carrier_id is not None and carrier_id not in allowlist:
         return None
     expected = get_settings().BOT_API_KEY.get_secret_value()
-    if not expected or not hmac.compare_digest(bot_key, expected):
+    if not secrets_equal(bot_key, expected):
         return None
     return route, path_params, action_type, allowlist
 

@@ -34,6 +34,9 @@ if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
 
 import structlog  # noqa: E402
+from fleetmule_core.constants.required_documents import (  # noqa: E402
+    new_carrier_settings,
+)
 from fleetmule_core.models.client import Activity, AlertSeverity, Client  # noqa: E402
 from fleetmule_core.models.driver import (  # noqa: E402
     AssignmentRole,
@@ -145,6 +148,7 @@ async def _upsert_client(db, client_name: str, execute: bool) -> tuple[Client, b
         city="Austin",
         state="TX",
         zip_code="78701",
+        settings=new_carrier_settings(),
     )
     if execute:
         db.add(client)

@@ -4173,6 +4173,14 @@ async def chat_with_agent(
     }
 
 
+# ``DriverApplication.telegram_chat_id`` — not the ``users`` column of the same
+# name — is written here and read back by nothing.  The route that traded a
+# chat id for the application token was removed: this one is authorised by the
+# token, which the caller has to hold already, while the read side was
+# authorised by the chat id, which is a small integer that appears in bot logs
+# and webhook payloads and is known to everyone in the chat.  Anything that
+# needs to resolve a chat has to carry a credential of its own — do not add a
+# lookup keyed on the chat id alone.
 @router.post("/apply/{token}/telegram/link")
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def link_telegram_account(
@@ -4209,38 +4217,6 @@ async def link_telegram_account(
         ) from None
 
     return {
-        "driver_name": f"{driver.first_name} {driver.last_name}",
-    }
-
-
-@router.get("/telegram/session/{telegram_chat_id}")
-@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
-async def get_telegram_session(
-    request: Request,
-    db: AsyncSessionDep,
-    telegram_chat_id: int,
-) -> Any:
-    """Lookup telegram application context."""
-    from fleetmule_core.models.driver_application import DriverApplication
-
-    result = await db.exec(
-        select(DriverApplication)
-        .where(DriverApplication.telegram_chat_id == telegram_chat_id)
-        .limit(1)
-    )
-    app = result.one_or_none()
-
-    if not app:
-        raise HTTPException(status_code=404, detail="Application context not found")
-
-    result = await db.exec(select(Driver).where(Driver.id == app.driver_id))
-    driver = result.one_or_none()
-
-    if not driver:
-        raise HTTPException(status_code=404, detail="Driver not found")
-
-    return {
-        "token": driver.application_token,
         "driver_name": f"{driver.first_name} {driver.last_name}",
     }
 
@@ -4657,6 +4633,14 @@ _CDL_ENDORSEMENT_LABELS: dict[str, list[str]] = {
 }
 
 
+# This is the driver portal's own copy of fleetmule-core's
+# ``docs.field_mapping.map_cdl_to_fields``, and the two now differ: ENG-845 gave
+# ``ExtractedCDLData`` the holder's address (AAMVA field 8) and mapped it there,
+# not here. Deliberate rather than missed — reading ``cdl.address_street`` at a
+# fleetmule-core pin that predates those fields is an AttributeError inside this
+# live handler, so carrying it would mean a compatibility shim on the portal's
+# upload path for a prefill that only starts working once the pin moves. The
+# portal keeps asking for the address on the form until its own ticket.
 def _map_cdl_to_fields(cdl: "ExtractedCDLData") -> dict[str, Any]:
     """Map extracted CDL data to DriverApplication field names (review payload)."""
     fields: dict[str, Any] = {}

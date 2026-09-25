@@ -664,6 +664,61 @@ class BasicPredictionResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# BASIC measure history (published SMS month-end measures)
+# ---------------------------------------------------------------------------
+
+
+class BasicMeasureHistoryPoint(BaseModel):
+    """One calendar month of published SMS measures.
+
+    Measures only. The upstream month-end history carries a percentile on its
+    newest row alone, so there is no percentile series to report here.
+    """
+
+    period: str
+    """Calendar month as ``YYYY-MM``."""
+
+    snapshot_date: date | None = None
+    """Month-end date the measures were published for; ``None`` for a gap month."""
+
+    measures: dict[str, float] = {}
+    """Measure keyed by BASIC ``category_key``. Empty for a gap month."""
+
+
+class BasicsMeasureHistoryResponse(BaseModel):
+    """Response for GET /compliance/basics/history.
+
+    ``available`` is false — with an empty ``points`` list and a 200 — when no
+    source has history for the carrier. When CarrierOK is the missing one a
+    refresh is enqueued, so the same request a minute later may succeed.
+    """
+
+    carrier_id: int
+    window_months: int
+    points: list[BasicMeasureHistoryPoint] = []
+
+    source: str | None = None
+    """Which upstream answered. Diagnostic — surfaces should read
+    ``provenance`` rather than matching on a vendor name."""
+
+    provenance: Literal["published", "computed"] | None = None
+    """Narrower than core, deliberately: ``basics_history_window`` types these
+    as plain ``str``, so this schema is the enforcement point for that
+    constant. A third provenance added core-side surfaces here as a 500
+    ``ResponseValidationError`` rather than a degraded field — add it to this
+    Literal in the same change. ``test_source_constants_are_stable`` pins the
+    pair core-side.
+
+    ``published`` = FMCSA's own measures, relayed. ``computed`` = re-derived
+    from FMCSA inputs by a third party, and must be labelled as such: the two
+    are on the same scale but will not always agree, and they label months by
+    different conventions, so a series of one kind is never comparable
+    month-for-month against the other."""
+
+    available: bool = False
+
+
+# ---------------------------------------------------------------------------
 # Per-VIN BASIC impact (CAB VINS-style numerator contribution)
 # ---------------------------------------------------------------------------
 

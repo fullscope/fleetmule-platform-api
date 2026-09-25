@@ -19,7 +19,6 @@ response. We always handle this on the same endpoint.
 
 from __future__ import annotations
 
-import hmac
 from typing import Any
 
 import structlog
@@ -43,6 +42,7 @@ from src.services.unifiedchat_service.ringcentral_calls.recording import (
 from src.services.unifiedchat_service.ringcentral_sms.incoming import (
     RingCentralSmsIncomingService,
 )
+from src.utils.secret_compare import secrets_equal
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -93,7 +93,7 @@ async def receive_ringcentral_event(
     # this matches the existing Twilio dev-mode behaviour where signature
     # validation is skipped on empty secrets.
     if expected_token:
-        if not hmac.compare_digest(expected_token, received_token):
+        if not secrets_equal(received_token, expected_token):
             logger.warning(
                 "rc_webhook_invalid_token",
                 inbox_id=inbox.id,

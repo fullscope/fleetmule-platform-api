@@ -447,13 +447,23 @@ async def create_vehicle(
     vehicle_in: VehicleCreate,
 ):
     """Create a new vehicle."""
+    # Read the ids the failure path reports on *before* the write (ENG-849).
+    # A failed flush rolls the transaction back, and a rollback expires every
+    # instance in the session whatever ``expire_on_commit`` says — so reading
+    # ``client.id`` in the handler below would be a reload rather than a read,
+    # and an ORM reload inside an ``except`` clause raises there:
+    # ``PendingRollbackError`` while the session still needs its rollback,
+    # ``MissingGreenlet`` once one has been issued. The handler then never
+    # reaches its own ``raise``, so the caller gets the unhandled 500 instead
+    # of the one below and nothing is logged. Ints cannot do IO.
+    client_id, user_id = client.id, current_user.id
     try:
         if vehicle_in.has_chains:
             _require_chains_enabled(client)
         return await fleet_service.create_vehicle(
             db,
             actor=current_user,
-            client_id=client.id,
+            client_id=client_id,
             data=vehicle_in.model_dump(),
         )
     except HTTPException:
@@ -465,8 +475,8 @@ async def create_vehicle(
     except Exception as exc:
         logger.exception(
             "create_vehicle_failed",
-            client_id=client.id,
-            user_id=current_user.id,
+            client_id=client_id,
+            user_id=user_id,
             error=str(exc),
         )
         raise HTTPException(
@@ -615,6 +625,10 @@ async def update_vehicle(
     vehicle_in: VehicleUpdate,
 ):
     """Update vehicle details."""
+    # Read before the write: a failed flush expires these instances, so
+    # reading one in the handler below would raise from inside the ``except``
+    # instead of logging. Same reasoning as ``create_vehicle`` above.
+    vehicle_id, user_id = vehicle.id, current_user.id
     try:
         data = vehicle_in.model_dump(exclude_unset=True)
 
@@ -661,8 +675,8 @@ async def update_vehicle(
     except Exception as exc:
         logger.exception(
             "update_vehicle_failed",
-            vehicle_id=vehicle.id,
-            user_id=current_user.id,
+            vehicle_id=vehicle_id,
+            user_id=user_id,
             error=str(exc),
         )
         raise HTTPException(

@@ -219,6 +219,16 @@ if _STARPOINT_IN_CORE:
 else:  # pragma: no cover - exercised only at a pre-StarPoint core pin
     _STARPOINT_ERRORS = ()
 
+# Pin-window guard: ``ACCUSOURCE_MESSAGE_PREFIX`` arrives with a later
+# fleetmule-core release than the tag pinned in pyproject.toml. Importing it
+# unconditionally would fail at module import and take the whole app down until
+# the pin bump lands. It is a plain marker string, so the literal is a faithful
+# fallback — delete this block once the bump lands.
+try:
+    from fleetmule_core.integrations.accusource import ACCUSOURCE_MESSAGE_PREFIX
+except ImportError:  # pragma: no cover - only at a pre-prefix core pin
+    ACCUSOURCE_MESSAGE_PREFIX = "AccuSource: "
+
 router = APIRouter()
 internal_router = APIRouter()
 # Separate from ``internal_router`` so it can be mounted without an
@@ -233,11 +243,19 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     """Convert a DomainValidationError into the appropriate HTTPException.
 
     Mapping:
+    - vendor-relayed AccuSource text → 400 (bad request)
     - "Please wait" → 429 (rate limit)
     - "not configured" → 503 (service unavailable)
     - everything else → 400 (bad request)
     """
     msg = str(exc)
+    # The substring heuristics below were written for our own wording, and
+    # ``format_accusource_error`` now relays upstream prose verbatim. An
+    # AccuSource sentence reading "Service not configured for this company"
+    # is a rejected request, not this service being unavailable, and the 429
+    # branch would hand the UI an object where it expects a string.
+    if msg.startswith(ACCUSOURCE_MESSAGE_PREFIX):
+        raise HTTPException(status_code=400, detail=msg) from exc
     if "Please wait" in msg:
         raise HTTPException(status_code=429, detail={"error_message": msg}) from exc
     if "not configured" in msg:
@@ -649,13 +667,23 @@ async def list_candidates(
     operation_id="create_candidate",
     openapi_extra=agent_action("create_candidate"),
 )
+# ``hiring_service.create_candidate`` takes the application-backed keys out of
+# the payload before building the ``Driver`` row — see
+# ``schemas.driver.APPLICATION_BACKED_FIELDS``.  Kept out of the docstring: that
+# goes to the MCP tool description in full, and this is for the next maintainer.
 async def create_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     candidate_in: DriverCreate,
     client: ClientDep,
 ) -> Any:
-    """Create a new candidate."""
+    """Create a new candidate. Address (street_address, city, state_province,
+    zip_postal) and endorsements are stored on the candidate's application
+    record, so the response does not echo them; a 200 means they were
+    saved. Send the address as those four separate parts, never as one line
+    — an MVR or drug-screen order reads it from there and is refused naming
+    whichever part is missing.
+    """
     try:
         data = candidate_in.model_dump()
         await resolve_recruiter_assignment(db, client.id, data)
@@ -1056,7 +1084,16 @@ async def update_candidate(
     candidate: CandidateDep,
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Update a candidate."""
+    """Update a candidate. Address (street_address, city, state_province,
+    zip_postal) and endorsements are stored on the candidate's application
+    record, so the response does not echo them; a 200 means they were
+    saved. Send the address as those four separate parts, never as one line
+    — an MVR or drug-screen order reads it from there and is refused naming
+    whichever part is missing.
+
+    An explicit null on any of those five clears the stored value, if one is
+    stored; omitting the key leaves it alone.
+    """
     from src.services.unifiedchat_service.driver_contact_sync import (
         driver_contact_fields_changed,
         sync_driver_to_contact,
@@ -3160,10 +3197,17 @@ async def refresh_mvr_status(
         mvr_service = get_mvr_service(candidate.mvr_provider)
     try:
         status_data = await mvr_service.get_order_status(candidate.mvr_order_id)
-    except (ValueError, NotImplementedError):
-        raise HTTPException(
-            status_code=502, detail="Unable to fetch status from MVR provider"
-        ) from None
+    except (ValueError, NotImplementedError) as exc:
+        # Relay the upstream reason only where it has been through
+        # ``format_accusource_error`` — "Profile Not Found For Company." is
+        # what the recruiter needs here, and it is already redacted. Every
+        # other provider's ValueError text is unvetted, so it stays generic.
+        detail = "Unable to fetch status from MVR provider"
+        if isinstance(exc, ValueError) and str(exc).startswith(
+            ACCUSOURCE_MESSAGE_PREFIX
+        ):
+            detail = str(exc)
+        raise HTTPException(status_code=502, detail=detail) from None
 
     report_url: str | None = None
 

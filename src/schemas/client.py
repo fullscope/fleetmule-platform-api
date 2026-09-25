@@ -19,6 +19,31 @@ from fleetmule_core.services.assistant_settings import (
 from pydantic import ConfigDict, field_validator, model_validator
 from sqlmodel import Field, SQLModel
 
+# ``telegram_bot_settings`` arrives in a ``fleetmule-core`` release later than
+# the pin this ships against, and this module sits on the router import chain
+# (``api.py`` → ``carriers.py`` → here), so a bare import would take the API
+# process down on start for the length of that window.
+#
+# The literal is the one restatement the window forces. It is what
+# ``admin_service.resolve_group`` has applied since core v0.66.1 and what core's
+# constant carries, so nothing moves when the pin does — and the settings-read
+# integration tests run against it today, at this pin, so a wrong literal is
+# caught now rather than after the bump. The unit test that compares the two
+# constants cannot help here: it needs the import to succeed.
+#
+# ``ModuleNotFoundError`` and not ``ImportError``: a module that is there and
+# fails to import is a broken release, and must not be quietly defaulted.
+#
+# Delete the guard when the pin moves, leaving the plain import. Grepping
+# ``telegram_bot_settings`` in this repo finds it and the one other shim it
+# ships with, in ``api/v1/endpoints/carriers.py``.
+try:
+    from fleetmule_core.services.telegram_bot_settings import (
+        DEFAULT_READ_ALL_MESSAGES,
+    )
+except ModuleNotFoundError:
+    DEFAULT_READ_ALL_MESSAGES = True
+
 
 class ClientCreate(SQLModel):
     name: str
@@ -109,7 +134,22 @@ class RequiredDocumentsSettings(SQLModel):
 class TelegramBotSettings(SQLModel):
     """Per-client Telegram bot behavior settings."""
 
-    read_all_messages: bool = False
+    # Sourced from ``fleetmule-core`` rather than restated. It said ``False``
+    # while ``admin_service.resolve_group`` — what the bot reads on every group
+    # message — said ``True``, so the settings page showed the switch off while
+    # Molly was answering in a carrier's groups unprompted, and the only way to
+    # turn it off was to turn it on and off again (ENG-870).
+    #
+    # Once the pin carries core's resolver the settings response stops reaching
+    # this default, and what still reads it is the OpenAPI schema — the
+    # published answer to "what does absent mean" for every API caller, Molly
+    # included, through the agent tool manifest.
+    #
+    # It does not decide what a PATCH stores. ``ClientSettingsUpdate`` dumps
+    # with ``exclude_unset``, and pydantic propagates that into this block, so
+    # ``{"telegram_bot": {}}`` stores an empty block — which resolves back to
+    # this value anyway.
+    read_all_messages: bool = DEFAULT_READ_ALL_MESSAGES
 
 
 class AssistantSettings(SQLModel):

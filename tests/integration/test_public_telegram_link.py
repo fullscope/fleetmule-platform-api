@@ -7,7 +7,12 @@ Regression test for:
 
 Endpoints covered:
   POST /api/v1/public/apply/{token}/telegram/link
-  GET  /api/v1/public/telegram/session/{telegram_chat_id}
+
+``GET /api/v1/public/telegram/session/{telegram_chat_id}`` was the read side
+of that link until it was removed for handing the application token to anyone
+naming a chat id (ENG-840).  The attack it allowed is pinned below; that no
+public route is keyed on a guessable value again is pinned in
+``tests/unit/test_public_routes_are_keyed.py``.
 """
 
 import pytest
@@ -92,29 +97,36 @@ class TestTelegramLinkBigint:
         assert app is not None, "DriverApplication row not found"
         assert app.telegram_chat_id == BIGINT_CHAT_ID
 
+
+class TestChatIdBuysNothing:
+    """A Telegram chat id is not a credential and cannot be spent as one.
+
+    ``GET /api/v1/public/telegram/session/{telegram_chat_id}`` took no
+    authentication and returned ``driver.application_token`` — the credential
+    that authorises every other route on this surface — to anyone naming a
+    linked chat id.  A chat id is a small integer that appears in bot logs and
+    webhook payloads and is known to everyone in the chat.
+    """
+
     @pytest.mark.asyncio
-    async def test_get_telegram_session_resolves_bigint_chat_id(
+    async def test_a_linked_chat_id_does_not_resolve_to_the_application_token(
         self,
         client: AsyncClient,
         db: AsyncSession,
     ):
-        """GET /telegram/session/{chat_id} must resolve a previously linked bigint chat ID."""
+        """The whole attack: link a chat, then ask for its token by chat id."""
         _, driver = await _make_client_and_driver(db)
         token = driver.application_token
 
-        # Link first.
         link_resp = await client.post(
             f"/api/v1/public/apply/{token}/telegram/link",
             json={"telegram_chat_id": BIGINT_CHAT_ID},
         )
         assert link_resp.status_code == 200, link_resp.text
 
-        # Now resolve the session via the bigint chat ID.
         session_resp = await client.get(
             f"/api/v1/public/telegram/session/{BIGINT_CHAT_ID}"
         )
 
-        assert session_resp.status_code == 200, session_resp.text
-        data = session_resp.json()
-        assert data["driver_name"] == "John Bigint"
-        assert data["token"] == token
+        assert session_resp.status_code == 404, session_resp.text
+        assert token not in session_resp.text

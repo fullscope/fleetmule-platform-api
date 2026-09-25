@@ -64,6 +64,7 @@ from src.api.v1.endpoints import (
     research,
     safety_events,
     scheduled_tasks,
+    screening_integrations,
     search,
     subscription,
     tasks,
@@ -579,6 +580,14 @@ api_router.include_router(
 api_router.include_router(
     integrations_hub.router,
     prefix="/carriers/{client_id}/integrations",
+    tags=["integrations"],
+)
+# Screening credentials — MUST also precede integrations.router, for the same
+# reason as the hub above: GET /{integration_id} would parse "screening" as an
+# int path param and answer 422.
+api_router.include_router(
+    screening_integrations.router,
+    prefix="/carriers/{client_id}/integrations/screening",
     tags=["integrations"],
 )
 # Telematics integrations (Samsara)
