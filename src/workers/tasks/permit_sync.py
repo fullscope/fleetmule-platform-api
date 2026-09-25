@@ -58,33 +58,67 @@ def _sync_preserves_status(status) -> bool:
 def _failure_result(exc: PermitOperationError) -> dict:
     """Convert a structured PermitOperationError into a task result dict.
 
-    Returns a dict the frontend can render in a failure modal: ``failure`` is
-    the full structured summary, while ``error``/``message`` stay populated for
-    the existing toast/branching fallbacks.
+    Returns a dict the frontend (and the AI agent) can render in a failure
+    modal: ``failure`` is the PUBLIC view (see ``_summary_result``'s
+    docstring), while ``error``/``message`` stay populated for the existing
+    toast/branching fallbacks.
     """
     return _summary_result(exc.summary)
 
 
 def _summary_result(summary: PermitFailureSummary) -> dict:
-    """Task result dict carrying a structured failure summary."""
+    """Task result dict carrying a structured failure summary.
+
+    Both ``failure`` and the top-level ``message`` are sanitized before this
+    function returns — PERM-LEAK-02. ``failure`` is built from
+    :func:`public_failure_view`, never ``summary.to_dict()`` directly, and
+    ``message`` (``summary.headline()``/``summary.detail``, both free text a
+    portal client wrote) is passed through :func:`scrub_message`. Every call
+    site in this module calls this only after ``report(summary)`` (the
+    dev-alert/Linear reporter) has already run and mutated ``summary.evidence``
+    in place with a presigned S3 screenshot URL and a Linear issue reference;
+    those channels already have the full object by the time this function
+    builds the Celery result, so none of ``evidence``, the raw ``detail``, or
+    unscrubbed free text may be carried into it. This dict is what is stored
+    in the Celery/Redis result backend and read verbatim by
+    ``get_permit_task_status`` — sanitizing here, not just on the way out of
+    the API, means none of it is ever written to the result backend at all.
+    """
+    from src.services.permit_failure_public import public_failure_view, scrub_message
+
+    # A portal-side outage leads with "the portal is having issues, try
+    # later" — its step-level detail only reads like a fault of ours.
+    # Anything else keeps the specifics, which is what the operator acts on.
+    message = summary.headline() if summary.portal_issue else summary.detail
     return {
         "success": False,
         "error": summary.category,
-        # A portal-side outage leads with "the portal is having issues, try
-        # later" — its step-level detail only reads like a fault of ours.
-        # Anything else keeps the specifics, which is what the operator acts on.
-        "message": summary.headline() if summary.portal_issue else summary.detail,
-        "failure": summary.to_dict(),
+        "message": scrub_message(message, category=summary.category),
+        "failure": public_failure_view(summary.to_dict()),
     }
 
 
 def _op_result_payload(op_result) -> dict:
-    """Task result dict for a completed portal operation, success or not."""
+    """Task result dict for a completed portal operation, success or not.
+
+    ``failure`` is the PUBLIC view and ``message`` is passed through
+    :func:`scrub_message` — see ``_summary_result``'s docstring for why this
+    is safe to build after the caller's ``report(op_result.failure, ...)``
+    has already run (every call site in this module reports before building
+    this payload).
+    """
+    from src.services.permit_failure_public import public_failure_view, scrub_message
+
+    error_code = op_result.error if isinstance(op_result.error, str) else None
     return {
         "success": op_result.success,
-        "message": op_result.message,
+        "message": scrub_message(op_result.message, category=error_code),
         "error": op_result.error,
-        "failure": op_result.failure.to_dict() if op_result.failure else None,
+        "failure": (
+            public_failure_view(op_result.failure.to_dict())
+            if op_result.failure
+            else None
+        ),
     }
 
 
@@ -289,7 +323,7 @@ async def _sync_inventory(
 ) -> dict:
     """Load config + credentials, instantiate client, list vehicles, upsert records."""
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.driver import Vehicle, VehicleStatus
     from fleetmule_core.models.permit import PermitStatus, VehiclePermit
     from sqlalchemy import func
     from sqlmodel import select
@@ -392,9 +426,20 @@ async def _sync_inventory(
         portal_vins = [(pv.get("VIN") or "").strip().upper() for pv in portal_vehicles]
         portal_vins = [v for v in portal_vins if v]  # strip empty
 
-        # Batch: all carrier vehicles whose VIN is in the portal list
+        # Batch: all in-service carrier vehicles whose VIN is in the portal
+        # list. "In service" is ``_persist_portal_inventory``'s scope and
+        # ``permit_enrollment_service._in_service_tractor_scope`` minus that
+        # helper's ``type == tractor`` clause — an archived or inactive unit is
+        # not one the carrier runs, so a portal row naming it is a leftover
+        # enrollment, not a permit we should keep refreshing, but a portal that
+        # lists trailers is listing units we really do hold permits for.
+        # Dropping the type clause cannot reopen the disagreement described in
+        # ``_persist_portal_inventory``: a trailer never appears in the
+        # tractor-only fleet dict the reverse count is built from.
         v_stmt = select(Vehicle).where(
             Vehicle.client_id == carrier_id,
+            Vehicle.archived_at.is_(None),
+            Vehicle.status == VehicleStatus.active,
             func.upper(func.trim(Vehicle.vin)).in_(portal_vins),
         )
         v_result = await db.execute(v_stmt)
@@ -695,7 +740,7 @@ async def _persist_portal_inventory(
     Shared by the synchronous ``list_vehicles()`` fetch and the asynchronous NY
     HUT CSV ingestion, which differ only in where ``raw_vehicles`` comes from.
     """
-    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.driver import Vehicle, VehicleStatus
     from fleetmule_core.models.permit import (
         PermitFetchStatus,
         PermitPortalVehicle,
@@ -728,16 +773,45 @@ async def _persist_portal_inventory(
     await _save_fetch(db, fetch)
 
     # 6. Build local-vehicle lookups (VIN first, unit number as fallback)
-    v_result = await db.execute(select(Vehicle).where(Vehicle.client_id == carrier_id))
+    #
+    # Only in-service units are matchable: the archived/status half of
+    # ``permit_enrollment_service._in_service_tractor_scope``, without that
+    # helper's ``type == tractor`` clause, so a portal that lists trailers
+    # still matches them. Matching an archived or inactive vehicle made the two
+    # halves of the permits screen disagree: the portal row was reported
+    # "in fleet", while the reverse count (``fleet_tractors_missing``) had
+    # already excluded that vehicle — and it minted a ``VehiclePermit`` for a
+    # truck the carrier had retired. Keeping trailers matchable cannot
+    # reintroduce that disagreement, since that count is built from tractors
+    # alone and a trailer is never one of the units it looks for.
+    v_result = await db.execute(
+        select(Vehicle).where(
+            Vehicle.client_id == carrier_id,
+            Vehicle.archived_at.is_(None),
+            Vehicle.status == VehicleStatus.active,
+        )
+    )
     local_vehicles = v_result.scalars().all()
     by_vin = {
         v.vin.strip().upper(): v for v in local_vehicles if v.vin and v.vin.strip()
     }
-    by_unit = {
-        v.unit_number.strip().upper(): v
-        for v in local_vehicles
-        if v.unit_number and v.unit_number.strip()
+    units: dict[str, list] = {}
+    for v in local_vehicles:
+        if v.unit_number and v.unit_number.strip():
+            units.setdefault(v.unit_number.strip().upper(), []).append(v)
+    by_unit = {unit: _pick_unit_match(candidates) for unit, candidates in units.items()}
+    by_unit = {unit: v for unit, v in by_unit.items() if v is not None}
+
+    # Vehicles some portal row names by VIN. The unit-number fallback must not
+    # hand one of these to a second row: that reported two portal units "in
+    # fleet" for one truck, so the screen's "in fleet" count ran ahead of the
+    # tractors the reverse count (``fleet_tractors_missing``) saw as enrolled.
+    vin_claimed = {
+        by_vin[norm["vin"].strip().upper()].id
+        for norm in map(_normalize_portal_vehicle, raw_vehicles)
+        if norm["vin"] and norm["vin"].strip().upper() in by_vin
     }
+    unit_claimed: set[int] = set()
 
     p_result = await db.execute(
         select(VehiclePermit).where(
@@ -765,7 +839,20 @@ async def _persist_portal_inventory(
         if vin:
             vehicle = by_vin.get(vin.strip().upper())
         if vehicle is None and unit:
-            vehicle = by_unit.get(unit.strip().upper())
+            candidate = by_unit.get(unit.strip().upper())
+            # Unit numbers are the carrier's own labels and repeat across
+            # carriers' portals and fleets; a VIN is not. When both sides carry
+            # a VIN and they differ, these are two different trucks that happen
+            # to share a number — the direction of a false match is "we believe
+            # a truck is permitted when it is not".
+            if (
+                candidate is not None
+                and candidate.id not in vin_claimed
+                and candidate.id not in unit_claimed
+                and not (vin and candidate.vin and candidate.vin.strip())
+            ):
+                vehicle = candidate
+                unit_claimed.add(candidate.id)
 
         ppv = PermitPortalVehicle(
             fetch_id=fetch_id,
@@ -862,6 +949,14 @@ async def _persist_portal_inventory(
     )
 
     await _maybe_notify(fetch, portal_label)
+
+    # The fleet-vs-portal comparison, for sweep-initiated runs only (the flag is
+    # on the row, so New York's two-phase CSV ingestion reaches here too). A
+    # cancelled run holds a partial snapshot: auditing it would report units as
+    # missing that were simply never reached — and, with auto-enrollment on,
+    # enrol them.
+    if getattr(fetch, "audit_on_complete", False) and not cancelled:
+        await _maybe_audit(fetch, portal_label)
 
     logger.info(
         "permit_fetch_persist_completed",
@@ -2528,6 +2623,20 @@ def _portal_label(permit_type: str) -> str:
     return portal_label(permit_type)
 
 
+def _pick_unit_match(candidates: list):
+    """The one in-service vehicle a shared unit number can safely mean, or None.
+
+    Carriers reuse numbers across tractors and trailers ("1029" the truck and
+    "1029" the trailer it pulls). The permit portals list power units, so a
+    tie is broken in the tractor's favour; a number still shared after that is
+    ambiguous, and guessing would match a portal unit to the wrong truck.
+    """
+    if len(candidates) == 1:
+        return candidates[0]
+    tractors = [v for v in candidates if v.type == "tractor"]
+    return tractors[0] if len(tractors) == 1 else None
+
+
 def _normalize_portal_vehicle(raw: dict) -> dict:
     """Map a raw portal vehicle dict (PascalCase) to our snapshot fields.
 
@@ -2827,6 +2936,32 @@ async def _maybe_notify(fetch, portal_label: str) -> None:
     except Exception as exc:
         logger.warning(
             "permit_fetch_notify_failed", fetch_id=fetch.id, error=str(exc)[:200]
+        )
+
+
+async def _maybe_audit(fetch, portal_label: str) -> None:
+    """Run the fleet-vs-portal audit on a fresh session, never fatally.
+
+    Own session for the same reason ``_maybe_notify`` has one: this is the last
+    thing a run does, and the caller's session may be the one that just failed
+    to write. Never fatal, because the fetch itself succeeded and its snapshot
+    is saved — failing the task here would mark a good run failed and invite a
+    re-fetch of a portal that has just been read.
+    """
+    from src.services.permit_inventory_audit import audit_after_fetch
+
+    try:
+        async with get_async_db() as db:
+            await audit_after_fetch(db, fetch=fetch, portal_label=portal_label)
+            await db.commit()
+    except Exception as exc:
+        logger.warning(
+            "permit_fetch_audit_failed",
+            fetch_id=fetch.id,
+            client_id=fetch.client_id,
+            permit_type=str(fetch.permit_type),
+            error=str(exc)[:200],
+            exc_info=True,
         )
 
 

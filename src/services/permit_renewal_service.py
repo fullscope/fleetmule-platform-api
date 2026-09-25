@@ -12,12 +12,18 @@ logger = structlog.get_logger()
 
 
 async def scan_upcoming_renewals(
-    db: AsyncSession, days_ahead: int = 30
+    db: AsyncSession, days_ahead: int = 30, *, client_id: int | None = None
 ) -> list[VehiclePermit]:
     """Return completed permits whose renewal_due_at falls within days_ahead days.
 
     Only permits with status=completed are considered candidates for renewal.
     Results are sorted by renewal_due_at ascending (most urgent first).
+
+    *client_id* scopes the scan to one carrier. It is optional because the
+    original caller is a platform-wide sweep that reports across carriers, but
+    anything answering *a* carrier's question must pass it — the permit
+    reminder does, and a scan without it would put another carrier's fleet in
+    this one's message.
     """
     now = datetime.now(UTC)
     cutoff = now + timedelta(days=days_ahead)
@@ -32,6 +38,8 @@ async def scan_upcoming_renewals(
         )
         .order_by(VehiclePermit.renewal_due_at.asc())
     )
+    if client_id is not None:
+        stmt = stmt.where(VehiclePermit.client_id == client_id)
 
     result = await db.execute(stmt)
     return list(result.scalars().all())

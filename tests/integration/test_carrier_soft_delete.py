@@ -1,7 +1,7 @@
 """Integration tests for carrier soft-delete behaviour.
 
 Covers:
-- DELETE /api/v1/carriers/{id} returns 204 and sets deleted_at (row retained).
+- DELETE /api/v1/carriers/{id} returns 200 and sets deleted_at (row retained).
 - After soft-delete: GET single carrier returns 404.
 - After soft-delete: carriers list and admin list omit the deleted carrier.
 - A second DELETE on an already-deleted carrier returns 404.
@@ -90,14 +90,14 @@ class TestCarrierSoftDelete:
     """DELETE /api/v1/carriers/{id} — soft-delete behaviour."""
 
     @pytest.mark.asyncio
-    async def test_delete_returns_204_and_sets_deleted_at(
+    async def test_delete_returns_200_and_sets_deleted_at(
         self,
         client: AsyncClient,
         db: AsyncSession,
         super_admin_user: User,
         super_admin_token: str,
     ):
-        """DELETE sets deleted_at, returns 204, and retains the row in the DB."""
+        """DELETE sets deleted_at, returns 200, and retains the row in the DB."""
         carrier = await _make_carrier(db, name="SoftDel Carrier")
         carrier_id = carrier.id  # capture before commit expires attrs
         await auto_assign_carrier_owner(db, user=super_admin_user, carrier=carrier)
@@ -108,7 +108,7 @@ class TestCarrierSoftDelete:
             f"/api/v1/carriers/{carrier_id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert response.status_code == 204
+        assert response.status_code == 200
 
         # Row must still exist in the DB with deleted_at set.
         db.expire_all()
@@ -136,7 +136,7 @@ class TestCarrierSoftDelete:
             f"/api/v1/carriers/{carrier.id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert del_resp.status_code == 204
+        assert del_resp.status_code == 200
 
         # GET should now 404.
         get_resp = await client.get(
@@ -164,7 +164,7 @@ class TestCarrierSoftDelete:
             f"/api/v1/carriers/{carrier.id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert del_resp.status_code == 204
+        assert del_resp.status_code == 200
 
         # List should not contain the deleted carrier.
         list_resp = await client.get(
@@ -192,7 +192,7 @@ class TestCarrierSoftDelete:
             f"/api/v1/carriers/{carrier.id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert del_resp.status_code == 204
+        assert del_resp.status_code == 200
 
         # Admin list should not contain the deleted carrier.
         list_resp = await client.get(
@@ -222,7 +222,7 @@ class TestCarrierSoftDelete:
             f"/api/v1/carriers/{carrier.id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert first_resp.status_code == 204
+        assert first_resp.status_code == 200
 
         # Second delete.
         second_resp = await client.delete(
@@ -249,7 +249,7 @@ class TestCarrierSoftDeletePermissions:
         assert response.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_delete_as_super_admin_returns_204(
+    async def test_delete_as_super_admin_returns_200(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -266,7 +266,7 @@ class TestCarrierSoftDeletePermissions:
             f"/api/v1/carriers/{carrier.id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert response.status_code == 204
+        assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_delete_as_non_member_user_returns_403(
@@ -358,7 +358,7 @@ class TestCarrierSoftDeletePermissions:
         assert row.deleted_at is None
 
     @pytest.mark.asyncio
-    async def test_delete_as_owner_user_returns_204(
+    async def test_delete_as_owner_user_returns_200(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -379,10 +379,10 @@ class TestCarrierSoftDeletePermissions:
             f"/api/v1/carriers/{carrier_id}",
             headers={"Authorization": f"Bearer {_token_for(owner)}"},
         )
-        assert response.status_code == 204
+        assert response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_delete_as_owner_via_role_only_returns_204(
+    async def test_delete_as_owner_via_role_only_returns_200(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -402,10 +402,10 @@ class TestCarrierSoftDeletePermissions:
             f"/api/v1/carriers/{carrier_id}",
             headers={"Authorization": f"Bearer {_token_for(owner)}"},
         )
-        assert response.status_code == 204
+        assert response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_delete_as_admin_non_member_returns_204(
+    async def test_delete_as_admin_non_member_returns_200(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -422,7 +422,7 @@ class TestCarrierSoftDeletePermissions:
             f"/api/v1/carriers/{carrier_id}",
             headers={"Authorization": f"Bearer {_token_for(admin)}"},
         )
-        assert response.status_code == 204
+        assert response.status_code == 200
 
 
 class TestCarrierSoftDeleteDataRetention:
@@ -448,7 +448,7 @@ class TestCarrierSoftDeleteDataRetention:
             f"/api/v1/carriers/{carrier_id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert response.status_code == 204
+        assert response.status_code == 200
 
         # Verify the row exists with deleted_at set.
         db.expire_all()
@@ -512,7 +512,7 @@ class TestCarrierSoftDeleteDisablesScheduledTasks:
             f"/api/v1/carriers/{carrier_id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert resp.status_code == 204
+        assert resp.status_code == 200
 
         db.expire_all()
         result = await db.execute(
@@ -598,7 +598,7 @@ class TestCarrierSoftDeleteBillingTeardown:
             f"/api/v1/carriers/{carrier.id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert resp.status_code == 204
+        assert resp.status_code == 200
 
         # Stripe cancel was requested at period end...
         assert fake.cancel_calls == [
@@ -643,7 +643,7 @@ class TestCarrierSoftDeleteBillingTeardown:
             f"/api/v1/carriers/{carrier1.id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert resp.status_code == 204
+        assert resp.status_code == 200
 
         # Owner still has carrier2 → subscription untouched.
         assert fake.cancel_calls == []
@@ -682,7 +682,7 @@ class TestCarrierSoftDeleteBillingTeardown:
             f"/api/v1/carriers/{carrier_id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert resp.status_code == 204
+        assert resp.status_code == 200
 
         db.expire_all()
         row = (
@@ -720,7 +720,7 @@ class TestCarrierSoftDeleteBillingTeardown:
             f"/api/v1/carriers/{carrier.id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert resp.status_code == 204
+        assert resp.status_code == 200
 
 
 class TestPlatformStatisticsExcludesSoftDeleted:
@@ -759,7 +759,7 @@ class TestPlatformStatisticsExcludesSoftDeleted:
             f"/api/v1/carriers/{carrier.id}",
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
-        assert del_resp.status_code == 204
+        assert del_resp.status_code == 200
 
         after_delete_resp = await client.get(
             "/api/v1/admin/statistics",

@@ -4,6 +4,24 @@ Called by webhook handlers and pipeline endpoints when a screening result
 arrives.  Runs the AI review, stores the summary on the driver, records
 usage, and fires the screening-complete notification (with or without
 the AI summary on failure).
+
+``source`` records where the review was triggered from ("ordered" — the
+default, used by webhook/pipeline callers — or "document", used by
+``link_and_dispatch_screening_review`` for manually uploaded reports) and is
+persisted alongside the review JSON so the frontend can label the review
+appropriately.
+
+After the review is saved (and the notification block above it has run — a
+best-effort step, not the durability guarantee: it only executes when
+``send_notification`` is ``True``, which is *not* the case on the document
+upload path), an MVR/PSP review that actually produced a result dispatches
+``recompute_driver_score`` for the driver so the composite score reflects
+the freshly-stored AI sub-score. This is best-effort and happens last. The
+guarantee that the recompute worker never reads an uncommitted row comes
+from ``driver.save(db)`` in the result-storage block above (``CRUDMixin.save``
+commits internally) and from ``record_usage``'s own internal save/commit,
+both of which have already run by the time this dispatch is reached — not
+from the notification block's ``db.commit()``.
 """
 
 from __future__ import annotations
@@ -13,6 +31,7 @@ from typing import Any
 import structlog
 from celery.exceptions import SoftTimeLimitExceeded
 
+from src.services import agent_work
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
@@ -34,11 +53,12 @@ def run_screening_ai_review(
     screening_type: str,
     send_notification: bool = True,
     document_id: int | None = None,
+    source: str = "ordered",
 ) -> None:
     """Run AI screening review and optionally send notification."""
     run_async(
         _run_screening_ai_review_async(
-            driver_id, screening_type, send_notification, document_id
+            driver_id, screening_type, send_notification, document_id, source
         )
     )
 
@@ -48,6 +68,7 @@ async def _run_screening_ai_review_async(
     screening_type: str,
     send_notification: bool,
     document_id: int | None = None,
+    source: str = "ordered",
 ) -> None:
     from datetime import UTC, datetime
 
@@ -230,6 +251,8 @@ async def _run_screening_ai_review_async(
                 "score": review_result.score,
                 "reviewed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "model": MODEL_NAME,
+                "document_id": document_id if used_document else None,
+                "source": source,
             }
             driver.ai_screening_reviews = reviews
             flag_modified(driver, "ai_screening_reviews")
@@ -273,6 +296,36 @@ async def _run_screening_ai_review_async(
                         screening_type=screening_type,
                         exc_info=True,
                     )
+            elif ai_decision == "flag_for_review":
+                # The other half of the same rule: a pass closes the work, a
+                # flag creates it. Until now a flagged screening only changed a
+                # status field, so it waited for somebody to notice the flag on
+                # the candidate's page.
+                #
+                # Best-effort, like the auto-close above — a screening review
+                # must not fail because a task could not be written.
+                try:
+                    created = await agent_work.create_flagged_screening_task(
+                        db,
+                        driver=driver,
+                        screening_type=screening_type,
+                        document_id=document_id,
+                        summary=ai_summary,
+                    )
+                    if created:
+                        await db.commit()
+                except Exception:
+                    # Roll back before carrying on. A failed flush leaves the
+                    # session unusable, and the usage record written just below
+                    # would fail too — turning "the task could not be created"
+                    # into "the review was never billed".
+                    await db.rollback()
+                    logger.warning(
+                        "screening_flag_task_failed",
+                        driver_id=driver_id,
+                        screening_type=screening_type,
+                        exc_info=True,
+                    )
 
             await record_usage(
                 db=db,
@@ -311,6 +364,32 @@ async def _run_screening_ai_review_async(
                 ai_summary=ai_summary,
             )
             await db.commit()
+
+        # Recompute the composite driver score once the review is durably
+        # persisted. Durability here does NOT come from the db.commit() in
+        # the `if send_notification:` block above — that block (and its
+        # commit) is skipped entirely on the document-upload path, which
+        # always passes send_notification=False. It comes from
+        # `driver.save(db)` in the result-storage block earlier in this
+        # function (CRUDMixin.save commits internally) and from
+        # `record_usage`'s own internal save/commit — both already ran by
+        # the time we reach here, so the recompute worker never reads an
+        # uncommitted row regardless of send_notification. Only MVR/PSP
+        # reviews feed a sub-score; clearinghouse/cdl_review never do.
+        if review_result is not None and screening_type in ("mvr", "psp"):
+            try:
+                from src.workers.tasks.driver_scoring_sync import (
+                    recompute_driver_score,
+                )
+
+                recompute_driver_score.delay(driver_id)
+            except Exception:
+                logger.warning(
+                    "screening_ai_review_recompute_dispatch_failed",
+                    driver_id=driver_id,
+                    screening_type=screening_type,
+                    exc_info=True,
+                )
 
 
 async def _download_document_files(

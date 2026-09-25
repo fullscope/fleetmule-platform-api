@@ -14,6 +14,7 @@ from fleetmule_core.services import safety_event_service
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import and_, select
 
+from src.api.agent_action import agent_action
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.endpoints.integrations import _get_integration
 from src.deps.rbac import require_carrier_permission
@@ -56,6 +57,7 @@ async def list_driver_mappings(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     operation_id="create_driver_mapping",
+    openapi_extra=agent_action("link_record"),
 )
 async def create_driver_mapping(
     db: AsyncSessionDep,
@@ -112,6 +114,7 @@ async def create_driver_mapping(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     operation_id="delete_driver_mapping",
+    openapi_extra=agent_action("link_record"),
 )
 async def delete_driver_mapping(
     db: AsyncSessionDep,
@@ -152,6 +155,7 @@ async def delete_driver_mapping(
     response_model=AutoMatchResult,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     operation_id="auto_match_drivers",
+    openapi_extra=agent_action("link_record"),
 )
 async def auto_match_drivers(
     db: AsyncSessionDep,
@@ -167,13 +171,11 @@ async def auto_match_drivers(
         # Motive authenticates with a short-lived OAuth token, not the stored
         # static token, so it needs its own adapter. Sharing the Samsara
         # service here would call the Samsara API with a Motive credential.
-        from fleetmule_core.integrations.motive.motive_service import (
-            MotiveAuthError,
-            get_motive_service,
-        )
+        from fleetmule_core.integrations.motive.motive_service import MotiveAuthError
         from fleetmule_core.services import motive_driver_sync_service
 
         from src.api.v1.endpoints.integrations import _motive_access_token
+        from src.services.motive_compat import get_motive_service
 
         try:
             access_token = await _motive_access_token(db, integration, encryption_svc)

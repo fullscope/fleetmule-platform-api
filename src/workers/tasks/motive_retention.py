@@ -1,9 +1,4 @@
-"""Celery task: prune the Motive webhook idempotency ledger.
-
-``motive_webhook_events`` grows with every inbound delivery. It only needs to
-cover Motive's retry window (1 min / 1 h / 6 h) plus enough history to debug
-a misrouted webhook, so rows older than the retention window are dropped.
-"""
+"""Drop Motive webhook ledger rows older than 30 days."""
 
 from __future__ import annotations
 

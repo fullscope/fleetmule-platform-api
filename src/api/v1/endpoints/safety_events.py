@@ -100,6 +100,7 @@ async def list_safety_events(
     current_user: CurrentUser,
     client: ClientDep,
     driver_id: int | None = None,
+    integration_id: int | None = None,
     behavior_labels: str | None = None,
     event_state: SafetyEventState | None = None,
     start_date: str | None = None,
@@ -111,6 +112,7 @@ async def list_safety_events(
 
     Query params:
     - driver_id: filter by FleetMule driver id
+    - integration_id: filter by telematics integration
     - behavior_labels: comma-separated label list (event must match at least one)
     - event_state: SafetyEventState value
     - start_date: ISO-8601 lower bound for event_time
@@ -127,24 +129,11 @@ async def list_safety_events(
         else None
     )
 
-    state_str = event_state.value if event_state is not None else None
-
-    if driver_id is not None:
-        events = await safety_event_service.get_driver_safety_events(
-            db,
-            client_id=client.id,
-            driver_id=driver_id,
-            behavior_labels=parsed_labels,
-            event_state=state_str,
-            start_date=start_date,
-            end_date=end_date,
-            limit=limit,
-            offset=offset,
-        )
-        return await _enrich_events(db, events, client.id)
-
-    # General listing: filter by carrier, optionally by state/dates.
     conditions = [SafetyEvent.client_id == client.id]
+    if driver_id is not None:
+        conditions.append(SafetyEvent.driver_id == driver_id)
+    if integration_id is not None:
+        conditions.append(SafetyEvent.integration_id == integration_id)
 
     if event_state is not None:
         conditions.append(SafetyEvent.event_state == event_state)
@@ -304,17 +293,24 @@ async def get_event_media_urls(
     if event is None or event.client_id != client.id:
         raise HTTPException(status_code=404, detail="Safety event not found")
 
-    # Motive is not supported here. Its webhooks carry `camera_media.id`
-    # values rather than download URLs, and the media-retrieval endpoint is
-    # not documented, so `media_urls` holds ids that are NOT playable. Serving
-    # them would look like success while returning unusable links, and a
-    # cache miss would query Samsara with a Motive credential.
+    # Motive delivers playable S3 links on the webhook payload itself
+    # (`camera_media.downloadable_videos`), so its stored `media_urls` are
+    # served as-is. There is no documented endpoint to re-mint them, so the
+    # refresh path below must never run for Motive — a cache miss would
+    # otherwise query Samsara with a Motive credential.
     _integration = await CarrierIntegration.find(db, event.integration_id)
     if _integration is not None and _integration.provider == TelematicsProvider.motive:
-        raise HTTPException(
-            status_code=404,
-            detail="Video footage is not available for Motive safety events.",
-        )
+        playable = [
+            url
+            for url in (event.media_urls or [])
+            if isinstance(url, str) and url.startswith(("http://", "https://"))
+        ]
+        if not playable:
+            raise HTTPException(
+                status_code=404,
+                detail="No video footage available for this event",
+            )
+        return MediaUrlResponse(media_urls=playable, refreshed=False)
 
     # Cache check: return stored URLs if updated recently and media exists.
     # Normalise updated_at to UTC — SQLite returns naive datetimes.

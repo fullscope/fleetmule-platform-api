@@ -53,6 +53,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -695,6 +696,7 @@ async def mutate_global_template_pdf_pages(
     "/ai-detect-overlay",
     response_model=OverlayAIDetectJobStatus,
     operation_id="global_ai_detect_esign_overlay",
+    openapi_extra=agent_action("spend_credits"),
     dependencies=[Depends(require_system_permission("system.audit.view"))],
     tags=["agent:esign"],
 )
@@ -1006,6 +1008,7 @@ async def preview_pdf(
     response_model=EsignAttachmentUploadResponse,
     status_code=status.HTTP_201_CREATED,
     operation_id="upload_esign_attachment",
+    openapi_extra=agent_action("file_document"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def upload_esign_attachment(
@@ -1277,6 +1280,7 @@ async def get_template(
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="create_esign_template",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template(
@@ -1319,6 +1323,7 @@ async def create_template(
     "/templates/{template_id}",
     response_model=EsignTemplateRead,
     operation_id="update_esign_template",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template(
@@ -1410,6 +1415,7 @@ async def download_template(
     "/templates/{template_id}/preview",
     response_model=EsignTemplatePreviewResponse,
     operation_id="preview_esign_template",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def preview_template(
@@ -1470,6 +1476,7 @@ async def preview_template(
     "/templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     operation_id="delete_esign_template",
+    openapi_extra=agent_action("delete_record"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_template(
@@ -1506,6 +1513,7 @@ async def delete_template(
     "/templates/{template_id}/lock",
     response_model=EsignTemplateRead,
     operation_id="lock_esign_template",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def lock_template(
@@ -1548,6 +1556,7 @@ async def lock_template(
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="copy_esign_template",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def copy_template(
@@ -1759,6 +1768,7 @@ async def send_preview(
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="import_esign_global_template",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def import_global_template(
@@ -1936,6 +1946,7 @@ async def _validate_template_ids_for_client(
     response_model=EsignTemplatePackageRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="create_esign_template_package",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template_package(
@@ -2073,6 +2084,7 @@ async def get_template_package(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
     operation_id="update_esign_template_package",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template_package(
@@ -2144,6 +2156,7 @@ async def update_template_package(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
     operation_id="archive_esign_template_package",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_template_package(
@@ -2277,6 +2290,7 @@ async def list_agreements(
     response_model=EsignAgreementRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="create_esign_agreement",
+    openapi_extra=agent_action("send_agreement"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_agreement(
@@ -2509,8 +2523,6 @@ async def create_agreement(
                 MessageRejectedError,
             )
 
-            from src.utils.email_compat import idem_kwargs
-
             signers_to_email = (
                 created_signers
                 if effective_signer_order_mode == "parallel"
@@ -2526,7 +2538,7 @@ async def create_agreement(
                         agreement_title=agreement_title,
                         signing_url=signing_url,
                         client_name=client.name,
-                        **idem_kwargs(
+                        idempotency_key=(
                             f"esign:agr:{agreement.id}:sgn:{signer_to_email.id}:req"
                         ),
                     )
@@ -2636,6 +2648,7 @@ async def get_agreement(
     "/agreements/{agreement_id}/void",
     response_model=EsignAgreementRead,
     operation_id="void_esign_agreement",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_agreement(
@@ -2694,6 +2707,7 @@ async def void_agreement(
 @router.post(
     "/agreements/{agreement_id}/notify",
     operation_id="notify_esign_agreement",
+    openapi_extra=agent_action("send_agreement"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def notify_esign_agreement(
@@ -2778,8 +2792,6 @@ async def notify_esign_agreement(
             MessageRejectedError,
         )
 
-        from src.utils.email_compat import idem_kwargs
-
         notified_count = 0
         for signer_to_email in signers_to_email:
             signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{signer_to_email.token}"
@@ -2791,7 +2803,7 @@ async def notify_esign_agreement(
                     agreement_title=agreement_title,
                     signing_url=signing_url,
                     client_name=client.name,
-                    **idem_kwargs(
+                    idempotency_key=(
                         f"esign:agr:{agreement.id}:sgn:{signer_to_email.id}:notify:{ts}"
                     ),
                 )
@@ -3031,6 +3043,7 @@ async def _create_linked_document(
     "/agreements/{agreement_id}/link-to-entity",
     response_model=EsignLinkToEntityResponse,
     operation_id="link_esign_agreement_to_entity",
+    openapi_extra=agent_action("link_record"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def link_agreement_to_entity(
@@ -3115,6 +3128,7 @@ async def link_agreement_to_entity(
     "/packages/{package_id}/link-to-entity",
     response_model=EsignBulkLinkToEntityResponse,
     operation_id="link_esign_package_to_entity",
+    openapi_extra=agent_action("link_record"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def link_package_to_entity(
@@ -3216,6 +3230,7 @@ async def link_package_to_entity(
 @router.delete(
     "/agreements/{agreement_id}",
     operation_id="delete_esign_agreement",
+    openapi_extra=agent_action("delete_record"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_agreement(
@@ -3251,6 +3266,7 @@ async def delete_agreement(
 @router.post(
     "/agreements/{agreement_id}/archive",
     operation_id="archive_esign_agreement",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_agreement(
@@ -3291,6 +3307,7 @@ async def archive_agreement(
 @router.post(
     "/agreements/{agreement_id}/restore",
     operation_id="restore_esign_agreement",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_agreement(
@@ -3332,6 +3349,7 @@ async def restore_agreement(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
     operation_id="update_esign_agreement",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_agreement(
@@ -3415,6 +3433,7 @@ def _build_package_read(package: EsignPackage) -> dict:
     response_model=EsignPackageRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="create_esign_package",
+    openapi_extra=agent_action("send_agreement"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_package(
@@ -3704,8 +3723,6 @@ async def create_package(
                 MessageRejectedError,
             )
 
-            from src.utils.email_compat import idem_kwargs
-
             # Flush so all agreements and signers have DB-assigned ids and tokens.
             await db.flush()
 
@@ -3733,7 +3750,7 @@ async def create_package(
                             agreement_title=agr_title,
                             signing_url=individual_signing_url,
                             client_name=client.name,
-                            **idem_kwargs(
+                            idempotency_key=(
                                 f"esign:agr:{pkg_agr.id}:sgn:{agr_signer.id}:req"
                             ),
                         )
@@ -3767,8 +3784,6 @@ async def create_package(
                     MessageRejectedError,
                 )
 
-                from src.utils.email_compat import idem_kwargs
-
                 try:
                     email_service.send_esign_package_request(
                         signer_name=signer_name,
@@ -3778,7 +3793,7 @@ async def create_package(
                         document_names=template_names,
                         signing_url=signing_url,
                         client_name=client.name,
-                        **idem_kwargs(f"esign:pkg:{package.id}:req"),
+                        idempotency_key=f"esign:pkg:{package.id}:req",
                     )
                 except MessageRejectedError as exc:
                     logger.warning(
@@ -3969,6 +3984,7 @@ async def get_package_signing_link(
 @router.post(
     "/packages/{package_id}/notify",
     operation_id="notify_esign_package",
+    openapi_extra=agent_action("send_agreement"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def notify_esign_package(
@@ -4033,8 +4049,6 @@ async def notify_esign_package(
             MessageRejectedError,
         )
 
-        from src.utils.email_compat import idem_kwargs
-
         notified_count = 0
 
         if is_parallel:
@@ -4071,7 +4085,7 @@ async def notify_esign_package(
                         agreement_title=agr_title,
                         signing_url=individual_signing_url,
                         client_name=client.name,
-                        **idem_kwargs(
+                        idempotency_key=(
                             f"esign:agr:{agr.id}:sgn:{signer.id}:notify:{ts}"
                         ),
                     )
@@ -4137,7 +4151,7 @@ async def notify_esign_package(
                     document_names=document_names,
                     signing_url=signing_url,
                     client_name=client.name,
-                    **idem_kwargs(f"esign:pkg:{package.id}:notify:{ts}"),
+                    idempotency_key=f"esign:pkg:{package.id}:notify:{ts}",
                 )
             except MessageRejectedError as exc:
                 logger.warning(
@@ -4188,6 +4202,7 @@ async def notify_esign_package(
     "/packages/{package_id}/void",
     response_model=EsignPackageListRead,
     operation_id="void_esign_package",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_package(
@@ -4243,6 +4258,7 @@ async def void_package(
 @router.delete(
     "/packages/{package_id}",
     operation_id="delete_esign_package",
+    openapi_extra=agent_action("delete_record"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_package(
@@ -4281,6 +4297,7 @@ async def delete_package(
 @router.post(
     "/packages/{package_id}/archive",
     operation_id="archive_esign_package",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_package(
@@ -4334,6 +4351,7 @@ async def archive_package(
 @router.post(
     "/packages/{package_id}/restore",
     operation_id="restore_esign_package",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_package(
@@ -4387,6 +4405,7 @@ async def restore_package(
     "/templates/ai-detect-overlay",
     response_model=OverlayAIDetectJobStatus,
     operation_id="ai_detect_esign_overlay_fields",
+    openapi_extra=agent_action("spend_credits"),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
     tags=["agent:esign"],
 )

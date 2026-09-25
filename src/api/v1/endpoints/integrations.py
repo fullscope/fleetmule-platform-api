@@ -17,9 +17,11 @@ from fleetmule_core.integrations.samsara.samsara_service import (
     get_samsara_service,
 )
 from fleetmule_core.models.carrier_integration import (
+    TELEMATICS_PROVIDERS,
     CarrierIntegration,
     IntegrationStatus,
     TelematicsProvider,
+    is_screening_provider,
 )
 from fleetmule_core.services import (
     datatruck_sync_service,
@@ -29,6 +31,7 @@ from fleetmule_core.services import (
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.integration import (
@@ -57,7 +60,22 @@ async def _get_integration(
     client: ClientDep,
     integration_id: int,
 ) -> CarrierIntegration:
-    """Load a CarrierIntegration by id and verify it belongs to the carrier."""
+    """Load a telematics CarrierIntegration and verify it belongs to the carrier.
+
+    ``carrier_integrations`` holds screening providers (AccuSource, Quest,
+    MedStop) alongside the telematics ones, but every route in this module
+    assumes the telematics shape: one API token in ``api_token_encrypted``, a
+    provider dispatch that falls through to Samsara, webhook management. Handed
+    a screening row, ``validate`` would decrypt that carrier's AccuSource client
+    secret or MedStop password and send it to Samsara as a bearer token.
+
+    So the family check lives here rather than in each route — one gate for
+    GET/PATCH/DELETE/validate/sync/webhook, and the next route added to this
+    module inherits it. Screening rows are managed through
+    ``/integrations/screening/{provider}``.
+
+    404 rather than 403: to a caller of *this* router the id does not exist.
+    """
     result = await db.exec(
         select(CarrierIntegration).where(
             CarrierIntegration.id == integration_id,
@@ -65,7 +83,7 @@ async def _get_integration(
         )
     )
     integration = result.first()
-    if integration is None:
+    if integration is None or is_screening_provider(integration.provider):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Integration not found",
@@ -100,113 +118,55 @@ def _set_quickmanage_client_id(
 async def _motive_access_token(
     db: AsyncSessionDep, integration: CarrierIntegration, encryption_svc
 ) -> str:
-    """Return a fresh Motive access token, refreshing it if near expiry."""
-    from fleetmule_core.integrations.motive.motive_service import get_motive_service
+    """Return the stored Motive API key."""
+    from fleetmule_core.integrations.motive.motive_service import MotiveAuthError
     from fleetmule_core.services import motive_credential_service
 
-    # Client credentials are read from the carrier's own integration row —
-    # Motive OAuth apps are per-carrier, not platform-wide.
-    return await motive_credential_service.ensure_fresh_access_token(
-        db,
-        integration,
-        get_motive_service(),
-        encryption_svc,
-        redirect_uri=get_settings().motive.redirect_uri,
-    )
-
-
-_MOTIVE_SCOPE_NAMES: dict[str, str] = {
-    "drivers": "Read Users / Drivers",
-    "vehicles": "Read Vehicles",
-    "company": "Read Company",
-}
+    _ = db
+    api_key = motive_credential_service.get_api_key(integration, encryption_svc)
+    if not api_key:
+        raise MotiveAuthError("No Motive API key stored — the carrier must reconnect.")
+    return api_key
 
 
 async def _validate_motive(
     db: AsyncSessionDep, integration: CarrierIntegration, encryption_svc
 ) -> ValidateResult:
-    """Validate a Motive connection: OAuth scopes AND webhook registration.
-
-    Both halves matter. An integration with valid OAuth but no registered
-    webhook is silently inert — it can read drivers but will never receive a
-    safety event — so that case reports invalid with actionable copy rather
-    than a misleading "connection OK".
-
-    Also detects drift (R18): a webhook disabled or edited in the Motive
-    console would otherwise cause silent event loss with no error anywhere.
-    """
+    """Confirm the API key works and the webhook is still enabled."""
     from fleetmule_core.integrations.motive.constants import MOTIVE_SAFETY_ACTIONS
     from fleetmule_core.integrations.motive.motive_service import (
         MotiveApiError,
         MotiveAuthError,
-        get_motive_service,
     )
-    from fleetmule_core.services import motive_credential_service
+
+    from src.services.motive_compat import get_motive_service
 
     motive_svc = get_motive_service()
 
     try:
-        access_token = await _motive_access_token(db, integration, encryption_svc)
+        api_key = await _motive_access_token(db, integration, encryption_svc)
     except MotiveAuthError:
-        # Refresh rejected — typically the carrier revoked access. Mark the
-        # integration so the UI shows it, but never delete it.
         integration.status = IntegrationStatus.error
         integration.last_sync_error = (
-            "Motive authorization was revoked — reconnect required."
+            "Motive API key is missing or invalid — reconnect required."
         )
         await integration.save(db)
         return ValidateResult(
             valid=False,
-            error=(
-                "Motive authorization has expired or was revoked — "
-                "reconnect the integration."
-            ),
+            error="Motive API key is missing or invalid — reconnect the integration.",
         )
     except Exception as exc:  # noqa: BLE001
         return ValidateResult(valid=False, error=str(exc))
 
-    scope_results = await motive_svc.check_scopes(access_token)
-    missing_scopes = [
-        _MOTIVE_SCOPE_NAMES.get(key, key)
-        for key, ok in scope_results.items()
-        if ok is False
-    ]
-    indeterminate = any(ok is None for ok in scope_results.values())
-    scopes_ok = all(ok is True for ok in scope_results.values())
+    from src.services.motive_compat import is_webhook_registered as _motive_hook_on
 
-    if missing_scopes:
-        error = (
-            "Motive rejected these permissions: "
-            f"{', '.join(missing_scopes)}. Reconnect and approve all scopes."
-        )
-        return ValidateResult(
-            valid=False,
-            error=error,
-            scopes=scope_results,
-            missing_scopes=missing_scopes,
-        )
-    if indeterminate:
+    if not _motive_hook_on(integration):
         return ValidateResult(
             valid=False,
             error=(
-                "Could not fully verify the connection — Motive returned a "
-                "temporary error. Please try again in a few minutes."
+                "Motive has an API key, but the webhook is not enabled. "
+                "Retry Connect once this deployment is reachable over HTTPS."
             ),
-            scopes=scope_results,
-            missing_scopes=[],
-        )
-
-    # OAuth is healthy; now confirm the webhook actually exists and matches.
-    api_key = motive_credential_service.get_api_key(integration, encryption_svc)
-    if not api_key or not motive_credential_service.is_webhook_registered(integration):
-        return ValidateResult(
-            valid=False,
-            error=(
-                "Motive is connected, but not yet receiving events — add your "
-                "Motive API key to enable real-time safety events."
-            ),
-            scopes=scope_results,
-            missing_scopes=[],
         )
 
     expected_url = _webhook_url_for(integration)
@@ -219,8 +179,6 @@ async def _validate_motive(
                 "Could not reach Motive to verify the webhook. The API key "
                 "may have been rotated."
             ),
-            scopes=scope_results,
-            missing_scopes=[],
         )
 
     mine = next((h for h in hooks if h.get("url") == expected_url), None)
@@ -231,8 +189,6 @@ async def _validate_motive(
                 "The Motive webhook is missing — it may have been deleted in "
                 "the Motive console. Re-register to resume receiving events."
             ),
-            scopes=scope_results,
-            missing_scopes=[],
         )
     if not mine.get("enabled") or set(mine.get("actions") or []) != set(
         MOTIVE_SAFETY_ACTIONS
@@ -243,16 +199,14 @@ async def _validate_motive(
                 "The Motive webhook was disabled or modified — re-register to "
                 "restore real-time safety events."
             ),
-            scopes=scope_results,
-            missing_scopes=[],
         )
 
-    if scopes_ok and integration.status != IntegrationStatus.active:
+    if integration.status != IntegrationStatus.active:
         integration.status = IntegrationStatus.active
         integration.last_sync_error = None
         await integration.save(db)
 
-    return ValidateResult(valid=True, scopes=scope_results, missing_scopes=[])
+    return ValidateResult(valid=True)
 
 
 def _webhook_url_for(integration: CarrierIntegration) -> str:
@@ -265,9 +219,10 @@ async def _sync_motive_drivers(
     db: AsyncSessionDep, integration: CarrierIntegration, encryption_svc
 ) -> dict:
     """Refresh Motive driver mappings and back-fill unmatched safety events."""
-    from fleetmule_core.integrations.motive.motive_service import get_motive_service
     from fleetmule_core.services import motive_driver_sync_service
     from fleetmule_core.services.integration_sync_summary import format_sync_summary
+
+    from src.services.motive_compat import get_motive_service
 
     access_token = await _motive_access_token(db, integration, encryption_svc)
 
@@ -306,30 +261,35 @@ async def list_integrations(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """List all integrations for this carrier."""
+    """List this carrier's telematics/TMS integrations.
+
+    Filtered to the telematics family: screening providers share this table but
+    are not telematics connectors, and this route is ``agent:safety``-tagged —
+    an unfiltered list would put AccuSource/Quest/MedStop rows into a telematics
+    agent's tool result. Screening state comes from
+    ``GET /integrations/screening/``.
+    """
     result = await db.exec(
-        select(CarrierIntegration).where(CarrierIntegration.client_id == client.id)
+        select(CarrierIntegration).where(
+            CarrierIntegration.client_id == client.id,
+            CarrierIntegration.provider.in_(TELEMATICS_PROVIDERS),
+        )
     )
     rows = list(result.all())
 
-    # Motive OAuth app credentials live in the credential vault, not on the
-    # integration row, so `credentials_saved` needs a separate lookup. One
-    # query, and only when a Motive integration is actually present.
-    if any(r.provider == TelematicsProvider.motive for r in rows):
-        from fleetmule_core.integrations.motive.credentials import (
-            motive_credentials_configured,
-        )
+    from fleetmule_core.services import motive_credential_service
 
-        has_creds = await motive_credentials_configured(db, client.id)
-        payload = []
-        for row in rows:
-            item = CarrierIntegrationRead.model_validate(row)
-            if row.provider == TelematicsProvider.motive:
-                item.credentials_saved = has_creds
-            payload.append(item)
-        return payload
-
-    return rows
+    payload = []
+    for row in rows:
+        item = CarrierIntegrationRead.model_validate(row)
+        if row.provider == TelematicsProvider.motive:
+            api_key_saved = bool(
+                motive_credential_service.get_api_key(row, get_encryption_service())
+            )
+            item.credentials_saved = api_key_saved
+            item.oauth_connected = api_key_saved
+        payload.append(item)
+    return payload
 
 
 @router.post(
@@ -345,12 +305,25 @@ async def create_integration(
     client: ClientDep,
     integration_in: CarrierIntegrationCreate,
 ) -> Any:
-    """Create a new carrier integration. The API token is encrypted at rest."""
+    """Create a new telematics integration. The API token is encrypted at rest."""
+    if is_screening_provider(integration_in.provider):
+        # This route writes one opaque api_token and none of the per-vendor
+        # fields a screening provider requires, so it would create a row that
+        # looks connected and can never resolve. Those go through
+        # PUT /integrations/screening/{provider}, which validates against the
+        # provider's field spec.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"'{integration_in.provider}' is a screening provider. "
+                "Connect it under Settings → Integrations → Screening."
+            ),
+        )
+
     if integration_in.provider == TelematicsProvider.motive:
-        # Motive is OAuth-based: the row is created by the OAuth callback (or
-        # by saving the API key), and carries tokens this generic endpoint
-        # cannot produce. Allowing it here would create an inert row that
-        # silently blocks the real connect flow via uq_carrier_provider.
+        # Motive rows are created by the Motive connect endpoint when the
+        # API key is saved. Allowing a generic create here would block the
+        # real connect flow via uq_carrier_provider.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -464,6 +437,7 @@ async def update_integration(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="delete_integration",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_integration(
     db: AsyncSessionDep,
@@ -500,15 +474,11 @@ async def delete_integration(
                 exc_info=True,
             )
 
-    # Best-effort remote teardown so Motive stops delivering to a URL we no
-    # longer serve. A Motive outage must not block the local disconnect —
-    # any orphaned delivery is ack-and-dropped by the receiver.
     if integration.provider == TelematicsProvider.motive:
         try:
-            from fleetmule_core.integrations.motive.motive_service import (
-                get_motive_service,
-            )
             from fleetmule_core.services import motive_credential_service
+
+            from src.services.motive_compat import get_motive_service
 
             encryption_svc = get_encryption_service()
             webhook_id = motive_credential_service.get_webhook_id(integration)
@@ -567,9 +537,8 @@ async def validate_integration(
                     valid=False,
                     error="quickmanage_client_id missing from integration settings",
                 )
-            valid = await get_quickmanage_service().validate_credentials(
-                qm_client_id, token
-            )
+            async with get_quickmanage_service() as quickmanage_svc:
+                valid = await quickmanage_svc.validate_credentials(qm_client_id, token)
         else:
             samsara_svc = get_samsara_service()
             # Scope-aware validation: probe all 3 required scopes
@@ -668,6 +637,7 @@ async def validate_integration(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="trigger_integration_sync",
+    openapi_extra=agent_action("other"),
 )
 async def trigger_sync(
     db: AsyncSessionDep,
@@ -714,10 +684,13 @@ async def trigger_sync(
             }
 
         if integration.provider == TelematicsProvider.quickmanage:
-            quickmanage_svc = get_quickmanage_service()
-            result = await quickmanage_sync_service.sync_fleet(
-                db, integration, quickmanage_svc, encryption_svc
-            )
+            # ``async with`` so the service's connection pool is closed when
+            # the sync ends — it holds one client across the whole hydration
+            # fan-out rather than opening one per record.
+            async with get_quickmanage_service() as quickmanage_svc:
+                result = await quickmanage_sync_service.sync_fleet(
+                    db, integration, quickmanage_svc, encryption_svc
+                )
             logger.info(
                 "integration_sync_triggered",
                 integration_id=integration.id,
@@ -868,6 +841,7 @@ async def trigger_sync(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="register_integration_webhook",
+    openapi_extra=agent_action("update_settings"),
 )
 async def register_webhook(
     db: AsyncSessionDep,
@@ -990,6 +964,7 @@ async def register_webhook(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="deregister_integration_webhook",
+    openapi_extra=agent_action("update_settings"),
 )
 async def deregister_webhook(
     db: AsyncSessionDep,

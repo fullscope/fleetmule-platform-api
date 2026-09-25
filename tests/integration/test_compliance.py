@@ -3231,3 +3231,465 @@ class TestGetBasicScoresIncludeAdjusted:
         assert hos["adjusted_measure"] == 0.0
         assert hos["adjusted_delta_pct"] == -100.0
         assert hos["dispute_adjusted_violation_count"] == 1
+
+
+class TestBasicsMeasureHistoryEndpoint:
+    """GET /compliance/basics/history — published SMS measures per month.
+
+    Reads the persisted CarrierOK snapshot; the vendor is never called here,
+    so ``enqueue_refresh_if_needed`` is patched out and the snapshot row is
+    written directly.
+    """
+
+    SERVICE = "fleetmule_core.services.carrierok_sms_service"
+    FALLBACK = (
+        "fleetmule_core.integrations.searchmule.basics_history.fetch_basics_history"
+    )
+
+    @staticmethod
+    def _history_payload(*rows: tuple[str, float]) -> dict:
+        return {
+            "dot_number": "3452424",
+            "basic_history": [
+                {
+                    "snapshot_date": snapshot_date,
+                    "basic_measure_unsafe_driving": measure,
+                    "basic_measure_vehicle_maintence": 1.0,
+                }
+                for snapshot_date, measure in rows
+            ],
+        }
+
+    @classmethod
+    async def _store_snapshot(
+        cls, db: AsyncSession, dot: str, payload: dict | None
+    ) -> None:
+        from fleetmule_core.models.carrierok import CarrierOkSmsSnapshotRecord
+
+        record = CarrierOkSmsSnapshotRecord(dot_number=dot, raw_payload=payload)
+        await record.save(db)
+
+    @pytest.mark.asyncio
+    async def test_returns_dense_window_oldest_first(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Every month in range is emitted — a skipped month keeps its slot."""
+        carrier = await _make_client_with_dot(db, usdot="8810001")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await self._store_snapshot(
+            db,
+            "8810001",
+            self._history_payload(
+                ("2026-06-30", 9.77),
+                # 2026-07 missing upstream.
+                ("2026-08-31", 6.81),
+            ),
+        )
+
+        with (
+            patch(f"{self.SERVICE}.is_carrierok_enabled", return_value=True),
+            patch(f"{self.SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock),
+            patch(self.FALLBACK, new_callable=AsyncMock, return_value=None),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/history?months=3",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["available"] is True
+        assert body["provenance"] == "published"
+        assert body["source"] == "carrierok"
+        assert body["carrier_id"] == carrier.id
+        assert body["window_months"] == 3
+        assert [p["period"] for p in body["points"]] == [
+            "2026-06",
+            "2026-07",
+            "2026-08",
+        ]
+        assert body["points"][0]["snapshot_date"] == "2026-06-30"
+        assert body["points"][0]["measures"]["unsafe_driving"] == 9.77
+        assert body["points"][1]["snapshot_date"] is None
+        assert body["points"][1]["measures"] == {}
+        assert body["points"][2]["measures"]["vehicle_maintenance"] == 1.0
+
+    @pytest.mark.asyncio
+    async def test_defaults_to_twelve_months(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="8810002")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await self._store_snapshot(
+            db,
+            "8810002",
+            self._history_payload(
+                *[(f"2025-{month:02d}-28", float(month)) for month in range(1, 13)],
+                ("2026-01-31", 13.0),
+            ),
+        )
+
+        with (
+            patch(f"{self.SERVICE}.is_carrierok_enabled", return_value=True),
+            patch(f"{self.SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock),
+            patch(self.FALLBACK, new_callable=AsyncMock, return_value=None),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/history",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["window_months"] == 12
+        # Window ends at the newest published month, not at today.
+        assert [p["period"] for p in body["points"]][-1] == "2026-01"
+        assert len(body["points"]) == 12
+
+    @pytest.mark.asyncio
+    async def test_no_snapshot_reports_unavailable_and_enqueues_refresh(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="8810003")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        with (
+            patch(f"{self.SERVICE}.is_carrierok_enabled", return_value=True),
+            patch(
+                f"{self.SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock
+            ) as enqueue,
+            patch(self.FALLBACK, new_callable=AsyncMock, return_value=None),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/history",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "carrier_id": carrier.id,
+            "window_months": 12,
+            "points": [],
+            # Nobody answered: CarrierOK had no snapshot and the fallback is
+            # stubbed to None, so there is no source to name.
+            "source": None,
+            "provenance": None,
+            "available": False,
+        }
+        enqueue.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_disabled_integration_reads_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="8810004")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await self._store_snapshot(
+            db, "8810004", self._history_payload(("2026-08-31", 6.81))
+        )
+
+        with (
+            patch(f"{self.SERVICE}.is_carrierok_enabled", return_value=False),
+            patch(
+                f"{self.SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock
+            ) as enqueue,
+            patch(self.FALLBACK, new_callable=AsyncMock, return_value=None),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/history",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["available"] is False
+        assert response.json()["points"] == []
+        enqueue.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_carrier_without_dot_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """``usdot_number`` is NOT NULL, so "no DOT" is stored as an empty string."""
+        carrier = Client(name="No DOT LLC", usdot_number="")
+        await carrier.save(db)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/basics/history",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_window_above_retention_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="8810005")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/basics/history?months=25",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_another_carriers_history_is_not_reachable(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Snapshots are keyed by DOT, not carrier — the route must still scope."""
+        carrier = await _make_client_with_dot(db, usdot="8810006")
+        await self._store_snapshot(
+            db, "8810006", self._history_payload(("2026-08-31", 6.81))
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/basics/history",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 403
+
+
+class TestBasicsMeasureHistoryFallback:
+    """SearchMule answers /basics/history only when CarrierOK has nothing.
+
+    Same precedence as /basics/percentiles. The two series are never merged —
+    they label months differently and derive measures differently — so these
+    tests pin that exactly one source answers.
+    """
+
+    SERVICE = "fleetmule_core.services.carrierok_sms_service"
+    FALLBACK = (
+        "fleetmule_core.integrations.searchmule.basics_history.fetch_basics_history"
+    )
+
+    @staticmethod
+    def _searchmule_result(*months: tuple[str, float]):
+        from fleetmule_core.integrations.searchmule.basics_history import (
+            BasicsHistoryMonth,
+            BasicsHistoryResult,
+        )
+
+        return BasicsHistoryResult(
+            dot="9910001",
+            months=[
+                BasicsHistoryMonth(period=period, measures={"unsafe_driving": measure})
+                for period, measure in months
+            ],
+            methodology_version="3.21",
+        )
+
+    @pytest.mark.asyncio
+    async def test_falls_back_when_carrierok_has_no_snapshot(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="9910001")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        with (
+            patch(f"{self.SERVICE}.is_carrierok_enabled", return_value=True),
+            patch(f"{self.SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock),
+            patch(
+                self.FALLBACK,
+                new_callable=AsyncMock,
+                return_value=self._searchmule_result(
+                    ("2026-05", 5.22), ("2026-09", 17.52)
+                ),
+            ) as fetch,
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/history?months=12",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["available"] is True
+        assert body["source"] == "searchmule"
+        assert body["provenance"] == "computed"
+        # Sparse computed months are still densified into a real timeline.
+        assert [p["period"] for p in body["points"]] == [
+            "2026-05",
+            "2026-06",
+            "2026-07",
+            "2026-08",
+            "2026-09",
+        ]
+        assert body["points"][0]["measures"]["unsafe_driving"] == 5.22
+        assert body["points"][1]["measures"] == {}
+        # SearchMule dates to the month, never to a month-end.
+        assert all(p["snapshot_date"] is None for p in body["points"])
+        fetch.assert_awaited_once_with("9910001")
+
+    @pytest.mark.asyncio
+    async def test_carrierok_wins_and_fallback_is_never_called(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from fleetmule_core.models.carrierok import CarrierOkSmsSnapshotRecord
+
+        carrier = await _make_client_with_dot(db, usdot="9910002")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        record = CarrierOkSmsSnapshotRecord(
+            dot_number="9910002",
+            raw_payload={
+                "dot_number": "9910002",
+                "basic_history": [
+                    {
+                        "snapshot_date": "2026-08-31",
+                        "basic_measure_unsafe_driving": 6.81,
+                    }
+                ],
+            },
+        )
+        await record.save(db)
+
+        with (
+            patch(f"{self.SERVICE}.is_carrierok_enabled", return_value=True),
+            patch(f"{self.SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock),
+            patch(self.FALLBACK, new_callable=AsyncMock) as fetch,
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/history",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["provenance"] == "published"
+        assert body["points"][-1]["measures"]["unsafe_driving"] == 6.81
+        # Paying a second upstream for data we already have is the bug here.
+        fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_fallback_runs_when_carrierok_is_disabled(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="9910003")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        with (
+            patch(f"{self.SERVICE}.is_carrierok_enabled", return_value=False),
+            patch(
+                f"{self.SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock
+            ) as enqueue,
+            patch(
+                self.FALLBACK,
+                new_callable=AsyncMock,
+                return_value=self._searchmule_result(("2026-09", 3.0)),
+            ),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/history",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["provenance"] == "computed"
+        # Nothing to refresh when the integration is switched off.
+        enqueue.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_both_sources_empty_reports_unavailable(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="9910004")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        with (
+            patch(f"{self.SERVICE}.is_carrierok_enabled", return_value=True),
+            patch(f"{self.SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock),
+            patch(
+                self.FALLBACK,
+                new_callable=AsyncMock,
+                return_value=self._searchmule_result(),
+            ),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/history",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["available"] is False
+        assert body["provenance"] is None
+        assert body["points"] == []
+        # The fallback answered, with nothing — say which upstream that was,
+        # the way /basics/percentiles does on its own unavailable path.
+        assert body["source"] == "searchmule"
+
+    @pytest.mark.asyncio
+    async def test_upstream_failure_degrades_to_empty_not_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A dead SearchMule must not take the History tab down with it."""
+        carrier = await _make_client_with_dot(db, usdot="9910005")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        with (
+            patch(f"{self.SERVICE}.is_carrierok_enabled", return_value=True),
+            patch(f"{self.SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock),
+            patch(
+                self.FALLBACK,
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("upstream down"),
+            ),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/history",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["available"] is False

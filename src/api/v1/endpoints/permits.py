@@ -3,16 +3,20 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
+from fleetmule_core.models.document import EntityDocument
 from fleetmule_core.models.irp_data import VehicleIrpData
 from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 from sqlalchemy import func
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
     PermitDep,
+    VehicleDep,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
@@ -24,6 +28,7 @@ from src.schemas.permit import (
     VehiclePermitRead,
     VehiclePermitUpdate,
 )
+from src.services.permit_document_service import filed_under_another_record
 from src.services.permit_renewal_service import trigger_renewal
 
 router = APIRouter()
@@ -107,9 +112,10 @@ async def list_permits_by_vehicle(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="create_permit",
+    openapi_extra=agent_action("other"),
 )
 async def create_permit(
-    vehicle_id: int,
+    vehicle: VehicleDep,
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
@@ -123,35 +129,52 @@ async def create_permit(
     twice. Read ``list_permit_runs`` first, and prefer ``get_permit_document``
     when the vehicle is already on the portal — that one refuses a duplicate.
     """
-    data = permit_in.model_dump()
-    data["client_id"] = client.id
-    # vehicle_id from path takes precedence
-    data["vehicle_id"] = vehicle_id
+    try:
+        data = permit_in.model_dump()
+        data["client_id"] = client.id
+        data["vehicle_id"] = vehicle.id
 
-    permit = VehiclePermit(**data)
-    await permit.save(db)
-    logger.info(
-        "permit_created",
-        permit_id=permit.id,
-        client_id=client.id,
-        vehicle_id=vehicle_id,
-        permit_type=permit.permit_type,
-        user_id=current_user.id,
-    )
-
-    # IRP permits use document extraction, not portal automation — skip auto-trigger
-    if permit.permit_type != PermitType.irp:
-        from src.workers.celery_app import app as celery_app
-
-        permit.status = PermitStatus.triggered
+        permit = VehiclePermit(**data)
         await permit.save(db)
-        celery_app.send_task(
-            "src.workers.tasks.permit_automation.run_permit_automation",
-            args=[permit.id],
-            queue="permits",
+        logger.info(
+            "permit_created",
+            permit_id=permit.id,
+            client_id=client.id,
+            vehicle_id=vehicle.id,
+            permit_type=permit.permit_type,
+            user_id=current_user.id,
         )
 
-    return permit
+        # IRP permits use document extraction, not portal automation — skip auto-trigger
+        if permit.permit_type != PermitType.irp:
+            from src.workers.celery_app import app as celery_app
+
+            permit.status = PermitStatus.triggered
+            await permit.save(db)
+            celery_app.send_task(
+                "src.workers.tasks.permit_automation.run_permit_automation",
+                args=[permit.id],
+                queue="permits",
+            )
+
+        return permit
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_permit_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create permit",
+        ) from exc
 
 
 @router.patch(
@@ -159,6 +182,7 @@ async def create_permit(
     response_model=VehiclePermitRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="update_permit",
+    openapi_extra=agent_action("other"),
 )
 async def update_permit(
     db: AsyncSessionDep,
@@ -187,6 +211,7 @@ async def update_permit(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="delete_permit",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_permit(
     db: AsyncSessionDep,
@@ -249,13 +274,14 @@ async def list_failed_permits(
     response_model=VehiclePermitRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="retry_permit",
+    openapi_extra=agent_action("other"),
 )
 async def retry_permit(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     permit: PermitDep,
 ) -> Any:
-    """Manually retry a failed permit by re-dispatching the automation task.
+    """Manually retry a failed permit by requesting it again.
 
     Re-runs the acquisition, which can enrol the vehicle with the state and
     charge the portal fee again. Nothing de-duplicates it, and a permit marked
@@ -326,6 +352,7 @@ async def list_upcoming_renewals(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="renew_permit",
+    openapi_extra=agent_action("other"),
 )
 async def renew_permit(
     db: AsyncSessionDep,
@@ -335,7 +362,7 @@ async def renew_permit(
     """Manually trigger renewal for a permit.
 
     The source permit must have status completed or expired.  Creates a new
-    permit record with status=triggered and dispatches the automation task.
+    permit record with status=triggered and starts the acquisition again.
     Returns HTTP 202 with the new permit record.
     """
     if permit.status not in (PermitStatus.completed, PermitStatus.expired):
@@ -435,6 +462,7 @@ async def get_vehicle_irp_data(
     response_model=VehicleIrpDataRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="update_vehicle_irp_data",
+    openapi_extra=agent_action("other"),
 )
 async def update_vehicle_irp_data(
     vehicle_id: int,
@@ -479,9 +507,10 @@ async def update_vehicle_irp_data(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="trigger_irp_extraction",
+    openapi_extra=agent_action("spend_credits"),
 )
 async def trigger_irp_extraction(
-    vehicle_id: int,
+    vehicle: VehicleDep,
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
@@ -489,24 +518,47 @@ async def trigger_irp_extraction(
 ) -> Any:
     """Trigger re-extraction of IRP data from an existing document.
 
-    Dispatches a Celery task that loads the document, calls the AI
+    Starts a background job that loads the document, calls the AI
     extraction service, and persists the result.  Returns the current
-    IRP data record (or a stub if none exists yet) while the task runs
-    asynchronously.
+    IRP data record (or a stub if none exists yet) while that job runs.
     """
+    if document_id is not None:
+        document = await EntityDocument.find(db, document_id)
+        if document is None or document.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
+            )
+        if filed_under_another_record(document, vehicle_id=vehicle.id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Document {document_id} is filed under another record, not "
+                    "this vehicle. Pass a document filed under this vehicle."
+                ),
+            )
+
     # Retrieve or create the IRP data record
     stmt = (
         select(VehicleIrpData)
         .where(VehicleIrpData.client_id == client.id)
-        .where(VehicleIrpData.vehicle_id == vehicle_id)
+        .where(VehicleIrpData.vehicle_id == vehicle.id)
     )
     result = await db.execute(stmt)
     irp_data = result.scalars().first()
 
+    if document_id is None and (irp_data is None or irp_data.document_id is None):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "No document is linked to this vehicle's IRP data. Pass document_id, "
+                "uploading the IRP document first if it is not on file."
+            ),
+        )
+
     if irp_data is None:
         irp_data = VehicleIrpData(
             client_id=client.id,
-            vehicle_id=vehicle_id,
+            vehicle_id=vehicle.id,
             document_id=document_id,
         )
         await irp_data.save(db)
@@ -514,24 +566,18 @@ async def trigger_irp_extraction(
         irp_data.document_id = document_id
         await irp_data.save(db)
 
-    if irp_data.document_id is None:
-        raise HTTPException(
-            status_code=400,
-            detail="No document is linked to this IRP record. Upload a document first.",
-        )
-
     # Dispatch the Celery extraction task
     from src.workers.celery_app import app as celery_app
 
     celery_app.send_task(
         "src.workers.tasks.irp_extraction.run_irp_extraction",
-        args=[irp_data.document_id, vehicle_id, client.id],
+        args=[irp_data.document_id, vehicle.id, client.id],
         queue="permits",
     )
 
     logger.info(
         "irp_extraction_dispatched",
-        vehicle_id=vehicle_id,
+        vehicle_id=vehicle.id,
         client_id=client.id,
         document_id=irp_data.document_id,
         user_id=current_user.id,

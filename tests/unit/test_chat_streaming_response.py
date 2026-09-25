@@ -22,18 +22,24 @@ import asyncio
 import base64
 import json
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.services.chat.chat_service import PreparedRun
+from pydantic import ValidationError
+from pydantic_ai.models import Model
 
 from src.routes import chat as chat_route
 from src.routes.chat import (
     _HEARTBEAT_FRAME,
     _INSTANT_ACK_FRAME,
     FilePartInput,
+    PageContext,
     _attach_extraction_metadata,
     _build_streaming_response,
     _build_submit_message,
@@ -200,7 +206,7 @@ def _parse_sse_data_lines(frames: list[bytes]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for f in frames:
         for line in f.split(b"\n"):
-            if line.startswith(b"data: "):
+            if line.startswith(b"data: ") and line != b"data: [DONE]":
                 out.append(json.loads(line[len(b"data: ") :]))
     return out
 
@@ -1542,3 +1548,974 @@ class TestCostBucketPassthrough:
             service.persist_result.await_args.kwargs["platform_deps"]
             is run.platform_deps
         )
+
+
+# ---------------------------------------------------------------------------
+# PageContext model validation
+# ---------------------------------------------------------------------------
+
+
+class TestPageContextModel:
+    """``PageContext.pathname`` must be a bare path — no scheme/host, no
+    query string or fragment — so nothing but a same-origin path ever reaches
+    ``PlatformDeps.current_path``."""
+
+    def test_valid_pathname_is_accepted(self) -> None:
+        ctx = PageContext(pathname="/carriers/12/team")
+        assert ctx.pathname == "/carriers/12/team"
+        assert ctx.search is None
+
+    def test_rejects_absolute_url(self) -> None:
+        with pytest.raises(ValidationError):
+            PageContext(pathname="https://x")
+
+    def test_rejects_pathname_with_query_string(self) -> None:
+        with pytest.raises(ValidationError):
+            PageContext(pathname="/x?y")
+
+    def test_rejects_pathname_over_max_length(self) -> None:
+        with pytest.raises(ValidationError):
+            PageContext(pathname="/" + "a" * 512)
+
+    def test_extra_keys_are_ignored(self) -> None:
+        """The web client sends ``carrier_id``/``screen_id``/``referrer``/
+        ``manifest_version`` alongside ``pathname``/``search``; a plain
+        Pydantic ``BaseModel`` drops unknown fields rather than rejecting the
+        request."""
+        ctx = PageContext(
+            pathname="/team",
+            search="?tab=roles",
+            carrier_id=12,
+            screen_id="team",
+            referrer="/settings",
+            manifest_version=1,
+        )
+        assert ctx.pathname == "/team"
+        assert ctx.search == "?tab=roles"
+        assert not hasattr(ctx, "carrier_id")
+
+
+# ---------------------------------------------------------------------------
+# Page-context backfill (current_path)
+# ---------------------------------------------------------------------------
+
+
+class TestPageContextBackfill:
+    """When the web client sends ``context``, the streaming helper backfills
+    it onto ``PlatformDeps.current_path`` — pathname only, and only when the
+    deps object doesn't already have one set."""
+
+    async def test_page_context_sets_current_path(self) -> None:
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+            current_path = None
+            guide_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(
+                db,
+                service,
+                run,
+                file_parts=None,
+                page_context=PageContext(pathname="/carriers/12/team"),
+            )
+            await _drain(response)
+
+        assert run.platform_deps.current_path == "/carriers/12/team"
+
+    async def test_absent_page_context_leaves_current_path_none(self) -> None:
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+            current_path = None
+            guide_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(
+                db, service, run, file_parts=None, page_context=None
+            )
+            await _drain(response)
+
+        assert run.platform_deps.current_path is None
+
+    async def test_existing_current_path_is_preserved(self) -> None:
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+            current_path = "/already/set"
+            guide_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(
+                db,
+                service,
+                run,
+                file_parts=None,
+                page_context=PageContext(pathname="/somewhere/else"),
+            )
+            await _drain(response)
+
+        assert run.platform_deps.current_path == "/already/set"
+
+
+# ---------------------------------------------------------------------------
+# Guide-card callback wiring (guide_callback → data-guide chunks)
+# ---------------------------------------------------------------------------
+
+
+class TestGuideCallbackWiring:
+    """When ``run.platform_deps.guide_callback`` is unset, the streaming
+    helper installs its own callback that emits Vercel AI v5
+    ``data-guide`` UIMessageStream chunks, deduped per stream on
+    ``guide_id``."""
+
+    async def test_guide_callback_wired_when_none(self) -> None:
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+            current_path = None
+            guide_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert callable(run.platform_deps.guide_callback), (
+            "expected guide-card callback wired on PlatformDeps"
+        )
+
+    async def test_existing_guide_callback_is_preserved(self) -> None:
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        async def _pre_installed(_payload: dict[str, Any]) -> None:
+            pass
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+            current_path = None
+            guide_callback = None
+
+        deps = _Deps()
+        deps.guide_callback = _pre_installed  # instance attr
+        run = _fake_prepared_run()
+        run.platform_deps = deps
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert run.platform_deps.guide_callback is _pre_installed, (
+            "expected pre-installed callback to remain, not to be overwritten"
+        )
+
+    async def test_guide_callback_emits_data_guide_chunk(self) -> None:
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+            current_path = None
+            guide_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        guide_payload = {
+            "guide_id": "invite-team-member",
+            "title": "Invite a team member",
+            "start_url": "/carriers/12/settings/team",
+            "steps": [
+                {
+                    "n": 1,
+                    "screen_id": "team",
+                    "screen_title": "Team",
+                    "action_id": "btn:invite-member",
+                    "label": "Invite Member",
+                    "text": "Click **Invite Member**.",
+                    "url": "/carriers/12/settings/team?guide=invite-team-member&step=1",
+                }
+            ],
+        }
+
+        async def _record_chunks(*_a, **_kw):
+            await asyncio.sleep(0)
+            await run.platform_deps.guide_callback(guide_payload)
+            yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+
+        event_stream = MagicMock()
+        event_stream.transform_stream = MagicMock(return_value=MagicMock())
+        event_stream.encode_stream = _record_chunks
+
+        adapter_instance = MagicMock()
+        adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+        adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+        adapter_cls = MagicMock(return_value=adapter_instance)
+
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            frames = await _drain(response)
+
+        payloads = _parse_sse_data_lines(frames)
+        card = next(p for p in payloads if p.get("type") == "data-guide")
+        assert card == {
+            "type": "data-guide",
+            "data": guide_payload,
+            "transient": True,
+        }
+
+    async def test_invalid_guide_payload_dropped(self) -> None:
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+            current_path = None
+            guide_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        async def _record_chunks(*_a, **_kw):
+            await asyncio.sleep(0)
+            # Missing title.
+            await run.platform_deps.guide_callback(
+                {"guide_id": "g1", "steps": [{"n": 1, "text": "do it"}]}
+            )
+            # Empty steps.
+            await run.platform_deps.guide_callback(
+                {"guide_id": "g2", "title": "T", "steps": []}
+            )
+            # Step missing int n.
+            await run.platform_deps.guide_callback(
+                {
+                    "guide_id": "g3",
+                    "title": "T",
+                    "steps": [{"n": "one", "text": "do it"}],
+                }
+            )
+            # Non-dict payload — must not raise.
+            await run.platform_deps.guide_callback(["guide_id", "g4"])
+            yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+
+        event_stream = MagicMock()
+        event_stream.transform_stream = MagicMock(return_value=MagicMock())
+        event_stream.encode_stream = _record_chunks
+
+        adapter_instance = MagicMock()
+        adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+        adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+        adapter_cls = MagicMock(return_value=adapter_instance)
+
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            frames = await _drain(response)
+
+        payloads = _parse_sse_data_lines(frames)
+        assert not any(p.get("type") == "data-guide" for p in payloads), (
+            "invalid guide-card payloads must be dropped, not emitted"
+        )
+        assert any(p.get("type") == "text-delta" for p in payloads)
+
+    async def test_duplicate_guide_card_emitted_once(self) -> None:
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+            current_path = None
+            guide_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        guide_payload = {
+            "guide_id": "invite-team-member",
+            "title": "Invite a team member",
+            "start_url": "/carriers/12/settings/team",
+            "steps": [{"n": 1, "text": "Click Invite Member."}],
+        }
+
+        async def _record_chunks(*_a, **_kw):
+            await asyncio.sleep(0)
+            await run.platform_deps.guide_callback(guide_payload)
+            await run.platform_deps.guide_callback(dict(guide_payload))
+            yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+
+        event_stream = MagicMock()
+        event_stream.transform_stream = MagicMock(return_value=MagicMock())
+        event_stream.encode_stream = _record_chunks
+
+        adapter_instance = MagicMock()
+        adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+        adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+        adapter_cls = MagicMock(return_value=adapter_instance)
+
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            frames = await _drain(response)
+
+        payloads = _parse_sse_data_lines(frames)
+        guide_cards = [p for p in payloads if p.get("type") == "data-guide"]
+        assert len(guide_cards) == 1, (
+            "expected the second call with the same guide_id to be deduped"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Older-pin compatibility (deps object predates current_path/guide_callback)
+# ---------------------------------------------------------------------------
+
+
+class TestOlderAgentsPinCompat:
+    """``current_path``/``guide_callback`` postdate the currently-pinned
+    ``fleetmule-agents`` tag. Both backfills must be ``hasattr``-guarded so
+    deploying this route before the agents pin bump lands never raises
+    ``AttributeError`` — mirrors the existing ``bot_api_key``/
+    ``frontend_base_url`` backfill contract."""
+
+    async def test_backfill_is_a_noop_when_deps_lacks_new_attributes(self) -> None:
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _OlderPinDeps:
+            """Simulates a ``PlatformDeps`` built against the pinned
+            ``v0.31.4`` tag: no ``current_path``, no ``guide_callback``."""
+
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _OlderPinDeps()
+        assert not hasattr(run.platform_deps, "current_path")
+        assert not hasattr(run.platform_deps, "guide_callback")
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(
+                db,
+                service,
+                run,
+                file_parts=None,
+                page_context=PageContext(pathname="/team"),
+            )
+            frames = await _drain(response)
+
+        assert any(f for f in frames), "stream must complete without raising"
+        assert not hasattr(run.platform_deps, "current_path")
+        assert not hasattr(run.platform_deps, "guide_callback")
+
+
+# ---------------------------------------------------------------------------
+# Failures raised inside the agent run (QA bug #7)
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedStreamModel(Model):
+    """A streaming model that replays scripted text deltas per request.
+
+    Exists because ``FunctionModel`` refuses a stream with no items, and the
+    shape QA bug #7 needs is exactly that: a response with zero parts, which
+    is what gemini-2.5-flash returned (finish_reason STOP, no content).
+    """
+
+    def __init__(self, replies: list[list[str]]) -> None:
+        super().__init__()
+        self._replies = replies
+        self.calls = 0
+
+    @property
+    def model_name(self) -> str:
+        return "scripted"
+
+    @property
+    def system(self) -> str:
+        return "test"
+
+    async def request(self, *_a: Any, **_kw: Any) -> Any:
+        raise NotImplementedError("streaming only")
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: Any,
+        model_settings: Any,
+        model_request_parameters: Any,
+        run_context: Any = None,
+    ) -> AsyncIterator[Any]:
+        from pydantic_ai.models.function import (  # noqa: PLC0415
+            FunctionStreamedResponse,
+        )
+
+        items = self._replies[min(self.calls, len(self._replies) - 1)]
+        self.calls += 1
+
+        async def _iter() -> AsyncIterator[str]:
+            for item in items:
+                yield item
+
+        yield FunctionStreamedResponse(
+            model_request_parameters=model_request_parameters,
+            _model_name=self.model_name,
+            _iter=_iter(),
+        )
+
+
+def _build_run_with_model(model: Any) -> PreparedRun:
+    """A ``PreparedRun`` whose orchestrator is a real, tool-less ``Agent``.
+
+    The adapter is deliberately NOT mocked by the tests using this: they
+    exercise the path where pydantic-ai's ``UIEventStream.transform_stream``
+    catches whatever the run raises and turns it into a client ``error``
+    chunk — a path a mocked adapter cannot reach.
+    """
+    from pydantic_ai import Agent  # noqa: PLC0415
+
+    class _Deps:
+        progress_callback = None
+        attachment_callback = None
+        attached_file_resolver = None
+
+    run = _fake_prepared_run()
+    run.orchestrator = Agent(model, deps_type=_Deps)
+    run.run_model = model
+    run.platform_deps = _Deps()
+    return run
+
+
+class TestAgentRunFailures:
+    async def test_empty_first_model_response_is_retried_not_fatal(self) -> None:
+        """Regression for QA bug #7 ("Where do I invite someone to my team?").
+
+        gemini-2.5-flash sometimes answers with zero parts (finish_reason
+        STOP). pydantic-ai recovers by re-entering the model with an empty
+        ``ModelRequest(parts=[])`` — which the adapter's default
+        ``ReinjectSystemPrompt(replace_existing=True)`` capability then
+        strips as a request left with no parts, so the processed history
+        ends in the empty ``ModelResponse`` and the run dies with
+        ``UserError("Processed history must end with a ModelRequest")``.
+        With ``manage_system_prompt="client"`` the retry reaches the model
+        and the second response streams normally.
+        """
+        model = _ScriptedStreamModel([[], ["Settings → Team, then Invite Member."]])
+
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+        run = _build_run_with_model(model)
+
+        response = _build_streaming_response(db, service, run, file_parts=None)
+        frames = await _drain(response)
+
+        payloads = _parse_sse_data_lines(frames)
+        assert [p for p in payloads if p.get("type") == "error"] == []
+        text = "".join(p["delta"] for p in payloads if p.get("type") == "text-delta")
+        assert "Invite Member" in text
+        assert model.calls == 2, "the empty response must be retried once"
+        service.persist_result.assert_awaited_once()
+        service.persist_error_tombstone.assert_not_awaited()
+
+    async def test_adapter_is_built_with_client_managed_system_prompt(self) -> None:
+        """The opt-out above is a constructor argument; pin it so a refactor
+        that drops it fails here rather than on the next empty Gemini reply."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+        adapter_cls = _install_vercel_adapter_mock(chunks=[])
+
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(
+                db, service, _fake_prepared_run(), file_parts=None
+            )
+            await _drain(response)
+
+        adapter_cls.assert_called_once()
+        assert adapter_cls.call_args.kwargs["manage_system_prompt"] == "client"
+
+    async def test_exception_inside_run_is_logged_and_tombstoned(self) -> None:
+        """``transform_stream`` swallows run exceptions into an ``error``
+        chunk. The route must log them server-side with the traceback, mark
+        the turn failed, persist the tombstone, and never put the exception
+        text on the wire."""
+        import fleetmule_agents.core.turn_note as turn_note  # noqa: PLC0415
+        from pydantic_ai.models.function import FunctionModel  # noqa: PLC0415
+
+        async def _stream(_messages, _info):
+            raise RuntimeError("provider exploded: response body here")
+            yield  # pragma: no cover — makes this an async generator
+
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+        run = _build_run_with_model(FunctionModel(stream_function=_stream))
+
+        with (
+            patch.object(chat_route, "logger") as logger,
+            patch.object(turn_note, "mark_turn_failed") as mark_failed,
+        ):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            frames = await _drain(response)
+
+        failed = [
+            c for c in logger.error.call_args_list if c.args[0] == "chat_stream_failed"
+        ]
+        assert len(failed) == 1
+        assert isinstance(failed[0].kwargs["exc_info"], RuntimeError)
+        assert failed[0].kwargs["error_type"] == "RuntimeError"
+        assert failed[0].kwargs["conversation_id"] == str(run.conversation_id)
+        mark_failed.assert_called_once_with("agent_run_error")
+
+        payloads = _parse_sse_data_lines(frames)
+        error = next(p for p in payloads if p.get("type") == "error")
+        assert error["errorText"] == "An unexpected error occurred. Please try again."
+        assert b"response body here" not in b"".join(frames)
+        service.persist_error_tombstone.assert_awaited_once()
+        service.persist_result.assert_not_awaited()
+
+    async def test_usage_limit_inside_run_keeps_its_message(self) -> None:
+        """The in-run path mirrors the producer's own ``UsageLimitExceeded``
+        handling: warning-level log, ``usage_limit`` reason, the usage text."""
+        import fleetmule_agents.core.turn_note as turn_note  # noqa: PLC0415
+        from pydantic_ai.exceptions import UsageLimitExceeded  # noqa: PLC0415
+        from pydantic_ai.models.function import FunctionModel  # noqa: PLC0415
+
+        async def _stream(_messages, _info):
+            raise UsageLimitExceeded("session cap")
+            yield  # pragma: no cover
+
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+        run = _build_run_with_model(FunctionModel(stream_function=_stream))
+
+        with (
+            patch.object(chat_route, "logger") as logger,
+            patch.object(turn_note, "mark_turn_failed") as mark_failed,
+        ):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            frames = await _drain(response)
+
+        assert logger.error.call_args_list == []
+        assert any(
+            c.args[0] == "chat_usage_limit_exceeded"
+            for c in logger.warning.call_args_list
+        )
+        mark_failed.assert_called_once_with("usage_limit")
+        payloads = _parse_sse_data_lines(frames)
+        error = next(p for p in payloads if p.get("type") == "error")
+        assert "Usage limit reached" in error["errorText"]
+        service.persist_error_tombstone.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Approval cards (action_card_callback → data-action-card chunks)
+# ---------------------------------------------------------------------------
+
+
+def _held(**overrides: Any) -> dict[str, Any]:
+    """The gate's answer for a write held for approval, as fleetmule-agents passes it."""
+    detail: dict[str, Any] = {
+        "code": "AGENT_APPROVAL_REQUIRED",
+        "message": "Run an MVR for Jane Doe — awaiting approval.",
+        "reason": "tier_b_requires_approval",
+        "action_id": 42,
+        "carrier_id": 7,
+        "status": "proposed",
+        "summary": "Run an MVR for Jane Doe",
+        "risk_tier": "b",
+        "mode": "interactive",
+        "expires_at": "2026-09-10T12:05:00+00:00",
+        "execute_after": None,
+        "duplicate_warning": {
+            "kind": "recent_order",
+            "field": "mvr_ordered_at",
+            "ordered_at": "2026-09-07T12:00:00+00:00",
+            "days_ago": 3,
+            "message": "An MVR was already ordered for this person 3 days ago.",
+        },
+    }
+    detail.update(overrides)
+    return detail
+
+
+async def _stream_handing_over(*payloads: Any) -> list[dict[str, Any]]:
+    """Every frame of a turn in which the agent hands *payloads* to the card callback."""
+    db = MagicMock()
+    service = MagicMock()
+    service.persist_result = AsyncMock()
+    service.persist_error_tombstone = AsyncMock()
+
+    class _Deps:
+        progress_callback = None
+        attachment_callback = None
+        attached_file_resolver = None
+        action_card_callback = None
+
+    run = _fake_prepared_run()
+    run.platform_deps = _Deps()
+
+    async def _record_chunks(*_a, **_kw):
+        await asyncio.sleep(0)
+        for payload in payloads:
+            await run.platform_deps.action_card_callback(payload)
+        yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+
+    event_stream = MagicMock()
+    event_stream.transform_stream = MagicMock(return_value=MagicMock())
+    event_stream.encode_stream = _record_chunks
+    adapter_instance = MagicMock()
+    adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+    adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+    adapter_cls = MagicMock(return_value=adapter_instance)
+
+    with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+        response = _build_streaming_response(db, service, run, file_parts=None)
+        frames = await _drain(response)
+    return _parse_sse_data_lines(frames)
+
+
+class TestActionCardCallbackWiring:
+    async def test_not_installed_where_the_agents_pin_predates_it(self) -> None:
+        """Deps without the field are left alone rather than given a new attribute."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert not hasattr(run.platform_deps, "action_card_callback")
+
+    async def test_a_held_write_streams_its_card(self) -> None:
+        payloads = await _stream_handing_over(_held())
+
+        [card] = [p for p in payloads if p.get("type") == "data-action-card"]
+        assert card == {
+            "type": "data-action-card",
+            "data": {
+                "action_id": 42,
+                "carrier_id": 7,
+                "code": "AGENT_APPROVAL_REQUIRED",
+                "status": "proposed",
+                "mode": "interactive",
+                "summary": "Run an MVR for Jane Doe",
+                "message": "Run an MVR for Jane Doe — awaiting approval.",
+                "expires_at": "2026-09-10T12:05:00+00:00",
+                "execute_after": None,
+                "duplicate_warning": _held()["duplicate_warning"],
+            },
+            "transient": True,
+        }
+
+    async def test_an_unusable_payload_is_dropped_and_the_stream_survives(
+        self,
+    ) -> None:
+        payloads = await _stream_handing_over(
+            ["not", "a", "dict"],
+            _held(action_id="42"),
+            _held(action_id=True),
+            _held(carrier_id=None),
+            _held(summary=""),
+            _held(status=None),
+        )
+
+        assert not any(p.get("type") == "data-action-card" for p in payloads)
+        assert any(p.get("type") == "text-delta" for p in payloads)
+
+
+# ---------------------------------------------------------------------------
+# Portal-login prompts (credential_prompt_callback → data-credential-prompt)
+# ---------------------------------------------------------------------------
+
+
+async def _stream_prompting(
+    *payloads: Any,
+) -> tuple[list[dict[str, Any]], list[Any], Any]:
+    """A turn in which the agent hands *payloads* to the credential callback.
+
+    Returns the frames, what the callback answered, and the message service.
+    The answer matters because it is the line the model relays: a surface that
+    silently failed to deliver but returned a cheerful ack is the failure this
+    whole flow exists to prevent. The service matters because its
+    ``persist_result`` return value is the row a reloaded conversation reads
+    back.
+    """
+    db = MagicMock()
+    service = MagicMock()
+    # A plain namespace rather than a ``MagicMock``, which would answer
+    # ``attachments`` whether or not anything set it.
+    service.persist_result = AsyncMock(return_value=SimpleNamespace())
+    service.persist_error_tombstone = AsyncMock()
+
+    class _Deps:
+        progress_callback = None
+        attachment_callback = None
+        attached_file_resolver = None
+        credential_prompt_callback = None
+
+    run = _fake_prepared_run()
+    run.platform_deps = _Deps()
+    acks: list[Any] = []
+
+    async def _record_chunks(*_a, **_kw):
+        await asyncio.sleep(0)
+        for payload in payloads:
+            acks.append(await run.platform_deps.credential_prompt_callback(payload))
+        yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+
+    event_stream = MagicMock()
+    event_stream.transform_stream = MagicMock(return_value=MagicMock())
+    event_stream.encode_stream = _record_chunks
+    adapter_instance = MagicMock()
+    adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+    adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+    adapter_cls = MagicMock(return_value=adapter_instance)
+
+    with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+        response = _build_streaming_response(db, service, run, file_parts=None)
+        frames = await _drain(response)
+    return _parse_sse_data_lines(frames), acks, service
+
+
+class TestCredentialPromptCallbackWiring:
+    async def test_not_installed_where_the_agents_pin_predates_it(self) -> None:
+        """Deps without the field are left alone rather than given the attribute.
+
+        The orchestrator filters the setup tool on this field, so inventing it
+        on an older pin would offer a tool whose callback nothing else knows
+        about.
+        """
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert not hasattr(run.platform_deps, "credential_prompt_callback")
+
+    async def test_the_setup_link_streams_as_a_transient_card(self) -> None:
+        """Transient, unlike the file and action cards it sits beside.
+
+        The URL is a bearer capability to set this carrier's portal password;
+        persisting it onto the assistant message would leave it in a
+        conversation anyone can reload.
+        """
+        payloads, acks, _service = await _stream_prompting(
+            {
+                "portal": "New Mexico TAP",
+                "setup_url": "https://app.test/portal-login/tok",
+                "fields": ["password", "totp_secret"],
+                "expires_at": "2026-09-14T12:20:00+00:00",
+                "session_id": 11,
+            }
+        )
+
+        [card] = [p for p in payloads if p.get("type") == "data-credential-prompt"]
+        assert card["transient"] is True
+        assert card["data"]["setup_url"] == "https://app.test/portal-login/tok"
+        assert card["data"]["fields"] == ["password", "totp_secret"]
+        assert "New Mexico TAP" in acks[0]
+        # The ack is relayed by the model, so it must not carry the link.
+        assert "portal-login/tok" not in acks[0]
+
+    async def test_an_unusable_payload_is_refused_rather_than_dropped(self) -> None:
+        """The other emitters log and return; losing this one costs the answer.
+
+        A dropped card costs a render. A dropped prompt leaves the person with
+        no way to reply while the model tells them they were asked.
+        """
+        payloads, acks, _service = await _stream_prompting(
+            {"portal": "Oregon", "setup_url": None},
+            {"setup_url": "https://app.test/portal-login/tok"},
+            ["not", "a", "dict"],
+        )
+
+        assert not any(p.get("type") == "data-credential-prompt" for p in payloads)
+        assert all(ack.startswith("[ERROR:PROMPT_FAILED]") for ack in acks)
+        assert any(p.get("type") == "text-delta" for p in payloads)
+
+    async def test_nothing_about_the_prompt_is_stored_on_the_message(self) -> None:
+        """The half of "the password never lands in history" this layer owns.
+
+        A conversation is read back on every later turn and by anyone who
+        reloads it, so a link that sets this carrier's portal password must
+        leave no trace in the row — not under ``attachments`` beside the file
+        and approval cards, which are written from the same completion hook and
+        *are* meant to persist.
+
+        Driven through the real adapter rather than the mocked one the class's
+        other cases use, because the mock never reaches that hook: with it, the
+        row is never written and "nothing was stored" would hold for the wrong
+        reason. The prompt is emitted through the callback the response wiring
+        installs, which is how the setup tool reaches it.
+        """
+        payload = {
+            "portal": "Oregon Trucking Online",
+            "setup_url": "https://app.test/portal-login/tok",
+            "fields": ["password"],
+            "expires_at": "2026-09-14T12:20:00+00:00",
+            "session_id": 11,
+        }
+        db = MagicMock()
+        service = MagicMock()
+        # A plain namespace rather than a ``MagicMock``, which would answer
+        # ``attachments`` whether or not anything set it.
+        service.persist_result = AsyncMock(return_value=SimpleNamespace())
+        service.persist_error_tombstone = AsyncMock()
+
+        run = _build_run_with_model(_ScriptedStreamModel([["Sent."]]))
+        run.platform_deps.credential_prompt_callback = None
+
+        response = _build_streaming_response(db, service, run, file_parts=None)
+        ack = await run.platform_deps.credential_prompt_callback(payload)
+        payloads = _parse_sse_data_lines(await _drain(response))
+
+        assert any(p.get("type") == "data-credential-prompt" for p in payloads)
+        assert "portal-login/tok" not in ack
+        # The message was written — without this the assertion below would hold
+        # for the wrong reason, since a completion hook that never ran also
+        # leaves the attribute unset.
+        service.persist_result.assert_awaited_once()
+        # Never assigned: the hook writes ``attachments`` only when a file or
+        # approval card was emitted, and a credential prompt is neither.
+        # Asserting the attribute is absent rather than empty is what makes
+        # appending one to those lists fail here.
+        assert not hasattr(service.persist_result.return_value, "attachments")
+
+
+class TestStoredApprovalCards:
+    @staticmethod
+    def _stored(attachments: list[dict[str, Any]] | None) -> MagicMock:
+        return MagicMock(
+            id=uuid.uuid4(),
+            conversation_id=uuid.uuid4(),
+            role="assistant",
+            content="ok",
+            tool_name=None,
+            model_spec=None,
+            input_tokens=None,
+            output_tokens=None,
+            created_at=datetime.now(UTC),
+            attachments=attachments,
+        )
+
+    def test_cards_come_back_apart_from_the_files(self) -> None:
+        file = {"filename": "report.csv", "mediaType": "text/csv", "url": "https://x"}
+        card = {"action_id": 42, "carrier_id": 7, "status": "proposed"}
+
+        read = chat_route._message_read(
+            self._stored([file, {**card, "kind": chat_route.ACTION_CARD_KIND}])
+        )
+
+        assert read.attachments == [file]
+        assert read.action_cards == [card]
+
+    def test_a_message_with_neither_reads_as_it_did(self) -> None:
+        read = chat_route._message_read(self._stored(None))
+
+        assert read.attachments is None
+        assert read.action_cards is None

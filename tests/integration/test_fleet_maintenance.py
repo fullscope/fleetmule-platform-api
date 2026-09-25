@@ -36,6 +36,7 @@ from fleetmule_core.models.fleet_maintenance import (
     MaintenanceAlert,
     MaintenanceAlertSeverity,
     MaintenanceAlertType,
+    PMSchedule,
 )
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -402,6 +403,108 @@ class TestPMSchedules:
         )
 
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["put", "delete"])
+    @pytest.mark.parametrize(
+        ("path_vehicle", "detail"),
+        [
+            pytest.param(
+                "sibling", "PM schedule not found on this vehicle", id="sibling_vehicle"
+            ),
+            pytest.param("deleted", "Vehicle not found", id="deleted_vehicle"),
+        ],
+    )
+    async def test_pm_schedule_under_another_vehicle_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        method: str,
+        path_vehicle: str,
+        detail: str,
+    ):
+        """The schedule is checked against the URL's vehicle, not only the carrier."""
+        tc = await _make_client(db, "PM700001", "PM Wrong Vehicle")
+        await _add_membership(db, admin_user, tc)
+        owner = await _make_vehicle(db, tc.id, "PM-WV-OWNER")
+        other = await _make_vehicle(db, tc.id, "PM-WV-OTHER")
+        other_id = other.id
+        if path_vehicle == "deleted":
+            await other.delete(db)
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{owner.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"service_name": "Oil Change", "interval_miles": 25000},
+        )
+        schedule_id = create_resp.json()["id"]
+
+        kwargs = {"json": {"interval_miles": 999}} if method == "put" else {}
+        response = await client.request(
+            method.upper(),
+            f"/api/v1/carriers/{tc.id}/vehicles/{other_id}/pm-schedules/{schedule_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            **kwargs,
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == detail
+        listed = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{owner.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert [(s["id"], s["interval_miles"]) for s in listed.json()] == [
+            (schedule_id, 25000)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_pm_schedule_on_archived_vehicle_can_still_be_updated_and_deleted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Unlike list and create, update and delete do not refuse an archived
+        vehicle: they never did, and refusing them would leave its schedules
+        removable only by restoring the vehicle first."""
+        tc = await _make_client(db, "PM800001", "PM Archived Vehicle")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "PM-ARCHIVED")
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"service_name": "Oil Change", "interval_miles": 25000},
+        )
+        schedule_id = create_resp.json()["id"]
+        vehicle.archived_at = datetime.now(UTC)
+        await vehicle.save(db)
+        url = (
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules/{schedule_id}"
+        )
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        schedules = f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules"
+
+        listed = await client.get(schedules, headers=headers)
+        assert listed.status_code == 400
+        assert listed.json()["detail"] == "Vehicle is archived"
+        created = await client.post(
+            schedules,
+            headers=headers,
+            json={"service_name": "Tire Rotation", "interval_miles": 10000},
+        )
+        assert created.status_code == 400
+        assert created.json()["detail"] == "Vehicle is archived"
+
+        updated = await client.put(url, headers=headers, json={"interval_miles": 999})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["interval_miles"] == 999
+
+        deleted = await client.delete(url, headers=headers)
+        assert deleted.status_code == 204, deleted.text
+        db.expire_all()
+        assert await PMSchedule.find(db, schedule_id) is None
 
 
 # ---------------------------------------------------------------------------
@@ -2429,3 +2532,192 @@ class TestVINDecode:
         assert resp1.json()["make"] == resp2.json()["make"]
         # The mock should only be called once since second call is from cache
         assert mock_client_instance.get.call_count == 1
+
+
+class TestVINDecodeTidyPath:
+    """GET /api/v1/vehicles/vin-decode — the undoubled spelling.
+
+    Both paths are real and neither may be dropped: the doubled one is what
+    the pinned agent tool manifest calls, and this one is what a caller
+    writing the URL by hand reaches for. It answered 404 from ENG-637 until
+    ENG-643, which is what stopped the add-vehicle form filling Model.
+    """
+
+    @pytest.mark.asyncio
+    async def test_tidy_path_decodes_a_vin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The path fleetmule-platform-web calls answers, rather than 404s."""
+        mock_client_instance = _mock_vpic_client(
+            {
+                "Results": [
+                    {
+                        "ErrorCode": "0",
+                        "Make": "VOLVO TRUCK",
+                        "Model": "VNL",
+                        "ModelYear": "2019",
+                        "BodyClass": "Truck-Tractor",
+                    }
+                ]
+            }
+        )
+
+        import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+        fm_module._vin_cache.clear()
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            response = await client.get(
+                "/api/v1/vehicles/vin-decode",
+                params={"vin": "4V4NC9EG6KN898959"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        # Model is the field the cab card cannot supply, so it is the one the
+        # decode exists to fill.
+        assert data["model"] == "VNL"
+        assert data["make"] == "VOLVO TRUCK"
+        assert data["year"] == 2019
+
+    @pytest.mark.asyncio
+    async def test_both_paths_return_the_same_body(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """One handler, two spellings — a caller cannot tell them apart.
+
+        Pins the alias to the route rather than to a copy of it: a second
+        handler that drifted would pass a test written against either path
+        alone.
+        """
+        mock_client_instance = _mock_vpic_client(
+            {
+                "Results": [
+                    {
+                        "ErrorCode": "0",
+                        "Make": "VOLVO TRUCK",
+                        "Model": "VNL",
+                        "ModelYear": "2019",
+                    }
+                ]
+            }
+        )
+
+        import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            fm_module._vin_cache.clear()
+            tidy = await client.get(
+                "/api/v1/vehicles/vin-decode",
+                params={"vin": "4V4NC9EG6KN898959"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            fm_module._vin_cache.clear()
+            doubled = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": "4V4NC9EG6KN898959"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert tidy.status_code == doubled.status_code == 200
+        assert tidy.json() == doubled.json()
+
+    @pytest.mark.asyncio
+    async def test_tidy_path_still_requires_a_token(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """The alias inherits the route's auth, not an exemption from it.
+
+        Compared against the doubled path rather than asserted as a bare
+        number: what matters is that the two agree, so the alias cannot
+        become the softer door in.
+        """
+        params = {"vin": "4V4NC9EG6KN898959"}
+        tidy = await client.get("/api/v1/vehicles/vin-decode", params=params)
+        doubled = await client.get(
+            "/api/v1/vehicles/vehicles/vin-decode", params=params
+        )
+        assert tidy.status_code == doubled.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_tidy_path_rejects_a_malformed_vin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """And its validation, so the alias cannot become a laxer door in.
+
+        vPIC is patched and asserted unused rather than merely stubbed: the
+        VIN is validated before it reaches the upstream URL, so "never called"
+        is the property under test. Without the patch a regression here would
+        put a real request to NHTSA in the default suite.
+        """
+        upstream = _mock_vpic_client({"Results": [{"ErrorCode": "0"}]})
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=upstream,
+        ):
+            response = await client.get(
+                "/api/v1/vehicles/vin-decode",
+                params={"vin": "not a vin!"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 400
+        upstream.get.assert_not_called()
+
+    def test_vin_decode_is_the_only_route_whose_path_repeats_a_segment(self):
+        """No new mount may repeat its prefix the way this one does.
+
+        The doubling came from mounting a router under `/vehicles` whose route
+        path also starts `/vehicles`, and nothing failed when it happened — the
+        route simply answered somewhere nobody was calling. This pins the whole
+        class rather than the one instance: a second router mounted the same
+        way fails here instead of in production.
+        """
+        from src.main import app
+
+        def repeats_a_segment(path: str) -> bool:
+            segments = [s for s in path.split("/") if s]
+            return any(a == b for a, b in zip(segments, segments[1:], strict=False))
+
+        doubled = sorted(
+            {
+                path
+                for route in app.routes
+                if (path := getattr(route, "path", "")) and repeats_a_segment(path)
+            }
+        )
+        assert doubled == ["/api/v1/vehicles/vehicles/vin-decode"]
+
+    def test_only_the_doubled_path_is_in_the_openapi_schema(self):
+        """The manifest generator must see one route, not two tools for one call.
+
+        fleetmule-agents builds its REST tools from the committed manifest and
+        consumes it by pin, so the doubled path stays the schema'd one until
+        that pin moves.
+        """
+        from src.main import app
+
+        paths = app.openapi()["paths"]
+        assert "/api/v1/vehicles/vehicles/vin-decode" in paths
+        assert "/api/v1/vehicles/vin-decode" not in paths

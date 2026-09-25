@@ -35,6 +35,10 @@ class VehicleListItem(SQLModel):
     model: str | None = None
     status: VehicleStatus
     odometer_miles: int | None = None
+    # On the list and not only VehicleRead: the list is what ``search`` and
+    # ``has_notes`` answer, and a row that matched on its note without
+    # carrying it gives the caller no way to see why it came back.
+    notes: str | None = None
     is_reviewed: bool = False
     has_chains: bool = False
     chains_tagged_at: datetime | None = None

@@ -47,9 +47,11 @@ from __future__ import annotations
 import argparse
 import ast
 import copy
+import importlib.util
 import inspect
 import json
 import os
+import re
 import sys
 import textwrap
 from collections.abc import Callable, Iterator
@@ -91,6 +93,33 @@ AGENTS_MANIFEST_PATH = (
 )
 
 _AGENT_TAG_PREFIX = "agent:"
+
+_MUTATING_METHODS = frozenset({"post", "put", "patch", "delete"})
+
+#: The OpenAPI extension ``src/api/agent_action.py`` writes. Spelled again
+#: rather than imported, because this script loads before the app does; a test
+#: pins the two spellings together.
+AGENT_ACTION_KEY = "x-agent-action"
+
+
+def _risk_tier(action_type: str) -> str | None:
+    """The tier ``fleetmule-core`` assigns *action_type*, when it can say.
+
+    ``None`` for a route that declares no side effect, and for every route
+    while the pinned core predates the taxonomy — so a manifest built at that
+    pin carries ``action_type`` alone and gains ``risk_tier`` in the
+    regeneration after the pin bump.
+    """
+    if action_type == "none" or (
+        importlib.util.find_spec("fleetmule_core.services.agent_policy") is None
+    ):
+        return None
+    from fleetmule_core.services.agent_policy.taxonomy import (  # noqa: PLC0415
+        resolve_risk_tier,
+    )
+
+    return resolve_risk_tier(action_type).value
+
 
 # Substring marking a FastAPI-synthesised operationId: an id containing it is
 # unusable as a tool name, so an operation carrying one is refused below.
@@ -216,6 +245,28 @@ def _resolve_schema(
     return schema
 
 
+def _tool_parameters(
+    operation: dict[str, Any],
+    components: dict[str, Any],
+) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    """Yield ``(name, location, parameter)`` for each parameter a tool fills.
+
+    Header parameters are left out: auth and injected headers are never
+    LLM-fillable, and the REST client sets them itself.
+    """
+    for param in operation.get("parameters", []):
+        if not isinstance(param, dict):
+            continue
+        # Resolve $ref on the parameter object itself
+        if "$ref" in param:
+            param = _resolve_ref(param["$ref"], components)
+        name = param.get("name")
+        param_in = param.get("in", "query")
+        if not name or param_in == "header":
+            continue
+        yield name, param_in, param
+
+
 def _build_parameters_schema(
     operation: dict[str, Any],
     components: dict[str, Any],
@@ -234,20 +285,7 @@ def _build_parameters_schema(
     required: list[str] = []
 
     # --- Path and query parameters ---
-    for param in operation.get("parameters", []):
-        if not isinstance(param, dict):
-            continue
-        # Resolve $ref on the parameter object itself
-        if "$ref" in param:
-            param = _resolve_ref(param["$ref"], components)
-        name = param.get("name")
-        if not name:
-            continue
-        param_in = param.get("in", "query")
-        # Exclude header parameters — auth/injected headers are never LLM-fillable.
-        # The REST client injects them itself.
-        if param_in == "header":
-            continue
+    for name, param_in, param in _tool_parameters(operation, components):
         schema = _resolve_schema(param.get("schema", {}), components)
         # Annotate with the parameter location so downstream consumers can
         # distinguish path templating vs. query string vs. body fields.
@@ -284,6 +322,51 @@ def _build_parameters_schema(
     if required:
         result["required"] = sorted(required)
     return result
+
+
+# The consumer fills ``{client_id}`` from the run's carrier whether or not the
+# route declares it, so a route whose permission check reads it off the request
+# path is still callable. A test pins this against the consumer's own code.
+_CONSUMER_FILLED_PLACEHOLDERS = frozenset({"client_id"})
+
+
+def _unfillable_parameters(
+    path: str,
+    operation: dict[str, Any],
+    components: dict[str, Any],
+    parameters_schema: dict[str, Any],
+) -> list[str]:
+    """Why the consumer could not place this operation's inputs; empty if it can.
+
+    The consumer puts each property where its ``x-param-in`` marker says and
+    sends everything unmarked in the body, so two shapes leave a URL it cannot
+    fill and a tool whose every call errors before it is sent: a path
+    placeholder no parameter declares, and a parameter replaced by a body field
+    or another parameter of the same name.
+    """
+    properties = parameters_schema.get("properties", {})
+    problems: list[str] = []
+    shadowed: set[str] = set()
+    for name, param_in, _ in _tool_parameters(operation, components):
+        placed = properties.get(name, {}).get("x-param-in")
+        if placed != param_in:
+            shadowed.add(name)
+            other = (
+                "a request body field" if placed is None else f"a {placed} parameter"
+            )
+            problems.append(
+                f"{other} named {name!r} replaces the {param_in} parameter; "
+                "rename one of them"
+            )
+    for name in re.findall(r"\{(\w+)\}", path):
+        if name in _CONSUMER_FILLED_PLACEHOLDERS or name in shadowed:
+            continue
+        if properties.get(name, {}).get("x-param-in") != "path":
+            problems.append(
+                f"path placeholder {{{name}}} is not a declared path parameter; "
+                "take it as a handler argument or through a dependency"
+            )
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -524,6 +607,18 @@ def build_manifest(
             # for cleaner tool invocation.
             parameters_schema = _build_parameters_schema(operation, components)
 
+            # A tool whose URL the consumer cannot fill builds, is offered to
+            # the model, and errors on every call — the same dead capability
+            # as an unnamed one, so it fails the run the same way.
+            unfillable = _unfillable_parameters(
+                path, operation, components, parameters_schema
+            )
+            if unfillable:
+                unusable.extend(
+                    f"{method.upper()} {path} — {problem}" for problem in unfillable
+                )
+                continue
+
             entry: dict[str, Any] = {
                 "agent_domains": agent_domains,
                 "method": method.upper(),
@@ -532,6 +627,21 @@ def build_manifest(
                 "path": path,
                 "summary": summary,
             }
+            if method in _MUTATING_METHODS:
+                # Derived, never listed: a write tagged for an agent that says
+                # nothing about what it does is refused here, on the PR that
+                # tags it.
+                action_type = operation.get(AGENT_ACTION_KEY)
+                if not isinstance(action_type, str) or not action_type:
+                    unusable.append(
+                        f"{method.upper()} {path} — agent-tagged write declares "
+                        f"no {AGENT_ACTION_KEY}; add openapi_extra=agent_action(...)",
+                    )
+                    continue
+                entry["action_type"] = action_type
+                risk_tier = _risk_tier(action_type)
+                if risk_tier is not None:
+                    entry["risk_tier"] = risk_tier
             entries.append(entry)
 
     # Sort entries by operation_id for determinism
@@ -614,7 +724,9 @@ def main(argv: list[str] | None = None) -> int:
         for item in unusable:
             print(f"  - {item}", file=sys.stderr)
         print(
-            "\nGive each an explicit operation_id=, or drop its agent:* tag.",
+            "\nGive each an explicit operation_id=, for a write an "
+            "openapi_extra=agent_action(...) declaration, and parameters the tool "
+            "can place — or drop its agent:* tag.",
             file=sys.stderr,
         )
         return 1

@@ -2,6 +2,8 @@
 Integration tests for VehiclePermit CRUD endpoints.
 """
 
+from datetime import UTC, datetime
+
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -13,6 +15,7 @@ from fleetmule_core.rbac.carrier_role_service import (
     auto_assign_carrier_owner,
 )
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.core.security import create_access_token, get_password_hash
@@ -185,7 +188,6 @@ class TestPermitCreateEndpoint:
         vehicle = await _create_vehicle(db, carrier.id, "T-400")
 
         payload = {
-            "vehicle_id": vehicle.id,
             "permit_type": "oregon",
             "state_code": "OR",
             "notes": "Test permit",
@@ -205,6 +207,28 @@ class TestPermitCreateEndpoint:
         assert data["client_id"] == carrier.id
         assert data["vehicle_id"] == vehicle.id
         assert data["id"] is not None
+
+    @pytest.mark.asyncio
+    async def test_create_permit_ignores_a_vehicle_id_in_the_body(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A body still sending ``vehicle_id`` is accepted, and the path's is used."""
+        carrier = await _create_carrier(db, admin_user, "7200005")
+        vehicle = await _create_vehicle(db, carrier.id, "T-403")
+        other_vehicle = await _create_vehicle(db, carrier.id, "T-404")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": other_vehicle.id, "permit_type": "oregon"},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["vehicle_id"] == vehicle.id
 
     @pytest.mark.asyncio
     async def test_create_permit_requires_manage_permission(
@@ -248,6 +272,78 @@ class TestPermitCreateEndpoint:
             json={"vehicle_id": vehicle.id, "permit_type": "oregon"},
         )
         assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_create_permit_refuses_another_carriers_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Another carrier's vehicle id is a 404, with no permit and no portal run."""
+        carrier = await _create_carrier(db, admin_user, "7200003")
+        other = Client(name="Other Carrier", usdot_number="7200004")
+        await other.save(db)
+        foreign_vehicle = await _create_vehicle(db, other.id, "T-402")
+
+        dispatched: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app, "send_task", lambda *a, **kw: dispatched.append(a)
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{foreign_vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"permit_type": "oregon"},
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Vehicle not found"
+        rows = await db.execute(
+            select(VehiclePermit).where(VehiclePermit.vehicle_id == foreign_vehicle.id)
+        )
+        assert rows.scalars().all() == []
+        assert dispatched == []
+
+    @pytest.mark.asyncio
+    async def test_create_permit_refuses_an_archived_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """An archived vehicle is a 400, with no permit and no portal run."""
+        carrier = await _create_carrier(db, admin_user, "7200006")
+        vehicle = await _create_vehicle(db, carrier.id, "T-405")
+        vehicle.archived_at = datetime.now(UTC)
+        await vehicle.save(db)
+
+        dispatched: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app, "send_task", lambda *a, **kw: dispatched.append(a)
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"permit_type": "oregon"},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Vehicle is archived"
+        rows = await db.execute(
+            select(VehiclePermit).where(VehiclePermit.vehicle_id == vehicle.id)
+        )
+        assert rows.scalars().all() == []
+        assert dispatched == []
 
 
 # ===========================================================================

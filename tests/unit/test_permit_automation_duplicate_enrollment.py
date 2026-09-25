@@ -23,6 +23,8 @@ from fleetmule_core.models.credential import CredentialStatus
 from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 
+from tests.conftest import requires_agent_policy_core
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -310,6 +312,101 @@ class TestDuplicateEnrollmentSynced:
         # Args order: (carrier_id, permit_type_str, vehicle_id, user_id)
         assert call_args[0] == carrier.id
         assert call_args[2] == vehicle.id
+
+    @requires_agent_policy_core
+    async def test_the_attributed_uploader_is_never_the_service_account(self, db):
+        """A permit carries no requesting user, so the fetch is attributed to
+        "the first carrier member" by id — and Molly, holding a role, is that
+        member whenever her account is the older one. A service account is not
+        a person to attribute an upload to; the person beside her is."""
+        from fleetmule_core.models.carrier_role import CarrierRole
+        from fleetmule_core.models.user import SystemRoleEnum, User
+        from fleetmule_core.models.user_carrier_role import UserCarrierRole
+        from sqlmodel import select
+
+        carrier = await _create_carrier(db, usdot="9111009")
+        vehicle = await _create_vehicle(db, carrier.id)
+        permit = await _create_permit(db, carrier.id, vehicle.id)
+        viewer = (
+            await db.exec(
+                select(CarrierRole).where(
+                    CarrierRole.name == "viewer", CarrierRole.carrier_id.is_(None)
+                )
+            )
+        ).first()
+        molly = User(
+            email="molly@agents.fleetmule.internal",
+            first_name="Molly",
+            role=SystemRoleEnum.user,
+            is_active=True,
+            is_service=True,
+        )
+        await molly.save(db)
+        person = User(
+            email="permit-person@example.com",
+            first_name="Pat",
+            role=SystemRoleEnum.user,
+            is_active=True,
+        )
+        await person.save(db)
+        for member in (molly, person):
+            await UserCarrierRole(
+                user_id=member.id, carrier_id=carrier.id, carrier_role_id=viewer.id
+            ).save(db)
+        assert molly.id < person.id, "the fixture must make her the first member"
+
+        mock_carrier_obj = MagicMock()
+        mock_carrier_obj.name = "Test"
+        mock_carrier_obj.usdot_number = "9111009"
+        mock_carrier_obj.owner_id = None
+        mock_automation = AsyncMock()
+        mock_automation.run = AsyncMock(
+            return_value=_make_automation_result("duplicate_enrollment")
+        )
+        mock_delay = MagicMock()
+
+        @asynccontextmanager
+        async def mock_get_async_db():
+            yield db
+
+        # The attribution lookup is the query under test, so it reaches the real
+        # database; every other statement keeps the shared fakes.
+        real_execute = db.execute
+        faked_execute = _make_patched_db_execute(_make_mock_credential("u", "p"))
+
+        async def execute(stmt):
+            if "ORDER BY user_carrier_roles.user_id" in str(stmt):
+                return await real_execute(stmt)
+            return await faked_execute(stmt)
+
+        db.execute = execute
+        db.get = _make_patched_db_get(db.get, vehicle, mock_carrier_obj)
+
+        with (
+            patch(
+                "src.workers.tasks.permit_automation.get_async_db",
+                mock_get_async_db,
+            ),
+            patch(
+                "src.workers.tasks.permit_automation._get_automation_class",
+                return_value=MagicMock(return_value=mock_automation),
+            ),
+            patch(
+                "src.workers.tasks.permit_automation.get_permit_document_browser"
+            ) as mock_doc_task,
+            patch(
+                "src.services.permit_alert_service.create_permit_failure_task",
+                new_callable=AsyncMock,
+            ),
+        ):
+            mock_doc_task.delay = mock_delay
+            from src.workers.tasks.permit_automation import _run_automation
+
+            await _run_automation(permit.id)
+
+        mock_delay.assert_called_once()
+        # Args order: (carrier_id, permit_type_str, vehicle_id, user_id)
+        assert mock_delay.call_args[0][3] == person.id
 
     async def test_duplicate_enrollment_returns_synced_success(self, db):
         """Return value must be {success: True, synced: True} on duplicate_enrollment."""

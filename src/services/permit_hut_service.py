@@ -32,6 +32,7 @@ import io
 import structlog
 
 from src.settings.settings import get_settings
+from src.utils.secret_compare import secrets_equal
 
 logger = structlog.get_logger(__name__)
 
@@ -99,10 +100,18 @@ def parse_hut_carrier_id(to_address: str) -> int | None:
     if len(parts) != 2:
         return None
     id_str, sig = parts
-    if not id_str.isdigit() or not sig:
+    # ``isdigit()`` is not the same predicate as "``int()`` will take this":
+    # superscripts and other numeric characters pass it and raise. ``int()``
+    # also refuses a digit string past CPython's conversion cap, and nothing
+    # upstream bounds the local-part length — both would raise ``ValueError``
+    # out of the worker, which is the failure this parser exists to avoid.
+    if not id_str.isdecimal() or not sig:
         return None
-    carrier_id = int(id_str)
-    if not hmac.compare_digest(sig, _hut_signature(carrier_id)):
+    try:
+        carrier_id = int(id_str)
+    except ValueError:
+        return None
+    if not secrets_equal(sig, _hut_signature(carrier_id)):
         logger.warning("permit_hut_bad_signature", to_address=to_address)
         return None
     return carrier_id

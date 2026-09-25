@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, status
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -54,6 +55,7 @@ async def list_insurance_contacts(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     operation_id="create_insurance_contact",
+    openapi_extra=agent_action("other"),
 )
 async def create_insurance_contact(
     db: AsyncSessionDep,
@@ -96,6 +98,7 @@ async def get_insurance_contact(
     response_model=InsuranceContactRead,
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     operation_id="update_insurance_contact",
+    openapi_extra=agent_action("other"),
 )
 async def update_insurance_contact(
     db: AsyncSessionDep,
@@ -122,6 +125,7 @@ async def update_insurance_contact(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     operation_id="delete_insurance_contact",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_insurance_contact(
     db: AsyncSessionDep,

@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from src.schemas.client import HiringPipelineSettings, RequiredDocumentsSettings
 from src.schemas.uc_message import (
     _SIGNATURE_FIELD_MAX_LEN,
+    SENDER_CONTENT_ATTRIBUTES,
     MessageCreate,
     MessageRead,
 )
@@ -251,6 +252,77 @@ class TestMessageReadUnifiedFields:
 # ---------------------------------------------------------------------------
 # MessageCreate._cap_signature_fields validator
 # ---------------------------------------------------------------------------
+
+
+class TestMessageCreateSenderSuppliedFields:
+    """What a sender may write onto the message it sends. Everything else on a
+    message's attributes is the platform's, and fetched on the platform's word."""
+
+    def test_the_web_apps_reply_is_accepted(self):
+        msg = MessageCreate(
+            content="Thanks",
+            content_type="text",
+            message_type="outgoing",
+            content_attributes={
+                "reply_to_message": {
+                    "message_id": "42",
+                    "sender_name": "A",
+                    "text": "hi",
+                },
+                "in_reply_to": "<abc@mail>",
+            },
+        )
+        assert set(msg.content_attributes) == {"reply_to_message", "in_reply_to"}
+
+    def test_every_allowed_key_is_accepted(self):
+        attrs = {
+            "reply_to_message": {"message_id": 1},
+            "in_reply_to": "<id>",
+            "subject": "Re: CDL",
+            "body_html": "<p>Hello</p>",
+        }
+        assert set(attrs) == set(SENDER_CONTENT_ATTRIBUTES)
+        assert MessageCreate(content_attributes=attrs).content_attributes == attrs
+
+    def test_no_attributes_is_fine(self):
+        assert MessageCreate().content_attributes is None
+        assert MessageCreate(content_attributes={}).content_attributes == {}
+
+    @pytest.mark.parametrize(
+        "attrs",
+        [
+            # The email attachment proxy downloads an s3_key or cached URL.
+            {"attachments": [{"attachment_id": "x", "s3_key": "clients/9/doc.pdf"}]},
+            # The recording proxy sends provider credentials to this URL.
+            {"data": {"call_recording_url": "https://attacker.example/rec"}},
+            {"telegram_file_id": "AwAC"},
+            {"voice_transcription": {"status": "transcribed"}},
+            {"subject": "ok", "agentmail_message_id": "m1"},
+        ],
+    )
+    def test_a_platform_owned_attribute_is_refused(self, attrs):
+        with pytest.raises(ValidationError) as exc:
+            MessageCreate(content_attributes=attrs)
+        # The refusal names what is accepted, so a caller can correct it.
+        assert "reply_to_message" in str(exc.value)
+
+    @pytest.mark.parametrize(
+        "attrs",
+        [{"subject": 5}, {"reply_to_message": "42"}, {"body_html": ["<p>"]}],
+    )
+    def test_an_allowed_key_of_the_wrong_type_is_refused(self, attrs):
+        with pytest.raises(ValidationError):
+            MessageCreate(content_attributes=attrs)
+
+    @pytest.mark.parametrize("message_type", ["incoming", "activity"])
+    def test_only_an_outgoing_message_can_be_sent(self, message_type):
+        with pytest.raises(ValidationError):
+            MessageCreate(message_type=message_type)
+
+    @pytest.mark.parametrize("content_type", ["voice_call", "audio", "image", "file"])
+    def test_only_text_can_be_sent_here(self, content_type):
+        with pytest.raises(ValidationError):
+            MessageCreate(content_type=content_type)
 
 
 class TestMessageCreateSignatureFields:

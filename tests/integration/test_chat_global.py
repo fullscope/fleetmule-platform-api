@@ -51,15 +51,23 @@ def _chat_enabled_settings(base_settings):
 async def _make_global_conversation(
     db: AsyncSession,
     user_id: int,
-    title: str = "Global test conversation",
+    title: str | None = "Global test conversation",
+    *,
+    with_message: bool = False,
 ) -> ChatConversation:
-    """Create a global conversation (client_id=None) directly in the DB."""
+    """Create a global conversation (client_id=None) directly in the DB.
+
+    A listing test must pass ``with_message``: the list leaves out
+    conversations nobody wrote in.
+    """
     conv = ChatConversation(
         client_id=None,
         user_id=user_id,
         title=title,
     )
     await conv.save(db)
+    if with_message:
+        await ChatMessage(conversation_id=conv.id, role="user", content="hi").save(db)
     return conv
 
 
@@ -223,8 +231,12 @@ class TestListGlobalConversations:
         _chat_enabled_settings(test_settings)
 
         assert super_admin_user.id is not None
-        await _make_global_conversation(db, super_admin_user.id, "Conv A")
-        await _make_global_conversation(db, super_admin_user.id, "Conv B")
+        await _make_global_conversation(
+            db, super_admin_user.id, "Conv A", with_message=True
+        )
+        await _make_global_conversation(
+            db, super_admin_user.id, "Conv B", with_message=True
+        )
 
         response = await client.get(
             "/api/v1/chat/conversations",
@@ -252,8 +264,12 @@ class TestListGlobalConversations:
 
         assert super_admin_user.id is not None
         assert admin_user.id is not None
-        await _make_global_conversation(db, super_admin_user.id, "SA conv")
-        await _make_global_conversation(db, admin_user.id, "Admin conv")
+        await _make_global_conversation(
+            db, super_admin_user.id, "SA conv", with_message=True
+        )
+        await _make_global_conversation(
+            db, admin_user.id, "Admin conv", with_message=True
+        )
 
         # super_admin sees only their own conversation
         sa_response = await client.get(
@@ -262,6 +278,7 @@ class TestListGlobalConversations:
         )
         assert sa_response.status_code == 200
         sa_items = sa_response.json()
+        assert "SA conv" in [item["title"] for item in sa_items]
         for item in sa_items:
             assert item["user_id"] == super_admin_user.id
 
@@ -272,6 +289,7 @@ class TestListGlobalConversations:
         )
         assert admin_response.status_code == 200
         admin_items = admin_response.json()
+        assert "Admin conv" in [item["title"] for item in admin_items]
         for item in admin_items:
             assert item["user_id"] == admin_user.id
 
@@ -289,8 +307,10 @@ class TestListGlobalConversations:
 
         assert test_user.id is not None
         assert super_admin_user.id is not None
-        await _make_global_conversation(db, test_user.id, "My conv")
-        await _make_global_conversation(db, super_admin_user.id, "Someone else's conv")
+        await _make_global_conversation(db, test_user.id, "My conv", with_message=True)
+        await _make_global_conversation(
+            db, super_admin_user.id, "Someone else's conv", with_message=True
+        )
 
         response = await client.get(
             "/api/v1/chat/conversations",
@@ -304,6 +324,26 @@ class TestListGlobalConversations:
         assert "Someone else's conv" not in titles
         for item in items:
             assert item["user_id"] == test_user.id
+
+    async def test_a_thread_nobody_wrote_in_is_left_out(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        test_settings,
+    ):
+        _chat_enabled_settings(test_settings)
+        assert test_user.id is not None
+        await _make_global_conversation(db, test_user.id, "Used", with_message=True)
+        await _make_global_conversation(db, test_user.id, "Empty")
+
+        response = await client.get(
+            "/api/v1/chat/conversations",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert [i["title"] for i in response.json()] == ["Used"]
 
 
 # ---------------------------------------------------------------------------
@@ -762,9 +802,11 @@ class TestGlobalConversationOwnershipIsolation:
 
         assert admin_user.id is not None
         assert super_admin_user.id is not None
-        await _make_global_conversation(db, admin_user.id, "Admin private conv")
         await _make_global_conversation(
-            db, super_admin_user.id, "SuperAdmin private conv"
+            db, admin_user.id, "Admin private conv", with_message=True
+        )
+        await _make_global_conversation(
+            db, super_admin_user.id, "SuperAdmin private conv", with_message=True
         )
 
         # admin lists — must only see admin's conv
@@ -774,6 +816,7 @@ class TestGlobalConversationOwnershipIsolation:
         )
         assert admin_resp.status_code == 200
         admin_items = admin_resp.json()
+        assert [item["title"] for item in admin_items] == ["Admin private conv"]
         for item in admin_items:
             assert item["user_id"] == admin_user.id
 
@@ -784,6 +827,7 @@ class TestGlobalConversationOwnershipIsolation:
         )
         assert sa_resp.status_code == 200
         sa_items = sa_resp.json()
+        assert "SuperAdmin private conv" in [item["title"] for item in sa_items]
         for item in sa_items:
             assert item["user_id"] == super_admin_user.id
 
@@ -875,3 +919,48 @@ class TestGlobalConversationOwnershipIsolation:
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
         assert response.status_code == 404
+
+
+class TestGlobalChatAttachmentUrls:
+    """The global surface re-signs persisted attachments on read too."""
+
+    async def test_listing_global_messages_signs_persisted_attachments(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_settings,
+    ):
+        _chat_enabled_settings(test_settings)
+
+        assert admin_user.id is not None
+        conv = await _make_global_conversation(db, admin_user.id, "With an image")
+
+        msg = ChatMessage(
+            conversation_id=conv.id,
+            role="user",
+            content="Global image",
+            attachments=[
+                {
+                    "filename": "shot.png",
+                    "stored_filename": "shot.png",
+                    "mediaType": "image/png",
+                    "stored_mime": "image/png",
+                    "s3_key": f"chat-uploads/{conv.id}/r1/shot.png",
+                }
+            ],
+        )
+        await msg.save(db)
+
+        s3 = MagicMock()
+        s3.get_presigned_download_url.return_value = "https://s3.example/global?sig=1"
+        with patch("src.routes.chat.get_s3_service", return_value=s3):
+            response = await client.get(
+                f"/api/v1/chat/conversations/{conv.id}/messages",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200, response.text
+        items = response.json()
+        assert items[0]["attachments"][0]["url"] == "https://s3.example/global?sig=1"

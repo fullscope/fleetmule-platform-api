@@ -355,16 +355,28 @@ class TestPermitResultSurvivesReportingFailure:
         # ...and the retry verdict was still decided.
         assert result["failure"]["retry_eligible"] is True
 
-    async def test_evidence_carries_both_the_identifier_and_the_url(
+    async def test_evidence_never_reaches_the_operator_facing_result(
         self, enabled, monkeypatch
     ):
-        """`report_permit_failure_to_linear` returns the full `LinearFiling`
-        now, and both halves of it must reach `evidence` — the identifier for
-        the short reference, the URL because downstream Slack/Telegram
-        fan-out needs a clickable link, not just a code."""
+        """`report_permit_failure_to_linear` returns the full `LinearFiling`,
+        and both halves of it (identifier + URL, needed for the Slack/
+        Telegram fan-out) are written into the in-process summary's
+        ``evidence`` — see ``test_permit_dev_alert_service.py`` for that half
+        of the contract, still true and unaffected here.
+
+        PERM-LEAK-02: none of that may survive into what
+        ``_finalize_permit_result`` returns. That return value becomes this
+        task's Celery result, read verbatim by ``get_permit_task_status``
+        and, from there, by the web app and the AI agent — so `evidence`
+        (and the presigned screenshot URL / Linear reference inside it) must
+        never appear in it, regardless of whether Linear filing succeeded.
+        """
         from src.workers.tasks import permit_automation
 
+        created: list[str] = []
+
         async def create(title, description, **kwargs):
+            created.append(title)
             return {"identifier": "ENG-777", "url": "https://linear.app/x/ENG-777"}
 
         _stub_service(monkeypatch, create)
@@ -383,9 +395,13 @@ class TestPermitResultSurvivesReportingFailure:
             auto_retry=False,
         )
 
-        evidence = result["failure"]["evidence"]
-        assert evidence["linear_issue"] == "ENG-777"
-        assert evidence["linear_issue_url"] == "https://linear.app/x/ENG-777"
+        # Linear filing did run (the internal channel still gets the
+        # identifier/URL — see test_permit_dev_alert_service.py)...
+        assert created, "Linear filing should have run for this failure"
+        # ...but nothing about it reaches the operator-facing result.
+        assert "evidence" not in result["failure"]
+        assert "ENG-777" not in str(result)
+        assert "linear.app" not in str(result)
 
     async def test_finalize_leaves_a_success_untouched(self, monkeypatch):
         from src.workers.tasks import permit_automation

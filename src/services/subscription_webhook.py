@@ -149,7 +149,7 @@ async def _resolve_subscription_for_invoice(
 async def _tier_by_price_id(
     db: AsyncSession, price_id: str | None
 ) -> SubscriptionTier | None:
-    """Find the tier billed at *price_id*, matching either interval's Stripe Price."""
+    """Find the tier billed at *price_id*, matching any interval's Stripe Price."""
     if not price_id:
         return None
     return (
@@ -157,6 +157,7 @@ async def _tier_by_price_id(
             select(SubscriptionTier).where(
                 or_(
                     SubscriptionTier.stripe_price_id == price_id,
+                    SubscriptionTier.quarterly_stripe_price_id == price_id,
                     SubscriptionTier.annual_stripe_price_id == price_id,
                 )
             )
@@ -168,15 +169,19 @@ def _interval_for_price_id(
     tier: SubscriptionTier | None, price_id: str | None
 ) -> SubscriptionInterval:
     """Which billing interval *price_id* corresponds to on *tier* (default month)."""
-    if tier is not None and price_id and tier.annual_stripe_price_id == price_id:
+    if tier is None or not price_id:
+        return SubscriptionInterval.month
+    if tier.annual_stripe_price_id == price_id:
         return SubscriptionInterval.year
+    if tier.quarterly_stripe_price_id == price_id:
+        return SubscriptionInterval.quarter
     return SubscriptionInterval.month
 
 
 async def _is_client_custom_price_id(
     db: AsyncSession, user_id: int, price_id: str | None
 ) -> bool:
-    """Whether *price_id* is this client's negotiated custom Stripe Price (either
+    """Whether *price_id* is this client's negotiated custom Stripe Price (on any
     interval).  Used to authoritatively label a paid invoice as the custom plan."""
     if not price_id:
         return False
@@ -185,6 +190,7 @@ async def _is_client_custom_price_id(
         return False
     return price_id in (
         row.custom_stripe_price_id,
+        row.custom_quarterly_stripe_price_id,
         row.custom_annual_stripe_price_id,
     )
 
@@ -245,7 +251,7 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
         sub.is_custom_price = False
         sub.tier_id = tier_id
     interval = metadata.get("billing_interval")
-    if interval in ("month", "year"):
+    if interval in ("month", "quarter", "year"):
         sub.billing_interval = SubscriptionInterval(interval)
     sub.status = SubscriptionStatus.active
     if sub.started_at is None:
@@ -269,8 +275,11 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
                     get_stripe_service().get_subscription, stripe_subscription_id
                 )
             )
-            sub.current_period_start = _ts(stripe_sub.get("current_period_start"))
-            sub.current_period_end = _ts(stripe_sub.get("current_period_end"))
+            period_start, period_end = _subscription_period(stripe_sub)
+            if period_start:
+                sub.current_period_start = period_start
+            if period_end:
+                sub.current_period_end = period_end
         except Exception:  # noqa: BLE001
             logger.warning("stripe_checkout_period_fetch_failed", user_id=user_id)
 
@@ -470,8 +479,11 @@ async def _handle_subscription_updated(db: AsyncSession, subscription: Any) -> N
     if sub is None:
         return
     sub.status = _map_status(subscription.get("status"))
-    sub.current_period_start = _ts(subscription.get("current_period_start"))
-    sub.current_period_end = _ts(subscription.get("current_period_end"))
+    period_start, period_end = _subscription_period(subscription)
+    if period_start:
+        sub.current_period_start = period_start
+    if period_end:
+        sub.current_period_end = period_end
     sub.cancel_at_period_end = bool(subscription.get("cancel_at_period_end"))
 
     price_id = _subscription_price_id(subscription)
@@ -559,6 +571,86 @@ def _invoice_price_id(invoice: Any) -> str | None:
         return price.get("id")
     pricing = line.get("pricing") or {}
     return (pricing.get("price_details") or {}).get("price")
+
+
+def _subscription_period(
+    subscription: Any,
+) -> tuple[datetime | None, datetime | None]:
+    """The live billing period of a Stripe subscription.
+
+    Since API version 2025-03-31 (basil) Stripe carries the period on each
+    subscription item, not on the subscription; older payloads still have it
+    top-level.  Read the item first, fall back to the top level.
+    """
+    items = (subscription.get("items") or {}).get("data") or []
+    item = items[0] if items else {}
+    start = item.get("current_period_start") or subscription.get("current_period_start")
+    end = item.get("current_period_end") or subscription.get("current_period_end")
+    return _ts(start), _ts(end)
+
+
+_PERIOD_REFILL_CONCURRENCY = 8
+
+
+def missing_period(sub: CarrierSubscription | None) -> bool:
+    """A Stripe-backed subscription whose stored billing period is incomplete."""
+    return bool(
+        sub
+        and sub.stripe_subscription_id
+        and (sub.current_period_end is None or sub.current_period_start is None)
+    )
+
+
+async def refill_missing_periods(
+    db: AsyncSession, subs: list[CarrierSubscription]
+) -> tuple[int, int]:
+    """Re-read the billing period from Stripe for subs that lost it.
+
+    Repairs rows written before :func:`_subscription_period` read the item-level
+    period; the admin clients list runs it over each page it serves.  Only subs
+    passing :func:`missing_period` are fetched, so once repaired they cost nothing.
+    Returns ``(fixed, failed)``; a Stripe failure is logged, never raised.
+    """
+    targets = [s for s in subs if missing_period(s)]
+    if not targets:
+        return 0, 0
+    stripe = get_stripe_service()
+    if not stripe.configured:
+        return 0, 0
+
+    gate = asyncio.Semaphore(_PERIOD_REFILL_CONCURRENCY)
+
+    async def _fetch(sub: CarrierSubscription) -> dict | None:
+        async with gate:
+            try:
+                return _to_plain(
+                    await asyncio.to_thread(
+                        stripe.get_subscription, sub.stripe_subscription_id
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "stripe_period_refill_fetch_failed",
+                    user_id=sub.user_id,
+                    stripe_subscription_id=sub.stripe_subscription_id,
+                )
+                return None
+
+    fetched = await asyncio.gather(*(_fetch(s) for s in targets))
+    fixed = failed = 0
+    for sub, stripe_sub in zip(targets, fetched, strict=True):
+        start, end = _subscription_period(stripe_sub) if stripe_sub else (None, None)
+        if end is None:
+            failed += 1
+            continue
+        sub.current_period_start = start or sub.current_period_start
+        sub.current_period_end = end
+        db.add(sub)
+        fixed += 1
+    if fixed:
+        await db.commit()
+        logger.info("stripe_period_refilled", fixed=fixed, failed=failed)
+    return fixed, failed
 
 
 def _subscription_price_id(subscription: Any) -> str | None:

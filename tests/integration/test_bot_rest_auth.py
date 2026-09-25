@@ -217,6 +217,36 @@ class TestBotRestAuthInvalidKey:
             f"Expected 403 for wrong bot key, got {response.status_code}: {response.text}"
         )
 
+    async def test_non_ascii_bot_key_returns_403_not_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A bot key with a non-ASCII byte is a wrong key, not a server error.
+
+        Header values arrive over ASGI decoded as latin-1, so any byte above
+        0x7F reaches the check as a non-ASCII ``str``.  ``hmac.compare_digest``
+        refuses to compare those and used to raise ``TypeError`` out of the
+        dependency — a generic 500 for a request the route meant to turn away
+        with 403.  httpx will not encode such a header from a ``str``, so this
+        sends the raw bytes a hostile client would.
+        """
+        carrier = await _make_carrier(db, "Non-ASCII Key Carrier")
+        user = await _make_user(db, "nonasciikey@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers=[
+                (b"X-Bot-Api-Key", "wrong-key-caf\u00e9".encode()),
+                (b"X-Fleetmule-User-Id", str(user.id).encode()),
+                (b"X-Fleetmule-Surface", BOT_SURFACE.encode()),
+            ],
+        )
+        assert response.status_code == 403, (
+            f"Expected 403 for a non-ASCII bot key, got {response.status_code}: "
+            f"{response.text}"
+        )
+
     async def test_missing_bot_key_header_returns_401_without_jwt(
         self,
         client: AsyncClient,

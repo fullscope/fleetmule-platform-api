@@ -3,6 +3,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 from sqlmodel import select
 
@@ -81,7 +82,7 @@ async def get_accusource_credentials_status(
 ) -> AccuSourceCredentialsStatusResponse:
     """Return this carrier's AccuSource vault status and catalog ids.
 
-    Credentials come from Settings → Integrations → Credentials. When
+    Credentials come from Settings → Integrations → AccuSource. When
     present, calls ``company/details`` and ``company/accountingCodes`` so
     the frontend can confirm MVR / drug service ids are resolvable.
     """
@@ -222,34 +223,52 @@ async def create_credential(
     credential_in: ClientCredentialCreate,
 ) -> Any:
     """Create a new credential for this client."""
-    data = credential_in.model_dump()
-    data["client_id"] = client.id
-    data["submitted_by"] = current_user.id
+    try:
+        data = credential_in.model_dump()
+        data["client_id"] = client.id
+        data["submitted_by"] = current_user.id
 
-    credential = ClientCredential(**data)
+        credential = ClientCredential(**data)
 
-    if (
-        credential.status == CredentialStatus.submitted
-        and credential.submitted_at is None
-    ):
-        credential.submitted_at = datetime.now(UTC)
+        if (
+            credential.status == CredentialStatus.submitted
+            and credential.submitted_at is None
+        ):
+            credential.submitted_at = datetime.now(UTC)
 
-    await credential.save(db)
+        await credential.save(db)
 
-    # A login bound to a permit portal is only useful once that portal's config
-    # points at it — carriers rarely go back to the permits settings to select
-    # it, so adopt it there when nothing is linked yet.
-    await link_credential_to_permit_config(db, credential)
+        # A login bound to a permit portal is only useful once that portal's config
+        # points at it — carriers rarely go back to the permits settings to select
+        # it, so adopt it there when nothing is linked yet.
+        await link_credential_to_permit_config(db, credential)
 
-    logger.info(
-        "credential_created",
-        credential_id=credential.id,
-        client_id=client.id,
-        user_id=current_user.id,
-    )
-    response_data = ClientCredentialDetailRead.model_validate(credential)
-    response_data.has_totp_secret = bool(credential.totp_secret)
-    return response_data
+        logger.info(
+            "credential_created",
+            credential_id=credential.id,
+            client_id=client.id,
+            user_id=current_user.id,
+        )
+        response_data = ClientCredentialDetailRead.model_validate(credential)
+        response_data.has_totp_secret = bool(credential.totp_secret)
+        return response_data
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_credential_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create credential",
+        ) from exc
 
 
 @router.get(
@@ -264,9 +283,27 @@ async def get_credential(
     credential: CredentialDep,
 ) -> Any:
     """Get a single credential with sensitive fields (password, mfa_backup_codes)."""
-    response_data = ClientCredentialDetailRead.model_validate(credential)
-    response_data.has_totp_secret = bool(credential.totp_secret)
-    return response_data
+    try:
+        response_data = ClientCredentialDetailRead.model_validate(credential)
+        response_data.has_totp_secret = bool(credential.totp_secret)
+        return response_data
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "get_credential_failed",
+            credential_id=credential.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load credential",
+        ) from exc
 
 
 @router.get(

@@ -353,7 +353,12 @@ _SUMMARY_BODY = (
     "with the most operationally relevant fact; never invent facts; never "
     "quote PII (SSN, license numbers); refer to the driver by name when "
     "available, else 'the driver'/'the candidate'. When is_significant=false, "
-    "leave summary=null and populate reason_skipped with a short reason.\n\n"
+    "leave summary=null and populate reason_skipped with a short reason.\n"
+    "Recordings appear as '(voice message ...)' or '(voicemail ...)' followed by "
+    "what was said; read a clearly heard one like any other message. For one "
+    "marked as not understood or not processed, never guess what it said beyond "
+    "the words shown. A '[POSSIBLE SAFETY CONCERN ...]' line is a suspicion drawn "
+    "from the recording, not a fact — never state it as one.\n\n"
 )
 
 
@@ -474,6 +479,10 @@ _SYSTEM_PROMPT = (
     "[ATTACHMENTS msg=<id> files=...] marker on that message in the "
     "transcript and add each relevant file to the task's 'attachments' using "
     "the exact source_message_id and attachment_ref shown.\n\n"
+    "VOICE MESSAGES AND VOICEMAILS: one marked as not understood, or not "
+    "processed, is already flagged for a person to listen to. Do NOT create a "
+    "task to listen to, translate or review it, and do not close a task because "
+    "of it.\n\n"
     "=== CARRIER KNOWLEDGE ===\n"
     "Separately from the task, maintain a small store of DURABLE FACTS about "
     "the carrier COMPANY — long-lived truths worth remembering across future "

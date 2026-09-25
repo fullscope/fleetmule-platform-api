@@ -7,6 +7,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 
 from src.api.v1.endpoints.auth import limiter
 from src.settings.settings import get_settings
+from src.utils.secret_compare import secrets_equal
 from src.workers.celery_app import app as celery_app
 
 logger = structlog.get_logger(__name__)
@@ -24,7 +25,7 @@ def _verify_signature(raw_body: bytes, signature: str) -> bool:
     if not secret:
         return True  # Skip verification if no secret configured
     expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    return secrets_equal(signature, expected)
 
 
 @router.post("")

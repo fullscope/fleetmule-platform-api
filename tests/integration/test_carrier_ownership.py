@@ -229,19 +229,20 @@ class TestTransferOwnership:
         )
         assert resp.status_code == 401
 
-    async def test_system_admin_not_sitting_owner_bypasses_owner_check(
+    async def test_system_admin_not_sitting_owner_is_still_refused(
         self, client: AsyncClient, db: AsyncSession
     ):
-        """A system ``super_admin`` who is not the sitting owner may still
-        transfer ownership via the endpoint's ``is_system_admin`` branch.
+        """Holding ``carrier_owner`` is not being the owner, super_admin or not.
 
-        The ``carriers.transfer_ownership`` permission gate on the route is
-        still enforced regardless of system role (RBAC v2 has no admin
-        bypass at the carrier-permission layer), so the super_admin still
-        needs an explicit ``carrier_owner`` role grant to reach the handler.
-        Once inside the handler, ``is_system_admin`` bypasses the
-        ``carrier.owner_id != current_user.id`` check that would otherwise
-        reject them (they are not the sitting owner — a different user is).
+        ``c657426c`` removed the handler's ``is_system_admin`` branch, so the
+        only caller who may transfer is the sitting ``owner_id``. This is the
+        reachable case that removal turned from a bypass into a refusal: the
+        route's ``carriers.transfer_ownership`` gate is satisfied — the
+        super_admin has been granted ``carrier_owner`` here — and the handler
+        still refuses because a different user is the sitting owner.
+
+        Pinned as a refusal rather than deleted: an admin bypass reappearing at
+        either layer is what this asserts against.
         """
         owner_a = await _make_user(db, email="sitting_owner_for_admin_test@example.com")
         super_admin = await _make_user(
@@ -267,8 +268,10 @@ class TestTransferOwnership:
             json={"new_owner_user_id": target.id},
             headers={"Authorization": f"Bearer {_token_for(super_admin)}"},
         )
-        assert resp.status_code == 200
-        assert resp.json()["owner_id"] == target.id
+        assert resp.status_code == 403
+        assert "current carrier owner" in resp.json()["detail"]
+        await db.refresh(carrier)
+        assert carrier.owner_id == owner_a.id, "ownership moved despite the refusal"
 
     async def test_non_member_target_gets_400(
         self, client: AsyncClient, db: AsyncSession, test_user: User
@@ -498,6 +501,71 @@ class TestOwnerRoleAssignmentRejected:
             headers={"Authorization": f"Bearer {_token_for(test_user)}"},
         )
         assert resp.status_code == 400
+
+
+class TestMollyServiceRoleAssignmentRejected:
+    """Molly's service role is never given to a person, by either route.
+
+    Both routes reach ``assign_carrier_role``, which refuses the role too — but
+    as a raw ``PermissionDenied``. The routes pre-check it for a clean 400, the
+    same way they pre-check ``carrier_owner``. These run at any core pin: the
+    refusal happens before the role is looked up, so they do not depend on the
+    seed having created ``molly_agent`` yet.
+    """
+
+    async def test_invite_with_molly_agent_role_returns_400(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        carrier = await _make_carrier(db, name="Invite Molly Reject Carrier")
+        await give_carrier_access(db, test_user, carrier)
+        await db.commit()
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/members/invite",
+            json={
+                "email": "invited_as_molly@example.com",
+                "carrier_role_name": "molly_agent",
+            },
+            headers={"Authorization": f"Bearer {_token_for(test_user)}"},
+        )
+        assert resp.status_code == 400
+        # The pre-check's own message — not a RoleNotFound that happens to
+        # share the status code on a pin where the role is not seeded.
+        assert "service role" in resp.json()["detail"]
+
+    async def test_assign_member_role_with_molly_agent_returns_400(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        member = await _make_user(db, email="assign_molly_reject_member@example.com")
+        carrier = await _make_carrier(db, name="Assign Molly Reject Carrier")
+        await give_carrier_access(db, test_user, carrier)
+        await _give_membership(db, member, carrier)
+        await db.commit()
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/members/{member.id}/roles",
+            json={"carrier_role_name": "molly_agent"},
+            headers={"Authorization": f"Bearer {_token_for(test_user)}"},
+        )
+        assert resp.status_code == 400
+        assert "service role" in resp.json()["detail"]
+
+    async def test_assigning_an_ordinary_role_still_works(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        """The exempt side — the refusal must not have refused everything."""
+        member = await _make_user(db, email="assign_viewer_ok_member@example.com")
+        carrier = await _make_carrier(db, name="Assign Viewer OK Carrier")
+        await give_carrier_access(db, test_user, carrier)
+        await _give_membership(db, member, carrier)
+        await db.commit()
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/members/{member.id}/roles",
+            json={"carrier_role_name": "viewer"},
+            headers={"Authorization": f"Bearer {_token_for(test_user)}"},
+        )
+        assert resp.status_code in (200, 201), resp.text
 
 
 @_skip_if_no_subscription_transfer

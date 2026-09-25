@@ -18,6 +18,7 @@ it.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pytest
@@ -25,7 +26,7 @@ from fleetmule_core.integrations.permits.http_base import PermitOperationResult
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
 from fleetmule_core.models.credential import ClientCredential
-from fleetmule_core.models.driver import Vehicle
+from fleetmule_core.models.driver import Vehicle, VehicleStatus
 from fleetmule_core.models.permit import (
     PermitFetchStatus,
     PermitInventoryFetch,
@@ -98,7 +99,10 @@ async def _setup(
     permit_type: PermitType = PermitType.new_mexico,
     permit_status: PermitStatus = PermitStatus.completed,
     vin: str = VIN,
-) -> tuple[Client, Vehicle, VehiclePermit]:
+    vehicle_status: VehicleStatus = VehicleStatus.active,
+    archived: bool = False,
+    with_permit: bool = True,
+) -> tuple[Client, Vehicle, VehiclePermit | None]:
     carrier = Client(
         name="Cancel Task Carrier",
         usdot_number=usdot,
@@ -123,16 +127,24 @@ async def _setup(
     )
     await config.save(db)
 
-    vehicle = Vehicle(client_id=carrier.id, unit_number="6623", vin=vin)
+    vehicle = Vehicle(
+        client_id=carrier.id,
+        unit_number="6623",
+        vin=vin,
+        status=vehicle_status,
+        archived_at=datetime.now(UTC) if archived else None,
+    )
     await vehicle.save(db)
 
-    permit = VehiclePermit(
-        client_id=carrier.id,
-        vehicle_id=vehicle.id,
-        permit_type=permit_type,
-        status=permit_status,
-    )
-    await permit.save(db)
+    permit = None
+    if with_permit:
+        permit = VehiclePermit(
+            client_id=carrier.id,
+            vehicle_id=vehicle.id,
+            permit_type=permit_type,
+            status=permit_status,
+        )
+        await permit.save(db)
 
     fetch = PermitInventoryFetch(
         client_id=carrier.id,
@@ -586,6 +598,140 @@ class TestInventorySyncDoesNotResurrectACancelledPermit:
 
         await db.refresh(permit)
         assert permit.status == PermitStatus.cancelled
+
+
+class TestInventorySyncMatchesInServiceUnitsOnly:
+    """The scheduled sync matches the portal against in-service units only.
+
+    ``_fetch_full_inventory``'s half of this narrowing is covered in
+    ``test_permit_fetch_task``. This is the other writer — the one that runs on
+    a schedule per carrier — where a portal row naming a truck the carrier had
+    retired used to mint a synced ``VehiclePermit`` for a unit nobody drives.
+    """
+
+    @staticmethod
+    def _listing(vin: str = VIN) -> list[dict]:
+        return [{"VIN": vin, "Guid": "portal-guid-1"}]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("vehicle_status", "archived"),
+        [
+            (VehicleStatus.inactive, False),
+            (VehicleStatus.maintenance, False),
+            (VehicleStatus.out_of_service, False),
+            (VehicleStatus.active, True),
+        ],
+        ids=["inactive", "maintenance", "out-of-service", "archived"],
+    )
+    async def test_a_unit_the_carrier_does_not_run_mints_no_permit(
+        self, db: AsyncSession, vehicle_status: VehicleStatus, archived: bool
+    ):
+        carrier, _vehicle, _permit = await _setup(
+            db,
+            f"97001{int(archived)}{vehicle_status.value[:2]}",
+            permit_type=PermitType.kentucky,
+            vehicle_status=vehicle_status,
+            archived=archived,
+            with_permit=False,
+        )
+
+        fake = _FakePortalClient(_ok(), listing=self._listing())
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=fake),
+            patch("src.workers.tasks.permit_sync._get_cookie_cache", return_value=None),
+            patch("src.workers.tasks.permit_sync._release_db", return_value=None),
+        ):
+            result = await _sync_inventory(carrier.id, PermitType.kentucky.value, None)
+
+        # The portal really does list the unit — that is the only signal the
+        # carrier is still enrolled — but it is no longer a match.
+        assert result["success"] is True
+        assert result["total_portal"] == 1
+        assert result["synced"] == 0
+
+        from sqlmodel import select
+
+        permits = (
+            (
+                await db.execute(
+                    select(VehiclePermit).where(VehiclePermit.client_id == carrier.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert permits == []
+
+    @pytest.mark.asyncio
+    async def test_an_in_service_unit_is_still_synced(self, db: AsyncSession):
+        """The narrowing is scoped: the sync still tracks what the fleet runs."""
+        carrier, vehicle, _permit = await _setup(
+            db,
+            "9700124",
+            permit_type=PermitType.kentucky,
+            with_permit=False,
+        )
+
+        fake = _FakePortalClient(_ok(), listing=self._listing())
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=fake),
+            patch("src.workers.tasks.permit_sync._get_cookie_cache", return_value=None),
+            patch("src.workers.tasks.permit_sync._release_db", return_value=None),
+        ):
+            result = await _sync_inventory(carrier.id, PermitType.kentucky.value, None)
+
+        assert result["synced"] == 1
+
+        from sqlmodel import select
+
+        permit = (
+            (
+                await db.execute(
+                    select(VehiclePermit).where(VehiclePermit.client_id == carrier.id)
+                )
+            )
+            .scalars()
+            .one()
+        )
+        assert permit.vehicle_id == vehicle.id
+        assert permit.status == PermitStatus.synced
+
+    @pytest.mark.asyncio
+    async def test_a_permit_on_a_retired_unit_stops_being_refreshed(
+        self, db: AsyncSession
+    ):
+        """A row the bug already minted is left alone rather than re-stamped.
+
+        Nothing retires it — that would need a backfill — but the sync stops
+        pretending it is still tracking a truck the carrier has taken off the
+        road, so ``last_synced_at`` freezes instead of advancing nightly.
+        """
+        carrier, _vehicle, permit = await _setup(
+            db,
+            "9700125",
+            permit_type=PermitType.kentucky,
+            permit_status=PermitStatus.synced,
+            vehicle_status=VehicleStatus.inactive,
+        )
+        assert permit is not None
+        last_synced_before = permit.last_synced_at
+
+        fake = _FakePortalClient(_ok(), listing=self._listing())
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=fake),
+            patch("src.workers.tasks.permit_sync._get_cookie_cache", return_value=None),
+            patch("src.workers.tasks.permit_sync._release_db", return_value=None),
+        ):
+            result = await _sync_inventory(carrier.id, PermitType.kentucky.value, None)
+
+        assert result["synced"] == 0
+        await db.refresh(permit)
+        assert permit.last_synced_at == last_synced_before
+        assert permit.portal_vehicle_guid is None
 
 
 class TestUnsupportedClientFailsCleanly:

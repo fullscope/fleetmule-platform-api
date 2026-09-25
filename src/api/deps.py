@@ -1,4 +1,3 @@
-import hmac
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -28,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
+from src.utils.secret_compare import secrets_equal
 
 # ── In-process MCP identity injection ─────────────────────────────────────────
 # Set by InProcessMCPTransport via the hook configured in _configure_agents.
@@ -208,9 +208,7 @@ async def get_current_user(
     if effective_user_id and x_bot_api_key:
         # Use constant-time comparison to prevent timing attacks when
         # checking the shared bot API key.
-        if not hmac.compare_digest(
-            x_bot_api_key, settings.BOT_API_KEY.get_secret_value()
-        ):
+        if not secrets_equal(x_bot_api_key, settings.BOT_API_KEY.get_secret_value()):
             logger.warning("bot_auth_invalid_key")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -665,29 +663,56 @@ async def get_carrier(
 CarrierDep = Annotated[Client, Depends(get_carrier)]
 
 
-async def get_driver(
-    client: ClientDep,
-    db: AsyncSessionDep,
-    driver_id: int | None = None,
-    candidate_id: int | None = None,
+async def _carrier_driver(
+    db: AsyncSession, client: Client, driver_id: int, *, not_found: str
 ) -> Driver:
-    """Dependency for ensuring driver exists and belongs to client."""
-    target_id = driver_id if driver_id is not None else candidate_id
-    if not target_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="driver_id or candidate_id required",
-        )
+    """The driver row ``driver_id`` names, if it belongs to ``client``; else 404.
 
-    driver = await Driver.find(db, target_id)
+    ``not_found`` is the 404 detail, naming the record the route addresses: a
+    model reads it, and "Driver not found" for a candidate names the wrong one.
+    """
+    driver = await Driver.find(db, driver_id)
     if driver is None or driver.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Driver not found"
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=not_found)
     return driver
 
 
+# Candidates and drivers are one table, but each route family gets its own
+# dependency naming only the id its path carries. A single dependency taking
+# both names as optional parameters published the other one as a query
+# parameter on every route — ``driver_id`` beside ``{candidate_id}`` and the
+# reverse — and a ``driver_id`` sent that way overrode the candidate in the
+# path. The agent tool manifest is generated from that schema, so the model was
+# offered two ids for one record and sometimes chose the one that fills no path
+# (ENG-684).
+#
+# The split is of parameter names only. Neither dependency reads
+# ``lifecycle_stage``, so ``CandidateDep`` resolves a hired driver's id and
+# ``DriverDep`` a lead's, exactly as the single dependency did.
+async def get_driver(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    driver_id: int,
+) -> Driver:
+    """The ``{driver_id}`` record of a driver route, scoped to the carrier."""
+    return await _carrier_driver(db, client, driver_id, not_found="Driver not found")
+
+
 DriverDep = Annotated[Driver, Depends(get_driver)]
+
+
+async def get_candidate(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    candidate_id: int,
+) -> Driver:
+    """The ``{candidate_id}`` record of a candidate route, scoped to the carrier."""
+    return await _carrier_driver(
+        db, client, candidate_id, not_found="Candidate not found"
+    )
+
+
+CandidateDep = Annotated[Driver, Depends(get_candidate)]
 
 
 async def get_vehicle(
@@ -696,11 +721,7 @@ async def get_vehicle(
     vehicle_id: int,
 ) -> Vehicle:
     """Dependency for ensuring vehicle exists and belongs to client."""
-    vehicle = await Vehicle.find(db, vehicle_id)
-    if vehicle is None or vehicle.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
-        )
+    vehicle = await _carrier_vehicle(db, client, vehicle_id)
     if vehicle.archived_at is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Vehicle is archived"
@@ -709,6 +730,22 @@ async def get_vehicle(
 
 
 VehicleDep = Annotated[Vehicle, Depends(get_vehicle)]
+
+
+async def _carrier_vehicle(
+    db: AsyncSession, client: Client, vehicle_id: int
+) -> Vehicle:
+    """The vehicle ``vehicle_id`` names, if it belongs to ``client``; else 404.
+
+    ``VehicleDep`` without its archived refusal, for a route that must still
+    reach an archived vehicle's records.
+    """
+    vehicle = await Vehicle.find(db, vehicle_id)
+    if vehicle is None or vehicle.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
+        )
+    return vehicle
 
 
 async def get_document(
@@ -802,14 +839,23 @@ CredentialDep = Annotated[ClientCredential, Depends(get_credential)]
 async def get_pm_schedule(
     client: ClientDep,
     db: AsyncSessionDep,
+    vehicle_id: int,
     pm_schedule_id: int,
 ) -> PMSchedule:
-    """Dependency for ensuring PM schedule exists and belongs to client."""
+    """Dependency for ensuring PM schedule exists and belongs to the path's vehicle."""
+    # Not VehicleDep: its archived-vehicle refusal would stop update and delete,
+    # which worked on an archived vehicle before this checked the vehicle at all,
+    # leaving its schedules removable only by restoring the vehicle first.
+    vehicle = await _carrier_vehicle(db, client, vehicle_id)
     schedule = await PMSchedule.find(db, pm_schedule_id)
-    if schedule is None or schedule.client_id != client.id:
+    if (
+        schedule is None
+        or schedule.client_id != vehicle.client_id
+        or schedule.vehicle_id != vehicle.id
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="PM schedule not found",
+            detail="PM schedule not found on this vehicle",
         )
     return schedule
 

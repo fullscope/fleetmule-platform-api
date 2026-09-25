@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.services.telegram_share_service import TelegramRateLimitError
+
+from tests.conftest import requires_approval_surfaces_core
 
 
 def _make_mock_user(*, telegram_chat_id: str = "chat_123") -> MagicMock:
@@ -22,6 +25,16 @@ def _make_valid_payload(*, client_id: int = 1) -> dict:
         "client_id": client_id,
         "title": "New Document",
         "message": "A document was uploaded.",
+    }
+
+
+def _make_proposal_payload() -> dict:
+    return {
+        **_make_valid_payload(client_id=12),
+        "event_type": "agent_action_proposed",
+        "title": "Molly Needs Approval",
+        "entity_type": "agent_action",
+        "entity_id": 345,
     }
 
 
@@ -159,3 +172,62 @@ class TestSendNotificationTelegramAsync:
 
         assert exc_info.value.retry_after == 30
         assert exc_info.value.chat_id == "chat_789"
+
+
+class TestAgentActionKeyboard:
+    """A proposal reaches Telegram with the buttons the bot decides it from."""
+
+    @pytest.mark.asyncio
+    async def test_any_other_notification_carries_no_buttons(self):
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        with _patch_dependencies(mock_user=_make_mock_user()) as patches:
+            patches["send_message"].return_value = True
+            await _send_notification_telegram_async(1, _make_valid_payload())
+
+        assert patches["send_message"].await_args.kwargs["reply_markup"] is None
+
+    def test_a_core_without_the_buttons_offers_none_even_for_a_proposal(
+        self, monkeypatch
+    ):
+        """Nor reaches for the module they come from, which that core lacks."""
+        from src.workers.tasks import notification_dispatch
+
+        monkeypatch.setattr(notification_dispatch, "APPROVAL_SURFACES_IN_CORE", False)
+        monkeypatch.setitem(
+            sys.modules, "fleetmule_core.services.agent_actions.telegram", None
+        )
+
+        keyboard = notification_dispatch._agent_action_keyboard(
+            _make_proposal_payload()
+        )
+
+        assert keyboard is None
+
+    @requires_approval_surfaces_core
+    @pytest.mark.asyncio
+    async def test_a_proposal_carries_approve_and_reject_for_that_action(self):
+        from fleetmule_core.services.agent_actions.telegram import (
+            DecisionCallback,
+            parse_decision_callback,
+        )
+
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        with _patch_dependencies(mock_user=_make_mock_user()) as patches:
+            patches["send_message"].return_value = True
+            await _send_notification_telegram_async(1, _make_proposal_payload())
+
+        markup = patches["send_message"].await_args.kwargs["reply_markup"]
+        [[approve, reject]] = markup["inline_keyboard"]
+        assert (approve["text"], reject["text"]) == ("Approve", "Reject")
+        assert parse_decision_callback(approve["callback_data"]) == DecisionCallback(
+            carrier_id=12, action_id=345, approve=True
+        )
+        assert parse_decision_callback(reject["callback_data"]) == DecisionCallback(
+            carrier_id=12, action_id=345, approve=False
+        )

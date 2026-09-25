@@ -18,6 +18,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.agents_setup import configure_agents, is_agents_configured
+from src.api.agent_action import AGENT_ACTIONS_IN_CORE
 from src.api.v1.api import api_router
 from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
@@ -186,8 +187,8 @@ async def lifespan(app: FastAPI):
 
                 await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
 
-            # Backfill/normalize all three system automations (compliance
-            # scan, FMCSA auto-sync, Document Analysis) for existing
+            # Backfill/normalize the system automations (compliance scan,
+            # FMCSA auto-sync, Document Analysis, Daily Brief) for existing
             # carriers (idempotent, all environments).
             from src.bootstrap.data_seeder import (
                 ensure_system_automations_for_existing_carriers,
@@ -302,6 +303,15 @@ app = FastAPI(
 # (audit issue #6 — brute-force protection on login / OAuth routes).
 app.state.limiter = auth_limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+# The agent policy gate, added before every other middleware so it runs
+# innermost: after request ids, access logging and the RBAC cache are in place,
+# and nearest the routes whose declarations it reads. A request it holds answers
+# 409 and never reaches AuditMiddleware's 2xx path.
+if AGENT_ACTIONS_IN_CORE:
+    from src.middleware.agent_policy import AgentPolicyMiddleware  # noqa: E402
+
+    app.add_middleware(AgentPolicyMiddleware)
 
 app.add_middleware(
     SessionMiddleware,

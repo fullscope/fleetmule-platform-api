@@ -6,7 +6,6 @@ configured on a ``cron_agent`` ``ScheduledTask``. This is the same engine used
 by Molly web chat — no bespoke tool registry, no per-task tool selection.
 """
 
-import asyncio
 from datetime import UTC, datetime
 
 import structlog
@@ -17,72 +16,38 @@ from src.workers.agent_support import (
 )
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
+from src.workers.headless_run import (
+    HeadlessPreflightError,
+    build_headless_deps,
+    close_run_while_paused,
+    preflight_headless_run,
+    resolve_molly_actor,
+    run_headless_orchestrator,
+)
+
+# Re-exported: these were defined here before ``headless_run`` existed, and the
+# event-driven runner needs the same answers. Kept importable under the old
+# names because three test modules still reach for them *here* —
+# ``tests/unit/test_agent_runner.py`` (``_run_agent_with_retry``,
+# ``_GEMINI_MAX_RETRIES``, ``_GEMINI_BACKOFF_BASE``),
+# ``tests/workers/test_agent_runner_celery.py`` (``_looks_interactive`` and the
+# two constants) and ``tests/workers/test_agent_runner_preflights.py``
+# (``_CORRECTIVE_MESSAGE``). Named rather than left as "nothing has to know
+# where they moved", because that sentence reads like the block is unused: a
+# grep for the symbols lands on their definitions in ``headless_run`` and on
+# this import, and the consumers only show up if you grep for
+# ``from src.workers.tasks.agent_runner import``. Dropping the block is a
+# collection error in all three.
+from src.workers.headless_run import (  # noqa: F401  isort:skip
+    _CORRECTIVE_MESSAGE,
+    _GEMINI_BACKOFF_BASE,
+    _GEMINI_MAX_RETRIES,
+    _looks_interactive,
+    _run_agent_with_retry,
+)
 from src.workers.tasks.automation_runner import _ZOMBIE_THRESHOLD_SECONDS
 
 logger = structlog.get_logger()
-
-
-class _CronPreflightError(RuntimeError):
-    """Raised when a preflight check fails or the output guard rejects a run.
-
-    Caught by the same broad ``except Exception`` handler as any other agent
-    failure — the message is written to ``run.error_message`` and the run is
-    marked ``failed`` so the scheduler retries on the next interval.
-    """
-
-
-# ── One-shot output guard ─────────────────────────────────────────────────────
-# The cron agent runs unattended — nobody is present to answer a clarifying
-# question, confirm an assumption, or reply "yes". Output that looks like it's
-# soliciting a human reply is useless junk and must never be delivered to a
-# customer's Telegram/email.
-
-_MIN_REPORT_LENGTH = 40
-
-_INTERACTIVE_PHRASES = (
-    "would you like",
-    "let me know",
-    "shall i",
-    "do you want",
-    "which company",
-    "please confirm",
-    "please clarify",
-)
-
-# Delegation sentinels emitted by fleetmule_agents when a sub-agent call could
-# not be completed (see fleetmule_agents.core.delegation) — these are internal
-# routing markers, not a finished report.
-_DELEGATION_SENTINELS = (
-    "[SUB_AGENT_NO_CLIENT",
-    "[SUB_AGENT_UNAVAILABLE",
-    "[SUB_AGENT_QUOTA",
-)
-
-_CORRECTIVE_MESSAGE = (
-    "There is no human in this conversation and nobody can reply. Do not ask "
-    "questions or offer options. Proceed with reasonable assumptions (state "
-    "them) and produce the complete final report now."
-)
-
-
-def _looks_interactive(text: str) -> bool:
-    """Heuristic: does this output look like it's waiting on a human reply?
-
-    True when the output is empty/very short, ends with a question mark,
-    contains a phrase that solicits a reply, or is mostly a delegation
-    sentinel rather than a finished report.
-    """
-    stripped = (text or "").strip()
-    if len(stripped) < _MIN_REPORT_LENGTH:
-        return True
-    if stripped.endswith("?"):
-        return True
-    lowered = stripped.lower()
-    if any(phrase in lowered for phrase in _INTERACTIVE_PHRASES):
-        return True
-    if any(sentinel in stripped for sentinel in _DELEGATION_SENTINELS):
-        return True
-    return False
 
 
 def _build_cron_prompt_prefix(client_name: str, client_id: int) -> str:
@@ -112,52 +77,6 @@ def _build_cron_prompt_prefix(client_name: str, client_id: int) -> str:
         "details. If no issues are found, say so concisely — don't fabricate "
         "problems.\n\n"
     )
-
-
-# Gemini 429 retry configuration
-_GEMINI_MAX_RETRIES = 3
-_GEMINI_BACKOFF_BASE = 3.0  # seconds — doubles each attempt: 3s, 6s, 12s
-
-
-async def _run_agent_with_retry(agent, prompt: str, *, deps, **run_kwargs):
-    """Run a pydantic-ai agent with exponential backoff on Gemini 429 errors.
-
-    Retries up to _GEMINI_MAX_RETRIES times when Gemini responds with a
-    RESOURCE_EXHAUSTED (429) error.  Each retry waits longer than the last
-    (3 s, 6 s, 12 s) to spread load across Celery workers.  After all retries
-    are exhausted the final exception is re-raised so the caller can decide
-    how to record the failure.
-
-    ``**run_kwargs`` is forwarded verbatim to ``agent.run()`` (e.g. ``model``,
-    ``message_history``, ``usage_limits``) so this helper stays agnostic to
-    which run-time overrides the caller needs.
-    """
-    last_exc: Exception | None = None
-    for attempt in range(_GEMINI_MAX_RETRIES):
-        try:
-            return await agent.run(prompt, deps=deps, **run_kwargs)
-        except Exception as exc:
-            last_exc = exc
-            exc_str = str(exc)
-            is_rate_limit = "429" in exc_str and "RESOURCE_EXHAUSTED" in exc_str
-            is_last_attempt = attempt >= _GEMINI_MAX_RETRIES - 1
-
-            if is_rate_limit and not is_last_attempt:
-                delay = _GEMINI_BACKOFF_BASE * (2**attempt)
-                logger.warning(
-                    "gemini_rate_limited_retrying",
-                    attempt=attempt + 1,
-                    max_retries=_GEMINI_MAX_RETRIES,
-                    delay_seconds=delay,
-                )
-                await asyncio.sleep(delay)
-                continue
-
-            # Non-429 error or final attempt — propagate immediately
-            raise
-
-    # Should never reach here, but satisfy the type checker
-    raise last_exc  # type: ignore[misc]
 
 
 @app.task(
@@ -191,10 +110,7 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
         ScheduledTask,
         ScheduledTaskRun,
     )
-    from fleetmule_core.models.user import User
-    from fleetmule_core.models.user_carrier_role import UserCarrierRole
     from sqlalchemy import text
-    from sqlmodel import select
 
     async with get_async_db() as db:
         task = await db.get(ScheduledTask, task_id)
@@ -308,16 +224,30 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 run_id=run_id,
             )
 
+        # ── Molly paused for this carrier ───────────────────────────────────
+        # Asked before the run is marked running, so a paused Molly spends
+        # nothing, books no usage row and delivers nothing. The scheduler holds
+        # her due runs while she is paused; this is one queued just before the
+        # pause, or started by hand during it.
+        if await close_run_while_paused(db, run, client_id=task.client_id):
+            return
+
         run.status = RunStatus.running
         run.started_at = datetime.now(UTC)
+        # A run started over starts clean. A failed attempt's finish and message
+        # would otherwise stay on it, and on a success read as that failure.
+        run.finished_at = None
+        run.duration_ms = None
+        run.error_message = None
         db.add(run)
         await db.commit()
 
         # Bound before the try so the usage-row write after it can never hit
         # an unbound name — a preflight failure raises before the run block
         # (re)assigns these, and that failed run still books a usage row.
-        turn_note: dict = {}
-        turn_trace: str | None = None
+        # Filled in by ``run_headless_orchestrator`` as it goes, so the usage
+        # row keeps its correlation even for a run that raised.
+        telemetry: dict = {}
 
         try:
             # ── Preflight: fleetmule_agents configured on this worker ──────
@@ -326,171 +256,87 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             client = await db.get(Client, task.client_id)
             client_name = client.name if client else "Unknown"
 
-            # ── Preflight: run identity (task.created_by) ──────────────────
-            user = await db.get(User, task.created_by) if task.created_by else None
-            if user is None or not user.is_active:
-                raise _CronPreflightError(
+            # ── Preflight: identity, membership, credit ────────────────────
+            # Membership and credit are shared with the event-driven runner —
+            # "may this run at all" is an authority question and two answers is
+            # one too many. *Who* it runs as is not shared, and deliberately:
+            # a scheduled automation runs as its author, and nobody else. The
+            # event path's ``resolve_system_run_identity`` falls back to an
+            # active ``carrier_owner``, which is right for a platform-seeded
+            # trigger that never had an author and wrong for one whose author
+            # is gone — that would hand the run access nobody granted, quietly.
+            from fleetmule_core.models.user import User  # noqa: PLC0415
+
+            creator = await db.get(User, task.created_by) if task.created_by else None
+            if creator is None:
+                # Worded here rather than in the preflight because only this
+                # caller knows the identity it was looking for was an author.
+                raise HeadlessPreflightError(
                     "This automation's creator is missing or deactivated — "
                     "re-save the automation as an active user to run it."
                 )
-            membership_result = await db.execute(
-                select(UserCarrierRole).where(
-                    UserCarrierRole.user_id == user.id,
-                    UserCarrierRole.carrier_id == task.client_id,
-                )
-            )
-            if membership_result.first() is None:
-                raise _CronPreflightError(
-                    "This automation's creator no longer has access to this "
-                    "carrier — re-save the automation as an active member of "
-                    "this carrier."
-                )
-
-            # ── Preflight: monthly AI agent credit limit ───────────────────
-            from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
-                CATEGORY_MOLLY_AGENT,
-            )
-            from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
-                check_credit_limit,
+            user = await preflight_headless_run(
+                db,
+                client_id=task.client_id,
+                user=creator,
+                charge_credits=True,
             )
 
-            allowed, _used, _limit = await check_credit_limit(
-                db, task.client_id, CATEGORY_MOLLY_AGENT
-            )
-            if not allowed:
-                raise _CronPreflightError(
-                    "Monthly AI agent credit limit reached for this carrier — "
-                    "contact your administrator or wait for next month's reset."
-                )
-
-            # ── Build the orchestrator + model chain for this run ──────────
-            from fleetmule_agents.core.deps import PlatformDeps  # noqa: PLC0415
-            from fleetmule_agents.core.limits import (  # noqa: PLC0415
-                default_usage_limits,
-            )
-            from fleetmule_agents.orchestrator import (  # noqa: PLC0415
-                build_orchestrator,
-            )
-
+            # ── Run it ──────────────────────────────────────────────────────
+            # Everything about *how* an unattended run executes — the Gemini
+            # backoff, the one-shot output guard, the turn note — lives in
+            # ``headless_run``. What is scheduled-specific is the prefix and
+            # the surface name.
             from src.settings import get_settings  # noqa: PLC0415
 
-            settings = get_settings()
+            # ── Who this run acts as ───────────────────────────────────────
+            # Historically: the automation's *creator*. An owner who saved an
+            # automation in March was lending Molly owner-level authority,
+            # unattended, indefinitely. Where the carrier has enabled the
+            # autonomy policy, Molly acts as herself instead and the creator
+            # becomes ``requested_by_user_id`` — intent, not authority.
+            #
+            # ``build_headless_deps`` takes both ``user`` and ``external_user_id``
+            # from it, and ``external_user_id`` is the half that actually changes
+            # anything: it is what the Tier-2 REST tools send back to the API,
+            # and what the bot-auth middleware turns into the JWT every
+            # permission check then reads.
+            acting_user = user
+            requested_by_user_id: int | None = None
+            molly = await resolve_molly_actor(db, task.client_id)
+            if molly is not None:
+                acting_user = molly
+                requested_by_user_id = task.created_by
 
-            prefix = _build_cron_prompt_prefix(client_name, task.client_id)
-            orchestrator, _sub_agents = build_orchestrator(
-                user_id=None,
-                surface_tools=None,
-                system_prompt_prefix=prefix,
-                surface="web",
-            )
-            run_model = build_unattended_run_model(settings.CRON_AGENT_MODEL)
-
-            # api_base_url/bot_api_key feed the Tier-2 auto-generated REST
-            # tools (real HTTP back to the API). Source the URL from the
-            # agents config (APP_AGENTS_CONFIG honours container networking;
-            # localhost would be wrong in a separate worker container) and
-            # authenticate with the bot API key like the tgbot surface does.
-            # The preflight guarantees configure() ran, so _current_config()
-            # only raises in unit tests that stub the preflight — fall back
-            # to localhost there.
-            from fleetmule_agents.core.config import _current_config
-
-            try:
-                api_base_url = _current_config().api_base_url
-            except Exception:
-                api_base_url = f"http://localhost:{settings.API_PORT or 8000}"
-
-            deps = PlatformDeps(
-                external_user_id=str(user.id),
-                api_base_url=api_base_url,
-                bot_api_key=settings.BOT_API_KEY.get_secret_value(),
-                frontend_base_url=settings.FRONTEND_BASE_URL,
+            result = await run_headless_orchestrator(
+                prompt=task.agent_prompt or "Generate a report.",
+                system_prompt_prefix=_build_cron_prompt_prefix(
+                    client_name, task.client_id
+                ),
+                deps=build_headless_deps(
+                    user=acting_user,
+                    client_id=task.client_id,
+                    db=db,
+                    surface_name="cron_agent",
+                    metadata={
+                        "scheduled_task_id": task.id,
+                        "run_id": run.id,
+                        "requested_by_user_id": requested_by_user_id,
+                    },
+                ),
+                model=build_unattended_run_model(get_settings().CRON_AGENT_MODEL),
+                span_name="cron",
                 client_id=task.client_id,
-                progress_callback=None,
-                metadata={
-                    "surface": "cron_agent",
-                    "scheduled_task_id": task.id,
-                    "run_id": run.id,
-                },
-                db=db,
-                user=user,
-                system_role=getattr(user, "role", None),
-                surface="web",
+                log_context={"task_id": task_id, "run_id": run_id},
+                # Filled in as the run proceeds, so a run that raises still has
+                # its trace on the usage row below.
+                telemetry=telemetry,
             )
 
-            from fleetmule_agents.core.turn_note import (  # noqa: PLC0415
-                build_turn_note,
-                current_trace_id,
-                molly_turn_span,
-            )
-
-            # ── Run the agent ───────────────────────────────────────────────
-            # Built inside the span so the note carries the run's trace id;
-            # the usage row is written further below, outside it.
-            # all_messages() is right here (unlike the chat surfaces): this
-            # run starts with an empty history, and the corrective turn below
-            # receives the first run's messages as its history — so the final
-            # result's full message list is exactly this task's own work.
-            with molly_turn_span("cron", client_id=task.client_id):
-                # Read first: if the run raises, this is the only correlation
-                # the failure row further below will have.
-                turn_trace = current_trace_id()
-                result = await _run_agent_with_retry(
-                    orchestrator,
-                    task.agent_prompt or "Generate a report.",
-                    deps=deps,
-                    model=run_model,
-                    message_history=[],
-                    usage_limits=default_usage_limits(),
-                )
-                turn_note = build_turn_note(result.all_messages())
-
-            total_input_tokens = 0
-            total_output_tokens = 0
-            usage = result.usage()
-            total_input_tokens += usage.input_tokens or 0
-            total_output_tokens += usage.output_tokens or 0
-
-            # ── One-shot output guard ────────────────────────────────────────
-            # The run is unattended — no user can reply, so interactive output
-            # (a question, a request for confirmation, an empty/junk response)
-            # is useless. Give the agent exactly one corrective turn to produce
-            # a real report before giving up.
-            if _looks_interactive(result.output or ""):
-                logger.warning(
-                    "cron_agent_corrective_turn",
-                    task_id=task_id,
-                    run_id=run_id,
-                )
-                with molly_turn_span("cron", client_id=task.client_id):
-                    result = await _run_agent_with_retry(
-                        orchestrator,
-                        _CORRECTIVE_MESSAGE,
-                        deps=deps,
-                        model=run_model,
-                        message_history=result.all_messages(),
-                        usage_limits=default_usage_limits(),
-                    )
-                    turn_note = build_turn_note(result.all_messages())
-                usage = result.usage()
-                total_input_tokens += usage.input_tokens or 0
-                total_output_tokens += usage.output_tokens or 0
-
-                if _looks_interactive(result.output or ""):
-                    # Deliver-only-clean gate: a failed run (retried next
-                    # interval) beats sending junk to a customer's channel.
-                    raise _CronPreflightError(
-                        "Agent did not produce a final report after a "
-                        "corrective turn — the output still looked "
-                        "interactive/empty. This run will be retried on the "
-                        "next scheduled interval."
-                    )
-
-            # Record success
             run.status = RunStatus.success
             run.output_text = result.output
-            run.input_tokens = total_input_tokens
-            run.output_tokens = total_output_tokens
+            run.input_tokens = result.input_tokens
+            run.output_tokens = result.output_tokens
 
         except Exception as exc:
             logger.error(
@@ -549,7 +395,11 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
 
         if task is not None:
             await _record_usage_and_deliver(
-                db, task, run, turn_note=turn_note, turn_trace=turn_trace
+                db,
+                task,
+                run,
+                turn_note=telemetry.get("turn_note", {}),
+                turn_trace=telemetry.get("trace_id"),
             )
 
 
@@ -558,7 +408,7 @@ async def _record_usage_and_deliver(
 ) -> None:
     """Book the run's usage row, then deliver its output — both durably.
 
-    Usage is recorded for every finished run, success or not: a failed run
+    Usage is recorded for every run that started, success or not: a failed run
     that books no row is invisible to per-carrier failure counts, the same
     reason the chat surfaces write a zero-token row on their error paths.
     Delivery still happens only on success — the one-shot guard guarantees

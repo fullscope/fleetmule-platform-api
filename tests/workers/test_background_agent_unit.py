@@ -141,8 +141,18 @@ def _outcome(
     )
 
 
-def _patch_stack(mock_db, redis, *, outcome=None, run_side_effect=None) -> ExitStack:
-    """Enter the full patch stack for a run that reaches the orchestrator."""
+def _patch_stack(
+    mock_db,
+    redis,
+    *,
+    outcome=None,
+    run_side_effect=None,
+    pause_refusal: str | None = None,
+) -> ExitStack:
+    """Enter the full patch stack for a run that reaches the orchestrator.
+
+    Molly is not paused unless *pause_refusal* says why she is.
+    """
     run_mock = AsyncMock(return_value=outcome)
     if run_side_effect is not None:
         run_mock = AsyncMock(side_effect=run_side_effect)
@@ -150,6 +160,10 @@ def _patch_stack(mock_db, redis, *, outcome=None, run_side_effect=None) -> ExitS
         patch(
             "src.workers.tasks.background_agent.get_async_db",
             MagicMock(return_value=_async_db_ctx(mock_db)),
+        ),
+        patch(
+            "src.workers.headless_run.pause_refusal",
+            AsyncMock(return_value=pause_refusal),
         ),
         patch("src.workers.tasks.background_agent.make_redis", return_value=redis),
         patch("src.workers.tasks.background_agent.ensure_worker_agents_configured"),
@@ -485,6 +499,80 @@ class TestSuccessPath:
 # ---------------------------------------------------------------------------
 # Failure paths
 # ---------------------------------------------------------------------------
+
+
+class TestPausedMolly:
+    """A paused Molly starts no background job: nothing it changed would stand."""
+
+    @pytest.mark.parametrize(
+        ("status", "consequence"),
+        [
+            (store.STATUS_QUEUED, "so it did not start."),
+            (store.STATUS_RUNNING, "so it was not run again."),
+        ],
+        ids=["queued", "reclaimed"],
+    )
+    async def test_the_job_is_refused_in_the_conversation_before_any_model(
+        self, status: str, consequence: str
+    ):
+        """Asked about the job's own carrier, which a global conversation lacks.
+
+        A job reclaimed from a worker that died may have done part of its work,
+        so it is not said never to have started; and nobody is told to ask
+        again, which would only be refused again.
+        """
+        import fleetmule_agents.background as background
+        from fleetmule_core.models.chat import ChatMessage
+        from fleetmule_core.services.usage import usage_service
+
+        from src.workers.tasks import background_agent
+
+        redis = FakeRedis()
+        started = (
+            datetime.now(UTC).isoformat() if status == store.STATUS_RUNNING else None
+        )
+        _seed_job(redis, status=status, started_at=started)
+        global_conversation = MagicMock()
+        global_conversation.client_id = None
+        mock_db = _make_mock_db(conversation=global_conversation)
+        refusal = AsyncMock(
+            return_value="Molly is paused for this carrier (Audit week)"
+        )
+        with (
+            _patch_stack(mock_db, redis, outcome=_outcome()),
+            patch("src.workers.headless_run.pause_refusal", refusal),
+        ):
+            await _execute_background_agent_async("job1")
+
+            background_agent.ensure_worker_agents_configured.assert_not_called()
+            background.run_background_task.assert_not_awaited()
+            usage_service.record_usage.assert_not_awaited()
+
+        refusal.assert_awaited_once_with(mock_db, 10)
+        expected = f"Molly is paused for this carrier (Audit week), {consequence}"
+        (message,) = _added_models(mock_db, ChatMessage)
+        assert expected in message.content
+        assert "run it again" not in message.content
+        job = _job_state(redis)
+        assert (job["status"], job["error"]) == (store.STATUS_FAILED, expected)
+
+    async def test_a_check_that_failed_says_so_and_offers_a_retry(self):
+        """Molly may not be paused at all, so asking again is worth it."""
+        from fleetmule_core.models.chat import ChatMessage
+
+        from src.workers.headless_run import PAUSE_CHECK_FAILED
+
+        redis = FakeRedis()
+        _seed_job(redis)
+        mock_db = _make_mock_db()
+        with _patch_stack(
+            mock_db, redis, outcome=_outcome(), pause_refusal=PAUSE_CHECK_FAILED
+        ):
+            await _execute_background_agent_async("job1")
+
+        (message,) = _added_models(mock_db, ChatMessage)
+        assert f"{PAUSE_CHECK_FAILED}, so it did not start." in message.content
+        assert "You can ask me to run it again." in message.content
 
 
 class TestFailurePaths:

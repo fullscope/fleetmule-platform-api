@@ -44,7 +44,8 @@ there, and both fail silently when broken:
   broker.** Nothing raises, nothing retries, and no metric moves — it simply
   never runs until something subscribes. `APP_AGENT_QUEUE_NAME` (default
   `celery`) is what moves the agent families — `AGENT_TASK_GLOBS`:
-  `agent_runner`, `background_agent`, `autopilot` — onto a dedicated queue, and
+  `agent_runner`, `background_agent`, `autopilot`, `agent_actions`,
+  `agent_digests` — onto a dedicated queue, and
   it stays on the default until a worker consuming `agents` is actually running
   in that environment. Setting it is a deploy-time change, not a code change,
   and the value is stripped and rejected when blank for the same reason: a
@@ -57,9 +58,110 @@ there, and both fail silently when broken:
   agent runs included — a reaper behind the wedge it clears is useless. Work
   that sits *inside* a glob but must not follow it is listed by exact name in
   `AGENT_QUEUE_EXCEPTIONS` (exact names beat globs in Celery's router), the same
-  device the permit sweepers and the permit-health orchestrator use.
+  device the permit sweepers, the permit-health orchestrator, the two
+  agent-action sweeps and the digest pass use.
   `tests/workers/test_agent_queue_routing.py` and `test_permit_sweeper_routing.py`
   hold both rules.
+
+`tasks/domain_event_relay.py` drains the domain-event outbox `fm-core` writes
+to (see that repo's `CLAUDE.md`). **None of this is true at the pin in
+`pyproject.toml` until it moves past the `fleetmule-core` release carrying
+`domain_events`** — the table, the model and `emit_domain_event` all live
+there. `_outbox_available` is what makes that window survivable: nothing
+enforces the merge order (this repo's `test` job is `if: false`, so a branch
+landing before the pin bump still gets a green tick), and without the check
+beat would collect a `ModuleNotFoundError` four times a minute for as long as
+it lasted. With it the relay logs one line per process and does nothing; no row
+is written in that window either, so nothing is lost. Beat every 15s under a
+Redis `SET NX` lock,
+claiming with `FOR UPDATE SKIP LOCKED` so two passes take disjoint rows. Three
+things about it read like bugs and are not:
+
+- **Its lock TTL is longer than its beat interval**, the opposite of
+  `poll_due_tasks`. The lock is released in a `finally`, so the TTL only bounds
+  recovery from a killed worker; set under a pass's own duration it would
+  expire mid-pass and let every tick start another.
+- **It enqueues, then commits `published_at`** — never the reverse, and in one
+  transaction with whatever bookkeeping the subscribers wrote. A crash between
+  the two re-delivers, which is recoverable; committing first would lose the
+  dispatch with the row marked done. **Every subscriber must be idempotent.**
+- **A failed dispatch waits `RETRY_BACKOFF` before it is reconsidered.** The
+  usual cause is an unreachable broker, which fails the whole batch
+  identically, so retrying on each 15s tick would spend all five attempts
+  inside a minute and dead-letter the entire outbox over a blip. A
+  `SoftTimeLimitExceeded` is charged to no event at all: the batch stops there,
+  what was already dispatched is still committed, and the rest stay pending.
+  Terminal rows carry `failed_at`; `attempts = 0` there means the relay
+  declined to dispatch (soft-deleted carrier) rather than gave up.
+
+`dispatch_domain_event(db, event, redis=…)` is the seam subscribers plug into.
+It takes
+the session holding the claim on purpose: a subscriber's own run row has to
+commit with `published_at`, or a crash between two commits leaves a run
+recorded for an event still pending. Like `automation_runner`, the relay stays
+off `AGENT_TASK_GLOBS` deliberately: it is what *starts* event-driven agent
+runs, so behind them it would be delivering the events that wake the next runs
+from behind the last ones.
+
+It feeds `services/event_trigger_dispatch.py`, which turns one event into runs
+for the carrier's `event_agent` subscriptions. Five gates, cheapest first:
+match (type, entity, source, payload conditions) → the carrier's
+`assistant.event_agents_enabled` → for a trigger that wakes the orchestrator,
+whether Molly is paused (see below) → a daily cap → a Redis cooldown keyed on
+the *entity*, not the event. Only the last step is a guarantee: the run row's
+`uq_run_per_task_event` is what makes a redelivery a no-op, and everything
+above it only makes refusing cheaper. Redis being absent or broken dispatches
+rather than refuses — the index still holds, so an outage costs coalescing and
+not correctness.
+
+**The message goes out before the run row commits**, keeping the relay's own
+ordering. That leaves a window where a worker cannot see the run yet, which
+`event_handler_runner` and `event_agent_runner` handle by retrying rather than
+giving up; if the transaction rolled back instead, the row never appears, the
+retries run out, and the event is still pending for the next pass. Committing
+first would close that window and open a worse one — a run nobody executes and
+an event marked done.
+
+Two runners, on purpose. `event_handler_runner` executes a named function from
+`event_handlers.EVENT_HANDLERS`: no model call, no credit check, default queue.
+`event_agent_runner` wakes the orchestrator, charges `CATEGORY_MOLLY_AGENT`,
+and is routed to the agent queue by `AGENT_TASK_GLOBS`. Charging the
+deterministic path would spend a carrier's AI allowance on arithmetic and stop
+it noticing things the moment the allowance ran out.
+
+`workers/headless_run.py` is what `event_agent_runner` and `agent_runner`
+share — the two callers that run a model unattended, not the deterministic
+one, which needs no identity at all. It carries membership, credit, the Gemini
+backoff, the turn note, and the one-shot output guard. The guard is the half
+that is easy to leave behind and the one that matters most: nobody is reading,
+so an answer ending in "Would you like me to?" is not a short report but no
+report, and without the guard it is recorded as a successful run and — on the
+scheduled path — delivered to a customer. It buys exactly one corrective turn
+and then fails the run. Identity is deliberately *not* shared: a scheduled
+automation runs as its author or not at all, while a platform-seeded trigger
+has no author and stands in as an active `carrier_owner` via
+`resolve_system_run_identity`. Giving the scheduled path that fallback would
+hand a run whose author is gone access nobody granted.
+
+`EVENT_HANDLERS` is also the contract with `fm-core`: the catalog there is
+seeded against `frozenset(EVENT_HANDLERS)`, so a subscription is never written
+for a handler this deploy cannot run.
+
+The permit inventory sweep is a per-carrier system `ScheduledTask` (`permit_inventory_fetch`), not a beat job: it is provisioned only for a carrier that has a state portal configured, and is pausable, so it belongs in that carrier's Automations list rather than in `beat_schedule`. Its handler (`automation_runner._handle_permit_inventory_fetch`) only *queues* work — the fetches themselves carry a one-hour limit on the single-slot browser queue, so a handler that waited for them would hold an automation slot all night for no gain.
+
+Three things keep the nightly sweep from burying that queue, and the first two live in `fleetmule_core.services.permit_automation_service`:
+
+- **The window.** `schedule_type=daily` at a fixed local time in `America/New_York` (23:00–07:00), an IANA zone rather than a fixed offset so the window does not drift an hour into the morning for the eight months the US is on daylight time. `in_sweep_window()` is re-checked *in the handler*, not only at schedule time: the automation queue can back up, or a restarted worker can drain a backlog hours late, and queueing browser work into the working day is exactly what the window exists to prevent.
+- **The spread.** `sweep_slot(client_id)` gives each carrier a distinct minute inside the window, derived from the carrier id (stride coprime with the window length, so consecutive ids — carriers are commonly created in batches — do not land in a block). Without it every carrier becomes due at 23:00 sharp and a hundred hour-limited jobs race one worker.
+- **The guards the permits screen already applies**, shared through `permit_fetch_service.prepare_inventory_fetch`: one live run per portal, and a ten-minute cooldown after the last.
+
+A carrier's own portals are queued with no delay and simply run in order. **Never reintroduce a Celery `countdown`/`eta` here.** It buys nothing (the queue serialises them anyway) and `fetch_full_inventory` runs with `acks_late=False`, so a delayed message is acked the moment the worker receives it and then held in that worker's memory — every not-yet-due fetch is silently lost on a deploy, leaving job rows `pending` until the stale sweeper writes them off.
+
+Each row the sweep creates carries `audit_on_complete`, which is the only thing separating it from a manual fetch: on completion the worker compares the snapshot against the fleet's in-service tractors and either alerts on the gap or — when the carrier has switched on `carrier.settings["permit_auto_enroll"]`, off by default — enrols the missing units. The flag lives on the row rather than in the task arguments because New York's fetch is two-phase (`request_hut_vehicle_list` fires the request; an OSCAR CSV arriving hours later completes it through a different task), and an argument survives neither that hand-off nor a worker restart. Auto-enrollment spends the carrier's money on the portals that charge per vehicle, so every path that cannot read the settings block resolves to off.
+
+Off is not "do nothing": the alert's Telegram copy carries an inline button, and tapping it opens a confirmation naming the portal, the count and the per-truck cost before anything is dispatched. **That button is handled by `fleetmule-agent-tgbot`, a separately deployed and separately pinned service** — this app only mints the `callback_data`, and a prefix whose handler is not deployed yet renders a button that silently does nothing. Both ends read the prefixes, the fleet-vs-portal comparison, and the enrollment dispatch from `fleetmule_core.services.permit_enrollment_service`, which is why that logic lives in core rather than in `services/permit_inventory_audit.py` (which keeps only the orchestration the sweep owns).
+
+**All three enrollment surfaces share one Redis claim** (`claim_enrollment`, keyed by carrier + portal + vehicle): the permits screen's `add_vehicle_to_portal` endpoint, the Telegram button, and the sweep's auto-enrollment. The endpoint returns 409 on a held claim, and the web client renders 409/429 as a *warning* rather than an error — a red toast on "already running" reads as a failure and invites exactly the retry the conflict exists to prevent. A claim is released only when the dispatch provably did not happen (`send_task` raised, or the synchronous HTTP-portal call failed); once a message is on the queue the worker is the only party that knows the outcome, and an enrollment whose outcome is unknown must wait out the TTL rather than be re-sent.
 
 The daily prompt-evolution pass (`src/services/prompt_evolution/`, beat task `prompt_evolution_pass`) analyses Molly turn telemetry, files bug-candidate issues, and drafts prompt-improvement PRs on the agents repo. It no-ops unless the `APP_PROMPT_EVOLUTION__*` GitHub App credentials are set — credential presence is the on/off switch, there is no separate flag. Reviewer/operator guide: `docs/prompt-evolution.md` in fleetmule-agents.
 
@@ -71,7 +173,9 @@ All resources are scoped to a `client_id` (carrier/company). `ClientDep` depende
 
 UnifiedChat scoping (`get_uc_carrier_scope()`) returns a `UcScope(carrier_ids, include_null)` tuple. `carrier_ids` is the explicit `user_carrier_roles` membership list (same as every other carrier dep — no admin bypass). `include_null` is `True` only for `super_admin`/`admin`, granting them visibility of `carrier_id IS NULL` rows in `uc_contacts`, `uc_conversations`, `uc_inboxes`, `uc_messages`, and `uc_attachments` (the platform primary inbox). Non-admins never see NULL-carrier rows.
 
-Resource-specific dependencies (`DriverDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s.
+Resource-specific dependencies (`DriverDep`, `CandidateDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s. `DriverDep` and `CandidateDep` load the same `drivers` row but each names only its own path id — `{driver_id}` or `{candidate_id}` — because a dependency declaring both publishes the other as a query parameter on every route, and the agent tool manifest then offers the model two ids for one record.
+
+A dependency for a resource nested under another in its path resolves the parent and checks the child against it (`TaskAttachmentDep` takes `TaskDep`; `PMScheduleDep` resolves its vehicle without `VehicleDep`'s archived refusal, so a schedule on an archived vehicle can still be updated or deleted): checked against the carrier alone, `/vehicles/999/pm-schedules/3` acted on schedule 3 whichever vehicle it belonged to.
 
 ### Request Flow
 
@@ -99,17 +203,515 @@ The lifespan is composed inside `_mcp_http_app.lifespan(app)` so FastMCP's `Stre
 
 `Settings` inherits from `InfraSettings`, `ThirdPartySettings`, `ChatSettings`, `SecuritySettings`, `BaseSettings`. Loaded from `.env` with prefix `APP_` and nested delimiter `__`. Singleton via `@lru_cache` on `get_settings()`; `prod` env forces `DEBUG=False`, `LOG_LEVEL=INFO`, `ENABLE_DOCS=False`.
 
+### Autopilot rollout switches
+
+Reading a carrier and acting on one are separate questions, and each has its
+own switches. Molly reads a carrier's inbound messages only when **three**
+agree, and they are three because they answer to three different people:
+`APP_AUTOPILOT_ENABLED` (the platform), `APP_AUTOPILOT_CARRIER_ALLOWLIST` (ops),
+and `CarrierAutopilotConfig.enabled` (the carrier's own settings page). A fourth
+decides whether she may then act. `services/autopilot/pilot.py` owns both
+questions and the reasoning.
+
+Two things are easy to get backwards:
+
+- **Empty means *no* carrier**, not "unrestricted". Reading is billed — a model
+  round-trip and a metered `uc_autopilot_triage` row per inbound message — and
+  the carrier's own toggle is on a page the carrier controls, so without the
+  allowlist "who are we paying to read" is answered by whoever clicked it. An
+  environment that never sets the variable spends nothing.
+- **The gate goes above `classify_message`, never below it.** That call *is* the
+  cost, so a check further down stops the action and still pays for the read.
+  The listener's pre-flight asks the same question through the same function,
+  which saves the queued task and the log line; `triage_service` is the
+  authority.
+
+Triage is not the only autopilot path that runs per carrier. `claim_sla`'s
+deadline sweep is a proactive outbound send on a timer, otherwise gated only by
+the carrier's own two switches, so it carries the same allowlist filter — in
+its SQL, beside those switches, because the sweep is budget-capped and a
+post-query skip would spend the budget on carriers that can never escalate.
+Without it, flipping `APP_AUTOPILOT_ENABLED` on for the pilot would start
+alerting every carrier who happens to have turned claim autopilot on. It
+deliberately ignores the *live* list: the deadline is the carrier's own
+whoever opened the claim, and suppressing the alert would let it pass in
+silence. Any third path that runs per carrier needs the same question asked of
+it.
+
+`APP_AUTOPILOT_LIVE_CARRIERS` decides what happens *after* a read, and **shadow
+is the default**: an allowlisted carrier not named there classifies, records
+what Molly would have done as a `suggested` action event, and stops. That
+status is what keeps a shadow run out of the ladder — `record_action` returns
+before touching any counter for a status outside `executed`/`prepared`.
+
+What shadow changes for the carrier's people is small, and worth knowing before
+one goes on. A would-act disposition collapses to `suggest` rather than
+`manual`, and `suggest` is what the `conversation_updated` event carries — but
+nothing in fm-web reads that field today, so no screen offers the action. The
+visible trace is the activity log's "Not run" rows and, on the claims path,
+pattern rows appearing in the Rule Manager. A surface that later renders
+`suggest` as a one-click offer will make it on shadow carriers too, and what
+the operator does with it is a human action, which shadow does not gate.
+
+Both lists are empty-means-nobody, and in the same direction on purpose: being
+named once buys a read, acting has to be asked for separately. A carrier added
+to the pilot and forgotten in the live list stays in shadow, so an edit made at
+speed costs a measurement rather than an action on somebody's account. Naming a
+carrier live without allowlisting it does nothing — the live list widens what
+follows a read, it never authorises one.
+
+Setting a carrier up for shadow means both of the carrier's own switches, not
+just `enabled`. The claims spine bootstraps — it offers to act on the first
+occurrence, with no ladder history — only when `claim_autopilot_enabled` is on,
+so a carrier without it has nothing to measure on the claims path until the
+humans have promoted a rule there themselves.
+
+Both accept `62,17` as well as `[62, 17]`, because an ECS task definition
+carries the former. That needs `NoDecode` on the annotation: the env source
+decodes JSON for a complex type *before* any validator runs, so without it the
+comma form raises `SettingsError` out of the source — and the deploy that fails
+to boot is the one turning the pilot on.
+
 ### Route Hierarchy (src/api/v1/api.py)
 
-Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`, `/research`, `/document-templates`, `/vehicles/vehicles/vin-decode`, `/esign` (global), `/twilio`
+Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`, `/research`, `/document-templates`, `/vehicles/vin-decode` (and its doubled twin — see below), `/esign` (global), `/twilio`
 Carrier-nested: `/carriers/{client_id}/{drivers,candidates,documents,esign,vehicles,tasks,compliance,credentials,insurance-contacts,scheduled-tasks,search,users,bot-groups,bot-dms}`
 Deep-nested: `/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules`, `/carriers/{client_id}/candidates/{driver_id}/pev`
 UnifiedChat: `/unifiedchat/{conversations,contacts,inboxes,messages,attachments,ws}` + `/unifiedchat/webhooks/{telegram,agentmail,sms,calls}`
 Chat (mounted directly on `app`, not under `api_router`): `/api/v1/carriers/{client_id}/chat/conversations`, `/api/v1/chat`, `/api/v1/users/me/...` (preferences)
 
-VIN decode really is served at `/api/v1/vehicles/vehicles/vin-decode`: `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment. The doubled path is what the committed agent tool manifest carries, so a client that calls the tidier `/api/v1/vehicles/vin-decode` gets a 404 — and straightening it would break the pinned manifest until `fleetmule-agents` is re-released.
+The chat conversation lists are the history a person goes back through, since
+every chat entry without `?c=` starts a new conversation in fm-web. So they
+leave out conversations with no messages, sort by the newest message
+(`last_message_at` — `updated_at` only moves when the model changes), and title
+an untitled conversation from its first user message; all three are derived on
+read. `…/messages?tail=true` returns the newest page, still oldest first.
+
+A list route that sorts should take `sort_params_for(<its allowed_columns>)`
+rather than the bare `SortParams`, so the `sort_by` description a caller
+reads — and the tool schema a model reads — names exactly the columns it
+accepts; any other value still falls back silently to the default. The driver,
+candidate and vehicle lists do; the rest still carry the bare `SortParams` and a
+description that names nothing. The vehicle list is what that costs when it is
+missing: production has the fleet agent asking it to sort by `updated_at`, a
+column the bare description named neither way, getting `created_at` without
+being told, and reporting creation order as recency (ENG-809).
+
+A nullable column in such a mapping also belongs in the route's `nulls_last`
+set. PostgreSQL leads a descending sort with the rows that have no value and
+SQLite leads an ascending one, so the suite orders the opposite way from
+production and no behavioural test can show it — `test_vehicles.py`'s
+`test_every_nullable_sort_column_orders_its_nulls_last` compares the two sets
+in both directions instead.
+
+The vehicle list's `search` reaches a unit's notes and its `has_notes` filter
+selects the units carrying one, both from fleetmule-core. At a pin that
+predates them, `VEHICLE_NOTES_IN_CORE` (`endpoints/vehicles.py`) leaves
+`search` describing itself as it did and swaps `VehicleNotesParams` for a
+dependency with no fields, so the route offers no `has_notes` at all. Absence
+rather than a refusal, because that parameter is what `fleetmule-agents` keys
+Molly's notes routing on (`platform/fleet.py::unit_notes_in_manifest`): a
+schema offering a filter the service cannot run would turn the routing on and
+make every call fail. The guard, `VehicleNotesParams` and
+`requires_eng809_core` all go with the pin bump — the comment on the guard
+lists them.
+
+The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
+ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
+`license_expiry` (`src/api/v1/person_date_params.py`, fm-core's
+`PersonDateFilters`). At a fleetmule-core pin that predates them,
+`PERSON_DATE_FILTERS_IN_CORE` leaves the lists with no date parameters and no
+issue-date sort — exactly as before — so the app still boots; the tests carry
+`requires_eng677_core`. Delete both with the pin bump past that release.
+
+VIN decode answers at two paths and both are real. `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment, so the historical spelling is the doubled `/api/v1/vehicles/vehicles/vin-decode`; `/api/v1/vehicles/vin-decode` is registered alongside it as an alias for callers that write the URL by hand. Neither may be removed: the doubled one is what the committed agent tool manifest carries and `fleetmule-agents` consumes that manifest by pin, so it stays the only one in the OpenAPI schema — the alias is `include_in_schema=False` so the manifest sees one route rather than two tools for one call. When `fleetmule-agents` is next re-released off a regenerated manifest, the doubled path can become the alias and the tidy one the documented route.
+
+Until ENG-643 only the doubled path existed and the tidy one 404'd, which is what stopped the add-vehicle form filling Model. It ran that way unnoticed because the caller treats a failed decode as "the card's own fields stand" — `fleetmule-platform-web` now says so in the scan banner, but a 404 here is still easy to miss from this side. There is no server span for it: the `http_request` structlog record is the only place in Logfire it appears, carrying `attributes->>'path'`, `status_code` and `user_agent`.
+
+**The committed manifest can be legitimately ahead of the pin, and the PR gate
+goes red for it.** `artifacts/agent_tool_manifest.json` is generated from the
+live OpenAPI schema, so any enum value that arrives with a newer
+`fleetmule-core` — a new `ScheduledTaskType`, say — is absent when the generator
+runs at the current pin. A branch that lands the routes before the pin bump
+therefore commits a manifest the gate cannot reproduce, and
+"Verify agent tool manifest is up-to-date" fails until the bump lands. That red
+check is the expected state for the window, **not** something to fix by
+committing a regenerated manifest: doing so drops the new values, and the next
+push to `main` after the pin bump regenerates them straight back, so the only
+thing achieved is a manifest that was briefly wrong in the other direction. Fix
+it by merging the pin bump, which is what the merge order in the PR says.
 
 Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
+
+`scheduled_tasks.brief_router` uses that same pattern as a **security**
+boundary rather than a usability one, and the distinction matters. It carries
+the daily brief's enable/disable route: the brief is seeded paused
+because starting a recurring outbound message is a decision a human makes, the
+tagged `scheduled_tasks.router` can toggle a system row's status, and the agent
+acts *as the signed-in user* — so no permission check can separate them. Leaving
+the tag off is the only mechanism that can.
+
+That is half the gate. The other half is that **every write route on the tagged
+router refuses `daily_brief`**, or the untagged one is not the only door:
+`create_scheduled_task` (a second, non-system brief created active — the
+uniqueness index does not stop it, it covers `is_system` rows only),
+`update_scheduled_task` (resume the seeded row) and `trigger_scheduled_task` (a
+one-off send to the carrier's Telegram groups, which the per-day dedup key does
+not cover). `delete_scheduled_task` is already covered by its `is_system` guard.
+`proactive_followup` carries the same three refusals for the same reason, and a
+fourth write route added later needs a fourth — which is what
+`test_every_write_route_the_agent_can_reach_refuses_the_brief` enumerates, so
+the gap fails a test rather than going quiet in production. That sweep sends
+`{"status": "active"}` and nothing else, deliberately: any second field is
+refused by the generic `is_system` guard whatever the task type, so a sweep
+sending one goes green without ever reaching the type's own refusal.
+
+`compliance_reminders.router` is the third router on that pattern, mounted at
+`/carriers/{client_id}/compliance-reminders` — its own prefix rather than a
+path under `scheduled-tasks`, whose router already claims
+`GET /{scheduled_task_id}` and would match a sibling path first and 422 on the
+integer. It carries the `GET` and the `PUT` that switch a reminder on and set
+its lead time, and the tagged router refuses `compliance_reminder` on *every*
+write: `create_scheduled_task` (422), `update_scheduled_task` (403, with no
+per-field carve-out — unlike the brief, a reminder's schedule comes from its
+preset and its lead time has a route of its own) and `trigger_scheduled_task`
+(403, an unsolicited send from a row the carrier left switched off, for which
+no period dedup key has been claimed). `update_compliance_reminder` is also in
+`CRITICAL_OPERATION_IDS`, which fails if an `agent:*` tag is ever added.
+
+Both routes' `description=` strings keep every refusal inside the first 400
+characters, because that is where the generated manifest truncates: a refusal
+below the cut is read by no sub-agent, so the model retries a 403 it was never
+told about. `test_every_refusal_survives_the_summary_truncation` reads them
+back out of the committed manifest.
+
+`agent_policy.read_router` / `write_router` (`/carriers/{client_id}/agent-policy`)
+is the same boundary again, for the controls over the agent itself: the GET is
+tagged `agent:settings` so Molly can explain her own limits, and `PUT`,
+`/pause` and `/resume` are untagged so she cannot raise her own autonomy,
+clear her own cap, or resume herself after somebody pressed stop. The untagged
+writes are held by `CRITICAL_OPERATION_IDS`; both directions — writes untagged,
+GET tagged — by `test_agent_policy.py`, which *calls* the writes rather than
+reading their tags. The tagged door into the same policy is closed too:
+`ClientSettingsUpdate` refuses an `agent` key with a 422 instead of letting
+`extra="ignore"` answer 200 over a no-op.
+
+**The policy is enforced only where agent actions are switched on.**
+`src/middleware/agent_policy.py`, and the in-process `gate_action` in
+`fleetmule_agents`, call `decide()` for Molly's writes on a carrier that
+`governed_carriers()` (`src/api/agent_action.py`) names — the gate mounted,
+fleetmule-core's `APP_AGENT_ACTIONS_ENABLED` on, the carrier allowlisted. Anywhere
+else its levels, pause, shadow mode and caps change nothing she does, and
+`enabled` stays the one live control, through the membership grant
+`agent_runner` reads. `AgentPolicyRead.in_force` is computed from the same
+function, and the GET's docstring tells the model to report limits as in force
+only when it is true. `AgentPolicyRead.autonomy_lowered` names each capability
+fm-core's trust loop lowered after repeat corrections *and that is still
+lowered*, with when and how many, so a level that moved by itself does not read
+as one somebody moved — and a carrier who has put it back is not told it is
+still down. It is empty on a core that predates the loop, which the pin this
+repo carries is, so it stays empty until that pin moves past the release
+carrying `agent_policy.trust_loop`. The pause is the exception:
+`agent_actions_on` says where it would hold, which is on any carrier agent
+actions are switched on for, even while the policy is disabled — as both the
+GET and `/pause` tell their readers.
+
+Her service account is kept out of every surface built for people, and each
+kind needs its own guard: lists and counts filter with `not_service_account()`
+(`src/utils/service_accounts.py`, re-exported from `src.deps.rbac`), and the
+routes that take a user id — assign and revoke a member role, add a conversation
+member or assignee, set a recruiter — refuse it, since leaving her out of the
+list does not stop a caller who already has her id. Core refuses the role changes
+too; the routes are there so the refusal reads as a 400 rather than core's 403.
+
+A failed identity lookup in `headless_run.resolve_molly_actor` fails the run
+rather than falling back to the identity the runner resolved. Falling back would
+widen authority on exactly the carrier that turned the policy on to narrow it.
+
+**None of that is registered at a `fleetmule-core` pin that predates the
+policy.** `api.py` checks `find_spec("fleetmule_core.services.agent_policy")`
+and skips both routers when it is absent, so the app still boots; the tests
+`importorskip` or carry `requires_agent_policy_core` from `tests/conftest.py`,
+and `_PIN_WINDOW_OPERATION_IDS` in `tests/unit/test_mcp_critical_endpoint_exclusions.py`
+names the roster entries allowed to be missing in that window, each with the
+core module it waits for. The pin on `main` carries the policy, so the
+routes register, those tests run, and the committed `agent_tool_manifest.json`
+carries `get_agent_policy`. The guards now serve only a deploy on an older core:
+remove the marker and its uses, and those `_PIN_WINDOW_OPERATION_IDS` entries,
+once none runs one.
+
+**Every agent-reachable write says which governed action it is.** An
+`agent:*`-tagged write route declares
+`openapi_extra=agent_action("order_mvr")` (`src/api/agent_action.py`), and
+`scripts/generate_agent_tool_manifest.py` refuses to build while one lacks it,
+so a write is classified on the PR that tags it. `NO_SIDE_EFFECT` is only for a
+handler that writes nothing and sends nothing — a lookup sent as a POST, a
+preview, a presigned URL; anything else takes a real type, and `other` (always
+held for approval) when none fits. `test_agent_action_declarations.py` pins
+that every write declares one and how the screening, messaging and payment
+routes are classified.
+
+`src/middleware/agent_policy.py` is what reads them. It governs a write only
+when it carries `X-Bot-Api-Key` — the Tier-2 tools, the headless runners and the
+MCP proxy's in-process calls — to a route with a declared action, on a carrier
+fleetmule-core's `APP_AGENT_ACTIONS_ENABLED` and
+`APP_AGENT_ACTIONS_CARRIER_ALLOWLIST` let through (off and empty by default).
+Those checks read no body and run no query, and they run first: with the flag
+off every request passes exactly as before. A person's bearer token is never
+governed, and neither is a route with no carrier to consult (`/users/me/*`,
+`/notifications/*`). A governed request is recorded and answered 409 (held for
+approval, queued, or recorded only), 403 `AGENT_POLICY_DENIED` or 413 — or sent
+on and settled from its response. A run names itself with
+`X-Fleetmule-Agent-Source` — an unattended source such as `cron_agent` or
+`background_agent` proposes for days, while a missing or unknown name is read
+as chat and lapses in five minutes — and its author with
+`X-Fleetmule-Requested-By`.
+
+`agent_actions.read_router` / `write_router` (`/carriers/{client_id}/agent-actions`)
+is the tag boundary again: the listing and detail are tagged `agent:tasks` so
+Molly can say what is waiting on a person, while approve, reject, undo and
+feedback are untagged and held by `CRITICAL_OPERATION_IDS`;
+`/users/me/agent-approvals/count` is untagged too. Undo and feedback are an
+approver's whoever asked — `service.can_undo`, which also computes each row's
+`can_undo` — and answer 403 to anyone else. Approving enqueues
+`tasks/agent_actions.execute_agent_action`, which replays the held request
+in-process as the approver (`services/agent_actions/executors.py`) — their
+permissions and the route's own audit apply — and records the outcome as
+Molly's. Scheduled-task writes are the exception to "controls are untagged":
+they stay tagged so Molly can still author automations, and declare
+`create_automation`, which is Tier B and so always held for a person wherever
+the policy is on.
+
+The approval surfaces hang off the same routers. `/users/me/agent-approvals`
+lists, untagged, the proposals `/count` counts across the caller's carriers.
+Each row's `can_give_feedback` is `service.can_undo` without the reversal.
+Every change a person could be looking at is published once it has committed —
+a proposal, and the outcome of a write the policy let through, from the
+middleware; a decision or undo from the write routes; any other run's outcome
+and a lapse from the workers — on `events.types.AgentEventType`,
+which `uc_ws` forwards filtered by `carrier_id` like the UnifiedChat events.
+The payload is ids and a status, and the browser refetches. A run somebody
+approved tells whoever asked for it how it went. A proposal notification reaches
+Telegram with Approve and Reject buttons (`notification_dispatch`), which the
+bot decides as the person who pressed. Web chat streams a `data-action-card`
+for a held write and stores it in the assistant message's `attachments` with
+`kind: agent_action`, returned apart as `MessageRead.action_cards`. All of it
+waits on a core release after agent actions: `APPROVAL_SURFACES_IN_CORE` keeps
+publishing off and the listing unmounted before it, and `tests/conftest.py`
+carries `requires_approval_surfaces_core`.
+
+**None of that is mounted at a `fleetmule-core` pin without agent actions**,
+the same window as the policy's: `AGENT_ACTIONS_IN_CORE` in
+`src/api/agent_action.py` guards the middleware, the routers and the two beats,
+`tests/conftest.py` carries the same check, and
+`_PIN_WINDOW_OPERATION_IDS` names the roster entries allowed to be
+missing. The declarations are plain strings and are live either way. A manifest
+built at a pin that predates the policy's taxonomy carries each write's
+`action_type` but no `risk_tier`. The pin on `main` carries both, so
+all of it is live and the committed manifest carries `risk_tier` on every
+write entry.
+
+`agent_activity.read_router` (`/carriers/{client_id}/agent-activity`, and
+`/summary` for the counts) is the "Molly did this" feed: tagged `agent:tasks`,
+and reads only. What counts as one item is fleetmule-core's
+`agent_activity_service`, which arrives in a core release after the approval
+surfaces; until the pin moves, `AGENT_ACTIVITY_IN_CORE` leaves the router
+unmounted and `tests/integration/test_agent_activity.py` skips, while
+`tests/unit/test_agent_activity_adapter.py` runs the router against a stand-in
+service so this repo's half still runs at the pin. The router adds what the
+reader may do about each agent action — `null` on every other kind — through
+the same `action_affordances` the agent-action routes use, which offers no
+decision on a proposal past its deadline before anything records the lapse —
+approving it would answer 410. Nor does the feed show anyone what their own
+routes hide: no tasks without `tasks.view`, and without `tasks.delete` only the
+Molly tasks they created or are assigned to; no inbox triage without
+`autopilot.view`; no runs without `automations.view` — core's
+`reader_visibility`, which the digest reads too, or on a core without it the
+router's copy of that rule, which `test_agent_activity_adapter.py` holds equal
+to core's; either builds a `Visibility` no read defaults. Each page and summary
+names what that left out in
+`hidden`, so an empty feed is not read as Molly having done nothing. The
+activity log marks Molly's entries with `performed_by_agent`: the ones written
+under her name with no user behind them — `audit_service.record_agent`'s,
+which also carry `agent_action_id`, and the task sweeps' — and the ones her
+service account wrote while an unattended run acted as her, which read under
+her name rather than her account's address. Both are computed on
+`ActivityLogRead`, so the browser never matches on the actor's name; the
+validator keeps a flag already set, because building `ActivityLogPage` from the
+items validates each one again, without the context the service accounts
+arrive in. Her actor name and `users.is_service` are looked up rather than
+imported, so the log still boots on a core that predates them, and marks
+nothing as hers there.
+
+Molly's per-user digest is fleetmule-core's `agent_digest`, run from here.
+Nothing is built or sent until `APP_AGENT_DIGESTS_ENABLED` is on — off by
+default, because on, everyone who may approve Molly's requests is emailed a
+digest daily unless they chose otherwise. The carrier-wide daily brief is
+unchanged by it: the digest replaces that brief only for the people who get
+one, and today that is the approvers alone.
+`tasks/agent_digests.send_agent_digests` is an hourly beat at minute five on the
+default queue (`AGENT_QUEUE_EXCEPTIONS`): core builds and records every digest
+due that hour — the row goes in before anything is sent, and its unique index
+keeps each digest to one, so the Redis lock around the pass only saves work —
+and the pass delivers each as a `molly_digest` notification, in the app and by
+email or Telegram as the person's preferences say. With `APP_DIGEST_LLM_POLISH`
+on, each goes instead to `polish_agent_digest`, which `AGENT_TASK_GLOBS` routes
+to `APP_AGENT_QUEUE_NAME`, so turn it on only where a worker consumes that
+queue. It rewrites the list into a few sentences through
+`build_unattended_run_model` and the scheduled-run output guard, then refuses a
+question mark or a reply-seeking phrase wherever it sits, `[SUB_AGENT_` or
+`[ERROR:`, and anything longer than a summary; a refusal, a failed model call, a
+carrier out of credit, or a digest too near `POLISH_GRACE` for a rewrite to
+land in time sends the list. A digest still pending after `POLISH_GRACE` is sent
+as its list by the next pass, and core's row lock means that and a rewrite
+never both send. `/users/me/digest-preferences` is tagged `agent:user_prefs`
+like the notification preferences: a `PUT` changes only the fields it names, a
+null returns one to its default, and naming none is a 422. The digest itself,
+`GET /users/me/agent-digests/{id}`, is untagged, because opening it records its
+click-through (`opened_at`), and it answers 404 to anyone but its reader, and to
+a reader no longer at its carrier; the socket sends `agent.digest.ready` to that
+reader alone. None of it is mounted or scheduled at a core pin without the
+digest (`AGENT_DIGEST_IN_CORE`), and the conftest marker is
+`requires_agent_digest_core`.
+
+Both headless runners — `agent_runner` and `event_agent_runner` — act as Molly's
+service user instead of the identity they resolved (the creator, a trigger's
+`run_as_user_id`, or the owner stand-in) **only on a carrier where she holds
+`molly_agent`**, i.e. one that enabled the policy. Everywhere else each keeps
+that identity, because acting as her without the membership would 403 every
+tool call. `external_user_id` is the half that matters: it is what the REST
+tools send back and what the bot-auth middleware turns into the JWT, so setting
+`deps.user` alone would change the label and not the authority. The resolved
+identity is recorded as `metadata.requested_by_user_id`; delivery targeting and
+usage attribution do not change.
+
+Wherever agent actions are switched on for a carrier — enabled or not, because
+fm-core's `decide()` asks about the pause before it asks whether the policy is
+on — a pause holds Molly's unattended runs as well as refusing her writes
+(`pause_in_force()`, beside `policy_in_force()`). The workers decide that from
+the same `APP_AGENT_ACTIONS_ENABLED` and `APP_AGENT_ACTIONS_CARRIER_ALLOWLIST`
+the API reads, so their environment has to carry the same values: without
+them a pause still refuses her writes at the API, but her runs start anyway.
+`poll_due_tasks` leaves a due `cron_agent` task due — no run row, `next_run_at`
+untouched — so it runs once when she is resumed, and a one-time automation is
+not spent while she is stopped. A held task comes back every pass, where it is
+counted in the pass's `held` rather than logged on its own; a pass with nothing
+else to run logs that at debug. A check that fails holds its carrier too,
+inside its own savepoint so the rest of the pass still dispatches.
+`event_trigger_dispatch` skips a trigger
+that wakes the orchestrator rather than holding it: an event is not replayed
+later, and a run created only to be refused would still count against the
+trigger's daily cap. Both headless runners then ask
+`headless_run.close_run_while_paused` before they mark a run running. It closes
+one queued before the pause or started by hand during it — `failed`, finished
+then, with no usage row — and closes it too when the check itself fails. A run
+nobody ran — no start, or one instant as its start and its finish, which is how
+every close of an unworked run leaves it — takes this instant as both; one a
+worker had started keeps the times it recorded, and only running it again is
+refused. `background_agent` asks the
+same `headless_run.pause_refusal` before it builds a job's model, and posts the
+refusal into the conversation instead of a result. Elsewhere a pause is
+recorded and holds nothing, like every other limit the policy keeps; the
+switched-on half of the check (`paused_policy()`, `src/api/agent_action.py`)
+reads settings alone, so a carrier nothing governs costs no query. Anything a
+person approves, before the pause or during it, still runs, and so does a
+change held for quiet hours: nothing that executes an agent action asks about
+the pause. Inbox Autopilot is
+not governed by it — it has its own switches, described above — and neither are
+the deterministic event handlers, which `assistant.event_agents_enabled`
+switches, nor any scheduled automation but `cron_agent`: the daily brief and
+proactive follow-ups keep their own settings.
+### Portal logins — the one value that must never reach a model
+
+A carrier's state-permit-portal password is the one piece of its data Molly may
+talk about and must never see. She opens a short-lived single-use setup through
+a Tier-1 tool in `fleetmule-agents`, and the *surface* collects the secret out
+of band: the Telegram bot steps in front of the model for one message, and web
+chat streams a `data-credential-prompt` carrying a link to
+`/api/v1/public/portal-login/{token}` — `src/api/v1/endpoints/public_portal_login.py`,
+this repo's half. Both end in `portal_login_service.submit_secrets`, which is
+the only door into the vault from either.
+
+Three things here are load-bearing:
+
+- **The public router is deliberately untagged**, because its request body
+  carries the password. `tests/unit/test_agent_credential_exposure.py` is what
+  makes that structural rather than remembered: it sweeps every agent-tagged
+  route's body, response and params for `ClientCredential`'s own secret columns
+  *and* for names that merely read as a secret, so the next credential route
+  anyone tags turns CI red without them having heard of that file. It carries
+  its own proof that it bites, driven through the real `get_credential` route.
+  The vocabulary comes from `fleetmule_core.constants.credential_secrets` — the
+  same set `fleetmule-agents` runs over the shipped manifest, so the two sides
+  of the boundary cannot drift apart.
+- **The failure wording is a security decision.** Every token that does not
+  *resolve* — expired, used, cancelled, never-existed, past the attempt cap, or
+  belonging to a deleted carrier — answers one 404 with one message: a distinct
+  code would confirm to somebody holding a guessed string that the token was
+  real. A 422 is the opposite case and says more, because the token already
+  resolved: the attempt that reaches the cap says so there, rather than leaving
+  the caller to find out on a retry whose one outcome is the 404.
+- **`resolve_permit_credential` is half of a pair.** `src/services/permit_credential_service.py`
+  reads the row the portal signs in with; `portal_login_service.writable_credential`
+  in core picks the row a rotation writes. Neither repo can call the other's, so
+  `tests/unit/test_portal_login_resolution_agrees.py` is the seam — if the two
+  ever pick differently, a rotation writes one row while the portal keeps using
+  another and the login silently stays broken. The one deliberate divergence (a
+  blank seeded shell) is asserted there too, so a reader does not find it later
+  and read it as the bug.
+
+Mounted behind `_PORTAL_LOGIN_IN_CORE` in `api.py`, the same pin-window shape as
+the agent policy above; `tests/conftest.py` carries `requires_portal_login_core`.
+
+Service accounts (`users.is_service`, today only Molly) are refused at **every
+route that issues a credential** — password login and its 2FA step, the Google
+callback, forgot-password and the reset link, the admin password reset, the
+Telegram token exchange and 2FA setup — and answered like an unknown account
+wherever a distinct response would confirm one exists. They are **not** refused
+in JWT resolution (`get_current_user`, `authenticate_request`): Molly's runs
+authenticate through a token minted for her id, so a refusal there switches off
+every unattended run while looking exactly like hardening. The admin reset is
+the one that matters most — a password set there is what the plain login route
+would otherwise accept. Each check reads `getattr(user, "is_service", False)`
+because the pinned core may predate the column;
+`test_service_account_credentials.py` covers both sides and skips until it
+exists.
+
+People *counted* rather than authenticated need the same care: the members
+list, the usage page's team-members seat count, and the admin carrier and
+hierarchy views each join `users` and filter with `not_service_account()` from
+`src/deps/rbac.py`, so enabling Molly neither lists her as a colleague nor
+spends a seat. A new query over `user_carrier_roles` that means "people" does
+the same. Nor is she invited like one: both invite routes refuse her address,
+and they and the member-role route refuse to give a person `molly_agent`.
+
+### A sent message's attributes are its sender's
+
+The UnifiedChat send services store the `content_attributes` they are given, and
+the platform later reads a message's attributes as its own word: the attachment
+and recording proxies fetch the S3 keys, cached download URLs and recording URLs
+named there — some with provider credentials — and return the bytes. So what a
+sender may write is an allowlist, `SENDER_CONTENT_ATTRIBUTES` in
+`src/schemas/uc_message.py`: `POST .../messages/` refuses any other key, and any
+`message_type` but `outgoing` or `content_type` but `text`. A new key a sender
+needs goes there; a new key the platform writes must not. An empty `sender_id`
+marks a message that arrived from a provider — ingest leaves it unset, every send
+path records the sender — which is how code tells the two kinds apart on rows
+written before the allowlist existed.
+
+Code that fetches what the attributes name still checks it, because rows
+written before the allowlist carry whatever their sender wrote, and a new write
+path is one forgotten check away from the same:
+
+- **Provider credentials go only to the provider's own hosts.** The recording
+  proxy and `RingCentralService.fetch_recording_media` check the URL
+  (`calls/recording_auth.is_twilio_media_url`, `_is_own_media_url`) before
+  attaching Basic auth or a bearer token. Without that check a message naming
+  its own `call_recording_url` received the Twilio keys — the platform's, for
+  an inbox with none of its own.
+- **The inbox voice pipeline listens only where `sender_id is None`**
+  (`conversation/voice_transcription.py`), for the recordings it fetches and
+  for the transcription record it trusts.
 
 ### MCP Server (src/mcp/)
 
@@ -155,10 +757,31 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - Table names: plural lowercase (`users`, `clients`, `drivers`)
 - Schema changes: Alembic migrations only, never `create_all()` in app code. All migrations live in `fleetmule-core/alembic/` — do not create migrations in this repo.
 - All DB operations must be async
-- Session uses `expire_on_commit=False` — objects remain usable after commit
+- Session uses `expire_on_commit=False` — objects remain usable after commit.
+  **A rollback expires them anyway**, whatever that setting says, and a failed
+  flush rolls back on its own. So once a write has raised, every ORM attribute
+  is a reload rather than a read: `PendingRollbackError` until something rolls
+  back, `MissingGreenlet` after. An `except` clause logging `client.id` or
+  `vehicle.id` is the shape this bites — it raises from inside the handler, so
+  the caller gets the *unhandled* 500 instead of the handled one and the line
+  naming the cause never runs. Read the ids into locals **before** the write
+  (`endpoints/vehicles.py`). Neither half of the obvious test catches it: a
+  mocked service raising a plain error leaves the session healthy, and a
+  patched logger never runs the real logging call.
+  **Only `vehicles.py` is fixed.** The same shape — a `try` whose body writes
+  through a service or commits, and an `except` logging an ORM attribute — is
+  still live at roughly 45 sites in 10 files, `fleet_maintenance.py` (14),
+  `tasks.py` (9) and `candidates.py` (8) worst. Whether each one bites depends
+  on its service flushing before it raises, so the count is an upper bound, not
+  a defect list. Reproduce with an AST walk over `endpoints/*.py` for
+  `Try` nodes whose body contains `_service.<verb>` or `db.<verb>` for a
+  writing verb (create/update/delete/add/save/commit/flush/record/…) and whose
+  handlers read `.id`, `.client_id` or `.uuid` off a name other than the
+  exception.
+  Fixing them is its own change; do not fold it into a feature branch.
 
 ### Endpoints
-- Use typed dependencies: `CurrentUser`, `ClientDep`, `DriverDep`, `AsyncSessionDep`
+- Use typed dependencies: `CurrentUser`, `ClientDep`, `DriverDep` (driver routes) / `CandidateDep` (candidate routes), `AsyncSessionDep`
 - `CurrentUser` checks `is_active` — use it for all authenticated endpoints
 - `CurrentAnyUser` skips active check — avoid unless specifically needed
 - Carrier-tier permission gates: `dependencies=[Depends(require_carrier_permission("domain.action"))]`
@@ -176,6 +799,14 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
   `archive_vehicle` and `start_inventory_fetch`. Where a bare call genuinely
   should not be allowed, mark the fields that matter `required` instead; do not
   leave the route uncallable.
+- **Every `{placeholder}` in a tagged route's path is a declared parameter, and
+  no body field shares a parameter's name.** The manifest flattens body fields
+  over parameters, so a clash strips the parameter's location and the agent
+  tool files the value as a body field; an undeclared placeholder is never
+  offered at all. Either way the tool cannot fill the URL and answers every call
+  with an error before any request is sent, so
+  `generate_agent_tool_manifest.py` refuses to build. `{client_id}` is exempt:
+  `fleetmule-agents` fills it from the run's carrier.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`
@@ -200,6 +831,26 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 ### Logging
 - Use `structlog.get_logger()` throughout — JSON in prod, colored console in dev
 - User context auto-bound via `structlog.contextvars.bind_contextvars()` in auth dependencies
+- A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
+- That list has a second reader. `tests/unit/test_public_routes_are_keyed.py` treats a path `redact_path` redacts as a path carrying a credential, and so as proof that the public route holding it is reachable only by someone who has one. Every `/api/v1/public/` route must be either that or named in `_KEYED_ON_NOTHING` because it reads no stored record — `apply/config` and `process-media` are the two. Deleting a `_SECRET_PATH_SEGMENTS` entry therefore reds two tests, and the second one is the one that matters: `GET /public/telegram/session/{telegram_chat_id}` was keyed on a Telegram chat id and returned the driver's `application_token` to anyone who could name one (ENG-840).
+- uvicorn's access line and slowapi's rate-limit warning log the path through loggers of their own. `RedactLoggedPaths`, installed by `setup_global_logging`, redacts them the same way and withholds the query string; a library found logging a request path joins `_PATH_LOGGING_LIBRARIES`.
+
+### Comparing secrets
+
+Never call `hmac.compare_digest` on two `str`. It raises `TypeError` unless both
+are ASCII, and one side is always something a caller wrote — a header, a webhook
+signature, the plus-tag of an address someone emailed — so a single byte above
+0x7F turns "wrong credential" into a 500 out of an auth check.
+`src/utils/secret_compare.py::secrets_equal` compares the UTF-8 encodings
+instead — with `surrogatepass`, because plain `encode()` raises on a lone
+surrogate and `json.loads` makes one from a literal `\ud800`, so simplifying
+that away just trades one exception for another — and treats an absent or empty
+half as never equal.
+`TestNoOneReintroducesTheStringComparison` walks `src/` and fails on any
+`compare_digest` call whose arguments are not plainly bytes, so a thirteenth
+call site cannot be written the way the first twelve were. Keep the helper
+here rather than importing one from `fleetmule-core`: this repo consumes that
+package by pinned release, so the import would land days after the fix.
 
 ### Linting (Ruff)
 - Line length: 88, target: py312

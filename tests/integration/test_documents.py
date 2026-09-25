@@ -762,6 +762,208 @@ class TestUploadDocumentSecurity:
 
 
 # ---------------------------------------------------------------------------
+# molly-doc-score-2: upload always dispatches the MVR/PSP screening review
+# ---------------------------------------------------------------------------
+
+
+class TestUploadDocumentScreeningReviewDispatch:
+    """POST /documents/upload always dispatches the MVR/PSP screening review
+    (link_and_dispatch_screening_review), independently of ``use_ai``."""
+
+    @pytest.mark.asyncio
+    async def test_upload_mvr_typed_document_without_use_ai_dispatches_screening_review(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A typed "MVR Report" upload dispatches the review immediately even
+        with use_ai off — the review task downloads the PDF itself."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200001"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Mvr",
+            last_name="Upload",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+            ) as mock_task,
+        ):
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("mvr.pdf", b"fakepdf", "application/pdf")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "MVR Report",
+                    "use_ai": "false",
+                },
+            )
+
+        assert resp.status_code == 201
+        mock_task.delay.assert_called_once()
+        kwargs = mock_task.delay.call_args.kwargs
+        assert kwargs["driver_id"] == driver.id
+        assert kwargs["screening_type"] == "mvr"
+        assert kwargs["send_notification"] is False
+        assert kwargs["source"] == "document"
+        assert kwargs["document_id"] is not None
+
+        await db.refresh(driver)
+        assert driver.mvr_report_document_id == kwargs["document_id"]
+
+    @pytest.mark.asyncio
+    async def test_upload_other_typed_document_without_use_ai_does_not_dispatch(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A generic "Other" upload with use_ai off never links (no
+        extraction ran to detect/promote the type), so no review dispatches
+        — it is picked up later by the document_ai_backfill automation."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200002"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Other",
+            last_name="Upload",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+            ) as mock_task,
+        ):
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("other.pdf", b"fakepdf", "application/pdf")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "Other",
+                    "use_ai": "false",
+                },
+            )
+
+        assert resp.status_code == 201
+        mock_task.delay.assert_not_called()
+
+        await db.refresh(driver)
+        assert driver.mvr_report_document_id is None
+        assert driver.psp_report_document_id is None
+
+
+class TestExtractEndpointForcesRedispatch:
+    """POST /{document_id}/extract must pass ``force=True`` to
+    ``link_and_dispatch_screening_review`` so a manual re-analysis always
+    re-reviews, even when the existing review already covers this exact
+    document (molly-doc-score-2)."""
+
+    @pytest.mark.asyncio
+    async def test_extract_redispatches_review_even_when_already_covered(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from unittest.mock import AsyncMock, MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200003"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Extract",
+            last_name="Force",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type="MVR Report",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            filename="mvr.pdf",
+            s3_key=f"test/mvr_{doc.id}.pdf",
+            size_bytes=1024,
+            mime_type="application/pdf",
+            is_primary=True,
+        )
+        await f.save(db)
+
+        # Existing review already covers this exact document — without
+        # force=True, link_and_dispatch_screening_review's de-dupe would
+        # skip the dispatch entirely (see
+        # test_screening_document_link_service.py for the unit-level case).
+        driver.ai_screening_reviews = {"mvr": {"score": 70, "document_id": doc.id}}
+        driver.mvr_report_document_id = doc.id
+        await driver.save(db)
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(),
+            ),
+            patch(
+                "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+            ) as mock_task,
+        ):
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/extract",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        mock_task.delay.assert_called_once()
+        kwargs = mock_task.delay.call_args.kwargs
+        assert kwargs["driver_id"] == driver.id
+        assert kwargs["screening_type"] == "mvr"
+        assert kwargs["document_id"] == doc.id
+
+
+# ---------------------------------------------------------------------------
 # ENG-310 "global documents"
 # ---------------------------------------------------------------------------
 
@@ -1318,9 +1520,9 @@ class TestRequiredDocumentTypesEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Client with no settings returns the global DEFAULT_REQUIRED_DOCUMENTS constant."""
+        """A carrier with no settings predates baselines: it gets the legacy lists."""
         from fleetmule_core.constants.required_documents import (
-            DEFAULT_REQUIRED_DOCUMENTS,
+            LEGACY_REQUIRED_DOCUMENTS,
         )
 
         c = await _make_client_with_carrier_owner_access(
@@ -1334,7 +1536,7 @@ class TestRequiredDocumentTypesEndpoint:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert data == DEFAULT_REQUIRED_DOCUMENTS
+        assert data == LEGACY_REQUIRED_DOCUMENTS
 
     @pytest.mark.asyncio
     async def test_required_types_with_client_override(
@@ -1346,7 +1548,7 @@ class TestRequiredDocumentTypesEndpoint:
     ):
         """Client with a driver override returns custom driver list; other keys fall back to globals."""
         from fleetmule_core.constants.required_documents import (
-            DEFAULT_REQUIRED_DOCUMENTS,
+            LEGACY_REQUIRED_DOCUMENTS,
         )
         from sqlalchemy.orm.attributes import flag_modified
 
@@ -1373,13 +1575,13 @@ class TestRequiredDocumentTypesEndpoint:
         assert data["driver"] == ["Custom Doc 1", "Custom Doc 2"]
 
         # All other entity types should fall back to global defaults
-        assert data["vehicle"] == DEFAULT_REQUIRED_DOCUMENTS["vehicle"]
-        assert data["truck"] == DEFAULT_REQUIRED_DOCUMENTS["truck"]
-        assert data["trailer"] == DEFAULT_REQUIRED_DOCUMENTS["trailer"]
+        assert data["vehicle"] == LEGACY_REQUIRED_DOCUMENTS["vehicle"]
+        assert data["truck"] == LEGACY_REQUIRED_DOCUMENTS["truck"]
+        assert data["trailer"] == LEGACY_REQUIRED_DOCUMENTS["trailer"]
         assert data["global_driver"] == []
         assert data["global_vehicle"] == []
-        assert data["carrier"] == DEFAULT_REQUIRED_DOCUMENTS["carrier"]
-        assert data["candidate"] == DEFAULT_REQUIRED_DOCUMENTS["candidate"]
+        assert data["carrier"] == LEGACY_REQUIRED_DOCUMENTS["carrier"]
+        assert data["candidate"] == LEGACY_REQUIRED_DOCUMENTS["candidate"]
 
     @pytest.mark.asyncio
     async def test_required_types_global_lists(
@@ -1391,7 +1593,7 @@ class TestRequiredDocumentTypesEndpoint:
     ):
         """Global driver/vehicle lists are returned alongside entity defaults."""
         from fleetmule_core.constants.required_documents import (
-            DEFAULT_REQUIRED_DOCUMENTS,
+            LEGACY_REQUIRED_DOCUMENTS,
         )
         from sqlalchemy.orm.attributes import flag_modified
 
@@ -1416,8 +1618,8 @@ class TestRequiredDocumentTypesEndpoint:
         data = resp.json()
         assert data["global_driver"] == ["Fleet Handbook"]
         assert data["global_vehicle"] == ["Fleet Permit"]
-        assert data["driver"] == DEFAULT_REQUIRED_DOCUMENTS["driver"]
-        assert data["truck"] == DEFAULT_REQUIRED_DOCUMENTS["truck"]
+        assert data["driver"] == LEGACY_REQUIRED_DOCUMENTS["driver"]
+        assert data["truck"] == LEGACY_REQUIRED_DOCUMENTS["truck"]
 
     @pytest.mark.asyncio
     async def test_required_types_legacy_vehicle_copies_to_truck_and_trailer(

@@ -22,6 +22,9 @@ from src.workers.agent_support import (
 )
 
 _WORKING_SPEC = "google-gla:gemini-2.5-flash"
+# The smart leg, deliberately a different model from the chain's, so a test
+# can tell the two legs apart by name.
+_SMART_SPEC = "google-gla:gemini-2.5-pro"
 
 
 def _configure(enforce_models: list[str]) -> None:
@@ -107,3 +110,35 @@ class TestBuildUnattendedRunModel:
     def test_degrades_to_the_chain_when_the_smart_spec_is_unusable(self):
         _configure([_WORKING_SPEC])
         assert build_unattended_run_model("nonsense:not-a-provider") is not None
+
+    def test_the_smart_leg_sits_in_an_empty_aware_chain(self):
+        """A leg can fail by *returning*, and the outer chain must see that.
+
+        The smart leg's refusal comes back as an empty response carrying
+        ``finish_reason="content_filter"``; a plain ``FallbackModel`` takes
+        that for a success and hands it to the agent graph to die on, with the
+        shared chain behind it never asked (ENG-793).  Which legs get passed
+        over is ``EmptyAwareFallbackModel``'s rule and is tested in
+        ``fleetmule-core``; what this pins is that unattended runs are built
+        on that class rather than a plain chain, which is the half that lives
+        here.  Asserting the *behaviour* here would fail until the
+        fleetmule-core pin carrying the refusal rule lands — a fact about the
+        pin, not about this code.
+        """
+        from fleetmule_core.services.chat.empty_aware_fallback import (
+            EmptyAwareFallbackModel,
+        )
+
+        _configure([_WORKING_SPEC])
+        # A spec distinct from the one the chain is built from, so the order
+        # is visible: built from ``_WORKING_SPEC`` both legs carry the same
+        # model name and the assertion below passes either way round.
+        model = build_unattended_run_model(_SMART_SPEC)
+
+        assert isinstance(model, EmptyAwareFallbackModel)
+        assert len(model.models) == 2
+        assert model.models[0].model_name == "gemini-2.5-pro"
+        assert isinstance(model.models[1], EmptyAwareFallbackModel), (
+            "the shared chain must be the last leg, which is the one "
+            "EmptyAwareFallbackModel never skips"
+        )

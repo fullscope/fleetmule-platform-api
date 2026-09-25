@@ -65,6 +65,7 @@ from src.services.unifiedchat_service.calls.operator_identity import (
     user_id_from_identity,
 )
 from src.services.unifiedchat_service.calls.recording_auth import (
+    is_twilio_media_url,
     resolve_recording_auth,
 )
 from src.services.unifiedchat_service.conversation_member_service import add_member
@@ -522,6 +523,17 @@ async def voice_offline(
     return {"ok": True, "count": len(identities)}
 
 
+def _is_ringcentral_call(data: dict) -> bool:
+    """Did this call message come from RingCentral rather than Twilio?
+
+    RingCentral's ingest stamps ``provider: "ringcentral"`` on every call
+    message it creates; Twilio's stamps no provider. Which recording field is
+    set cannot answer it: RingCentral keeps its recording in ``recording_url``,
+    and so does a Twilio voicemail (``uc_calls._process_call_recording_async``).
+    """
+    return data.get("provider") == "ringcentral"
+
+
 @router.get("/recording/{call_sid}")
 async def get_call_recording(
     call_sid: str,
@@ -529,13 +541,15 @@ async def get_call_recording(
     db: AsyncSession = Depends(get_uc_db),
     main_db: AsyncSession = Depends(get_db),
 ):
-    """Stream a Twilio dual-channel call recording to the browser.
+    """Stream a call's recording to the browser.
 
-    Twilio's media URLs require HTTP Basic auth, which ``<audio src>`` can't
-    send, so the SPA fetches this endpoint with a Bearer header and plays the
-    bytes from an object URL.  Authenticates the caller, verifies they can
-    access the call's carrier, and proxies the WAV bytes from Twilio using
-    server-side API-key credentials.
+    The Twilio dual-channel call recording, or — for a call nobody answered —
+    the voicemail the caller left; a RingCentral call's recording goes through
+    the RingCentral provider instead. Twilio's media URLs require HTTP Basic
+    auth, which ``<audio src>`` can't send, so the SPA fetches this endpoint
+    with a Bearer header and plays the bytes from an object URL.
+    Authenticates the caller, verifies they can access the call's carrier, and
+    proxies the WAV bytes from Twilio using server-side API-key credentials.
     """
     user = await authenticate_request(request)
 
@@ -566,14 +580,22 @@ async def get_call_recording(
 
     # RingCentral path: the recording lives behind RC's media API and needs an
     # OAuth Bearer token (not Twilio Basic auth), so we proxy it through the RC
-    # provider instead. ``recording_url`` is RC's ``contentUri``; Twilio calls
-    # never set it, so the field presence is a safe provider discriminator.
-    rc_recording_url = data.get("recording_url")
-    if not data.get("call_recording_url") and rc_recording_url:
+    # provider instead.
+    if _is_ringcentral_call(data):
+        if not data.get("recording_url"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
         return await _proxy_ringcentral_recording(db, message, data, call_sid)
 
-    recording_url = data.get("call_recording_url")
+    # A voicemail is left only on a call nobody answered, which has no call
+    # recording, so the two never compete.
+    recording_url = data.get("call_recording_url") or data.get("recording_url")
     if not recording_url:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # The URL is read off the message's attributes, which a message sent before
+    # the send route refused these keys may have had written by its sender:
+    # the credentials go to Twilio or nowhere.
+    if not is_twilio_media_url(recording_url):
+        logger.warning("twilio_recording_proxy_foreign_url", call_sid=call_sid)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     auth_sid, auth_secret = await resolve_recording_auth(db, message)
@@ -729,16 +751,23 @@ async def trigger_call_transcription(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
-    # Either provider's recording field is enough to transcribe — Twilio sets
-    # ``call_recording_url`` (+ a VI-eligible ``call_recording_sid``), while
-    # RingCentral sets ``recording_url`` (its media ``contentUri``).
-    is_ringcentral = not data.get("call_recording_url") and bool(
-        data.get("recording_url")
+    # What is transcribed here is the call itself: Twilio's dual-channel call
+    # recording (``call_recording_url``, with a VI-eligible
+    # ``call_recording_sid``) or RingCentral's (``recording_url``, its media
+    # ``contentUri``). A Twilio voicemail also sits in ``recording_url`` but is
+    # not a call recording — Voice Intelligence has nothing to reference it by.
+    is_ringcentral = _is_ringcentral_call(data)
+    call_recording = (
+        data.get("recording_url") if is_ringcentral else data.get("call_recording_url")
     )
-    if not data.get("call_recording_url") and not data.get("recording_url"):
+    if not call_recording:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="No recording is attached to this call yet.",
+            detail=(
+                "This call has a voicemail, not a call recording to transcribe."
+                if data.get("recording_url")
+                else "No call recording is attached to this call yet."
+            ),
         )
 
     # Short-circuit if we already have a usable transcript or one is in flight.

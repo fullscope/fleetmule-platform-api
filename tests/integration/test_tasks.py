@@ -7,7 +7,12 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
 from fleetmule_core.models.notification import UserNotification
-from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
+from fleetmule_core.models.task import (
+    Task,
+    TaskCreatedSource,
+    TaskPriority,
+    TaskStatus,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
@@ -337,6 +342,72 @@ class TestTasksCreateEndpoint:
         # conversation backlink.
         assert data["created_source"] == "human"
         assert data["source_conversation_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_request_cannot_say_where_a_task_came_from(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Provenance is recorded by the code that creates a task. Taken from the
+        body, a person's task would read as the agent's — in Molly's activity
+        feed, as her work — or hold a key the agent task sweep needs."""
+        carrier = await _make_carrier(db, "9991009")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "title": "Looks like Molly's",
+                "created_source": "ai_agent",
+                "ai_dedup_key": "mvr:42",
+                "source_conversation_id": 7,
+                "source_message_id": 8,
+            },
+        )
+
+        assert response.status_code == 201, response.text
+        task = await db.get(Task, response.json()["id"])
+        await db.refresh(task)
+        assert (
+            task.created_source,
+            task.ai_dedup_key,
+            task.source_conversation_id,
+            task.source_message_id,
+        ) == (TaskCreatedSource.human, None, None, None)
+
+    def test_the_request_schema_offers_everything_but_provenance(self):
+        """Derived from core's ``TaskCreate``, so it drifts only by a rename —
+        which would quietly start accepting the renamed field — or by core adding
+        something other than a field, which would not be carried over."""
+        from src.schemas.task import (
+            TASK_PROVENANCE_FIELDS,
+            TaskCreate,
+            TaskCreateRequest,
+        )
+
+        assert TASK_PROVENANCE_FIELDS <= set(TaskCreate.model_fields)
+        assert set(TaskCreateRequest.model_fields) == (
+            set(TaskCreate.model_fields) - TASK_PROVENANCE_FIELDS
+        )
+        decorators = TaskCreate.__pydantic_decorators__
+        assert not (
+            decorators.field_validators
+            or decorators.model_validators
+            or decorators.field_serializers
+            or decorators.model_serializers
+            or decorators.computed_fields
+        )
+        # ``model_config`` is dropped by ``create_model`` too, and unlike the
+        # decorators above core's ``TaskCreate`` is not empty of it. These two
+        # keys are the ones it carries today and neither matters to a request
+        # parsed from JSON: ``from_attributes`` is for reading off ORM objects,
+        # and ``registry`` is SQLModel's own. A third key appearing here is the
+        # signal to decide whether it has to be carried across.
+        assert set(TaskCreate.model_config) == {"from_attributes", "registry"}
 
     @pytest.mark.asyncio
     async def test_create_task_all_fields(
@@ -2271,3 +2342,151 @@ class TestTaskDisputeEnrichment:
         assert data.get("dispute_opened_at") is None
         assert data.get("dispute_due_date") is None
         assert data.get("dispute_lawyer_name") is None
+
+
+class TestLinkedEntityLabel:
+    """`TaskRead.linked_entity_label` — the name behind a task's link chip.
+
+    `linked_entity_*` is polymorphic and carries no foreign key, so a task can
+    hold any id at all. These tests pin the two things that follow from that:
+    the name is resolved for this carrier's own rows, and a row belonging to
+    another carrier is never named even when its id is stored on the task.
+    """
+
+    @pytest.mark.asyncio
+    async def test_driver_link_is_named(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A task linked to one of the carrier's drivers carries their name."""
+        from fleetmule_core.models.driver import Driver
+
+        carrier = await _make_carrier(db, "9993001")
+        await _add_membership(db, admin_user, carrier)
+        driver = Driver(client_id=carrier.id, first_name="James", last_name="Smith")
+        await driver.save(db)
+        await _make_task(
+            db,
+            carrier.id,
+            title="Renew MVR",
+            linked_entity_type="driver",
+            linked_entity_id=driver.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        item = response.json()["items"][0]
+        assert item["linked_entity_label"] == "James Smith"
+
+    @pytest.mark.asyncio
+    async def test_candidate_link_resolves_against_drivers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A candidate id is a driver id — candidates are drivers in a hiring
+        stage, so the label comes from the same table."""
+        from fleetmule_core.models.driver import Driver
+
+        carrier = await _make_carrier(db, "9993002")
+        await _add_membership(db, admin_user, carrier)
+        candidate = Driver(client_id=carrier.id, first_name="Donna", last_name="Brown")
+        await candidate.save(db)
+        await _make_task(
+            db,
+            carrier.id,
+            title="Onboard candidate",
+            linked_entity_type="candidate",
+            linked_entity_id=candidate.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["items"][0]["linked_entity_label"] == "Donna Brown"
+
+    @pytest.mark.asyncio
+    async def test_foreign_carriers_driver_is_never_named(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The tenant-isolation case, and the reason the lookup is scoped.
+
+        A task holding another carrier's driver id must not pull that driver's
+        name onto this carrier's response. Nothing at the database level stops
+        the id being stored, so the scoping in the query is the only guard.
+        """
+        from fleetmule_core.models.driver import Driver
+
+        other = await _make_carrier(db, "9993003", name="Other Carrier LLC")
+        foreign_driver = Driver(
+            client_id=other.id, first_name="Secret", last_name="Person"
+        )
+        await foreign_driver.save(db)
+
+        carrier = await _make_carrier(db, "9993004")
+        await _add_membership(db, admin_user, carrier)
+        await _make_task(
+            db,
+            carrier.id,
+            title="Task with a foreign link",
+            linked_entity_type="driver",
+            linked_entity_id=foreign_driver.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        item = response.json()["items"][0]
+        assert item["linked_entity_label"] is None
+        body = response.text
+        assert "Secret" not in body and "Person" not in body
+
+    @pytest.mark.asyncio
+    async def test_dangling_and_unlinked_tasks_are_null(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A link to a row that no longer exists, and no link at all, both
+        leave the field null so the UI can fall back to the id."""
+        carrier = await _make_carrier(db, "9993005")
+        await _add_membership(db, admin_user, carrier)
+        await _make_task(
+            db,
+            carrier.id,
+            title="Dangling link",
+            linked_entity_type="driver",
+            linked_entity_id=999_999,
+        )
+        await _make_task(db, carrier.id, title="No link at all")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        assert len(items) == 2
+        assert all(i["linked_entity_label"] is None for i in items)

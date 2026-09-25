@@ -16,32 +16,21 @@ endpoints are for).
 
 from __future__ import annotations
 
+import importlib.util
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fleetmule_core.integrations.accusource.credentials import (
-    accusource_credentials_configured,
-)
 from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import (
     get_socrata_service,
-)
-from fleetmule_core.integrations.medstop.credentials import (
-    medstop_credentials_configured,
-)
-from fleetmule_core.integrations.motive.credentials import (
-    motive_credentials_configured,
-)
-from fleetmule_core.integrations.quest_esp.credentials import (
-    QuestEspCredentialsError,
-    resolve_quest_esp_credentials,
 )
 from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
 from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.carrier_integration import (
     CarrierIntegration,
+    IntegrationProvider,
     IntegrationStatus,
     TelematicsProvider,
 )
@@ -50,6 +39,10 @@ from fleetmule_core.models.permit import PermitType
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.services import motive_credential_service
 from fleetmule_core.services.provider_defaults import resolve_default_providers
+from fleetmule_core.services.screening_credential_service import (
+    SCREENING_SPECS,
+    missing_fields,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -70,6 +63,19 @@ from src.services.unifiedchat_service.inbox_channels import (
 from src.settings.settings import get_settings
 
 logger = structlog.get_logger(__name__)
+
+#: Whether the pinned ``fleetmule-core`` carries the screening-account vault
+#: (ticket 1-3's core release, mounted behind the same window as
+#: ``_PORTAL_LOGIN_IN_CORE`` in ``src/api/v1/api.py``). ``_starpoint_status``
+#: reports ``not_connected`` rather than importing a module that is not there
+#: yet — a carrier cannot have selected "starpoint" as its MVR provider at a
+#: pin whose ``provider_defaults`` does not offer it either, so this is never
+#: reached with a non-empty ``selected_for`` in that window anyway, but the
+#: guard is what makes that true by construction rather than by accident.
+_SCREENING_ACCOUNTS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.screening_account_service")
+    is not None
+)
 
 # Permit hub keys, in the order they appear on ``HUB_CONNECTOR_KEYS``.
 _PERMIT_KEY_BY_TYPE: dict[PermitType, str] = {
@@ -166,61 +172,41 @@ async def _generic_telematics_status(
 async def _motive_status(
     db: AsyncSession, client_id: int, row: CarrierIntegration | None
 ) -> HubConnectorStatus:
-    settings = get_settings()
-    if not settings.motive.enabled:
-        return HubConnectorStatus(key="motive", status="unavailable")
-
-    creds_saved = await motive_credentials_configured(db, client_id)
-
-    if not settings.motive.redirect_uri:
-        return HubConnectorStatus(
-            key="motive",
-            status="needs_attention",
-            detail="This deployment is not configured for Motive OAuth",
-            meta={"deployment_configured": False, "credentials_saved": creds_saved},
-        )
-
     if row is None:
-        if not creds_saved:
-            return HubConnectorStatus(
-                key="motive",
-                status="not_connected",
-                meta={"deployment_configured": True, "credentials_saved": False},
-            )
         return HubConnectorStatus(
             key="motive",
-            status="needs_attention",
-            detail="Finish OAuth connect",
-            meta={"deployment_configured": True, "credentials_saved": True},
+            status="not_connected",
+            meta={"deployment_configured": True, "credentials_saved": False},
         )
 
     from fleetmule_core.db.encryption import get_encryption_service
 
     encryption_svc = get_encryption_service()
     api_key_saved = bool(motive_credential_service.get_api_key(row, encryption_svc))
-    oauth_connected = bool(motive_credential_service.get_token_expires_at(row))
-    webhook_registered = bool(motive_credential_service.is_webhook_registered(row))
+    from src.services.motive_compat import is_webhook_registered
+
+    webhook_registered = bool(is_webhook_registered(row))
 
     meta = {
         "deployment_configured": True,
-        "credentials_saved": creds_saved,
+        "credentials_saved": api_key_saved,
         "api_key_saved": api_key_saved,
-        "oauth_connected": oauth_connected,
+        "oauth_connected": api_key_saved,
         "webhook_registered": webhook_registered,
     }
 
-    if not oauth_connected:
+    if not api_key_saved:
         return HubConnectorStatus(
             key="motive",
             status="not_connected",
-            detail="Finish OAuth connect",
+            detail="Add your Motive API key",
             meta=meta,
         )
-    if not api_key_saved or not webhook_registered:
+    if not webhook_registered:
         return HubConnectorStatus(
             key="motive",
             status="needs_attention",
-            detail="Add your Motive API key to enable real-time safety events",
+            detail="API key saved — register the webhook to receive events",
             meta=meta,
         )
 
@@ -273,74 +259,209 @@ async def _mvrcheck_status(carrier_settings: dict | None) -> HubConnectorStatus:
     return HubConnectorStatus(key="mvrcheck", status="not_connected", meta=meta)
 
 
-async def _accusource_status(
-    db: AsyncSession, client_id: int, carrier_settings: dict | None
+def _screening_vendor_status(
+    carrier_settings: dict | None,
+    integration: CarrierIntegration | None,
+    *,
+    key: str,
+    provider: IntegrationProvider,
+    roles: tuple[str, ...],
 ) -> HubConnectorStatus:
-    """AccuSource — carrier-vaulted OAuth, never auto-connected."""
+    """Status for one carrier-configured screening vendor.
+
+    **Credential state and vendor selection are separate facts.** These
+    producers used to return ``not_connected`` whenever the vendor was not the
+    carrier's active choice in ``default_providers``, which made "credentials
+    saved but another vendor is selected" indistinguishable from "nothing
+    configured" — so a carrier who entered AccuSource credentials and then
+    switched their MVR vendor saw the card flip back to "Connect", as though
+    the credentials had been discarded. Selection stays in ``meta.selected_for``
+    for the section summary to render; the status reports whether this vendor
+    is usable.
+    """
     selection = _screening_selection(carrier_settings)
-    selected_for = [k for k in ("mvr", "drug_test") if selection.get(k) == "accusource"]
-    meta = {"selected_for": selected_for}
+    # The enum values are the spellings persisted in default_providers, so the
+    # selection key is the provider itself rather than a second parameter that
+    # can only ever disagree with it by mistake.
+    selected_for = [r for r in roles if selection.get(r) == provider.value]
+    meta: dict = {"selected_for": selected_for}
+    spec = SCREENING_SPECS[provider]
 
-    if not selected_for:
-        return HubConnectorStatus(key="accusource", status="not_connected", meta=meta)
+    if integration is None:
+        # Selected but unconfigured is a live problem — orders for that role
+        # will fail — so it stays actionable. Merely unselected is not.
+        if selected_for:
+            return HubConnectorStatus(
+                key=key,
+                status="needs_attention",
+                detail=(
+                    f"{spec.label} is selected for "
+                    f"{', '.join(selected_for)} but has no credentials yet"
+                ),
+                meta=meta,
+            )
+        return HubConnectorStatus(key=key, status="not_connected", meta=meta)
 
-    configured = await accusource_credentials_configured(db, client_id)
-    if configured:
-        return HubConnectorStatus(key="accusource", status="connected", meta=meta)
-    return HubConnectorStatus(
+    if integration.status == IntegrationStatus.inactive:
+        # The row map this reads is deliberately unfiltered, so paused rows
+        # arrive here. Reporting one as "connected" would say a switched-off
+        # vendor is usable; ``_generic_telematics_status`` says the same thing
+        # for the telematics family.
+        return HubConnectorStatus(
+            key=key,
+            status="needs_attention",
+            detail=f"{spec.label} is paused",
+            meta=meta,
+        )
+
+    gaps = missing_fields(integration)
+    if gaps:
+        labels = [
+            (spec.field_by_name(name).label if spec.field_by_name(name) else name)
+            for name in gaps
+        ]
+        return HubConnectorStatus(
+            key=key,
+            status="needs_attention",
+            detail=f"{spec.label} is missing: {', '.join(labels)}",
+            meta=meta,
+        )
+
+    if integration.status == IntegrationStatus.error:
+        return HubConnectorStatus(
+            key=key,
+            status="needs_attention",
+            detail=integration.last_sync_error or f"{spec.label} reported an error",
+            meta=meta,
+        )
+
+    return HubConnectorStatus(key=key, status="connected", meta=meta)
+
+
+async def _accusource_status(
+    carrier_settings: dict | None, integration: CarrierIntegration | None
+) -> HubConnectorStatus:
+    """AccuSource — per-carrier OAuth app, never auto-connected."""
+    return _screening_vendor_status(
+        carrier_settings,
+        integration,
         key="accusource",
-        status="needs_attention",
-        detail=(
-            "No AccuSource credentials for this carrier. Add a Client ID and "
-            "Client Secret under Settings → Integrations → Credentials."
-        ),
-        meta=meta,
+        provider=IntegrationProvider.accusource,
+        roles=("mvr", "drug_test"),
     )
 
 
+def _quest_platform_configured() -> bool:
+    """Whether the platform-wide Quest TPA SOAP login is set.
+
+    Read from settings directly, the way ``_mvrcheck_status`` reads TazWorks,
+    rather than by calling the resolver: the resolver answers both halves at
+    once and this has to distinguish them.
+    """
+    cfg = getattr(get_settings(), "quest_esp", None)
+    if cfg is None:
+        return False
+    username = (getattr(cfg, "USERNAME", "") or "").strip()
+    password = getattr(cfg, "PASSWORD", "") or ""
+    if hasattr(password, "get_secret_value"):
+        password = password.get_secret_value()
+    return bool(username and str(password).strip())
+
+
 async def _quest_status(
-    db: AsyncSession, client_id: int, carrier_settings: dict | None
+    carrier_settings: dict | None, integration: CarrierIntegration | None
 ) -> HubConnectorStatus:
-    """Quest ESP — needs both platform TPA login and this carrier's vault
-    LabAccount/unit codes, so it is never auto-connected."""
+    """Quest ESP — platform TPA login plus this carrier's lab account.
+
+    The platform half is checked **first**: when ``APP_QUEST_ESP__*`` is unset
+    no carrier's configuration can make Quest work, so telling them their own
+    Lab Account is missing sends them to fix the wrong thing.
+    """
     selection = _screening_selection(carrier_settings)
-    selected_for = [k for k in ("mvr", "drug_test") if selection.get(k) == "quest"]
-    meta = {"selected_for": selected_for}
+    selected_for = [
+        r for r in ("mvr", "drug_test") if selection.get(r) == IntegrationProvider.quest
+    ]
+    meta: dict = {"selected_for": selected_for}
 
-    if not selected_for:
-        return HubConnectorStatus(key="quest", status="not_connected", meta=meta)
-
-    try:
-        await resolve_quest_esp_credentials(db, client_id)
-    except QuestEspCredentialsError as exc:
+    if not _quest_platform_configured():
+        if integration is None and not selected_for:
+            return HubConnectorStatus(key="quest", status="not_connected", meta=meta)
         return HubConnectorStatus(
             key="quest",
             status="needs_attention",
-            detail=exc.suggested_action or str(exc),
+            detail="Quest ESP is not configured on this platform",
             meta=meta,
         )
-    return HubConnectorStatus(key="quest", status="connected", meta=meta)
+
+    return _screening_vendor_status(
+        carrier_settings,
+        integration,
+        key="quest",
+        provider=IntegrationProvider.quest,
+        roles=("mvr", "drug_test"),
+    )
 
 
 async def _medstop_status(
+    carrier_settings: dict | None, integration: CarrierIntegration | None
+) -> HubConnectorStatus:
+    """MedStop — per-carrier portal login, never auto-connected."""
+    return _screening_vendor_status(
+        carrier_settings,
+        integration,
+        key="medstop",
+        provider=IntegrationProvider.medstop,
+        roles=("drug_test",),
+    )
+
+
+async def _starpoint_status(
     db: AsyncSession, client_id: int, carrier_settings: dict | None
 ) -> HubConnectorStatus:
-    """MedStop — carrier-vaulted login, never auto-connected."""
+    """StarPoint — carrier-vaulted login, never auto-connected (like MedStop)."""
     selection = _screening_selection(carrier_settings)
-    selected_for = [k for k in ("drug_test",) if selection.get(k) == "medstop"]
+    selected_for = [k for k in ("mvr",) if selection.get(k) == "starpoint"]
     meta = {"selected_for": selected_for}
 
-    if not selected_for:
-        return HubConnectorStatus(key="medstop", status="not_connected", meta=meta)
+    if not selected_for or not _SCREENING_ACCOUNTS_IN_CORE:
+        return HubConnectorStatus(key="starpoint", status="not_connected", meta=meta)
 
-    configured = await medstop_credentials_configured(db, client_id)
-    if configured:
-        return HubConnectorStatus(key="medstop", status="connected", meta=meta)
+    from fleetmule_core.models.carrier_screening_account import ScreeningAccountStatus
+    from fleetmule_core.services.screening_account_service import (
+        get_screening_account,
+        screening_account_configured_from_row,
+    )
+
+    # One read of the row, not two: screening_account_configured() re-fetches
+    # internally, and this caller needs the row's own fields (status,
+    # last_error) regardless, so fetch once and replicate its "configured"
+    # check (row exists, not disabled, and complete) over the same instance.
+    account = await get_screening_account(db, client_id, "starpoint")
+    configured = (
+        account is not None
+        and account.status != ScreeningAccountStatus.disabled
+        and screening_account_configured_from_row(account)
+    )
+    if not configured:
+        return HubConnectorStatus(
+            key="starpoint",
+            status="needs_attention",
+            detail=(
+                "No Starpoint account for this carrier. Add your customer "
+                "number, username and password under Settings → "
+                "Integrations → Screening."
+            ),
+            meta=meta,
+        )
+
+    if account.status == ScreeningAccountStatus.verified:
+        return HubConnectorStatus(key="starpoint", status="connected", meta=meta)
+
+    detail = account.last_error or (
+        "Test the Starpoint login under Settings → Integrations → Screening."
+    )
     return HubConnectorStatus(
-        key="medstop",
-        status="needs_attention",
-        detail="MedStop credentials are not configured for this carrier",
-        meta=meta,
+        key="starpoint", status="needs_attention", detail=detail, meta=meta
     )
 
 
@@ -610,17 +731,40 @@ async def collect_hub_status(db: AsyncSession, client: Carrier) -> HubStatusRead
     connectors.append(
         await _safe("mvrcheck", lambda: _mvrcheck_status(client.settings))
     )
+    # These rows are already in ``integrations_by_provider`` — ``_load_integrations``
+    # selects every carrier_integrations row and is not provider-filtered — so
+    # passing them in saves three round-trips per hub request.
     connectors.append(
         await _safe(
             "accusource",
-            lambda: _accusource_status(db, client.id, client.settings),
+            lambda: _accusource_status(
+                client.settings,
+                integrations_by_provider.get(IntegrationProvider.accusource),
+            ),
         )
     )
     connectors.append(
-        await _safe("quest", lambda: _quest_status(db, client.id, client.settings))
+        await _safe(
+            "quest",
+            lambda: _quest_status(
+                client.settings,
+                integrations_by_provider.get(IntegrationProvider.quest),
+            ),
+        )
     )
     connectors.append(
-        await _safe("medstop", lambda: _medstop_status(db, client.id, client.settings))
+        await _safe(
+            "medstop",
+            lambda: _medstop_status(
+                client.settings,
+                integrations_by_provider.get(IntegrationProvider.medstop),
+            ),
+        )
+    )
+    connectors.append(
+        await _safe(
+            "starpoint", lambda: _starpoint_status(db, client.id, client.settings)
+        )
     )
 
     permit_rows = await _load_permit_configs(db, client.id)

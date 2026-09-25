@@ -1,21 +1,30 @@
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fleetmule_core.db import utils as core_db_utils
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
-from fleetmule_core.models.driver import VehicleStatus, VehicleType
+from fleetmule_core.models.driver import (
+    VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+    Vehicle,
+    VehicleStatus,
+    VehicleType,
+)
 from fleetmule_core.services import fleet_service
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
     VehicleDep,
 )
-from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.api.v1.pagination import FleetPage, apply_sorting, paginate, sort_params_for
 from src.deps.rbac import require_carrier_permission
 from src.schemas.vehicle import (
     VehicleAssignmentCreate,
@@ -35,6 +44,106 @@ router = APIRouter()
 # Mounted without an ``agent:*`` tag: a sub-agent cannot be sent an attachment,
 # so a multipart upload advertised there would be a tool nothing could call.
 scan_router = APIRouter()
+
+
+#: fleetmule-core's account of what the vehicle list's ``search`` matches, or
+#: ``None`` on a pin that predates the unit-notes search (ENG-809) — where the
+#: search matches unit number and VIN as before and describes itself as it did.
+#: Keyed on the constant rather than a module, because the release adds no new
+#: one for ``find_spec`` to see — the same shape as
+#: ``person_date_params.LICENSE_ISSUE_DATE_COLUMN``, which waits on a different
+#: release and is not retired by this one.
+#:
+#: The pin bump that carries the notes search retires all of it: import the
+#: description from ``fleetmule_core.db.utils`` directly, drop
+#: ``VEHICLE_NOTES_IN_CORE`` and ``_NoVehicleNotesParams``, take
+#: ``_VehicleNotesParams``' ``has_notes`` back into the handler signature, and
+#: remove ``requires_eng809_core`` from ``tests/conftest.py``.
+VEHICLE_SEARCH_DESCRIPTION: str | None = getattr(
+    core_db_utils, "VEHICLE_SEARCH_DESCRIPTION", None
+)
+VEHICLE_NOTES_IN_CORE = VEHICLE_SEARCH_DESCRIPTION is not None
+
+
+@dataclass
+class _VehicleNotesParams:
+    """The list's notes filter, as its own dependency so it can disappear.
+
+    At a core without the filter the list takes no ``has_notes`` at all,
+    rather than taking one and refusing or ignoring it. That matters beyond
+    tidiness: the parameter is what ``fleetmule-agents`` keys its prompt on
+    (``platform/fleet.py::unit_notes_in_manifest``), so a schema that offers
+    it while the service cannot honour it turns the routing on and makes every
+    call fail. Absent, the two sides agree by construction.
+    """
+
+    has_notes: bool | None = Query(
+        None,
+        description=(
+            "Filter by whether the unit carries a note (true = has one). "
+            "A note is where a carrier records why a unit came or went, so "
+            "this is how to list the units something has been written about. "
+            "A note that is blank or only whitespace counts as none."
+        ),
+    )
+
+    def service_kwargs(self) -> dict[str, Any]:
+        return {} if self.has_notes is None else {"has_notes": self.has_notes}
+
+
+@dataclass
+class _NoVehicleNotesParams:
+    """What the list takes at a core without the filter: nothing."""
+
+    def service_kwargs(self) -> dict[str, Any]:
+        return {}
+
+
+VehicleNotesParams: type = (
+    _VehicleNotesParams if VEHICLE_NOTES_IN_CORE else _NoVehicleNotesParams
+)
+
+
+# What ``sort_by`` accepts on the list, and — through ``VehicleSortParams`` —
+# what its description tells a caller it accepts. The bare ``SortParams``
+# described itself as "Column to sort by" and named nothing, so a model
+# guessed: production has it asking for ``updated_at``, getting ``created_at``
+# without being told, and reporting creation order as recency (ENG-809).
+#
+# ``permits`` is sortable too but only for a carrier with permit portals
+# configured, so it is added per-request below rather than here; it is named
+# in the description because a caller that cannot see it will never try it.
+_PERMITS_SORT_KEY = "permits"
+
+_VEHICLE_SORT_COLUMNS: dict[str, Any] = {
+    "created_at": Vehicle.created_at,
+    "updated_at": Vehicle.updated_at,
+    "unit_number": Vehicle.unit_number,
+    "type": Vehicle.type,
+    "status": Vehicle.status,
+    "vin": Vehicle.vin,
+    "odometer_miles": Vehicle.odometer_miles,
+    "archived_at": Vehicle.archived_at,
+    "has_chains": Vehicle.has_chains,
+    # The last time the unit was switched back to active — "which units came
+    # back recently", the structured half of the history a note records.
+    "moved_to_active_at": Vehicle.moved_to_active_at,
+}
+
+# Every nullable column above, and the test holds it to exactly that — no
+# carve-outs, so a nullable column added later fails until somebody decides.
+# PostgreSQL leads a descending sort with the rows that have no value while
+# SQLite leads an ascending one, so the suite orders the opposite way from
+# production and no *behavioural* test here could show the bug — it would
+# assert production's version of it. "Highest odometer" opens with every truck
+# that has no reading, "most recently back in service" with the units that
+# never left. ``test_every_nullable_sort_column_orders_its_nulls_last``
+# compares the two sets instead.
+_VEHICLE_NULLS_LAST = frozenset(
+    {"vin", "odometer_miles", "archived_at", "updated_at", "moved_to_active_at"}
+)
+
+VehicleSortParams = sort_params_for([*_VEHICLE_SORT_COLUMNS, _PERMITS_SORT_KEY])
 
 
 class ArchiveReason(BaseModel):
@@ -76,6 +185,16 @@ class ChainsSummaryRead(BaseModel):
     starts_on: date | None = None
     ends_on: date | None = None
     states_open: list[str] = []
+    #: The states in the *reported* window that require chains by law (CO, WA) —
+    #: what turns the banner from a seasonal note into a compliance one.  In
+    #: season that is a subset of ``states_open``; in pre-season nothing is open
+    #: yet and this describes the window about to start, so it is populated
+    #: while ``states_open`` is empty.  Read it against ``in_season`` before
+    #: wording anything as a requirement *right now*.
+    states_required: list[str] = []
+    #: e.g. "Chains are required by law in Colorado ($500 fine)." Empty for a
+    #: window of recommended states only.
+    enforcement_note: str | None = None
     states: list[str] = []
     applies_to: list[str] = []
     tagged: int = 0
@@ -245,21 +364,31 @@ async def _attach_permit_counts(
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
     operation_id="list_vehicles",
 )
+# The docstring is this route's MCP tool description, so it stays true at every
+# pin: only the response fields, which are unconditional. Which filters reach
+# the notes belongs on ``search`` and ``has_notes``, which vanish with the
+# parameters where core cannot honour them, as a docstring cannot.
 async def list_vehicles(
     client: ClientDep,
     db: AsyncSessionDep,
-    sort: SortParams = Depends(),
+    sort: VehicleSortParams = Depends(),
     type: VehicleType | None = None,
     status: VehicleStatus | None = None,
-    search: str | None = Query(None, max_length=200),
+    search: str | None = Query(
+        None, max_length=200, description=VEHICLE_SEARCH_DESCRIPTION
+    ),
     archived_only: bool = False,
     has_chains: bool | None = Query(
         None, description="Filter by winter-chain tag (true = tagged)."
     ),
+    notes: VehicleNotesParams = Depends(),
 ):
-    """List all vehicles for a carrier."""
-    from fleetmule_core.models.driver import Vehicle
+    """List all vehicles for a carrier.
 
+    Each row carries the unit's ``notes`` — where a carrier records an
+    owner-operator leaving and coming back — and ``moved_to_active_at``, which
+    ``sort_by`` accepts and which dates the *latest* return and no earlier one.
+    """
     stmt = await fleet_service.list_vehicles_stmt(
         client_id=client.id,
         type=type,
@@ -267,6 +396,7 @@ async def list_vehicles(
         search=search,
         archived_only=archived_only,
         has_chains=has_chains,
+        **notes.service_kwargs(),
     )
 
     # Permit-count plumbing (denominator + document_type map), computed once and
@@ -275,24 +405,18 @@ async def list_vehicles(
     permit_doctype_map = _permit_doctype_map(active_permit_types)
     permit_total = len(active_permit_types)
 
-    allowed_columns = {
-        "created_at": Vehicle.created_at,
-        "unit_number": Vehicle.unit_number,
-        "type": Vehicle.type,
-        "status": Vehicle.status,
-        "vin": Vehicle.vin,
-        "odometer_miles": Vehicle.odometer_miles,
-        "archived_at": Vehicle.archived_at,
-        "has_chains": Vehicle.has_chains,
-    }
+    allowed_columns = dict(_VEHICLE_SORT_COLUMNS)
     if permit_doctype_map:
-        allowed_columns["permits"] = _permit_count_expr(client.id, permit_doctype_map)
+        allowed_columns[_PERMITS_SORT_KEY] = _permit_count_expr(
+            client.id, permit_doctype_map
+        )
 
     stmt = apply_sorting(
         stmt,
         sort,
         allowed_columns=allowed_columns,
         default_column=Vehicle.created_at,
+        nulls_last=_VEHICLE_NULLS_LAST,
     )
 
     async def transform(items: list) -> list:
@@ -311,8 +435,10 @@ async def list_vehicles(
 @router.post(
     "/",
     response_model=VehicleRead,
+    status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="create_vehicle",
+    openapi_extra=agent_action("other"),
 )
 async def create_vehicle(
     client: ClientDep,
@@ -321,17 +447,42 @@ async def create_vehicle(
     vehicle_in: VehicleCreate,
 ):
     """Create a new vehicle."""
-    if vehicle_in.has_chains:
-        _require_chains_enabled(client)
+    # Read the ids the failure path reports on *before* the write (ENG-849).
+    # A failed flush rolls the transaction back, and a rollback expires every
+    # instance in the session whatever ``expire_on_commit`` says — so reading
+    # ``client.id`` in the handler below would be a reload rather than a read,
+    # and an ORM reload inside an ``except`` clause raises there:
+    # ``PendingRollbackError`` while the session still needs its rollback,
+    # ``MissingGreenlet`` once one has been issued. The handler then never
+    # reaches its own ``raise``, so the caller gets the unhandled 500 instead
+    # of the one below and nothing is logged. Ints cannot do IO.
+    client_id, user_id = client.id, current_user.id
     try:
+        if vehicle_in.has_chains:
+            _require_chains_enabled(client)
         return await fleet_service.create_vehicle(
             db,
             actor=current_user,
-            client_id=client.id,
+            client_id=client_id,
             data=vehicle_in.model_dump(),
         )
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_vehicle_failed",
+            client_id=client_id,
+            user_id=user_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create vehicle",
+        ) from exc
 
 
 @router.get(
@@ -350,6 +501,7 @@ async def get_chains_summary(
     and a literal path registered after the int param would never be reached.
     """
     from fleetmule_core.services.chains_season import (
+        enforcement_note,
         resolve_chains_settings,
         season_window,
     )
@@ -370,6 +522,8 @@ async def get_chains_summary(
         starts_on=window.starts_on,
         ends_on=window.ends_on,
         states_open=window.states_open,
+        states_required=window.states_required,
+        enforcement_note=enforcement_note(window) or None,
         states=window.states,
         applies_to=list(cfg.applies_to),
         tagged=summary.tagged,
@@ -383,6 +537,7 @@ async def get_chains_summary(
     response_model=ChainsTagResult,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="set_vehicle_chains_tag",
+    openapi_extra=agent_action("other"),
 )
 async def set_chains_tag(
     client: ClientDep,
@@ -434,8 +589,25 @@ async def get_vehicle_detail(
     db: AsyncSessionDep,
 ):
     """Get detailed information for a specific vehicle."""
-    response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
-    return VehicleRead.model_validate(response_data)
+    try:
+        response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
+        return VehicleRead.model_validate(response_data)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "get_vehicle_detail_failed",
+            vehicle_id=vehicle.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load vehicle",
+        ) from exc
 
 
 @router.patch(
@@ -443,6 +615,7 @@ async def get_vehicle_detail(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="update_vehicle",
+    openapi_extra=agent_action("other"),
 )
 async def update_vehicle(
     client: ClientDep,
@@ -452,6 +625,10 @@ async def update_vehicle(
     vehicle_in: VehicleUpdate,
 ):
     """Update vehicle details."""
+    # Read before the write: a failed flush expires these instances, so
+    # reading one in the handler below would raise from inside the ``except``
+    # instead of logging. Same reasoning as ``create_vehicle`` above.
+    vehicle_id, user_id = vehicle.id, current_user.id
     try:
         data = vehicle_in.model_dump(exclude_unset=True)
 
@@ -491,8 +668,21 @@ async def update_vehicle(
             vehicle=vehicle,
             data=data,
         )
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_vehicle_failed",
+            vehicle_id=vehicle_id,
+            user_id=user_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update vehicle",
+        ) from exc
 
 
 @router.post(
@@ -500,6 +690,7 @@ async def update_vehicle(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="archive_vehicle",
+    openapi_extra=agent_action("other"),
 )
 async def archive_vehicle(
     vehicle: VehicleDep,
@@ -521,6 +712,7 @@ async def archive_vehicle(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="restore_vehicle",
+    openapi_extra=agent_action("other"),
 )
 async def restore_vehicle(
     client: ClientDep,
@@ -545,6 +737,7 @@ async def restore_vehicle(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="update_vehicle_odometer",
+    openapi_extra=agent_action("other"),
 )
 async def update_odometer(
     vehicle: VehicleDep,
@@ -587,6 +780,7 @@ async def list_assignments(
     response_model=VehicleAssignmentRead,
     dependencies=[Depends(require_carrier_permission("fleet.assign"))],
     operation_id="assign_driver_to_vehicle",
+    openapi_extra=agent_action("link_record"),
 )
 async def assign_driver(
     vehicle: VehicleDep,
@@ -615,6 +809,7 @@ async def assign_driver(
     response_model=VehicleAssignmentRead,
     dependencies=[Depends(require_carrier_permission("fleet.assign"))],
     operation_id="unassign_driver_from_vehicle",
+    openapi_extra=agent_action("link_record"),
 )
 async def unassign_driver(
     vehicle: VehicleDep,
@@ -675,6 +870,13 @@ class RegistrationScanResult(BaseModel):
     is its ``gross_vehicle_weight``) and each is mapped by hand: a typo has to
     fail here rather than return null, which is how the VIN decode next door
     came to answer with no year.
+
+    ``unit_number`` needs two things from a fleetmule-core release later than
+    the tag this repo pins: the extractor field of the same name, and
+    ``VEHICLE_UNIT_NUMBER_MAX_LENGTH``. The second is imported at module
+    scope, so an older pin fails at import rather than on a request — loud,
+    and before any traffic reaches it. The core release and the pin bump land
+    before this does.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -683,6 +885,7 @@ class RegistrationScanResult(BaseModel):
     make: str | None = None
     model: str | None = None
     year: int | None = None
+    unit_number: str | None = None
     license_plate: str | None = None
     license_plate_state: str | None = None
     vehicle_type: str | None = None
@@ -755,6 +958,13 @@ async def scan_registration(
     plate_state = normalize_permit_state(data.license_plate_state)
     this_year = datetime.now(UTC).year
     year = data.year if data.year and 1900 <= data.year <= this_year + 2 else None
+    # Same rule for the unit number: a read wider than the column is a
+    # mis-read rather than a long unit. Dropped, not truncated — the form
+    # would prefill the truncation, the user has no reason to doubt it, and
+    # it is the field they cannot submit without.
+    unit_number = _read_text(data.unit_number)
+    if unit_number and len(unit_number) > VEHICLE_UNIT_NUMBER_MAX_LENGTH:
+        unit_number = None
 
     return RegistrationScanResult(
         # Cards print VINs in spaced groups; the form wants 17 unbroken chars.
@@ -762,6 +972,7 @@ async def scan_registration(
         make=_read_text(data.make),
         model=_read_text(data.model),
         year=year,
+        unit_number=unit_number,
         license_plate=_read_text(data.license_plate),
         license_plate_state=plate_state if len(plate_state) == 2 else None,
         vehicle_type=_read_text(data.vehicle_type),

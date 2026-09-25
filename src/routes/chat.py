@@ -26,6 +26,13 @@ between runs and can serve N concurrent requests.  Per-request state
 (db, user, client_id) is injected via ``run(deps=platform_deps)`` at
 call time.  The producer/consumer queue pattern is retained so that
 the streaming generator remains isolated inside its own asyncio.Task.
+
+Concurrency across requests is N conversations, not N runs per conversation:
+a ``/stream`` on a conversation whose previous turn is still running is
+answered 409 (see ``_ConversationRunRegistry``).  A conversation is only ever
+addressed by the id in the path — there is no id-less stream route and no
+"most recent conversation" fallback on the server; that selection is the
+client's, and ``POST .../conversations`` always inserts a fresh row.
 """
 
 from __future__ import annotations
@@ -41,6 +48,7 @@ from uuid import UUID, uuid4
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_chat_preference import UserChatPreference
@@ -49,7 +57,7 @@ from fleetmule_core.services.chat.models_registry import get_model_info
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlmodel import func, select
 
 import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
@@ -68,6 +76,7 @@ from src.utils.extractors import (
     extract_for_chat,
     is_extractable,
 )
+from src.utils.filenames import is_inline_unsafe
 
 if TYPE_CHECKING:
     # Runtime-only pydantic-ai types used solely as type annotations. Kept
@@ -93,6 +102,14 @@ logger = structlog.get_logger(__name__)
 # a parseable event on the client.
 _INSTANT_ACK_FRAME = ": ack\n\n"
 _HEARTBEAT_FRAME = ": keepalive\n\n"
+
+# Client-facing ``errorText`` for the v5 ``error`` chunk. Never the exception's
+# own text: a pydantic-ai ``UserError`` or a provider ``ModelHTTPError`` reads
+# as gibberish in a toast at best and echoes a response body at worst.
+_USAGE_LIMIT_ERROR_TEXT = (
+    "Usage limit reached for this session. Please start a new conversation."
+)
+_GENERIC_ERROR_TEXT = "An unexpected error occurred. Please try again."
 
 # Idle timeout after which the consumer emits a keepalive. Chosen to sit well
 # below common ALB/CloudFront idle-timeout defaults (60s) without adding
@@ -135,6 +152,98 @@ class _StreamMetrics(TypedDict):
     first_model_frame_ms: int | None
     heartbeat_count: int
     disconnected: bool
+
+
+# ── Per-conversation run guard ────────────────────────────────────────────────
+#
+# One conversation, one live run. ``prepare_run()`` loads the history and
+# persists the user message *before* the model is called, so two overlapping
+# streams on one conversation each build a history that lacks the other's
+# turn and then persist assistant rows that interleave in ``chat_messages``.
+# QA sweep gs-e2e-6 hit exactly this: two browser sessions of one user landed
+# on the same conversation and the second ``/stream`` was accepted seven
+# seconds into the first. The second caller now gets 409 instead of a silent
+# merge. Queueing was rejected: it would pin an HTTP connection for the whole
+# of a turn the caller cannot see, while the web client already serialises
+# turns per tab and can render a 409.
+#
+# In-process on purpose. The run itself is in-process — a producer task tied
+# to the request, cancelled with it, one worker per container — so the claim
+# lives exactly as long as that task and needs no TTL. Several API tasks
+# behind a load balancer would need the same claim in Redis (``SET NX EX``);
+# this registry is the single place to swap.
+
+_STREAM_CONFLICT_DETAIL = (
+    "A response is already streaming in this conversation. "
+    "Wait for it to finish before sending another message."
+)
+
+
+class _RunClaim:
+    """Ownership of one conversation's live run. ``release`` is idempotent."""
+
+    __slots__ = ("_registry", "_released", "conversation_id")
+
+    def __init__(
+        self, conversation_id: UUID, registry: _ConversationRunRegistry
+    ) -> None:
+        self.conversation_id = conversation_id
+        self._registry = registry
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._registry._drop(self)
+
+
+class _ConversationRunRegistry:
+    """Which conversations have a run in flight in this process.
+
+    Single-threaded asyncio: ``claim`` has no await between the check and the
+    insert, so two requests cannot both win.
+    """
+
+    def __init__(self) -> None:
+        self._active: dict[UUID, _RunClaim] = {}
+
+    def claim(self, conversation_id: UUID) -> _RunClaim | None:
+        """Take the conversation's slot, or ``None`` if a run already holds it."""
+        if conversation_id in self._active:
+            return None
+        claim = _RunClaim(conversation_id, self)
+        self._active[conversation_id] = claim
+        return claim
+
+    def is_active(self, conversation_id: UUID) -> bool:
+        return conversation_id in self._active
+
+    def _drop(self, claim: _RunClaim) -> None:
+        # Only the claim holding the slot may free it: a late release from a
+        # finished run must not evict the run that has since replaced it.
+        if self._active.get(claim.conversation_id) is claim:
+            del self._active[claim.conversation_id]
+
+
+_active_runs = _ConversationRunRegistry()
+
+
+def _claim_conversation_run(conversation_id: UUID) -> _RunClaim:
+    """Claim the conversation for this request or raise 409.
+
+    Call after the ownership check (a non-owner keeps seeing 404, never a
+    hint that someone is streaming) and before ``prepare_run`` (a rejected
+    turn must leave no user message behind).
+    """
+    claim = _active_runs.claim(conversation_id)
+    if claim is None:
+        logger.warning("chat_stream_conflict", conversation_id=str(conversation_id))
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=_STREAM_CONFLICT_DETAIL,
+        )
+    return claim
 
 
 def _encode_ui_message_chunk(payload: dict[str, Any]) -> str:
@@ -264,6 +373,77 @@ async def _attach_extraction_metadata(
 
     msg.attachments = updated
     await msg.save(db)
+
+
+# Short-lived: the transcript is re-fetched on every page load, so a link only
+# has to outlive the render that used it. Anything longer widens the window in
+# which a leaked URL is still usable.
+_ATTACHMENT_URL_TTL_SECONDS = 900
+
+
+def _with_attachment_urls(
+    attachments: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """Add a short-lived ``url`` to persisted attachments that only have a key.
+
+    A user-uploaded file reaches the browser twice. On the turn it is sent, the
+    optimistic message still holds the AI SDK's base64 data URL, so an image
+    renders inline. After a refresh that is gone and only the stored row
+    remains — ``filename``/``mediaType``/``s3_key`` and no ``url`` — so the UI
+    fell back to a filename tile and the preview silently disappeared.
+
+    Signing on read rather than storing a URL keeps the link short-lived and
+    means nothing has to be re-signed or invalidated when it expires.
+
+    Assistant-delivered attachments already carry their own ``url`` and are
+    left untouched.
+    """
+    if not attachments:
+        return attachments
+
+    # Built lazily and inside the guard: ``S3Service.__init__`` makes a real
+    # ``head_bucket`` call, so a credentials or reachability failure raises
+    # here — and ``NoCredentialsError`` is not a ``ClientError``. Constructing
+    # it above the try would 500 the whole transcript on exactly the failure
+    # this function promises to survive.
+    s3 = None
+    out: list[dict[str, Any]] = []
+    for att in attachments:
+        item = dict(att)
+        s3_key = item.get("s3_key")
+        if item.get("url") or not s3_key:
+            out.append(item)
+            continue
+
+        # Prefer the type the object was actually stored with; ``mediaType`` is
+        # the client's claim at upload time.
+        mime = item.get("stored_mime") or item.get("mediaType")
+        try:
+            if s3 is None:
+                s3 = get_s3_service()
+            item["url"] = s3.get_presigned_download_url(
+                s3_key,
+                expiration=_ATTACHMENT_URL_TTL_SECONDS,
+                # The sanitized name written at upload; the browser-declared
+                # one can carry a quote or control char and yield a malformed
+                # Content-Disposition (S3 400s, dead link).
+                filename=item.get("stored_filename") or item.get("filename"),
+                content_type=mime,
+                # Markup served inline is stored XSS, and an unknown type gets
+                # content-sniffed — `is_inline_unsafe` treats both as unsafe.
+                # Images fall through to `inline` so they can render in an
+                # <img>; everything else downloads.
+                disposition="attachment" if is_inline_unsafe(mime) else "inline",
+            )
+        except Exception:
+            # A transcript that renders without previews beats one that 500s.
+            logger.warning(
+                "chat_attachment_presign_failed", s3_key=s3_key, exc_info=True
+            )
+            item["url"] = None
+        out.append(item)
+
+    return out
 
 
 async def _build_submit_message(
@@ -438,11 +618,17 @@ class ConversationCreate(BaseModel):
 
 class ConversationRead(BaseModel):
     id: UUID
+    #: The title it was given, else the start of the first thing the user
+    #: asked — the web client never names a conversation, so without the
+    #: fallback every row in the history list read "Untitled".
     title: str | None
     model_spec: str | None
     archived_at: datetime | None
     created_at: datetime
     updated_at: datetime | None
+    #: When its newest message was written — what the history list sorts by.
+    #: ``updated_at`` moves only when the model changes, so it cannot.
+    last_message_at: datetime | None = None
 
 
 class MessageRead(BaseModel):
@@ -456,6 +642,37 @@ class MessageRead(BaseModel):
     output_tokens: int | None
     created_at: datetime
     attachments: list[dict[str, Any]] | None = None
+    #: Approval cards for what Molly asked a person to decide in this turn.
+    action_cards: list[dict[str, Any]] | None = None
+
+
+#: ``kind`` of an approval card stored in ``ChatMessage.attachments`` beside the
+#: files a turn handed over; ``_message_read`` returns the two apart.
+ACTION_CARD_KIND = "agent_action"
+
+
+def _message_read(m: ChatMessage) -> MessageRead:
+    """A stored message as the client reads it: its files and its approval cards."""
+    files: list[dict[str, Any]] = []
+    cards: list[dict[str, Any]] = []
+    for entry in m.attachments or []:
+        if isinstance(entry, dict) and entry.get("kind") == ACTION_CARD_KIND:
+            cards.append({k: v for k, v in entry.items() if k != "kind"})
+        else:
+            files.append(entry)
+    return MessageRead(
+        id=m.id,
+        conversation_id=m.conversation_id,
+        role=m.role,
+        content=m.content,
+        tool_name=m.tool_name,
+        model_spec=m.model_spec,
+        input_tokens=m.input_tokens,
+        output_tokens=m.output_tokens,
+        created_at=m.created_at,
+        attachments=_with_attachment_urls(files or None),
+        action_cards=cards or None,
+    )
 
 
 class FilePartInput(BaseModel):
@@ -468,6 +685,24 @@ class FilePartInput(BaseModel):
     mediaType: str  # noqa: N815  — camelCase to match Vercel AI SDK convention
     filename: str | None = None
     url: str  # data URL or HTTP URL
+
+
+class PageContext(BaseModel):
+    """Which page the web chat user is currently viewing.
+
+    Sent with every stream request so the support sub-agent can say "you're
+    already on Settings → Team" instead of always sending a link. Only
+    ``pathname`` is consumed in phase 1 (handed to
+    ``PlatformDeps.current_path`` and matched against the packaged route
+    catalog — never echoed back to the client). ``search`` is accepted but
+    currently unused; extra keys the web client sends (``carrier_id``,
+    ``screen_id``, ``referrer``, ``manifest_version``, …) are ignored rather
+    than rejected, since Pydantic drops unknown fields on a plain
+    ``BaseModel`` by default.
+    """
+
+    pathname: str = Field(max_length=512, pattern=r"^/[^\s?#]*$")
+    search: str | None = Field(default=None, max_length=1024)
 
 
 class StreamRequest(BaseModel):
@@ -490,6 +725,10 @@ class StreamRequest(BaseModel):
         default=None,
         max_length=10,
         description="Optional file attachments (images, PDFs, text files).",
+    )
+    context: PageContext | None = Field(
+        default=None,
+        description="The page the web chat user is currently viewing.",
     )
 
     @model_validator(mode="after")
@@ -538,6 +777,116 @@ class GlobalConversationRead(BaseModel):
     archived_at: datetime | None
     created_at: datetime
     updated_at: datetime | None
+    last_message_at: datetime | None = None
+
+
+# ── Conversation history ──────────────────────────────────────────────────────
+#
+# Every chat entry that does not name a conversation starts a new one (fm-web
+# ``ChatPage``), so the list is the only way back to an earlier thread. It
+# therefore leaves out the conversations nobody wrote in — one is created on
+# every visit and they pushed real threads out of the page — sorts by the
+# newest message rather than by creation, and titles each from its first
+# question. All three are derived when read, so every existing conversation
+# gets them without a backfill.
+
+_TITLE_CHARS = 80
+# How much of the first message the title is cut from. A message can hold a
+# pasted document, and only its opening is ever shown; the margin covers the
+# whitespace the title collapses.
+_TITLE_SOURCE_CHARS = 400
+
+
+def _last_message_at() -> Any:
+    return (
+        select(func.max(ChatMessage.created_at))
+        .where(ChatMessage.conversation_id == ChatConversation.id)
+        .correlate(ChatConversation)
+        .scalar_subquery()
+    )
+
+
+def _first_user_message() -> Any:
+    return (
+        select(func.substr(ChatMessage.content, 1, _TITLE_SOURCE_CHARS))
+        .where(
+            ChatMessage.conversation_id == ChatConversation.id,
+            ChatMessage.role == "user",
+        )
+        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        .limit(1)
+        .correlate(ChatConversation)
+        .scalar_subquery()
+    )
+
+
+def _display_title(conv: ChatConversation, first_message: str | None) -> str | None:
+    if conv.title:
+        return conv.title
+    text = " ".join((first_message or "").split())
+    if not text:
+        return None
+    if len(text) <= _TITLE_CHARS:
+        return text
+    return text[: _TITLE_CHARS - 1].rstrip() + "…"
+
+
+async def _conversation_rows(
+    db: AsyncSession,
+    *where: Any,
+    only_with_messages: bool,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[tuple[ChatConversation, datetime | None, str | None]]:
+    """``(conversation, last_message_at, display title)``, newest activity first."""
+    last_at = _last_message_at()
+    stmt = select(
+        ChatConversation,
+        last_at.label("last_message_at"),
+        _first_user_message().label("first_message"),
+    ).where(*where)
+    if only_with_messages:
+        stmt = stmt.where(last_at.is_not(None))
+    stmt = stmt.order_by(last_at.desc(), ChatConversation.created_at.desc())
+    if limit is not None:
+        stmt = stmt.limit(limit).offset(offset)
+    rows = (await db.exec(stmt)).all()
+    return [
+        (conv, last_message_at, _display_title(conv, first_message))
+        for conv, last_message_at, first_message in rows
+    ]
+
+
+async def _page_of_messages(
+    db: AsyncSession,
+    conversation_id: UUID,
+    *,
+    limit: int,
+    offset: int,
+    tail: bool,
+) -> list[ChatMessage]:
+    """Messages oldest first; ``tail`` takes the page from the newest end."""
+    stmt = select(ChatMessage).where(ChatMessage.conversation_id == conversation_id)
+    if not tail:
+        stmt = (
+            stmt.order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list((await db.exec(stmt)).all())
+    stmt = (
+        stmt.order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return list(reversed((await db.exec(stmt)).all()))
+
+
+_TAIL_DESCRIPTION = (
+    "Return the newest `limit` messages (still oldest first) instead of the "
+    "oldest, so a long conversation opens on its latest turns. With it, "
+    "`offset` counts back from the newest message."
+)
 
 
 # ── Conversation endpoints ────────────────────────────────────────────────────
@@ -578,30 +927,30 @@ async def list_conversations(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
-    """List the current user's non-archived conversations for this client."""
-    stmt = (
-        select(ChatConversation)
-        .where(
-            ChatConversation.client_id == client.id,
-            ChatConversation.user_id == current_user.id,
-            ChatConversation.archived_at.is_(None),
-        )
-        .order_by(ChatConversation.created_at.desc())
-        .limit(limit)
-        .offset(offset)
+    """List the current user's non-archived conversations for this client.
+
+    Only conversations with at least one message, newest activity first.
+    """
+    rows = await _conversation_rows(
+        db,
+        ChatConversation.client_id == client.id,
+        ChatConversation.user_id == current_user.id,
+        ChatConversation.archived_at.is_(None),
+        only_with_messages=True,
+        limit=limit,
+        offset=offset,
     )
-    result = await db.exec(stmt)
-    convs = result.all()
     return [
         ConversationRead(
             id=c.id,
-            title=c.title,
+            title=title,
             model_spec=c.model_spec,
             archived_at=c.archived_at,
             created_at=c.created_at,
             updated_at=c.updated_at,
+            last_message_at=last_at,
         )
-        for c in convs
+        for c, last_at, title in rows
     ]
 
 
@@ -616,13 +965,20 @@ async def get_conversation(
     conv = await _get_conversation_or_404(
         db, conversation_id, client.id, current_user.id
     )
+    rows = await _conversation_rows(
+        db, ChatConversation.id == conv.id, only_with_messages=False
+    )
+    # Empty only if it was deleted between the two reads: answer from the row
+    # already held rather than raising.
+    _, last_at, title = rows[0] if rows else (conv, None, conv.title)
     return ConversationRead(
         id=conv.id,
-        title=conv.title,
+        title=title,
         model_spec=conv.model_spec,
         archived_at=conv.archived_at,
         created_at=conv.created_at,
         updated_at=conv.updated_at,
+        last_message_at=last_at,
     )
 
 
@@ -636,34 +992,14 @@ async def list_messages(
     current_user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    tail: bool = Query(default=False, description=_TAIL_DESCRIPTION),
 ) -> Any:
     """List messages in a conversation, oldest first."""
     await _get_conversation_or_404(db, conversation_id, client.id, current_user.id)
-
-    stmt = (
-        select(ChatMessage)
-        .where(ChatMessage.conversation_id == conversation_id)
-        .order_by(ChatMessage.created_at.asc())
-        .limit(limit)
-        .offset(offset)
+    msgs = await _page_of_messages(
+        db, conversation_id, limit=limit, offset=offset, tail=tail
     )
-    result = await db.exec(stmt)
-    msgs = result.all()
-    return [
-        MessageRead(
-            id=m.id,
-            conversation_id=m.conversation_id,
-            role=m.role,
-            content=m.content,
-            tool_name=m.tool_name,
-            model_spec=m.model_spec,
-            input_tokens=m.input_tokens,
-            output_tokens=m.output_tokens,
-            created_at=m.created_at,
-            attachments=m.attachments,
-        )
-        for m in msgs
-    ]
+    return [_message_read(m) for m in msgs]
 
 
 @conversation_router.post("/{conversation_id}/stream")
@@ -712,28 +1048,38 @@ async def stream_conversation(
     except ImportError:
         pass  # Usage service not yet installed — skip enforcement.
 
-    service = ChatService()
-    run = await service.prepare_run(
-        db=db,
-        client_id=client.id,
-        user=current_user,
-        conversation_id=conversation_id,
-        message=body.message,
-        files=[
-            {"filename": f.filename or "", "mediaType": f.mediaType} for f in body.files
-        ]
-        if body.files
-        else None,
-    )
+    run_claim = _claim_conversation_run(conversation_id)
+    try:
+        service = ChatService()
+        run = await service.prepare_run(
+            db=db,
+            client_id=client.id,
+            user=current_user,
+            conversation_id=conversation_id,
+            message=body.message,
+            files=[
+                {"filename": f.filename or "", "mediaType": f.mediaType}
+                for f in body.files
+            ]
+            if body.files
+            else None,
+        )
 
-    return _build_streaming_response(
-        db,
-        service,
-        run,
-        file_parts=body.files,
-        client_id=client.id,
-        user_id=current_user.id,
-    )
+        return _build_streaming_response(
+            db,
+            service,
+            run,
+            file_parts=body.files,
+            client_id=client.id,
+            user_id=current_user.id,
+            page_context=body.context,
+            run_claim=run_claim,
+        )
+    except BaseException:
+        # Nothing is streaming if we never got a response out the door — the
+        # producer task that would otherwise release the claim does not exist.
+        run_claim.release()
+        raise
 
 
 @conversation_router.delete("/{conversation_id}", status_code=204)
@@ -849,28 +1195,30 @@ async def list_global_conversations(
 ) -> Any:
     """List current user's global conversations (client_id IS NULL).
 
+    Only conversations with at least one message, newest activity first.
     Archived conversations are excluded unless ``include_archived=true`` is passed.
     """
-    stmt = select(ChatConversation).where(
+    where = [
         ChatConversation.client_id.is_(None),
         ChatConversation.user_id == current_user.id,
-    )
+    ]
     if not include_archived:
-        stmt = stmt.where(ChatConversation.archived_at.is_(None))
-    stmt = stmt.order_by(ChatConversation.created_at.desc()).limit(limit).offset(offset)
-    result = await db.exec(stmt)
-    convs = result.all()
+        where.append(ChatConversation.archived_at.is_(None))
+    rows = await _conversation_rows(
+        db, *where, only_with_messages=True, limit=limit, offset=offset
+    )
     return [
         GlobalConversationRead(
             id=c.id,
             user_id=c.user_id,
-            title=c.title,
+            title=title,
             model_spec=c.model_spec,
             archived_at=c.archived_at,
             created_at=c.created_at,
             updated_at=c.updated_at,
+            last_message_at=last_at,
         )
-        for c in convs
+        for c, last_at, title in rows
     ]
 
 
@@ -884,14 +1232,21 @@ async def get_global_conversation(
 ) -> Any:
     """Fetch a single global conversation by ID."""
     conv = await _get_global_conversation_or_404(db, conversation_id, current_user.id)
+    rows = await _conversation_rows(
+        db, ChatConversation.id == conv.id, only_with_messages=False
+    )
+    # Empty only if it was deleted between the two reads: answer from the row
+    # already held rather than raising.
+    _, last_at, title = rows[0] if rows else (conv, None, conv.title)
     return GlobalConversationRead(
         id=conv.id,
         user_id=conv.user_id,
-        title=conv.title,
+        title=title,
         model_spec=conv.model_spec,
         archived_at=conv.archived_at,
         created_at=conv.created_at,
         updated_at=conv.updated_at,
+        last_message_at=last_at,
     )
 
 
@@ -905,34 +1260,14 @@ async def list_global_messages(
     current_user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    tail: bool = Query(default=False, description=_TAIL_DESCRIPTION),
 ) -> Any:
     """List messages in a global conversation, oldest first."""
     await _get_global_conversation_or_404(db, conversation_id, current_user.id)
-
-    stmt = (
-        select(ChatMessage)
-        .where(ChatMessage.conversation_id == conversation_id)
-        .order_by(ChatMessage.created_at.asc())
-        .limit(limit)
-        .offset(offset)
+    msgs = await _page_of_messages(
+        db, conversation_id, limit=limit, offset=offset, tail=tail
     )
-    result = await db.exec(stmt)
-    msgs = result.all()
-    return [
-        MessageRead(
-            id=m.id,
-            conversation_id=m.conversation_id,
-            role=m.role,
-            content=m.content,
-            tool_name=m.tool_name,
-            model_spec=m.model_spec,
-            input_tokens=m.input_tokens,
-            output_tokens=m.output_tokens,
-            created_at=m.created_at,
-            attachments=m.attachments,
-        )
-        for m in msgs
-    ]
+    return [_message_read(m) for m in msgs]
 
 
 @global_conversation_router.post("/conversations/{conversation_id}/stream")
@@ -951,23 +1286,35 @@ async def stream_global_conversation(
 
     await _get_global_conversation_or_404(db, conversation_id, current_user.id)
 
-    service = ChatService()
-    run = await service.prepare_run(
-        db=db,
-        client_id=None,
-        user=current_user,
-        conversation_id=conversation_id,
-        message=body.message,
-        files=[
-            {"filename": f.filename or "", "mediaType": f.mediaType} for f in body.files
-        ]
-        if body.files
-        else None,
-    )
+    run_claim = _claim_conversation_run(conversation_id)
+    try:
+        service = ChatService()
+        run = await service.prepare_run(
+            db=db,
+            client_id=None,
+            user=current_user,
+            conversation_id=conversation_id,
+            message=body.message,
+            files=[
+                {"filename": f.filename or "", "mediaType": f.mediaType}
+                for f in body.files
+            ]
+            if body.files
+            else None,
+        )
 
-    return _build_streaming_response(
-        db, service, run, file_parts=body.files, user_id=current_user.id
-    )
+        return _build_streaming_response(
+            db,
+            service,
+            run,
+            file_parts=body.files,
+            user_id=current_user.id,
+            page_context=body.context,
+            run_claim=run_claim,
+        )
+    except BaseException:
+        run_claim.release()
+        raise
 
 
 @global_conversation_router.delete("/conversations/{conversation_id}", status_code=204)
@@ -1037,6 +1384,8 @@ def _build_streaming_response(
     file_parts: list[FilePartInput] | None = None,
     client_id: int | None = None,
     user_id: int | None = None,
+    page_context: PageContext | None = None,
+    run_claim: _RunClaim | None = None,
 ) -> StreamingResponse:
     """Build a ``StreamingResponse`` that streams Vercel AI SSE frames.
 
@@ -1057,6 +1406,13 @@ def _build_streaming_response(
             (non-carrier) conversations.
         user_id: Owning user id; forwarded to ``persist_result`` for the
             same reason.
+        page_context: The page the web chat user is currently viewing, if
+            the client sent one. Backfilled onto
+            ``PlatformDeps.current_path`` (pathname only — never ``search``)
+            for older-pin safety.
+        run_claim: The conversation's run slot taken by the endpoint. Released
+            when the producer task ends, however it ends, so a follow-up turn
+            is accepted the moment this one is over and not before.
     """
     from pydantic_ai.exceptions import UsageLimitExceeded  # noqa: PLC0415
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter  # noqa: PLC0415
@@ -1083,6 +1439,17 @@ def _build_streaming_response(
     # Merged onto the assistant message's ``attachments`` column at
     # end-of-stream so a page reload re-renders the cards from the DB.
     emitted_file_cards: list[dict[str, str]] = []
+
+    # Approval cards for actions Molly asked the person in this conversation to
+    # decide, one per action. Persisted beside the file cards.
+    emitted_action_cards: list[dict[str, Any]] = []
+
+    # Dedupe guard: ``get_task_guide`` may be called more than once for the
+    # same guide within a single turn (e.g. the model re-checks itself); the
+    # UI only needs the card once per stream. Persistence of the card is out
+    # of scope for phase 1 — the assistant message's markdown numbered steps
+    # (already required for Telegram) are what survives a page reload.
+    emitted_guide_cards: list[dict[str, Any]] = []
 
     async def _emit_narration(text: str) -> None:
         """Push a Vercel AI v5 ``data-narration`` UIMessageStream chunk.
@@ -1159,6 +1526,208 @@ def _build_streaming_response(
             )
         )
 
+    async def _emit_action_card(payload: dict[str, Any]) -> None:
+        """Push a Vercel AI v5 ``data-action-card`` chunk for an action awaiting approval.
+
+        ``fleetmule_agents`` calls ``deps.action_card_callback`` with the gate's
+        answer when a write Molly makes is held for approval — the body the
+        policy middleware answers with. ``action_id`` and ``carrier_id`` (ints)
+        and ``code``, ``status``, ``mode`` and ``summary`` (non-empty strings)
+        are required; anything else is logged and dropped so a misbehaving tool
+        can't sink the whole stream.
+
+        One card per action: the same proposal returned again replaces its
+        card. Persisted with the file cards (see ``_on_complete``) so a reload
+        shows it, while the browser reads the action's live state by id.
+        """
+        if not isinstance(payload, dict):
+            logger.warning(
+                "chat_action_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="not_a_dict",
+                payload_type=type(payload).__name__,
+            )
+            return
+        ids = [payload.get("action_id"), payload.get("carrier_id")]
+        texts = [payload.get(key) for key in ("code", "status", "mode", "summary")]
+        if not all(
+            isinstance(value, int) and not isinstance(value, bool) for value in ids
+        ) or not all(isinstance(value, str) and value for value in texts):
+            logger.warning(
+                "chat_action_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_bad_fields",
+                keys=sorted(str(k) for k in payload),
+            )
+            return
+
+        def _optional_text(key: str) -> str | None:
+            value = payload.get(key)
+            return value if isinstance(value, str) else None
+
+        warning = payload.get("duplicate_warning")
+        card = {
+            "action_id": payload["action_id"],
+            "carrier_id": payload["carrier_id"],
+            "code": payload["code"],
+            "status": payload["status"],
+            "mode": payload["mode"],
+            "summary": payload["summary"],
+            "message": _optional_text("message") or "",
+            "expires_at": _optional_text("expires_at"),
+            "execute_after": _optional_text("execute_after"),
+            "duplicate_warning": warning if isinstance(warning, dict) else None,
+        }
+        emitted_action_cards[:] = [
+            c for c in emitted_action_cards if c["action_id"] != card["action_id"]
+        ]
+        emitted_action_cards.append(card)
+        await queue.put(
+            _encode_ui_message_chunk(
+                {
+                    "type": "data-action-card",
+                    "data": card,
+                    "transient": True,
+                }
+            )
+        )
+
+    async def _emit_credential_prompt(payload: dict[str, Any]) -> str:
+        """Push a ``data-credential-prompt`` chunk carrying a setup link.
+
+        Web chat has no bot layer to step in front of the model for one
+        message, so the single-use link *is* this surface's answer: the
+        password is typed into a page instead of into the conversation, and
+        never crosses the chat transport at all.
+
+        Returns the line the agent relays. Always transient and never persisted
+        onto the assistant message: a bearer capability to set this carrier's
+        portal password must not survive in a conversation anyone reloads —
+        unlike the file and action cards beside it, which are meant to.
+
+        A malformed payload is refused rather than dropped: every other emitter
+        here logs and returns, because losing a card costs a render. Losing
+        this one costs the person the only way they had to answer, while the
+        model tells them they were asked.
+        """
+        setup_url = payload.get("setup_url") if isinstance(payload, dict) else None
+        portal = payload.get("portal") if isinstance(payload, dict) else None
+        if not isinstance(setup_url, str) or not isinstance(portal, str) or not portal:
+            logger.warning(
+                "chat_credential_prompt_invalid_payload",
+                conversation_id=str(conversation_id),
+                keys=sorted(str(k) for k in payload)
+                if isinstance(payload, dict)
+                else [],
+            )
+            return (
+                "[ERROR:PROMPT_FAILED] I couldn't put a secure prompt in front "
+                "of them. Ask them to add the login under Settings → "
+                "Credentials."
+            )
+        await queue.put(
+            _encode_ui_message_chunk(
+                {
+                    "type": "data-credential-prompt",
+                    "data": {
+                        "portal": portal,
+                        "setup_url": setup_url,
+                        "fields": [str(f) for f in (payload.get("fields") or []) if f],
+                        "expires_at": payload.get("expires_at"),
+                    },
+                    "transient": True,
+                }
+            )
+        )
+        return (
+            f"I've put a secure {portal} sign-in form in this chat — it opens "
+            "once, expires shortly, and what they type goes straight to the "
+            "vault. I never see it. Tell them to use that rather than typing "
+            "it here."
+        )
+
+    async def _emit_guide_card(payload: dict[str, Any]) -> None:
+        """Push a Vercel AI v5 ``data-guide`` chunk for an interactive guide.
+
+        ``get_task_guide`` (support sub-agent, fleetmule-agents) calls
+        ``deps.guide_callback`` with a superset payload —
+        ``{guide_id, title, start_url, steps:[{n, screen_id, screen_title,
+        action_id, label, text, url|null, needs?, permission?}]}`` — which is
+        passed through unchanged after validation; this route never reshapes
+        it. Only ``guide_id`` (non-empty str), ``title`` (non-empty str) and
+        a non-empty ``steps`` list — each step a dict with an int ``n`` and a
+        str ``text`` — are required; anything else is logged and dropped so
+        a misbehaving tool can't sink the whole stream.
+
+        Deduped per stream on ``guide_id``: a guide already emitted this
+        turn is not re-sent, matching the file-card accumulator's shape.
+
+        ``transient=True`` — same rationale as ``_emit_file_card``: phase 1
+        persistence is the markdown numbered steps already required for
+        Telegram, not the card itself (deferred to a later core change).
+        """
+        if not isinstance(payload, dict):
+            logger.warning(
+                "chat_guide_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="not_a_dict",
+                payload_type=type(payload).__name__,
+            )
+            return
+        guide_id = payload.get("guide_id")
+        title = payload.get("title")
+        steps = payload.get("steps")
+        if not isinstance(guide_id, str) or not guide_id:
+            logger.warning(
+                "chat_guide_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_bad_guide_id",
+                keys=sorted(str(k) for k in payload),
+            )
+            return
+        if not isinstance(title, str) or not title:
+            logger.warning(
+                "chat_guide_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_bad_title",
+                guide_id=guide_id,
+            )
+            return
+        if not isinstance(steps, list) or not steps:
+            logger.warning(
+                "chat_guide_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_empty_steps",
+                guide_id=guide_id,
+            )
+            return
+        for step in steps:
+            if (
+                not isinstance(step, dict)
+                or not isinstance(step.get("n"), int)
+                or not isinstance(step.get("text"), str)
+                or not step.get("text")
+            ):
+                logger.warning(
+                    "chat_guide_card_invalid_payload",
+                    conversation_id=str(conversation_id),
+                    reason="bad_step",
+                    guide_id=guide_id,
+                )
+                return
+        if any(c.get("guide_id") == guide_id for c in emitted_guide_cards):
+            return
+        emitted_guide_cards.append(payload)
+        await queue.put(
+            _encode_ui_message_chunk(
+                {
+                    "type": "data-guide",
+                    "data": payload,
+                    "transient": True,
+                }
+            )
+        )
+
     # Wire the streaming callbacks onto PlatformDeps so fleetmule_agents can
     # stream sub-agent narration and hand file cards back to the UI. Mutating
     # in place is safe: prepare_run() constructs PlatformDeps with both
@@ -1194,6 +1763,57 @@ def _build_streaming_response(
         frontend_base_url = _settings_module.get_settings().FRONTEND_BASE_URL
         if frontend_base_url:
             run.platform_deps.frontend_base_url = frontend_base_url
+
+    # Page-aware support: the web chat sends the pathname of the page the
+    # user is currently viewing (see ``PageContext``) so the support
+    # sub-agent's tools can say "you're already on Settings → Team" instead
+    # of always sending a link. Only the pathname (never ``search``) is
+    # handed to the agent; it is matched against the packaged route catalog
+    # and never echoed back to the client. ``current_path`` postdates the
+    # currently-pinned ``fleetmule-agents`` tag, so this is ``hasattr``-guarded
+    # like ``bot_api_key``/``frontend_base_url`` above — deploying this route
+    # before the agents pin bump lands is safe. Only fill in when unset, so
+    # a caller-supplied value (or a future core default) is never overwritten.
+    if (
+        page_context is not None
+        and hasattr(run.platform_deps, "current_path")
+        and getattr(run.platform_deps, "current_path", None) is None
+    ):
+        run.platform_deps.current_path = page_context.pathname
+
+    # Lets ``get_task_guide`` (support sub-agent) push an interactive
+    # ``data-guide`` card down the SSE stream instead of only returning
+    # numbered markdown steps. ``guide_callback`` postdates the
+    # currently-pinned ``fleetmule-agents`` tag — same ``hasattr`` guard and
+    # only-fill-when-unset rule as ``current_path`` above.
+    if (
+        hasattr(run.platform_deps, "guide_callback")
+        and getattr(run.platform_deps, "guide_callback", None) is None
+    ):
+        run.platform_deps.guide_callback = _emit_guide_card
+
+    # Lets a write Molly makes that waits on a person's approval put the card
+    # in front of the person in this conversation. ``action_card_callback``
+    # postdates the currently-pinned ``fleetmule-agents`` tag — same
+    # ``hasattr`` guard and only-fill-when-unset rule as ``guide_callback``.
+    if (
+        hasattr(run.platform_deps, "action_card_callback")
+        and getattr(run.platform_deps, "action_card_callback", None) is None
+    ):
+        run.platform_deps.action_card_callback = _emit_action_card
+
+    # Lets ``start_portal_login_setup`` collect a portal password without it
+    # entering the conversation: the link goes down the stream and the person
+    # types into a page. ``credential_prompt_callback`` postdates the currently
+    # pinned ``fleetmule-agents`` tag — same ``hasattr`` guard and
+    # only-fill-when-unset rule as ``action_card_callback`` above. Without it
+    # the tool is filtered off this surface entirely rather than offered and
+    # then failed.
+    if (
+        hasattr(run.platform_deps, "credential_prompt_callback")
+        and getattr(run.platform_deps, "credential_prompt_callback", None) is None
+    ):
+        run.platform_deps.credential_prompt_callback = _emit_credential_prompt
 
     # Lets the orchestrator hand a long job to the background worker instead
     # of making the user wait for it. Wired only with a known user and a
@@ -1342,6 +1962,28 @@ def _build_streaming_response(
             adapter = VercelAIAdapter(
                 agent=run.orchestrator,
                 run_input=submit_msg,
+                # The adapter's default, ``"server"``, installs pydantic-ai's
+                # ``ReinjectSystemPrompt(replace_existing=True)`` on the run.
+                # That capability drops every ``ModelRequest`` left with no
+                # parts — and pydantic-ai's own empty-response recovery
+                # re-enters the model with exactly such a request
+                # (``ModelRequest(parts=[])``) when a leg answers with zero
+                # parts, which gemini-2.5-flash does for some prompts
+                # (finish_reason STOP, no content). The processed history then
+                # ends in the empty ``ModelResponse`` and the run dies before
+                # any further model call with ``UserError("Processed history
+                # must end with a ModelRequest")`` — QA bug #7, "Where do I
+                # invite someone to my team?" from the dashboard.
+                #
+                # ``"client"`` skips the capability, and nothing is lost: the
+                # orchestrator carries its prompt as ``instructions`` (re-sent
+                # on every request regardless of history) and has no
+                # ``system_prompt`` to reinject; and the only UI message the
+                # adapter ever sees is the one ``_build_submit_message``
+                # composed from ``body.message`` — the browser's message list
+                # never reaches this endpoint, so there is no client-authored
+                # system prompt to strip either.
+                manage_system_prompt="client",
             )
 
             async def _on_complete(result: Any) -> None:
@@ -1363,10 +2005,11 @@ def _build_streaming_response(
                     )
                     return
 
-                if not emitted_file_cards:
+                if not emitted_file_cards and not emitted_action_cards:
                     return
                 # Stored shape matches the frontend ``ChatAttachment`` schema
                 # so the DB refetch replaces the in-flight cards seamlessly.
+                # Approval cards share the column, marked with ``kind``.
                 try:
                     assistant_msg.attachments = [
                         {
@@ -1375,6 +2018,9 @@ def _build_streaming_response(
                             "url": c["signed_url"],
                         }
                         for c in emitted_file_cards
+                    ] + [
+                        {**card, "kind": ACTION_CARD_KIND}
+                        for card in emitted_action_cards
                     ]
                     await assistant_msg.save(db)
                 except Exception:
@@ -1385,6 +2031,57 @@ def _build_streaming_response(
                     )
 
             event_stream = adapter.build_event_stream()
+
+            async def _on_run_error(error: Exception) -> AsyncIterator[Any]:
+                """Log, mark, and tombstone a failure raised inside the run.
+
+                ``UIEventStream.transform_stream`` catches every exception
+                the agent run raises and hands it to ``on_error`` to become
+                the client ``error`` chunk — so the ``except`` blocks below
+                only ever see failures from *outside* the adapter. Without
+                this hook a mid-run crash reached the browser as a toast
+                carrying the raw exception text, persisted no assistant row,
+                and left no server-side trace at all: the request logged
+                ``chat_stream_completed`` with HTTP 200. Replaces the
+                adapter's default (``ErrorChunk(str(error))``) so the wire
+                text matches the paths below and never echoes internals.
+                """
+                from pydantic_ai.ui.vercel_ai.response_types import (  # noqa: PLC0415
+                    ErrorChunk,
+                )
+
+                if isinstance(error, UsageLimitExceeded):
+                    logger.warning(
+                        "chat_usage_limit_exceeded",
+                        conversation_id=str(conversation_id),
+                    )
+                    mark_turn_failed("usage_limit")
+                    error_text = _USAGE_LIMIT_ERROR_TEXT
+                else:
+                    logger.error(
+                        "chat_stream_failed",
+                        conversation_id=str(conversation_id),
+                        error_type=type(error).__name__,
+                        exc_info=error,
+                    )
+                    mark_turn_failed("agent_run_error")
+                    error_text = _GENERIC_ERROR_TEXT
+                try:
+                    await service.persist_error_tombstone(
+                        db, conversation_id, client_id=client_id, user_id=user_id
+                    )
+                except Exception:
+                    logger.warning(
+                        "chat_error_tombstone_failed",
+                        conversation_id=str(conversation_id),
+                        exc_info=True,
+                    )
+                yield ErrorChunk(error_text=error_text)
+
+            # Instance override: ``transform_stream`` resolves ``self.on_error``
+            # at call time, so this shadows the class method for this stream.
+            event_stream.on_error = _on_run_error
+
             native_stream = adapter.run_stream_native(
                 message_history=run.pydantic_history,
                 deps=run.platform_deps,
@@ -1423,13 +2120,7 @@ def _build_streaming_response(
             # via useChat().error / onError.
             await queue.put(
                 _encode_ui_message_chunk(
-                    {
-                        "type": "error",
-                        "errorText": (
-                            "Usage limit reached for this session. "
-                            "Please start a new conversation."
-                        ),
-                    }
+                    {"type": "error", "errorText": _USAGE_LIMIT_ERROR_TEXT}
                 )
             )
             await service.persist_error_tombstone(
@@ -1444,10 +2135,7 @@ def _build_streaming_response(
             mark_turn_failed("stream_error")
             await queue.put(
                 _encode_ui_message_chunk(
-                    {
-                        "type": "error",
-                        "errorText": "An unexpected error occurred. Please try again.",
-                    }
+                    {"type": "error", "errorText": _GENERIC_ERROR_TEXT}
                 )
             )
             await service.persist_error_tombstone(
@@ -1465,6 +2153,13 @@ def _build_streaming_response(
     producer_task = asyncio.create_task(
         _producer(), name=f"chat-producer-{conversation_id}"
     )
+    if run_claim is not None:
+        # The claim lives exactly as long as the run: completed, failed, or
+        # cancelled by a disconnect, the task's end is the run's end — the
+        # assistant row or tombstone is already written by then. The consumer
+        # releases synchronously once it has awaited the task (below); this
+        # callback covers a response body that is never iterated at all.
+        producer_task.add_done_callback(lambda _task: run_claim.release())
 
     async def _event_generator() -> AsyncIterator[str]:
         """Drain the queue to the client, emitting idle-keepalive SSE comments.
@@ -1507,6 +2202,8 @@ def _build_streaming_response(
                 pass
             except Exception as exc:
                 logger.debug("chat_producer_cleanup_error", error=str(exc))
+            if run_claim is not None:
+                run_claim.release()
             logger.info(
                 "chat_stream_completed",
                 conversation_id=str(conversation_id),

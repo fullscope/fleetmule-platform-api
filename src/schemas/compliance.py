@@ -141,6 +141,31 @@ class CarrierSafetyOverview(BaseModel):
     out_of_service_date: str | None = None
     driver_oos_rate_national_average: str | None = None
     vehicle_oos_rate_national_average: str | None = None
+    iss_recommendation: str | None = None
+    iss_recommendation_reason: str | None = None
+
+    # ISS-CSA inspection value, 1–100 (FMCSA/Volpe ISS-CSA algorithm, Figure 1).
+    # A priority value, not a percentile — see docs/iss_algorithm.pdf.
+    iss_numeric: int | None = None
+    iss_threshold: int | None = None
+    iss_band: Literal["inspect", "optional", "pass"] | None = None
+    iss_band_label: str | None = None
+    iss_band_meaning: str | None = None
+    iss_exceeds_threshold: bool | None = None
+
+
+class OutOfServiceTier(BaseModel):
+    """One OOS tier (vehicle/driver/hazmat) against its own national average."""
+
+    tier_key: Literal["vehicle", "driver", "hazmat"]
+    label: str
+    rate: float | None = None
+    national_average: float | None = None
+    above_national_average: bool | None = None
+    oos_count: int | None = None
+    # The rate's denominator. 0 means never inspected in this tier, in which
+    # case `rate` is null rather than 0.0 — see fleetmule-core's mapping.
+    inspection_count: int | None = None
 
 
 class ComplianceBasicsResponse(BaseModel):
@@ -154,6 +179,8 @@ class ComplianceBasicsResponse(BaseModel):
     crashes_tow: int | None = None
     carrier_overview: CarrierSafetyOverview | None = None
     source: Literal["fmcsa", "socrata_sms", "computed", "mixed"] | None = None
+    sms_snapshot_date: str | None = None
+    oos_tiers: list[OutOfServiceTier] = []
 
 
 class BasicPercentileScore(BaseModel):
@@ -634,6 +661,61 @@ class BasicPredictionResponse(BaseModel):
     computed_at: datetime
     assumptions: BasicPredictionAssumptions
     months: list[BasicPredictionMonth] = []
+
+
+# ---------------------------------------------------------------------------
+# BASIC measure history (published SMS month-end measures)
+# ---------------------------------------------------------------------------
+
+
+class BasicMeasureHistoryPoint(BaseModel):
+    """One calendar month of published SMS measures.
+
+    Measures only. The upstream month-end history carries a percentile on its
+    newest row alone, so there is no percentile series to report here.
+    """
+
+    period: str
+    """Calendar month as ``YYYY-MM``."""
+
+    snapshot_date: date | None = None
+    """Month-end date the measures were published for; ``None`` for a gap month."""
+
+    measures: dict[str, float] = {}
+    """Measure keyed by BASIC ``category_key``. Empty for a gap month."""
+
+
+class BasicsMeasureHistoryResponse(BaseModel):
+    """Response for GET /compliance/basics/history.
+
+    ``available`` is false — with an empty ``points`` list and a 200 — when no
+    source has history for the carrier. When CarrierOK is the missing one a
+    refresh is enqueued, so the same request a minute later may succeed.
+    """
+
+    carrier_id: int
+    window_months: int
+    points: list[BasicMeasureHistoryPoint] = []
+
+    source: str | None = None
+    """Which upstream answered. Diagnostic — surfaces should read
+    ``provenance`` rather than matching on a vendor name."""
+
+    provenance: Literal["published", "computed"] | None = None
+    """Narrower than core, deliberately: ``basics_history_window`` types these
+    as plain ``str``, so this schema is the enforcement point for that
+    constant. A third provenance added core-side surfaces here as a 500
+    ``ResponseValidationError`` rather than a degraded field — add it to this
+    Literal in the same change. ``test_source_constants_are_stable`` pins the
+    pair core-side.
+
+    ``published`` = FMCSA's own measures, relayed. ``computed`` = re-derived
+    from FMCSA inputs by a third party, and must be labelled as such: the two
+    are on the same scale but will not always agree, and they label months by
+    different conventions, so a series of one kind is never comparable
+    month-for-month against the other."""
+
+    available: bool = False
 
 
 # ---------------------------------------------------------------------------

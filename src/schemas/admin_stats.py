@@ -9,7 +9,7 @@ the MCP tool surface).
 
 from datetime import datetime
 
-from fleetmule_core.models.carrier import AuthorityStatus
+from fleetmule_core.models.carrier import AuthorityStatus, CarrierLifecycleStatus
 from sqlmodel import SQLModel
 
 
@@ -42,6 +42,7 @@ class HierarchyCarrier(SQLModel):
     member_count: int = 0
     owner_balance_cents: int | None = None  # None = owner has no billing account
     created_at: datetime
+    status: CarrierLifecycleStatus = CarrierLifecycleStatus.active
 
 
 class HierarchyMembership(SQLModel):

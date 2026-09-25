@@ -1,13 +1,17 @@
 """Integration tests for the scheduled tasks (automations) endpoints."""
 
+import importlib.util
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.scheduled_task import (
+    RunStatus,
     ScheduledTask,
+    ScheduledTaskRun,
     ScheduledTaskStatus,
     ScheduledTaskType,
 )
@@ -782,6 +786,82 @@ class TestScheduledTaskTrigger:
         assert data["client_id"] == carrier.id
 
     @pytest.mark.asyncio
+    async def test_a_run_that_could_not_be_queued_is_closed_not_left_pending(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Nothing would ever execute it, and ``pending`` reads as still to come.
+
+        The response's ``error_message`` is not asserted: the read schema
+        replaces every run's message with a generic one.
+        """
+        carrier = await _make_carrier(db, "1235004")
+        await _add_membership(db, admin_user, carrier)
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Unqueued Trigger Task",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+            },
+        )
+        task_id = create_resp.json()["id"]
+
+        from src.workers.tasks.automation_runner import execute_automation
+
+        with patch.object(
+            execute_automation, "delay", side_effect=ConnectionError("broker down")
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}/trigger",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["status"] == "failed"
+        assert data["started_at"] is not None
+        assert data["started_at"] == data["finished_at"]
+        run = await db.get(ScheduledTaskRun, data["id"])
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+
+    @pytest.mark.asyncio
+    async def test_a_run_a_runner_already_took_is_not_closed(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A publish can raise after the broker took the message, and by the time
+        the route closes the run a runner may be working it."""
+        from fleetmule_core.models.scheduled_task import TriggeredBy
+
+        from src.workers.run_failure import close_unqueued_run
+
+        carrier = await _make_carrier(db, "1235005")
+        await _add_membership(db, admin_user, carrier)
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Already Taken Task",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+            },
+        )
+        run = ScheduledTaskRun(
+            scheduled_task_id=create_resp.json()["id"],
+            client_id=carrier.id,
+            status=RunStatus.running,
+            started_at=datetime.now(UTC),
+            triggered_by=TriggeredBy.manual,
+        )
+        await run.save(db)
+
+        await close_unqueued_run(db, run)
+
+        assert run.status is RunStatus.running
+        assert (run.error_message, run.finished_at) == (None, None)
+
+    @pytest.mark.asyncio
     async def test_trigger_nonexistent_task_returns_404(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
@@ -868,6 +948,100 @@ class TestScheduledTaskRuns:
         assert all(r["scheduled_task_id"] == task_id for r in data)
         assert all(r["triggered_by"] == "manual" for r in data)
         assert all(r["status"] == "pending" for r in data)
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        importlib.util.find_spec("fleetmule_core.models.domain_event") is None,
+        reason="fleetmule-core pin predates domain_events",
+    )
+    async def test_a_run_names_the_event_that_caused_it(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The far end of the event-driven run: the UI shows the occurrence.
+
+        The column and the UI can both be right while the *read schema* omits
+        the field — and then the API simply never sends it. Nothing errors: the
+        browser reads ``undefined`` where its type promised a number, and the
+        run history says "(event #undefined)".
+        """
+        from fleetmule_core.models.domain_event import DomainEvent
+        from fleetmule_core.models.scheduled_task import (
+            RunStatus,
+            ScheduledTaskRun,
+            TriggeredBy,
+        )
+
+        carrier = await _make_carrier(db, "1236003")
+        await _add_membership(db, admin_user, carrier)
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Event Driven Task",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+            },
+        )
+        task_id = create_resp.json()["id"]
+
+        event = DomainEvent(
+            client_id=carrier.id, event_type="hiring_step_blocked", entity_type="driver"
+        )
+        await event.save(db)
+        await ScheduledTaskRun(
+            scheduled_task_id=task_id,
+            client_id=carrier.id,
+            status=RunStatus.success,
+            triggered_by=TriggeredBy.event,
+            trigger_event_id=event.id,
+        ).save(db)
+        await db.commit()
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}/runs",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        run = response.json()[0]
+        assert run["triggered_by"] == "event"
+        assert run["trigger_event_id"] == event.id
+
+    @pytest.mark.asyncio
+    async def test_a_scheduled_run_reports_no_event_rather_than_omitting_it(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """One representation for "no event": ``null``, present in the body.
+
+        A missing key and a null are different values to the client, and the
+        one that renders "(event #undefined)" is the missing one.
+        """
+        carrier = await _make_carrier(db, "1236004")
+        await _add_membership(db, admin_user, carrier)
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Manual Task",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+            },
+        )
+        task_id = create_resp.json()["id"]
+        await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}/trigger",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}/runs",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        run = response.json()[0]
+        assert "trigger_event_id" in run
+        assert run["trigger_event_id"] is None
 
     @pytest.mark.asyncio
     async def test_list_runs_empty_before_any_trigger(

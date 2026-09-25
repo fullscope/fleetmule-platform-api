@@ -48,7 +48,7 @@ def ensure_worker_agents_configured() -> None:
 
 
 def build_unattended_run_model(model_spec: str):
-    """Build the per-run ``FallbackModel``: smart model first, chain fallback.
+    """Build the per-run chain: smart model first, the shared chain behind it.
 
     ``chain`` is built fresh via ``build_chat_model_chain()`` (NOT the
     ``lru_cache``-memoised ``get_chat_model_chain()`` accessor) because this
@@ -64,6 +64,9 @@ def build_unattended_run_model(model_spec: str):
     from fleetmule_agents.core.model_factory import (  # noqa: PLC0415
         _build_single_model,
     )
+    from fleetmule_core.services.chat.empty_aware_fallback import (  # noqa: PLC0415
+        EmptyAwareFallbackModel,
+    )
     from fleetmule_core.services.chat.model_chain import (  # noqa: PLC0415
         build_chat_model_chain,
     )
@@ -77,11 +80,10 @@ def build_unattended_run_model(model_spec: str):
         ModelAPIError,
         UnexpectedModelBehavior,
     )
-    from pydantic_ai.models.fallback import FallbackModel  # noqa: PLC0415
 
     chain = build_chat_model_chain()
 
-    # Every leg the FallbackModel might fall through from must also appear in
+    # Every leg the chain might fall through from must also appear in
     # RetryingModel's own retry set — keep in sync with
     # fleetmule_core.services.chat.model_chain.build_chat_model_chain().
     fallback_on = (
@@ -102,7 +104,28 @@ def build_unattended_run_model(model_spec: str):
             max_attempts=core_settings.CHAT_PER_MODEL_RETRIES,
             backoff_ms=core_settings.CHAT_RETRY_BACKOFF_MS,
         )
-        return FallbackModel(smart, chain, fallback_on=fallback_on)
+        # ``fallback_on`` above covers exceptions only, and the smart leg can
+        # also fail by *returning*: a content filter comes back as an empty
+        # response carrying ``finish_reason="content_filter"``, which a plain
+        # ``FallbackModel`` accepts as a success and hands to the agent graph
+        # to die on, with the chain behind it untried (ENG-793).
+        # ``EmptyAwareFallbackModel`` is the class the inner chain is already
+        # built from, and which legs it passes over is its rule, not ours.
+        #
+        # Two things change here, on different schedules.  The refusal skip
+        # waits on the fleetmule-core pin, whose rule still keeps a refused
+        # leg today.  The zero-part skip is live now, and is not a no-op: such
+        # a response used to reach the agent graph, whose empty-response
+        # recovery resubmitted through this same chain and so gave the smart
+        # model another go.  It is now passed over instead — ``RetryingModel``
+        # does not retry an empty response — and the rest of the run completes
+        # on the chain's cheaper model, with ``chat_chain_leg_empty_response``
+        # the only trace.  For an unattended run that is the trade we want: a
+        # degraded answer beats a dead turn nobody is watching.
+        #
+        # Either way the last leg — ``chain`` — is never skipped, so its own
+        # error still reaches the caller.
+        return EmptyAwareFallbackModel(smart, chain, fallback_on=fallback_on)
     except Exception:
         logger.warning(
             "unattended_smart_model_build_failed",

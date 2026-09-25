@@ -398,6 +398,78 @@ class TestExecuteAutomationAsync:
         assert mock_run.output_data == {"key": "val"}
         assert mock_run.finished_at is not None
 
+    async def test_a_failed_run_started_over_keeps_nothing_of_its_failure(self):
+        """A trigger that could not confirm its run was queued closes it failed,
+        and a runner can still receive it. Run to success, it carries no
+        failure message — which the read schema would show as a failure."""
+        from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
+
+        mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
+        closed = datetime.now(UTC) - timedelta(minutes=1)
+        mock_run = _make_run(status=RunStatus.failed, started_at=closed)
+        mock_run.finished_at = closed
+        mock_run.duration_ms = 0
+        mock_run.error_message = "Couldn't confirm this run was queued."
+        statuses: list = []
+
+        mock_db = AsyncMock()
+
+        def _get_side_effect(model_class, obj_id):
+            from fleetmule_core.models.scheduled_task import (
+                ScheduledTask,
+                ScheduledTaskRun,
+            )
+
+            if model_class is ScheduledTask:
+                return mock_task
+            if model_class is ScheduledTaskRun:
+                return mock_run
+            return None
+
+        async def _commit():
+            statuses.append(
+                (
+                    mock_run.status,
+                    mock_run.error_message,
+                    mock_run.finished_at,
+                    mock_run.duration_ms,
+                )
+            )
+
+        mock_db.get = AsyncMock(side_effect=_get_side_effect)
+        mock_row = MagicMock()
+        mock_row.fetchone.return_value = (RunStatus.failed,)
+        mock_db.execute = AsyncMock(return_value=mock_row)
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock(side_effect=_commit)
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.automation_runner.AUTOMATION_HANDLERS",
+                {
+                    ScheduledTaskType.compliance_scan: AsyncMock(
+                        return_value={"output_text": "done", "output_data": None}
+                    )
+                },
+            ),
+            patch(
+                "fleetmule_core.services.tasks_service.deliver_output",
+                new_callable=AsyncMock,
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _execute_automation_async
+
+            await _execute_automation_async(task_id=1, run_id=100)
+
+        # Written running with no finish or message, and ended without one.
+        assert (RunStatus.running, None, None, None) in statuses
+        assert mock_run.status == RunStatus.success
+        assert mock_run.error_message is None
+
     async def test_marks_run_failed_on_handler_exception(self):
         """When the handler raises, run.status becomes RunStatus.failed."""
         from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
@@ -1273,7 +1345,15 @@ class TestComplianceScanHandler:
 
         assert "output_text" in result
         assert "Generated: 3" in result["output_text"]
-        assert result["output_data"] == scan_result
+        # The scan's own numbers, unchanged, plus what the sweeps that ride
+        # along here found. They are reported rather than folded in because
+        # "no alerts and two stalled candidates" and "no alerts and none" are
+        # different answers about the same run.
+        assert result["output_data"] == {
+            **scan_result,
+            "stalled_candidates": 0,
+            "expiring_documents": 0,
+        }
 
     async def test_custom_task_calls_compliance_scan_report(self):
         """For is_system=False, _compliance_scan_report is called (reads existing alerts)."""

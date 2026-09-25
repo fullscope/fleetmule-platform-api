@@ -1,9 +1,15 @@
-"""Verify Motive credential resolution: vault-first, env fallback."""
+"""Verify Motive credential resolution from the per-carrier credential vault.
 
+Motive OAuth apps are registered per carrier, so there is deliberately no
+deployment-level fallback: a platform-wide app would let one carrier's
+credentials authorise another carrier's connection.
+"""
+
+import pytest
 from fleetmule_core.integrations.motive.credentials import (
-    MotiveCredentialsError,
+    get_motive_credentials,
     is_motive_portal_name,
-    resolve_motive_app_credentials,
+    motive_credentials_configured,
 )
 from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 
@@ -23,64 +29,26 @@ async def _mk(db, carrier, **over):
     return c
 
 
-class Enc:
-    def encrypt(self, s):
-        return s
-
-    def decrypt(self, s):
-        return s
-
-
 class TestMotiveCredentialResolution:
-    async def test_vault_row_wins_over_env(self, db, test_user):
+    async def test_resolves_usable_vault_row(self, db, test_user):
         from tests.integration.test_integrations import _make_carrier
 
         carrier = await _make_carrier(db, test_user, usdot="7200001")
         await _mk(db, carrier)
-        r = await resolve_motive_app_credentials(
-            db,
-            carrier.id,
-            encryption_svc=Enc(),
-            env_client_id="ENV_CID",
-            env_client_secret="ENV_SECRET",
-            env_redirect_uri="https://env.example/cb",
-        )
-        assert r.source == "carrier_credential"
+        r = await get_motive_credentials(db, carrier.id)
+        assert r is not None
         assert r.client_id == "VAULT_CID"
         assert r.client_secret == "VAULT_SECRET"
-        assert r.redirect_uri == "https://vault.example/cb"
+        assert await motive_credentials_configured(db, carrier.id) is True
 
-    async def test_falls_back_to_env_when_no_vault_row(self, db, test_user):
+    async def test_no_vault_row_returns_none(self, db, test_user):
+        """There is no environment fallback by design — a platform-level app
+        must never authorise a carrier's connection."""
         from tests.integration.test_integrations import _make_carrier
 
         carrier = await _make_carrier(db, test_user, usdot="7200002")
-        r = await resolve_motive_app_credentials(
-            db,
-            carrier.id,
-            encryption_svc=Enc(),
-            env_client_id="ENV_CID",
-            env_client_secret="ENV_SECRET",
-            env_redirect_uri="https://env.example/cb",
-        )
-        assert r.source == "env"
-        assert r.client_id == "ENV_CID"
-
-    async def test_vault_row_inherits_env_redirect_when_portal_url_blank(
-        self, db, test_user
-    ):
-        from tests.integration.test_integrations import _make_carrier
-
-        carrier = await _make_carrier(db, test_user, usdot="7200003")
-        await _mk(db, carrier, portal_url=None)
-        r = await resolve_motive_app_credentials(
-            db,
-            carrier.id,
-            encryption_svc=Enc(),
-            env_client_id="",
-            env_client_secret="",
-            env_redirect_uri="https://env.example/cb",
-        )
-        assert r.redirect_uri == "https://env.example/cb"
+        assert await get_motive_credentials(db, carrier.id) is None
+        assert await motive_credentials_configured(db, carrier.id) is False
 
     async def test_verified_preferred_over_submitted(self, db, test_user):
         from tests.integration.test_integrations import _make_carrier
@@ -88,33 +56,27 @@ class TestMotiveCredentialResolution:
         carrier = await _make_carrier(db, test_user, usdot="7200004")
         await _mk(db, carrier, username="SUBMITTED", status=CredentialStatus.submitted)
         await _mk(db, carrier, username="VERIFIED", status=CredentialStatus.verified)
-        r = await resolve_motive_app_credentials(db, carrier.id, encryption_svc=Enc())
+        r = await get_motive_credentials(db, carrier.id)
         assert r.client_id == "VERIFIED"
 
-    async def test_incomplete_vault_row_ignored(self, db, test_user):
-        """A row missing the secret cannot mint a token — must not be chosen."""
+    @pytest.mark.parametrize(
+        ("over", "reason"),
+        [
+            ({"password": "   "}, "a row missing the secret cannot mint a token"),
+            ({"username": ""}, "a row missing the client id cannot mint a token"),
+            (
+                {"status": CredentialStatus.rejected},
+                "a rejected row must not be used",
+            ),
+        ],
+    )
+    async def test_unusable_vault_row_ignored(self, db, test_user, over, reason):
         from tests.integration.test_integrations import _make_carrier
 
         carrier = await _make_carrier(db, test_user, usdot="7200005")
-        await _mk(db, carrier, password="   ")
-        r = await resolve_motive_app_credentials(
-            db,
-            carrier.id,
-            encryption_svc=Enc(),
-            env_client_id="ENV_CID",
-            env_client_secret="ENV_SECRET",
-            env_redirect_uri="https://env.example/cb",
-        )
-        assert r.source == "env"
-
-    async def test_no_vault_no_env_raises(self, db, test_user):
-        import pytest
-
-        from tests.integration.test_integrations import _make_carrier
-
-        carrier = await _make_carrier(db, test_user, usdot="7200006")
-        with pytest.raises(MotiveCredentialsError):
-            await resolve_motive_app_credentials(db, carrier.id, encryption_svc=Enc())
+        await _mk(db, carrier, **over)
+        assert await get_motive_credentials(db, carrier.id) is None, reason
+        assert await motive_credentials_configured(db, carrier.id) is False
 
     async def test_carrier_isolation(self, db, test_user):
         """Carrier A's vault row must never resolve for carrier B."""
@@ -123,18 +85,13 @@ class TestMotiveCredentialResolution:
         a = await _make_carrier(db, test_user, usdot="7200007")
         b = await _make_carrier(db, test_user, usdot="7200008")
         await _mk(db, a, username="A_ONLY")
-        r = await resolve_motive_app_credentials(
-            db,
-            b.id,
-            encryption_svc=Enc(),
-            env_client_id="ENV_CID",
-            env_client_secret="ENV_SECRET",
-            env_redirect_uri="https://env.example/cb",
-        )
-        assert r.source == "env" and r.client_id != "A_ONLY"
+        assert await get_motive_credentials(db, b.id) is None
+        resolved = await get_motive_credentials(db, a.id)
+        assert resolved.client_id == "A_ONLY"
 
     async def test_portal_name_matching(self):
         assert is_motive_portal_name("motive")
+        assert is_motive_portal_name("motive_api")
         assert is_motive_portal_name("Motive ELD")
         assert is_motive_portal_name("  MOTIVE  ")
         assert not is_motive_portal_name("samsara")

@@ -28,6 +28,7 @@ from fleetmule_core.models.fleet_maintenance import (
 from fleetmule_core.services import fleet_service
 from sqlmodel import func, select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -116,6 +117,7 @@ DEFAULT_DVIR_CHECKLIST = [
     "/{vehicle_id}/odometer",
     response_model=OdometerEventRead,
     operation_id="record_odometer_event",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def record_odometer(
@@ -198,6 +200,7 @@ async def list_service_types(
     "/maintenance/service-types",
     response_model=ServiceTypeRead,
     operation_id="create_service_type",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_service_type(
@@ -246,6 +249,7 @@ async def list_pm_schedules(
     "/{vehicle_id}/pm-schedules",
     response_model=PMScheduleRead,
     operation_id="create_pm_schedule",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_pm_schedule(
@@ -284,6 +288,7 @@ async def create_pm_schedule(
     "/{vehicle_id}/pm-schedules/{pm_schedule_id}",
     response_model=PMScheduleRead,
     operation_id="update_pm_schedule",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_pm_schedule(
@@ -320,6 +325,7 @@ async def update_pm_schedule(
     "/{vehicle_id}/pm-schedules/{pm_schedule_id}",
     status_code=204,
     operation_id="delete_pm_schedule",
+    openapi_extra=agent_action("delete_record"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def delete_pm_schedule(
@@ -364,6 +370,7 @@ async def list_maintenance_records(
     "/{vehicle_id}/maintenance-records",
     response_model=MaintenanceRecordRead,
     operation_id="create_maintenance_record",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_maintenance_record(
@@ -495,6 +502,7 @@ async def list_vehicle_work_orders(
     "/{vehicle_id}/work-orders",
     response_model=WorkOrderRead,
     operation_id="create_work_order",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_work_order(
@@ -569,6 +577,7 @@ async def get_work_order_detail(
     "/work-orders/{work_order_id}",
     response_model=WorkOrderRead,
     operation_id="update_work_order",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_work_order(
@@ -605,6 +614,7 @@ async def update_work_order(
     "/work-orders/{work_order_id}/status",
     response_model=WorkOrderRead,
     operation_id="change_work_order_status",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def change_work_order_status(
@@ -641,6 +651,7 @@ async def change_work_order_status(
     "/work-orders/{work_order_id}/complete",
     response_model=WorkOrderRead,
     operation_id="complete_work_order",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def complete_work_order(
@@ -696,6 +707,7 @@ async def list_work_order_status_events(
     "/work-orders/{work_order_id}",
     status_code=204,
     operation_id="delete_work_order",
+    openapi_extra=agent_action("delete_record"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def delete_work_order(
@@ -751,6 +763,7 @@ async def list_maintenance_alerts(
     "/maintenance-alerts/{alert_id}",
     response_model=MaintenanceAlertRead,
     operation_id="update_maintenance_alert",
+    openapi_extra=agent_action("acknowledge_alert"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_maintenance_alert(
@@ -783,6 +796,7 @@ async def update_maintenance_alert(
 @client_router.post(
     "/maintenance-alerts/recompute",
     operation_id="recompute_maintenance_alerts",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def recompute_maintenance_alerts(
@@ -926,6 +940,7 @@ async def list_vehicle_dvir_reports(
     "/{vehicle_id}/dvir",
     response_model=DVIRReportRead,
     operation_id="create_dvir_report",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_dvir_report(
@@ -1007,6 +1022,7 @@ async def get_dvir_detail(
     "/dvir/{dvir_id}",
     response_model=DVIRReportRead,
     operation_id="update_dvir_report",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_dvir_report(
@@ -1115,6 +1131,7 @@ async def list_dvir_defects(
     "/dvir-defects/{defect_id}",
     response_model=DVIRDefectRead,
     operation_id="update_dvir_defect",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_dvir_defect(
@@ -1171,6 +1188,7 @@ async def update_dvir_defect(
     "/dvir-defects/{defect_id}/create-work-order",
     response_model=WorkOrderRead,
     operation_id="create_work_order_from_defect",
+    openapi_extra=agent_action("other"),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_work_order_from_defect(
@@ -1269,10 +1287,31 @@ def _evict_expired_vins(now: datetime) -> None:
         _vin_cache.clear()
 
 
+# Served at two paths, both real, and neither may be removed.
+#
+# ``vin_router`` is mounted under prefix ``/vehicles`` and the route below
+# repeats the segment, so the historical spelling is the doubled
+# ``/api/v1/vehicles/vehicles/vin-decode``. The committed agent tool manifest
+# carries that one and fleetmule-agents consumes the manifest by pin, so it
+# keeps answering — and stays the only one in the OpenAPI schema, or the
+# manifest would grow a second tool for a single call.
+#
+# ``/vin-decode`` is what anyone writing the URL by hand reaches for. It did
+# not exist until ENG-643, by which time fleetmule-platform-web had already
+# been moved onto it, so every VIN decode from the browser 404'd in between.
+#
+# When fleetmule-agents is next re-released off a regenerated manifest, the
+# doubled path can become the alias and this one the documented route.
 @vin_router.get(
     "/vehicles/vin-decode",
     response_model=VINDecodeResult,
     operation_id="vin_decode",
+)
+@vin_router.get(
+    "/vin-decode",
+    response_model=VINDecodeResult,
+    operation_id="vin_decode_alias",
+    include_in_schema=False,
 )
 async def vin_decode(
     current_user: CurrentUser,

@@ -32,6 +32,7 @@ from httpx import AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.api.v1.endpoints import permit_portal as permit_portal_endpoint
 from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
@@ -420,6 +421,50 @@ class TestCreatePermitConfigEndpoint:
         assert data["auto_sync"] is True
         assert data["sync_interval_minutes"] == 120
         assert data["config_data"] == {"kyu": "741231"}
+        assert data["id"] is not None
+
+    @pytest.mark.asyncio
+    async def test_create_config_survives_a_failed_sweep_provision(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A failed sweep provision is logged, not turned into a 500.
+
+        The config is already committed by the time the sweep row is seeded,
+        so a failure there must not lose the carrier the thing it asked for.
+        The trap is the recovery itself: ``db.rollback()`` expires every
+        in-session object regardless of ``expire_on_commit=False``, so reading
+        ``config`` afterwards raises MissingGreenlet and 500s the request that
+        the fallback exists to keep alive.
+        """
+        carrier = await _create_carrier(db, admin_user, "9400012")
+        # Read before the request: the endpoint's own rollback expires every
+        # object in this session, ``carrier`` included, and re-reading one here
+        # would fail the test on the very trap it is checking the endpoint for.
+        carrier_id = carrier.id
+
+        async def _boom(*args, **kwargs):
+            raise RuntimeError("scheduled_tasks unavailable")
+
+        monkeypatch.setattr(
+            permit_portal_endpoint, "ensure_permit_inventory_fetch_task", _boom
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier_id}/permits/config",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"permit_type": "kentucky", "config_data": {"kyu": "741232"}},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["permit_type"] == "kentucky"
+        assert data["client_id"] == carrier_id
+        assert data["config_data"] == {"kyu": "741232"}
         assert data["id"] is not None
 
     @pytest.mark.asyncio
@@ -1109,6 +1154,16 @@ class TestAddVehicleToPortalEndpoint:
     ):
         """POSTing add-vehicle for Kentucky returns 202."""
         carrier = await _create_carrier(db, admin_user, "9700001")
+        # A real vehicle: the endpoint resolves and tenant-checks it on the
+        # request path (like remove-vehicle does), so a fabricated id is a 404
+        # rather than a dispatch the worker later discards.
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="4201",
+            vin="1FUJGLDR8CLBP8834",
+            type=VehicleType.tractor,
+        )
+        await vehicle.save(db)
 
         dispatched: list = []
 
@@ -1124,7 +1179,7 @@ class TestAddVehicleToPortalEndpoint:
 
         monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
 
-        payload = {"vehicle_id": 42}
+        payload = {"vehicle_id": vehicle.id}
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=kentucky",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -1134,6 +1189,43 @@ class TestAddVehicleToPortalEndpoint:
         data = response.json()
         assert data["status"] == "dispatched"
         assert len(dispatched) == 1
+
+    @pytest.mark.asyncio
+    async def test_add_vehicle_for_another_carriers_vehicle_is_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Tenant check on the request path, not in the worker: a foreign id
+        must never reach a dispatched enrollment."""
+        carrier = await _create_carrier(db, admin_user, "9700002")
+        other = await _create_carrier(db, admin_user, "9700003")
+        foreign = Vehicle(
+            client_id=other.id,
+            unit_number="7",
+            vin="1FUJGLDR8CLBP8835",
+            type=VehicleType.tractor,
+        )
+        await foreign.save(db)
+
+        dispatched: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app, "send_task", lambda *a, **k: dispatched.append(a)
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": foreign.id},
+        )
+
+        assert response.status_code == 404
+        assert dispatched == []
 
     @pytest.mark.asyncio
     async def test_add_vehicle_uninvestigated_portal_returns_404(
@@ -2603,6 +2695,121 @@ class TestGetPermitTaskStatusEndpoint:
         )
         assert response.status_code == 401
 
+    @pytest.mark.asyncio
+    async def test_success_result_never_leaks_internal_failure_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """PERM-LEAK-02 acceptance: a SUCCESS Celery result carrying
+        ``failure.suggested_action``, ``evidence`` (with a presigned S3 URL
+        carrying AWS STS credentials), and a top-level ``s3_key`` comes back
+        with none of those keys — only the catalogue's public failure view
+        and the allowlisted success keys.
+
+        This is the exact shape from the audit's trace 01a064d599d5256d
+        6737871985c8e030: the task completed (``SUCCESS``) with
+        ``result["success"] is False`` inside it (an application-level
+        failure, not a Celery-level one), and the raw ``failure`` dict is
+        what used to reach the web app AND the AI agent verbatim.
+        """
+        carrier = await _create_carrier(db, admin_user, "9950004")
+
+        from unittest.mock import MagicMock
+
+        leaked_result = {
+            "success": False,
+            "error": "kyid_setup_required",
+            "message": "The KYID risk check may be blocking automated logins.",
+            "s3_key": "clients/67/vehicle/4090/Permit/kentucky_permit.pdf",
+            "failure": {
+                "title": "Kentucky login failed",
+                "detail": "technical detail nobody should see",
+                "category": "kyid_setup_required",
+                "suggested_action": (
+                    "The KYID risk check may be blocking automated logins."
+                ),
+                "portal_issue": None,
+                "portal_name": None,
+                "retry_eligible": False,
+                "evidence": {
+                    "screenshot_url": (
+                        "https://fleetmule-platform-documents-production"
+                        ".s3.amazonaws.com/clients/67/vehicle/4090/failure.png"
+                        "?AWSAccessKeyId=ASIAEXAMPLE"
+                        "&x-amz-security-token=FQoGZXIvYXdzExampleToken"
+                        "&Signature=abc123%3D"
+                    ),
+                    "s3_key": "clients/67/vehicle/4090/Permit/failure.png",
+                    "linear_issue": "ENG-4090",
+                    "linear_issue_url": "https://linear.app/fleetmule/issue/ENG-4090",
+                    "page_url": "https://secure.kentucky.gov/kyu/login",
+                    "raw_error": 'TimeoutError: waiting for locator("#totpCode")',
+                },
+            },
+        }
+
+        mock_result = MagicMock()
+        mock_result.status = "SUCCESS"
+        mock_result.name = (
+            "src.workers.tasks.permit_automation.get_permit_document_browser"
+        )
+        mock_result.args = [carrier.id, "kentucky", 4090, admin_user.id]
+        mock_result.ready.return_value = True
+        mock_result.successful.return_value = True
+        mock_result.result = leaked_result
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "AsyncResult", lambda task_id: mock_result)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/task/leaked-task-uuid",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        raw_text = response.text
+
+        for banned in (
+            "suggested_action",
+            "evidence",
+            "screenshot_url",
+            "s3_key",
+            "linear_issue",
+            "linear_issue_url",
+            "page_url",
+            "raw_error",
+            "AWSAccessKeyId",
+            "x-amz-security-token",
+            "Signature",
+            "detail",
+            "technical detail",
+            "risk check",
+            "automated",
+        ):
+            assert banned not in raw_text, f"{banned!r} leaked into response body"
+
+        result = body["result"]
+        assert result["failure"]["category"] == "kyid_setup_required"
+        assert (
+            result["failure"]["title"] == "Kentucky KYID account needs one-time setup"
+        )
+        assert set(result["failure"].keys()) == {
+            "title",
+            "category",
+            "portal_issue",
+            "portal_name",
+            "retry_eligible",
+            "can_proceed_payment",
+            "user_message",
+        }
+        assert result["failure"]["user_message"]
+        assert "s3_key" not in result
+
 
 # ===========================================================================
 # Inventory fetch (full portal pull + saved snapshot)
@@ -3528,6 +3735,12 @@ class TestGetInventorySnapshotEndpoint:
     ):
         """Snapshot returns the latest run + its units, unmatched sorted first."""
         carrier = await _create_carrier(db, admin_user, "9934002")
+        # A match is re-checked against the live fleet, so it needs a real
+        # in-service vehicle behind it.
+        vehicle = Vehicle(
+            client_id=carrier.id, vin="1HGCM82633A123456", unit_number="T-1"
+        )
+        await vehicle.save(db)
         fetch = PermitInventoryFetch(
             client_id=carrier.id,
             permit_type=PermitType.kentucky,
@@ -3543,7 +3756,7 @@ class TestGetInventorySnapshotEndpoint:
             vin="1HGCM82633A123456",
             unit_number="T-1",
             is_matched=True,
-            matched_vehicle_id=1234,
+            matched_vehicle_id=vehicle.id,
         )
         await matched.save(db)
         unmatched = PermitPortalVehicle(
@@ -3569,7 +3782,7 @@ class TestGetInventorySnapshotEndpoint:
         assert data["vehicles"][0]["is_matched"] is False
         assert data["vehicles"][0]["vin"] == "2FMDK3GC4BB222222"
         assert data["vehicles"][1]["is_matched"] is True
-        assert data["vehicles"][1]["matched_vehicle_id"] == 1234
+        assert data["vehicles"][1]["matched_vehicle_id"] == vehicle.id
 
     @pytest.mark.asyncio
     async def test_snapshot_matched_unit_reflects_fleet_unit_number(
@@ -3699,6 +3912,100 @@ class TestGetInventorySnapshotEndpoint:
         assert data["fleet_tractors_total"] == 2
         # Only the unmatched active tractor is missing from the portal.
         assert data["fleet_tractors_missing"] == 1
+
+    @pytest.mark.asyncio
+    async def test_snapshot_footer_counts_reconcile_with_the_live_fleet(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """ "N in fleet" minus trailers equals the fleet tractors on the portal.
+
+        The screen read "12 in fleet" beside "70 of 79 fleet tractors not in
+        portal" (9 on portal): matches were trusted as stored at fetch time
+        while the reverse count is live, trailers counted on one side only, and
+        two portal rows could both claim one truck.
+        """
+        carrier = await _create_carrier(db, admin_user, "9934006")
+        tractor = Vehicle(
+            client_id=carrier.id,
+            vin="1HGCM82633A123456",
+            unit_number="T-1",
+            type=VehicleType.tractor,
+        )
+        await tractor.save(db)
+        trailer = Vehicle(
+            client_id=carrier.id,
+            vin="3TRAILERVIN000001",
+            unit_number="TR-1",
+            type=VehicleType.trailer,
+        )
+        await trailer.save(db)
+        # Matched when the portal was fetched, parked since.
+        parked = Vehicle(
+            client_id=carrier.id,
+            vin="5PARKEDVIN0000001",
+            unit_number="T-2",
+            type=VehicleType.tractor,
+        )
+        await parked.save(db)
+
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.completed,
+            total_count=4,
+            matched_count=4,
+        )
+        await fetch.save(db)
+        rows = [
+            ("1HGCM82633A123456", "T-1", tractor.id),
+            # Same truck again, claimed through the unit-number fallback.
+            ("9OTHERVIN00000001", "T-1", tractor.id),
+            ("3TRAILERVIN000001", "TR-1", trailer.id),
+            ("5PARKEDVIN0000001", "T-2", parked.id),
+        ]
+        for vin, unit, vid in rows:
+            await PermitPortalVehicle(
+                fetch_id=fetch.id,
+                client_id=carrier.id,
+                permit_type=PermitType.kentucky,
+                vin=vin,
+                unit_number=unit,
+                is_matched=True,
+                matched_vehicle_id=vid,
+            ).save(db)
+        parked.status = "inactive"
+        await parked.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/vehicles"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        by_vin = {v["vin"]: v for v in data["vehicles"]}
+
+        assert by_vin["1HGCM82633A123456"]["is_matched"] is True
+        assert by_vin["1HGCM82633A123456"]["matched_vehicle_type"] == "tractor"
+        assert by_vin["9OTHERVIN00000001"]["is_matched"] is False
+        assert by_vin["9OTHERVIN00000001"]["matched_vehicle_id"] is None
+        assert by_vin["3TRAILERVIN000001"]["matched_vehicle_type"] == "trailer"
+        assert by_vin["5PARKEDVIN0000001"]["is_matched"] is False
+        # Lapsed matches sort with the unmatched.
+        assert [v["is_matched"] for v in data["vehicles"]] == [False, False, True, True]
+
+        matched = [v for v in data["vehicles"] if v["is_matched"]]
+        tractors_on_portal = [
+            v for v in matched if v["matched_vehicle_type"] == "tractor"
+        ]
+        assert data["fleet_tractors_total"] == 1
+        assert len(tractors_on_portal) == (
+            data["fleet_tractors_total"] - data["fleet_tractors_missing"]
+        )
 
     @pytest.mark.asyncio
     async def test_snapshot_viewer_can_access(
@@ -4552,19 +4859,37 @@ class TestOpaqueFailurePayloadNamesItsUncertainty:
     ACQUIRE = "src.workers.tasks.permit_sync.get_permit_document_browser"
 
     def test_a_dead_cancellation_says_the_outcome_is_unknown(self):
+        """PERM-LEAK-02: the payload is the public failure view — no
+        ``suggested_action``/``detail``/``evidence``, only the catalogue
+        shape (``title``/``category``/``portal_issue``/``portal_name``/
+        ``retry_eligible``/``can_proceed_payment``/``user_message``)."""
         from src.api.v1.endpoints.permit_portal import _opaque_task_failure
+        from src.services.permit_failure_public import CANCELLATION_UNKNOWN_CATEGORY
 
         payload = _opaque_task_failure(self.CANCEL)
 
         assert "unknown" in payload["message"].lower()
-        assert "state portal" in payload["failure"]["suggested_action"].lower()
+        assert payload["failure"]["category"] == CANCELLATION_UNKNOWN_CATEGORY
+        assert "state portal" in payload["failure"]["user_message"].lower()
         assert payload["failure"]["retry_eligible"] is False
+        assert set(payload["failure"].keys()) == {
+            "title",
+            "category",
+            "portal_issue",
+            "portal_name",
+            "retry_eligible",
+            "can_proceed_payment",
+            "user_message",
+        }
 
     def test_an_unnamed_task_gets_the_cautious_branch(self):
         """A payload that cannot tell which task it describes promises nothing."""
         from src.api.v1.endpoints.permit_portal import _opaque_task_failure
+        from src.services.permit_failure_public import CANCELLATION_UNKNOWN_CATEGORY
 
-        assert "unknown" in _opaque_task_failure(None)["message"].lower()
+        payload = _opaque_task_failure(None)
+        assert "unknown" in payload["message"].lower()
+        assert payload["failure"]["category"] == CANCELLATION_UNKNOWN_CATEGORY
 
     def test_no_branch_claims_nothing_was_charged(self):
         """The claim is unbacked on both: an unclassified death recorded nothing.
@@ -4576,12 +4901,9 @@ class TestOpaqueFailurePayloadNamesItsUncertainty:
         from src.api.v1.endpoints.permit_portal import _opaque_task_failure
 
         for name in (self.CANCEL, self.ACQUIRE, None):
+            payload = _opaque_task_failure(name)
             text = " ".join(
-                [
-                    _opaque_task_failure(name)["message"],
-                    _opaque_task_failure(name)["failure"]["detail"],
-                    _opaque_task_failure(name)["failure"]["suggested_action"],
-                ]
+                [payload["message"], payload["failure"]["user_message"]]
             ).lower()
             assert "nothing was charged" not in text
             assert "no changes were made" not in text

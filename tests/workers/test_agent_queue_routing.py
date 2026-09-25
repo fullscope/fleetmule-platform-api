@@ -44,16 +44,26 @@ _PROBE_QUEUE = "agents-probe"
 
 _AGENT_TASKS = (
     "src.workers.tasks.agent_runner.execute_cron_agent",
+    # A multi-minute model run, unlike its deterministic sibling, which stays
+    # on the default queue in ``_STAYS_PUT`` below.
+    "src.workers.tasks.event_agent_runner.execute_event_agent",
     "src.workers.tasks.background_agent.execute_background_agent",
+    # The digest's rewrite into prose: a model call, unlike the pass that
+    # queues it, which stays put below.
+    "src.workers.tasks.agent_digests.polish_agent_digest",
 )
 
 #: Imported before the registry is read, so a name below that no longer exists
 #: fails loudly instead of being absent for a boring reason.
 _TASK_MODULES = (
     "src.workers.tasks.agent_runner",
+    "src.workers.tasks.agent_digests",
     "src.workers.tasks.background_agent",
     "src.workers.tasks.automation_runner",
     "src.workers.tasks.scheduler",
+    "src.workers.tasks.domain_event_relay",
+    "src.workers.tasks.event_handler_runner",
+    "src.workers.tasks.event_agent_runner",
 )
 
 #: DB-only beat job that cleans up after killed agent workers.
@@ -69,6 +79,18 @@ _STAYS_PUT = (
     "src.workers.tasks.automation_runner.execute_automation",
     "src.workers.tasks.scheduler.poll_due_tasks",
     _SWEEP_CLAIM_DEADLINES,
+    # The outbox relay is what *starts* event-driven agent runs. Behind them it
+    # would be the delivery of the events that wake the next ones, queued
+    # behind the last ones — and its own beat interval is 15s, so it is the
+    # most sensitive job on the platform to a wedged queue.
+    "src.workers.tasks.domain_event_relay.relay_domain_events",
+    # A deterministic handler makes no model call — it is DB work measured in
+    # milliseconds. The agent queue exists to keep long model runs away from
+    # timer-driven work, not to collect everything the assistant touches.
+    "src.workers.tasks.event_handler_runner.execute_event_handler",
+    # The digest pass reads and notifies on the hour people expect it; behind a
+    # queue of agent runs, their morning digest would arrive at lunch.
+    "src.workers.tasks.agent_digests.send_agent_digests",
 )
 
 #: Every name above that must resolve to a real task today. A routing assertion

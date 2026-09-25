@@ -23,7 +23,10 @@ Undo is not uniform, because "reverse it" means something different per action:
 
 Every path records the override through ``pattern_service.record_override``,
 which is what can demote a rule that keeps getting corrected — the undo button
-is also the training signal.
+is also the training signal. That is why an event that records something Molly
+*did not* do is refused before it gets there: a shadow-mode ``suggested`` entry
+has no side effect to reverse, and charging the rule for it would pause a rule
+over an action nobody took.
 
 Two rules hold across every path, because the ``result`` payload an undo reads
 is not always machine-written: ``record_manual_action`` stores the request
@@ -44,6 +47,7 @@ from dataclasses import dataclass
 import structlog
 from fleetmule_core.models.autopilot import (
     AutopilotActionEvent,
+    AutopilotActionStatus,
     AutopilotActionType,
     AutopilotActor,
     ClaimThreadLink,
@@ -64,7 +68,18 @@ from src.services.autopilot.escalation import notify_rule_transition
 
 logger = structlog.get_logger(__name__)
 
-__all__ = ["UndoOutcome", "undo_action"]
+__all__ = ["UndoOutcome", "can_undo", "reverse", "undo_action"]
+
+#: The statuses that mean something actually happened. Anything else — a
+#: shadow-mode ``suggested`` entry, a ``failed`` one — is a record of an action
+#: that was not taken, and an override recorded against it would demote a rule
+#: for something it never did. Mirrors ``pattern_service._COUNTABLE_STATUSES``,
+#: which is the same distinction one layer down. The client is not a third copy:
+#: it reads ``ActionEventRead.undoable``, computed by :func:`can_undo`.
+_ACTED_STATUSES = (
+    AutopilotActionStatus.executed,
+    AutopilotActionStatus.prepared,
+)
 
 
 @dataclass
@@ -81,6 +96,40 @@ class UndoOutcome:
             self.details = []
 
 
+def can_undo(event: AutopilotActionEvent) -> bool:
+    """Would :func:`undo_action` act on this event, rather than refuse it?
+
+    Served on the activity log as ``undoable``, so the button is drawn from the
+    rule that answers the click instead of from a copy of it in the client. It
+    says nothing about whether the side effect can be *reversed* — that is
+    decided per action type, and an undo that cannot reverse still records the
+    override.
+    """
+    return _refusal(event) is None
+
+
+def _refusal(event: AutopilotActionEvent) -> UndoOutcome | None:
+    """Why this event is refused before anything is reversed or recorded."""
+    if event.undone_at is not None:
+        return UndoOutcome(reversed_=False, reason="already_undone")
+
+    if event.status not in _ACTED_STATUSES:
+        # Nothing happened, so there is nothing to reverse — and, more
+        # importantly, nothing to charge the rule for. Every path past this
+        # check records an override, which is what demotes a rule that keeps
+        # being corrected; letting a shadow-mode ``suggested`` entry through
+        # would pause a rule over an action that was never taken. The split is
+        # ``pattern_service``'s own: the statuses that count are the ones that
+        # did something. The wording stays true of ``failed`` too, which
+        # nothing writes today but which this guard would also catch.
+        return UndoOutcome(
+            reversed_=False,
+            reason="nothing_was_done",
+            details=["Molly did not act on this one, so there is nothing to undo."],
+        )
+    return None
+
+
 async def undo_action(
     db: AsyncSession,
     *,
@@ -95,8 +144,9 @@ async def undo_action(
     saying "this was wrong" is signal about the rule regardless of whether the
     side effect can be taken back.
     """
-    if event.undone_at is not None:
-        return UndoOutcome(reversed_=False, reason="already_undone")
+    refused = _refusal(event)
+    if refused is not None:
+        return refused
 
     outcome = await _reverse(db, carrier_id=carrier_id, event=event)
 
@@ -141,6 +191,24 @@ async def _reverse(
             ],
         )
 
+    return await reverse(db, carrier_id=carrier_id, action_type=action, payload=payload)
+
+
+async def reverse(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    action_type: AutopilotActionType,
+    payload: dict,
+) -> UndoOutcome:
+    """Reverse one side effect, described by the ids its ``payload`` carries.
+
+    The half of :func:`undo_action` that knows nothing about the event: no
+    override is recorded and no rule is touched. The agent-action executors
+    take back what an approval created through here, so a task or a claim is
+    undone by the same code whichever door made it.
+    """
+    action = action_type
     if action is AutopilotActionType.route:
         return await _undo_route(db, carrier_id=carrier_id, payload=payload)
     if action is AutopilotActionType.create_task:

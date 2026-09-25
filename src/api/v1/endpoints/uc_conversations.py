@@ -13,9 +13,8 @@ from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversa
 from fleetmule_core.models.uc_conversation_member import UcConversationMember
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox
-from fleetmule_core.models.uc_message import ChannelType, UcMessage
+from fleetmule_core.models.uc_message import ChannelType, MessageType, UcMessage
 from fleetmule_core.models.user import User
-from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.task import TaskRead
 from pydantic import BaseModel, model_validator
@@ -42,6 +41,7 @@ from src.schemas.uc_conversation import (
 )
 from src.schemas.uc_inbox import InboxRead
 from src.schemas.uc_message import MessageRead
+from src.services.autopilot.membership import is_carrier_member
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
@@ -54,7 +54,9 @@ from src.services.unifiedchat_service.channel_permissions import (
     message_channel_allowed,
 )
 from src.services.unifiedchat_service.contact_resolver import (
+    digits_only,
     find_contact_for_carrier,
+    find_driver_for_phone,
     normalize_email,
     normalize_phone,
 )
@@ -315,6 +317,25 @@ class ConversationStartResponse(BaseModel):
     created: bool
 
 
+async def _driver_id_for_phone(
+    db: AsyncSession,
+    carrier_id: int | None,
+    norm_phone: str | None,
+) -> int | None:
+    """Driver id for ``norm_phone`` under ``carrier_id``, when exactly one matches.
+
+    Starting a thread by typing a number should reach the same person as an
+    inbound message from it, so this mirrors the inbound builder's link step
+    for the case where the operator did not launch from a driver profile.
+    """
+    if carrier_id is None or not norm_phone:
+        return None
+    driver = await find_driver_for_phone(
+        db, carrier_id=carrier_id, phone_number=norm_phone
+    )
+    return driver.id if driver is not None else None
+
+
 async def _find_or_create_contact(
     db: AsyncSession,
     email: str | None,
@@ -360,8 +381,11 @@ async def _find_or_create_contact(
         if norm_name and not existing.name:
             existing.name = norm_name
             changed = True
-        if driver_id is not None and existing.driver_id is None:
-            existing.driver_id = driver_id
+        resolved_driver_id = driver_id
+        if resolved_driver_id is None and existing.driver_id is None:
+            resolved_driver_id = await _driver_id_for_phone(db, carrier_id, norm_phone)
+        if resolved_driver_id is not None and existing.driver_id is None:
+            existing.driver_id = resolved_driver_id
             existing.is_guest = False
             changed = True
         if changed:
@@ -373,6 +397,9 @@ async def _find_or_create_contact(
                 driver_id=existing.driver_id,
             )
         return existing
+
+    if driver_id is None:
+        driver_id = await _driver_id_for_phone(db, carrier_id, norm_phone)
 
     contact = UcContact(
         name=norm_name,
@@ -408,6 +435,52 @@ def _no_members_clause():
     return ~sa.exists().where(UcConversationMember.conversation_id == UcConversation.id)
 
 
+# Fewer digits than this in a search term would match most phone numbers, so
+# the digits-only phone comparison is skipped for short numeric fragments.
+_MIN_PHONE_SEARCH_DIGITS = 3
+
+
+def _search_clause(q: str):
+    """SQL clause: the conversation matches free-text search term *q*.
+
+    Matches, case-insensitively, the contact's name, email, or phone number,
+    the Telegram group title, or the text of any message in the conversation
+    (system activity rows excluded). The phone is also compared digits-only so
+    "(347) 968" finds "+13479682822". Uses EXISTS rather than a join so it
+    composes with the contact-type joins without duplicating rows; each
+    EXISTS is correlated to ``UcConversation`` only, because the blocked /
+    contact-type filters put ``uc_contacts`` in the outer FROM and plain
+    auto-correlation would then strip it out of the subquery.
+
+    The message match is a per-conversation walk of the
+    ``uc_messages.conversation_id`` index with an unindexed ILIKE, so its cost
+    grows with the message volume of the scoped conversations.
+    """
+    contact_match = [
+        UcContact.name.icontains(q, autoescape=True),
+        UcContact.email.icontains(q, autoescape=True),
+        UcContact.phone_number.icontains(q, autoescape=True),
+    ]
+    digits = "".join(ch for ch in q if ch.isdigit())
+    if len(digits) >= _MIN_PHONE_SEARCH_DIGITS:
+        contact_match.append(
+            digits_only(UcContact.phone_number).contains(digits, autoescape=True)
+        )
+    return sa.or_(
+        UcConversation.telegram_chat_title.icontains(q, autoescape=True),
+        sa.exists()
+        .where(UcContact.id == UcConversation.contact_id, sa.or_(*contact_match))
+        .correlate(UcConversation),
+        sa.exists()
+        .where(
+            UcMessage.conversation_id == UcConversation.id,
+            UcMessage.message_type != MessageType.activity,
+            UcMessage.content.icontains(q, autoescape=True),
+        )
+        .correlate(UcConversation),
+    )
+
+
 def _filtered_conversation_stmt(
     *,
     carrier_scope: Any,
@@ -417,11 +490,12 @@ def _filtered_conversation_stmt(
     contact_type: str | None,
     channel_type: str | None,
     blocked_only: bool,
+    q: str | None = None,
 ):
     """Build the base conversation query shared by listing and counting.
 
-    Applies scope, carrier, inbox, status, blocked/contact-type, and channel
-    narrowing — every filter except the membership ("Mine"/"Unassigned") and
+    Applies scope, carrier, inbox, status, blocked/contact-type, search, and
+    channel narrowing — every filter except the membership ("Mine"/"Unassigned") and
     ordering/pagination that callers layer on top. Returns ``None`` when the
     user's scope excludes everything.
     """
@@ -438,6 +512,9 @@ def _filtered_conversation_stmt(
         stmt = stmt.where(UcConversation.inbox_id == inbox_id)
     if status_filter is not None:
         stmt = stmt.where(UcConversation.status == status_filter)
+    search = q.strip() if q else ""
+    if search:
+        stmt = stmt.where(_search_clause(search))
 
     if blocked_only:
         stmt = stmt.join(UcContact, UcConversation.contact_id == UcContact.id).where(
@@ -521,6 +598,7 @@ async def list_conversations(
     contact_type: str | None = Query(None, max_length=20),
     channel_type: str | None = Query(None, max_length=20),
     blocked_only: bool = False,
+    q: str | None = Query(None, max_length=100),
     limit: int = Query(default=200, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_uc_db),
@@ -548,6 +626,10 @@ async def list_conversations(
 
     blocked_only: when True, returns only conversations with blocked contacts.
     By default, blocked contacts' conversations are excluded.
+
+    q: free-text search over the contact's name, email, and phone number (also
+    matched digits-only, ignoring formatting), the Telegram group title, and
+    the text of the conversation's messages. Combines with every other filter.
     """
 
     stmt = _filtered_conversation_stmt(
@@ -558,6 +640,7 @@ async def list_conversations(
         contact_type=contact_type,
         channel_type=channel_type,
         blocked_only=blocked_only,
+        q=q,
     )
     if stmt is None:
         return []
@@ -675,6 +758,7 @@ async def list_conversations(
         status_filter=status_filter,
         contact_type=contact_type,
         channel_type=channel_type,
+        searched=bool(q and q.strip()),
     )
     return items
 
@@ -701,12 +785,13 @@ async def conversation_counts(
     contact_type: str | None = Query(None, max_length=20),
     channel_type: str | None = Query(None, max_length=20),
     blocked_only: bool = False,
+    q: str | None = Query(None, max_length=100),
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Conversation counts per "Mine" / "Unassigned" / "All" tab.
 
     Honors the same sidebar filters as the list endpoint (carrier, inbox,
-    status, contact_type, channel_type, blocked_only) so the tab badges match
+    status, contact_type, channel_type, blocked_only, q) so the tab badges match
     what each tab would actually show. "Mine" counts conversations the current
     user is a member of; "Unassigned" counts those with no members.
     """
@@ -718,6 +803,7 @@ async def conversation_counts(
         contact_type=contact_type,
         channel_type=channel_type,
         blocked_only=blocked_only,
+        q=q,
     )
     if base is None:
         return ConversationCounts(mine=0, unassigned=0, all=0)
@@ -978,6 +1064,36 @@ async def _assert_can_manage_task_creation(
         )
 
 
+async def _assert_carrier_member(
+    db: AsyncSession, conversation: UcConversation, user_id: int, *, detail: str
+) -> None:
+    """Refuse handing a conversation to a user with no role on its carrier.
+
+    The UC scope proves only that the *caller* may see this conversation; a user
+    id in the body is unconstrained, so without this an in-scope caller could
+    make another carrier's user a member or the assignee — the two things
+    ``analysis_service._resolve_assignee`` picks an AI-created task's assignee
+    from. Platform-inbox conversations (``carrier_id IS NULL``) are system-admin
+    only and have no carrier to check against, so they are exempt.
+    """
+    if conversation.carrier_id is None:
+        return
+    if not await is_carrier_member(
+        db, carrier_id=conversation.carrier_id, user_id=user_id
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+
+def _refuse_service_account(user: User | None, *, detail: str) -> None:
+    """Refuse handing a conversation to a service account.
+
+    Molly holds a real carrier role, so :func:`_assert_carrier_member` admits
+    her by id although no picker offers her. Members and assignees are staff.
+    """
+    if getattr(user, "is_service", False):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+
 async def _dispatch_members_changed(dispatcher, conversation: UcConversation) -> None:
     """Notify clients to refresh after a conversation's member list changes."""
     await dispatcher.dispatch(
@@ -1042,22 +1158,12 @@ async def add_conversation_member(
             detail="User not found",
         )
 
-    # The target user must belong to the conversation's carrier, otherwise an
-    # owner/admin could assign someone from an unrelated carrier as a member.
-    # Platform-inbox conversations (carrier_id IS NULL) are system-admin only
-    # and have no carrier to check membership against, so skip the check there.
-    if conversation.carrier_id is not None:
-        membership = await db.exec(
-            select(UserCarrierRole.id).where(
-                UserCarrierRole.user_id == body.user_id,
-                UserCarrierRole.carrier_id == conversation.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="User is not a member of this carrier",
-            )
+    _refuse_service_account(
+        user, detail="A service account cannot be a conversation member"
+    )
+    await _assert_carrier_member(
+        db, conversation, body.user_id, detail="User is not a member of this carrier"
+    )
 
     await add_member(db, conversation_id, body.user_id)
     await _dispatch_members_changed(dispatcher, conversation)
@@ -1168,7 +1274,10 @@ async def update_conversation(
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Update a conversation (status, assignee, priority, etc.)."""
+    """Update a conversation (status, assignee, priority, etc.).
+
+    A new assignee must hold a role on the conversation's carrier (400 otherwise).
+    """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(
@@ -1183,6 +1292,22 @@ async def update_conversation(
     # without blocking the other (scope-only) fields in the same request.
     if "ai_task_creation_enabled" in data:
         await _assert_can_manage_task_creation(db, current_user, conversation)
+    # Only a *change* of assignee is checked. ``null`` unassigns, and echoing the
+    # current assignee back beside another field must still save after that
+    # person has left the carrier: this refuses what a request adds, not what the
+    # row already holds.
+    new_assignee_id = data.get("assignee_id")
+    if new_assignee_id is not None and new_assignee_id != conversation.assignee_id:
+        await _assert_carrier_member(
+            db,
+            conversation,
+            new_assignee_id,
+            detail="Assignee is not a member of this carrier",
+        )
+        _refuse_service_account(
+            await User.find(db, new_assignee_id),
+            detail="A service account cannot be a conversation assignee",
+        )
     for key, value in data.items():
         setattr(conversation, key, value)
     await conversation.save(db)

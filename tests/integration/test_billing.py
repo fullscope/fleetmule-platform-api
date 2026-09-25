@@ -1,7 +1,9 @@
 """Integration tests for carrier-owner billing (balance / topup / ledger)."""
 
+import re
 from datetime import UTC, datetime
 from io import BytesIO
+from unittest.mock import MagicMock, patch
 
 import pytest
 import stripe
@@ -11,6 +13,7 @@ from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.services.billing import balance_service
+from fleetmule_core.services.email_templates import BRANDED_FOOTER_MARKER
 from httpx import AsyncClient
 from openpyxl import load_workbook
 from sqlmodel import select
@@ -1334,3 +1337,102 @@ class TestHistoryExports:
                 assert res.status_code == 200, (path, export_format)
 
         assert await balance_service.get_account(db, test_user.id) is None
+
+    async def test_statement_sizes_every_cell_including_the_blank_ones(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        test_token: str,
+        monkeypatch,
+    ):
+        """Every statement cell carries an explicit width (ENG-765).
+
+        xhtml2pdf sizes a column from its cells' explicit widths and, for a cell
+        with no content at all, falls back to that cell's padding — so a single
+        blank Carrier (a top-up belongs to the account, not a carrier) used to
+        collapse the whole Carrier column to ~4pt and print it on top of
+        Description.  The blank cell is the one that must be checked.
+        """
+        carrier = await _make_carrier(db, usdot="9990114")
+        await give_carrier_access(db, test_user, carrier)
+        await self._seed_ledger(db, test_user, carrier.id)
+        # No carrier_id: this entry's Carrier cell renders empty.
+        await balance_service.credit(
+            db,
+            test_user.id,
+            5000,
+            entry_type=LedgerEntryType.topup,
+            description="Balance top-up FM-000021",
+        )
+
+        html = await _statement_html(
+            client, test_token, monkeypatch, params={"format": "pdf"}
+        )
+        items = html.split('<table class="items">', 1)[1].split("</table>", 1)[0]
+        cells = re.findall(r"<(t[hd])\b([^>]*)>", items)
+        assert cells, "statement rendered no table cells"
+        for tag, attrs in cells:
+            assert "width='" in attrs, f"<{tag}{attrs}> has no width"
+
+        headers = re.findall(r"<th[^>]*width='([\d.]+)%'", items)
+        assert len(headers) == 6
+        assert sum(float(width) for width in headers) == pytest.approx(100)
+
+        # The blank Carrier cell is sized exactly like its own header.
+        carrier_width = re.search(r"<th class='' width='([^']+)'>Carrier<", items)
+        assert carrier_width, "Carrier header is missing its width"
+        assert f"<td class='' width='{carrier_width.group(1)}'></td>" in items
+
+
+class TestReceiptEmailContent:
+    """EMAIL-DELIV-C: the receipt email is rendered through the branded layout."""
+
+    async def test_receipt_email_is_branded_and_unsubscribable_false(
+        self, db: AsyncSession, test_user
+    ):
+        from src.services import billing_service
+
+        topup = Topup(
+            user_id=test_user.id,
+            amount_cents=12345,
+            status=TopupStatus.succeeded,
+            receipt_number="FM-RCPT-0001",
+        )
+        await topup.save(db)
+
+        mock_email = MagicMock()
+        mock_email.get_inbox = MagicMock(return_value="notifications@fleetmule.com")
+        mock_email._send_email_raw = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "src.services.billing_service.receipt_service.build_receipt_pdf",
+                return_value=b"%PDF-fake",
+            ),
+            patch(
+                "src.services.billing_service.get_s3_service",
+                return_value=MagicMock(upload_file=MagicMock(return_value=True)),
+            ),
+            patch(
+                "src.services.billing_service.get_email_service",
+                return_value=mock_email,
+            ),
+        ):
+            await billing_service.generate_and_deliver_receipt(db, topup)
+
+        assert mock_email._send_email_raw.call_count == 1
+        call_kwargs = mock_email._send_email_raw.call_args.kwargs
+        assert call_kwargs["to"] == test_user.email
+
+        # Branded wrapper + text alternative reach the provider, the original
+        # copy (amount, receipt number) survives verbatim, and a receipt is
+        # transactional-critical — never unsubscribable.
+        assert BRANDED_FOOTER_MARKER in call_kwargs["html"]
+        assert "$123.45" in call_kwargs["html"]
+        assert "FM-RCPT-0001" in call_kwargs["html"]
+        assert call_kwargs["text"]
+        assert "$123.45" in call_kwargs["text"]
+        assert call_kwargs["unsubscribable"] is False
+        # The attachment path is untouched by the wrapper migration.
+        assert call_kwargs["attachments"][0]["filename"] == "FM-RCPT-0001.pdf"
