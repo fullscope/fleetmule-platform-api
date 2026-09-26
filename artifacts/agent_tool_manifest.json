@@ -8000,6 +8000,7 @@
             "anyOf": [
               {
                 "maxLength": 17,
+                "minLength": 17,
                 "type": "string"
               },
               {
@@ -38755,6 +38756,7 @@
             "anyOf": [
               {
                 "maxLength": 17,
+                "minLength": 17,
                 "type": "string"
               },
               {
