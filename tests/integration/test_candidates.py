@@ -1945,6 +1945,7 @@ class TestCandidateRecruiterAssignment:
             json={
                 "first_name": "Cand",
                 "last_name": "One",
+                "email": "cand.one@example.com",
                 "recruiter_user_id": recruiter.id,
             },
         )
@@ -1977,12 +1978,30 @@ class TestCandidateRecruiterAssignment:
             json={
                 "first_name": "Cand",
                 "last_name": "Two",
+                "email": "cand.two@example.com",
                 "recruiter_user_id": outsider.id,
             },
         )
 
         assert resp.status_code == 400
         assert "recruiter_user_id" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_create_requires_an_email(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Same rule as ``POST /drivers``: a candidate without an email is the
+        record the driver portal cannot find when they apply."""
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10003")
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "Cand", "last_name": "NoEmail"},
+        )
+
+        assert resp.status_code == 422
+        assert any(e["loc"][-1] == "email" for e in resp.json()["detail"])
 
     @pytest.mark.asyncio
     async def test_update_clears_recruiter_when_set_to_null(

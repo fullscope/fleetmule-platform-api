@@ -633,6 +633,43 @@ class TestDriversCreateEndpoint:
         assert response.status_code == 422  # Validation error
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("email", [None, "", "   ", "not-an-email"])
+    async def test_create_driver_requires_an_email(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        email: str | None,
+    ):
+        """A driver created without an email is the half of a duplicate the
+        driver portal cannot find when that person later applies."""
+        test_client = Client(
+            name="Email Required Test",
+            usdot_number="5555556",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=admin_user.id, client_id=test_client.id, access_scope="full"
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        payload = {"first_name": "No", "last_name": "Email"}
+        if email is not None:
+            payload["email"] = email
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json=payload,
+        )
+
+        assert response.status_code == 422
+        assert any(e["loc"][-1] == "email" for e in response.json()["detail"])
+
+    @pytest.mark.asyncio
     async def test_create_driver_client_not_found(
         self, client: AsyncClient, admin_token: str
     ):
@@ -1876,6 +1913,7 @@ class TestDriverRecruiterAssignment:
             json={
                 "first_name": "Bad",
                 "last_name": "Driver",
+                "email": "bad.driver@example.com",
                 "driver_type": "company",
                 "recruiter_user_id": outsider.id,
             },
