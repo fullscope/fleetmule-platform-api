@@ -1,7 +1,12 @@
-from datetime import datetime
+"""Schemas for safety events, period summaries, and evaluation resets."""
 
+from datetime import date, datetime
+
+from fleetmule_core.models.carrier_integration import TelematicsProvider
+from fleetmule_core.models.driver_evaluation_reset import EvaluationResetReason
+from fleetmule_core.models.driver_safety_score_snapshot import SafetyScorePeriodType
 from fleetmule_core.models.safety_event import SafetyEventState
-from sqlmodel import SQLModel
+from sqlmodel import Field, SQLModel
 
 
 class SafetyEventRead(SQLModel):
@@ -12,6 +17,7 @@ class SafetyEventRead(SQLModel):
     external_event_id: str
     external_driver_id: str | None = None
     event_state: SafetyEventState
+    coached_at: datetime | None = None
     behavior_labels: list[str]
     event_time: datetime
     end_time: datetime | None = None
@@ -41,6 +47,68 @@ class SafetyEventSummary(SQLModel):
     needs_review_count: int
     behavior_counts: dict[str, int]
     last_event_time: str | None = None
+
+
+class PeriodEventMetrics(SQLModel):
+    total_events: int
+    needs_review_count: int
+    needs_coaching_count: int
+    coached_count: int
+    behavior_counts: dict[str, int]
+    most_common_behavior: str | None = None
+    last_event_time: str | None = None
+
+
+class ScoreSnapshotRead(SQLModel):
+    id: int
+    provider: TelematicsProvider
+    period_type: SafetyScorePeriodType
+    period_start: date
+    period_end: date
+    score: int | None = None
+    score_normalized: int | None = None
+    harsh_event_count: int | None = None
+    hard_accel_count: int | None = None
+    hard_brake_count: int | None = None
+    hard_corner_count: int | None = None
+    coached_event_count: int | None = None
+    distance_meters: float | None = None
+    time_driven_ms: int | None = None
+    is_final: bool
+    synced_at: datetime
+
+
+class EvaluationResetRead(SQLModel):
+    id: int
+    client_id: int
+    driver_id: int
+    reset_at: datetime
+    reason: EvaluationResetReason
+    note: str | None = None
+    created_by_user_id: int | None = None
+    created_at: datetime | None = None
+
+
+class EvaluationResetCreate(SQLModel):
+    reason: EvaluationResetReason = EvaluationResetReason.coaching
+    note: str | None = Field(default=None, max_length=2000)
+    #: Optional; defaults to now. Must be timezone-aware ISO-8601 when set.
+    reset_at: datetime | None = None
+
+
+class DriverSafetyPeriodSummary(SQLModel):
+    """Events-tab period payload: current window, optional prior, scores, reset."""
+
+    period: str
+    period_label: str
+    start: datetime
+    end: datetime
+    current: PeriodEventMetrics
+    prior: PeriodEventMetrics | None = None
+    prior_label: str | None = None
+    score_current: ScoreSnapshotRead | None = None
+    score_prior: ScoreSnapshotRead | None = None
+    latest_reset: EvaluationResetRead | None = None
 
 
 class DriverMappingCreate(SQLModel):

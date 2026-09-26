@@ -86,7 +86,14 @@ class CarrierMemberRead(SQLModel):
     first_name: str
     last_name: str | None = None
     roles: list[str]
+    # ``has_telegram`` means *reachable*, not merely linked: a member whose
+    # Telegram account was deleted or who blocked the bot reads False here and
+    # True in ``telegram_disconnected``, which is what lets a screen say
+    # "disconnected" rather than "not linked". Fill all three with
+    # ``utils.telegram_link.telegram_link_fields``.
     has_telegram: bool = False
+    telegram_disconnected: bool = False
+    telegram_disconnected_reason: str | None = None
 
 
 class CarrierMemberAssignRole(BaseModel):

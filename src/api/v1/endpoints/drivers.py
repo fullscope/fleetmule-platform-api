@@ -2,7 +2,16 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
 from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -45,6 +54,7 @@ from src.schemas.driver_list import (
     DriverListItemExtended,
     _derive_medical_card_status,
 )
+from src.schemas.safety_event import EvaluationResetCreate, EvaluationResetRead
 from src.schemas.vehicle import VehicleAssignmentRead
 from src.services import attribution_read, duplicate_read
 from src.services.termination_followup_service import (
@@ -335,6 +345,74 @@ async def list_driver_vehicle_assignments(
     """List all vehicle assignments for a driver."""
     rows = await fleet_service.list_driver_assignments(db, driver.id, client.id)
     return [VehicleAssignmentRead.model_validate(r) for r in rows]
+
+
+@router.get(
+    "/{driver_id}/evaluation-resets",
+    response_model=list[EvaluationResetRead],
+    dependencies=[Depends(require_carrier_permission("safety.view"))],
+    operation_id="list_driver_evaluation_resets",
+)
+async def list_driver_evaluation_resets(
+    driver: DriverDep,
+    client: ClientDep,
+    db: AsyncSessionDep,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> Any:
+    """List Fleetmule evaluation resets (coaching window starts) for a driver.
+
+    These are independent of Samsara/Motive event ``coached`` state.
+    """
+    from fleetmule_core.services import driver_safety_score_service as score_svc
+
+    rows = await score_svc.list_evaluation_resets(
+        db, client_id=client.id, driver_id=driver.id, limit=limit
+    )
+    return [EvaluationResetRead.model_validate(r) for r in rows]
+
+
+@router.post(
+    "/{driver_id}/evaluation-resets",
+    response_model=EvaluationResetRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("drivers.edit"))],
+    operation_id="create_driver_evaluation_reset",
+    openapi_extra=agent_action("update_driver"),
+)
+async def create_driver_evaluation_reset(
+    driver: DriverDep,
+    client: ClientDep,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    body: EvaluationResetCreate | None = Body(default=None),
+) -> Any:
+    """Start a new evaluation window after coaching/training.
+
+    Does **not** change provider coaching states on safety events. Past events
+    remain for before/after comparison; new metrics count from ``reset_at``.
+
+    Intentionally agent-callable: the drivers router is tagged
+    ``agent:hiring`` / ``agent:driver_ops``, so Molly can reset the window
+    the same way a dispatcher would after coaching.
+    """
+    from fleetmule_core.services import driver_safety_score_service as score_svc
+
+    payload = body or EvaluationResetCreate()
+    try:
+        row = await score_svc.create_evaluation_reset(
+            db,
+            client_id=client.id,
+            driver_id=driver.id,
+            reset_at=payload.reset_at,
+            reason=payload.reason,
+            note=payload.note,
+            created_by_user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await db.commit()
+    await db.refresh(row)
+    return EvaluationResetRead.model_validate(row)
 
 
 @router.patch(

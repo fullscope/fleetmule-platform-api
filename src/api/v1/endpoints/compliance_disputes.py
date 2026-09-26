@@ -23,6 +23,7 @@ from fastapi import (
     status,
 )
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.dispute import (
     Dispute,
     DisputeDocument,
@@ -66,6 +67,17 @@ from src.utils.filenames import (
 _MAX_DISPUTE_DOC_BYTES = 25 * 1024 * 1024  # 25 MB
 
 logger = structlog.get_logger(__name__)
+
+
+def _invalidate_basics_cache(client: Carrier) -> None:
+    """Resolved disputes change the adjusted CSA view — drop the BASIC cache."""
+    from src.api.v1.endpoints.compliance import invalidate_basics_cache
+
+    invalidate_basics_cache(
+        usdot_number=client.usdot_number,
+        client_id=client.id,
+    )
+
 
 router = APIRouter()
 
@@ -470,6 +482,7 @@ async def update_dispute(
         )
     except dispute_service.InvalidDisputeTransition as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    _invalidate_basics_cache(client)
     return dispute
 
 
@@ -543,6 +556,7 @@ async def resolve_dispute(
         )
     except dispute_service.InvalidDisputeTransition as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    _invalidate_basics_cache(client)
     return dispute
 
 

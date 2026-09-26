@@ -49,7 +49,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from structlog.testing import capture_logs
 
-from tests.conftest import requires_agent_policy_core
+from tests.conftest import requires_agent_policy_core, telegram_send_outcome
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1105,7 +1105,7 @@ class TestVideoFilenameLogField:
         file_id_cache: dict[str, str] = {}
 
         mock_tg_instance = MagicMock()
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
 
         with capture_logs() as logs:
@@ -1180,7 +1180,7 @@ class TestOversizedVideoS3LinkFallback:
 
         mock_tg_instance = MagicMock()
         mock_tg_instance.send_video = AsyncMock(return_value="fid-small")
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
 
         with patch(
@@ -1243,7 +1243,9 @@ class TestOversizedVideoS3LinkFallback:
             b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
         )
         mock_tg_instance = MagicMock()
-        mock_tg_instance.send_message = AsyncMock(return_value=False)
+        mock_tg_instance.send_message = AsyncMock(
+            return_value=telegram_send_outcome(delivered=False)
+        )
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
         with patch(
             "fleetmule_core.services.telegram_share_service.TelegramShareService",
@@ -1319,7 +1321,7 @@ class TestOversizedVideoS3LinkFallback:
             b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
         )
         mock_tg_instance = MagicMock()
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
         mock_settings = _make_mock_settings()
         mock_s3 = MagicMock()
@@ -1453,7 +1455,7 @@ class TestOversizedVideoS3LinkFallback:
             b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
         )
         mock_tg_instance = MagicMock()
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
         mock_tg_instance.send_video = AsyncMock(return_value="fid")
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
         mock_settings = _make_mock_settings()
@@ -1504,7 +1506,7 @@ class TestOversizedVideoS3LinkFallback:
             b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
         )
         mock_tg_instance = MagicMock()
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
         mock_settings = _make_mock_settings()
         mock_s3 = MagicMock()
@@ -1560,7 +1562,7 @@ class TestSafetyVideoRateLimitS3LinkFallback:
                 chat_id=user_with_telegram.telegram_chat_id, retry_after=9
             )
         )
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
         mock_settings = _make_mock_settings()
 
@@ -1635,7 +1637,9 @@ class TestSafetyVideoRateLimitS3LinkFallback:
                 chat_id=user_with_telegram.telegram_chat_id, retry_after=9
             )
         )
-        mock_tg_instance.send_message = AsyncMock(return_value=False)
+        mock_tg_instance.send_message = AsyncMock(
+            return_value=telegram_send_outcome(delivered=False)
+        )
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
         mock_settings = _make_mock_settings()
 
@@ -1796,7 +1800,7 @@ class TestSafetyVideoRateLimitS3LinkFallback:
                 chat_id=user_with_telegram.telegram_chat_id, retry_after=9
             )
         )
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
         mock_settings = _make_mock_settings()
         mock_s3 = MagicMock()
@@ -1849,7 +1853,12 @@ class TestSafetyVideoRateLimitS3LinkFallback:
                 chat_id=user_with_telegram.telegram_chat_id, retry_after=9
             )
         )
-        mock_tg_instance.send_message = AsyncMock(side_effect=[True, False])
+        mock_tg_instance.send_message = AsyncMock(
+            side_effect=[
+                telegram_send_outcome(),
+                telegram_send_outcome(delivered=False),
+            ]
+        )
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
         mock_settings = _make_mock_settings()
         mock_s3 = MagicMock()
@@ -1900,7 +1909,7 @@ class TestSendTextToChat:
         from src.workers.tasks.safety_event_video_dispatch import _send_text_to_chat
 
         mock_tg_instance = MagicMock()
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
         with patch(
             "fleetmule_core.services.telegram_share_service.TelegramShareService",
@@ -1909,6 +1918,89 @@ class TestSendTextToChat:
             ok = await _send_text_to_chat("123", "hello", "token")
         assert ok is True
         assert mock_tg_instance.send_message.call_args.kwargs["parse_mode"] is None
+
+    async def test_a_dead_personal_link_is_marked_when_the_caller_owns_the_user(self):
+        """ENG-850: the S3-link path unlinks the chat it just got refused by."""
+        from fleetmule_core.services.telegram_share_service import (
+            TelegramDisconnectReason,
+            TelegramFailureKind,
+        )
+
+        from src.workers.tasks.safety_event_video_dispatch import _send_text_to_chat
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(
+            return_value=telegram_send_outcome(
+                delivered=False,
+                status_code=403,
+                kind=TelegramFailureKind.chat_unreachable,
+                reason=TelegramDisconnectReason.bot_blocked,
+            )
+        )
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        user = MagicMock()
+        fake_db = MagicMock()
+        with (
+            patch(
+                "fleetmule_core.services.telegram_share_service.TelegramShareService",
+                mock_tg_cls,
+            ),
+            patch(
+                "fleetmule_core.services.user_service.mark_telegram_unreachable",
+                new=AsyncMock(return_value=True),
+            ) as mark,
+        ):
+            ok = await _send_text_to_chat(
+                "8984165036",
+                "hello",
+                "token",
+                user_id=7,
+                unlink_on_dead_chat=(fake_db, user),
+            )
+
+        assert ok is False
+        mark.assert_awaited_once()
+        assert mark.await_args.args[2] == TelegramDisconnectReason.bot_blocked
+
+    async def test_a_dead_group_chat_is_logged_but_marks_nobody(self):
+        """An automation group chat is nobody's personal link.
+
+        The caller passes no user, so there is no row to unlink — and nothing
+        may be marked off the back of a group the bot was removed from.
+        """
+        from fleetmule_core.services.telegram_share_service import (
+            TelegramDisconnectReason,
+            TelegramFailureKind,
+        )
+
+        from src.workers.tasks.safety_event_video_dispatch import _send_text_to_chat
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(
+            return_value=telegram_send_outcome(
+                delivered=False,
+                status_code=403,
+                kind=TelegramFailureKind.chat_unreachable,
+                reason=TelegramDisconnectReason.bot_removed,
+            )
+        )
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        with (
+            patch(
+                "fleetmule_core.services.telegram_share_service.TelegramShareService",
+                mock_tg_cls,
+            ),
+            patch(
+                "fleetmule_core.services.user_service.mark_telegram_unreachable",
+                new=AsyncMock(return_value=True),
+            ) as mark,
+        ):
+            ok = await _send_text_to_chat(
+                "-4972853041", "hello", "token", automation_delivery=True
+            )
+
+        assert ok is False
+        mark.assert_not_awaited()
 
 
 class TestSendSafetyEventVideosRetryConfig:
@@ -1944,7 +2036,7 @@ class TestSafetyVideoS3LinkRechecksGroupDestinations:
         await _connect_group(db, carrier, "-100still_connected")
 
         mock_tg_instance = MagicMock()
-        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_instance.send_message = AsyncMock(return_value=telegram_send_outcome())
         mock_tg_cls = MagicMock(return_value=mock_tg_instance)
 
         with patch(
