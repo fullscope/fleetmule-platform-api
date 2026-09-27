@@ -578,9 +578,7 @@ class TestRefreshCurrentPermitDocument:
         assert len(files) == 2
         assert any(f.s3_key.startswith("permits/") for f in files)
 
-    async def test_appending_beside_an_operators_primary_keeps_one_primary(
-        self, db
-    ):
+    async def test_appending_beside_an_operators_primary_keeps_one_primary(self, db):
         """The appended portal file must not become a second primary."""
         from fleetmule_core.models.document import (
             EntityDocument,
