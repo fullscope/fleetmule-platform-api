@@ -25,9 +25,11 @@ from src.services.prompt_evolution import pipeline  # noqa: E402
 from src.services.prompt_evolution.github_client import GitHubError  # noqa: E402
 from src.services.prompt_evolution.pipeline import (  # noqa: E402
     LEDGER_PATH,
+    ORCHESTRATOR_PATH,
     PROMPT_PATH,
     PROPOSAL_BRANCH,
     _propose,
+    delegation_descriptions,
     rejected_texts_from_bodies,
 )
 from src.services.prompt_evolution.signals import (  # noqa: E402
@@ -46,11 +48,32 @@ PROMPT = (
     "<!-- evolved-guidance:end -->\n"
 )
 
+ORCHESTRATOR = '''
+def build_orchestrator():
+    async def delegate_to_drivers(ctx, query):
+        """Every person record. Not for a document's own dates."""
+
+    async def delegate_to_fleet(ctx, query):
+        """Vehicles and their binders."""
+
+    async def notify_support_team(ctx, title):
+        """Not a delegation."""
+'''
+
 
 class StubGitHub:
     """In-memory double for GitHubAppClient recording every write."""
 
-    def __init__(self, *, open_prs=None, ledger_text=None, rejected_prs=None):
+    def __init__(
+        self,
+        *,
+        open_prs=None,
+        ledger_text=None,
+        rejected_prs=None,
+        orchestrator_text=ORCHESTRATOR,
+    ):
+        self._orchestrator_text = orchestrator_text
+        self.reads: list[tuple[str, str]] = []
         self._open_prs = open_prs or []
         self._rejected_prs = rejected_prs or []
         self._ledger_text = ledger_text
@@ -74,12 +97,17 @@ class StubGitHub:
         return "mainsha"
 
     async def get_file_text(self, path, *, ref):
+        self.reads.append((path, ref))
         if path == PROMPT_PATH:
             return PROMPT
         if path == LEDGER_PATH:
             if self._ledger_text is None:
                 raise GitHubError("GET 404")
             return self._ledger_text
+        if path == ORCHESTRATOR_PATH:
+            if isinstance(self._orchestrator_text, Exception):
+                raise self._orchestrator_text
+            return self._orchestrator_text
         raise AssertionError(path)
 
     async def force_branch(self, branch, sha):
@@ -467,3 +495,121 @@ class TestProposalBody:
         )
         assert "EG-001: stalled (no baseline to measure against, age 30d)" in body
         assert "None/day" not in body
+
+
+# ── What the curator is shown ─────────────────────────────────────────────
+
+
+async def _curator_prompt(github: StubGitHub) -> tuple[str, list[dict]]:
+    """The human-owned text one pass hands the curator, and what it logged."""
+    from structlog.testing import capture_logs
+
+    seen: dict[str, Any] = {}
+
+    async def capture_curator(**kwargs):
+        from fleetmule_agents.evolution.schemas import CuratorProposal
+
+        seen.update(kwargs)
+        return CuratorProposal.model_validate({"ops": [], "summary": "none"})
+
+    reflector, _, configured, model = patch_stages([], [])
+    with (
+        reflector,
+        patch("fleetmule_agents.evolution.stages.run_curator", capture_curator),
+        configured,
+        model,
+        capture_logs() as logs,
+    ):
+        report = make_report()
+        await _propose(github, report, select_nominees(report), now=NOW)
+    return seen["core_prompt"], logs
+
+
+async def test_the_curator_is_shown_where_routing_lives():
+    """Routing is in the delegate_to_* descriptions, not the prompt; a
+    curator shown the prompt alone proposes bullets duplicating them. They
+    are read at the commit the proposal is built on."""
+    github = StubGitHub()
+    shown, _ = await _curator_prompt(github)
+    assert shown.startswith(PROMPT)
+    assert "never duplicate or contradict them" in shown
+    assert "### delegate_to_drivers\nEvery person record." in shown
+    assert "### delegate_to_fleet" in shown
+    assert "notify_support_team" not in shown
+    assert (ORCHESTRATOR_PATH, "mainsha") in github.reads
+
+
+@pytest.mark.parametrize(
+    ("orchestrator_text", "event"),
+    [
+        (GitHubError("GET 404"), "prompt_evolution_delegations_unread"),
+        (TimeoutError("read timed out"), "prompt_evolution_delegations_unread"),
+        ("def build(:\n", "prompt_evolution_delegations_unread"),
+        ("def build():\n    pass\n", "prompt_evolution_delegations_not_found"),
+    ],
+    ids=["missing", "timeout", "unparseable", "no-delegations"],
+)
+async def test_without_the_descriptions_the_curator_gets_the_prompt(
+    orchestrator_text, event
+):
+    """Worse at spotting a duplicate, not wrong — so the pass goes on, and
+    says why the descriptions are missing."""
+    shown, logs = await _curator_prompt(StubGitHub(orchestrator_text=orchestrator_text))
+    assert shown == PROMPT
+    assert event in [entry["event"] for entry in logs]
+
+
+async def test_the_descriptions_are_what_the_orchestrator_registers():
+    """Read against the installed fleetmule-agents: the text taken off the
+    source must be the text the orchestrator model is actually offered, for
+    every delegation, or the curator is guarding against something else."""
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    import fleetmule_agents.orchestrator as orchestrator_module
+    from fleetmule_agents import AgentsConfig, configure
+    from fleetmule_agents.core.deps import PlatformDeps
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import FunctionModel
+
+    configure(
+        AgentsConfig(
+            orchestrator_models=["google-gla:gemini-2.5-flash"],
+            domain_models=["google-gla:gemini-2.5-flash"],
+            vision_models=["google-gla:gemini-2.5-flash"],
+            audio_models=["google-gla:gemini-2.5-flash"],
+            enforce_models=["google-gla:gemini-2.5-flash"],
+            google_api_key="fake-google-key",
+        )
+    )
+    with patch.object(
+        orchestrator_module,
+        "build_platform_agents",
+        return_value=MagicMock(__getitem__=lambda _self, _key: MagicMock()),
+    ):
+        orchestrator, _ = orchestrator_module.build_orchestrator()
+    seen: dict[str, Any] = {}
+
+    def _model(_messages, info):
+        seen["tools"] = info.function_tools
+        return ModelResponse(parts=[TextPart("ok")])
+
+    with orchestrator.override(model=FunctionModel(_model)):
+        await orchestrator.run("hi", deps=PlatformDeps(client_id=34))
+    registered = {
+        tool.name: tool.description
+        for tool in seen["tools"]
+        if tool.name.startswith("delegate_to_")
+    }
+
+    text = delegation_descriptions(
+        Path(orchestrator_module.__file__).read_text("utf-8")
+    )
+    read = {
+        block.split("\n", 1)[0].removeprefix("### "): block.split("\n", 1)[1]
+        for block in text.split("\n\n### ")
+        if block
+    }
+    read = {name.removeprefix("### "): doc for name, doc in read.items()}
+    assert registered, "the orchestrator offered no delegations"
+    assert read == registered
