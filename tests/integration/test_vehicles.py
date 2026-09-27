@@ -30,7 +30,11 @@ from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests.conftest import ENG809_IN_CORE, requires_eng809_core
+from tests.conftest import (
+    ENG809_IN_CORE,
+    requires_eng615_core,
+    requires_eng809_core,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -2202,3 +2206,83 @@ class TestScanRegistration:
 
         assert response.status_code == 403
         extractor.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# TestVehiclesListExcludingAStatus — ENG-615
+# ---------------------------------------------------------------------------
+
+
+@requires_eng615_core
+class TestVehiclesListExcludingAStatus:
+    """The fleet list's "Active" tab is not one status.
+
+    It asked for ``status=active`` exactly, so a unit parked on
+    ``maintenance`` or ``out_of_service`` matched none of the three tabs and
+    was reachable only through search — reported against unit 0500. Every
+    assertion compares the whole page: the carrier holds four units, so
+    dropping the predicate under test returns all of them and the equality
+    fails, which an ``in`` check would pass over.
+    """
+
+    async def _fleet(self, db, admin_user, usdot: str, name: str) -> Client:
+        """A carrier with one unit in each status."""
+        tc = await _make_client(db, usdot, name)
+        await _add_membership(db, admin_user, tc)
+        for unit_number, unit_status in (
+            ("0100", "active"),
+            ("0500", "maintenance"),
+            ("0600", "out_of_service"),
+            ("0700", "inactive"),
+        ):
+            vehicle = await _make_vehicle(db, tc.id, unit_number)
+            vehicle.status = unit_status
+            await vehicle.save(db)
+        return tc
+
+    async def _list(self, client, admin_token, tc, **params) -> list[str]:
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            params={"sort_by": "unit_number", "sort_order": "asc", **params},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        return [v["unit_number"] for v in response.json()["items"]]
+
+    @pytest.mark.asyncio
+    async def test_excluding_inactive_lists_the_unit_in_the_shop(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The reported failure, end to end: unit 0500 belongs in the fleet."""
+        tc = await self._fleet(db, admin_user, "VLXSTA01", "Exclude Inactive")
+
+        assert await self._list(client, admin_token, tc, exclude_status="inactive") == [
+            "0100",
+            "0500",
+            "0600",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_status_still_narrows_to_exactly_one(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The new parameter must not cost the old one its meaning."""
+        tc = await self._fleet(db, admin_user, "VLXSTA02", "Status Still Narrows")
+
+        assert await self._list(client, admin_token, tc, status="active") == ["0100"]
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_status_is_refused_rather_than_ignored(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A typo that fell through as "exclude nothing" would answer a
+        narrowed question with the whole fleet and look like it worked."""
+        tc = await self._fleet(db, admin_user, "VLXSTA03", "Unknown Status")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            params={"exclude_status": "retired"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 422
