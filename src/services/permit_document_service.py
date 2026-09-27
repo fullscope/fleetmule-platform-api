@@ -211,7 +211,19 @@ async def attach_permit_document(
     if existing is not None:
         doc_file = await _file_to_refresh(db, existing, s3_key)
         if doc_file is None:
-            doc_file = EntityDocumentFile(document_id=existing.id, is_primary=True)
+            # Appending next to an operator's own file: only claim primary if
+            # the document has none, so it never carries two primaries.
+            has_primary = (
+                await db.execute(
+                    select(EntityDocumentFile.id)
+                    .where(EntityDocumentFile.document_id == existing.id)
+                    .where(EntityDocumentFile.is_primary.is_(True))
+                    .limit(1)
+                )
+            ).first() is not None
+            doc_file = EntityDocumentFile(
+                document_id=existing.id, is_primary=not has_primary
+            )
         doc_file.filename = filename
         doc_file.mime_type = content_type
         doc_file.size_bytes = len(document_bytes)

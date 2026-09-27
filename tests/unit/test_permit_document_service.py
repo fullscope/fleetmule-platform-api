@@ -578,6 +578,43 @@ class TestRefreshCurrentPermitDocument:
         assert len(files) == 2
         assert any(f.s3_key.startswith("permits/") for f in files)
 
+    async def test_appending_beside_an_operators_primary_keeps_one_primary(
+        self, db
+    ):
+        """The appended portal file must not become a second primary."""
+        from fleetmule_core.models.document import (
+            EntityDocument,
+            EntityDocumentFile,
+            EntityType,
+        )
+
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.oregon)
+        doc = EntityDocument(
+            client_id=permit.client_id,
+            entity_type=EntityType.vehicle,
+            entity_id=permit.vehicle_id,
+            document_type="Oregon weight-mile tax permit",
+        )
+        await doc.save(db)
+        operator_file = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key="clients/10/vehicle/20/Oregon weight-mile tax permit/scan.pdf",
+            filename="scan.pdf",
+            mime_type="application/pdf",
+            size_bytes=7,
+            is_primary=True,
+            uploaded_by_id="42",
+        )
+        await operator_file.save(db)
+
+        await attach_permit_document(db, permit, b"portal pdf", refresh_current=True)
+
+        files = await self._files_for(db, doc.id)
+        assert len(files) == 2
+        assert [f.s3_key for f in files if f.is_primary] == [operator_file.s3_key]
+
     async def test_refresh_reuses_a_document_written_by_the_browser_path(self, db):
         """The browser/portal paths write one file under ``…/Permit/…`` and no
         primary flag — a later fetch refreshes that file rather than adding to
