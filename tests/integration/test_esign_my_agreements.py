@@ -1434,3 +1434,223 @@ class TestMyAgreementsSignerFields:
         assert by_id[agr2.id]["signer_email"] == signer2.email
         assert by_id[agr3.id]["signer_name"] is None
         assert by_id[agr3.id]["signer_email"] is None
+
+
+# ---------------------------------------------------------------------------
+# Server-side scoping — MuleSign fetches one page at a time and reads its KPI
+# cards from /my-stats, so the carrier chip and the tabs must filter on the
+# server rather than over rows the browser already holds.
+# ---------------------------------------------------------------------------
+
+
+class TestMyAgreementsServerSideScope:
+    """carrier_id, repeated agreement_status, and stable paging on /my-agreements."""
+
+    @pytest.mark.asyncio
+    async def test_carrier_id_returns_only_that_carriers_agreements(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier_a = await _make_carrier(db, name="Scope Alpha", usdot="MF1001")
+        carrier_b = await _make_carrier(db, name="Scope Beta", usdot="MF1002")
+        user, token = await _make_user(db, email="scope_carrier@example.com")
+        await _give_carrier_access(db, user, carrier_a)
+        await _give_carrier_access(db, user, carrier_b)
+
+        tmpl_a = await _make_template(db, carrier_a.id, name="Scope Tmpl A")
+        tmpl_b = await _make_template(db, carrier_b.id, name="Scope Tmpl B")
+        agr_a = await _make_agreement(db, carrier_a.id, tmpl_a.id)
+        await _make_agreement(db, carrier_b.id, tmpl_b.id)
+
+        resp = await client.get(
+            f"/api/v1/esign/my-agreements?carrier_id={carrier_a.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        assert [item["id"] for item in data["items"]] == [agr_a.id]
+
+    @pytest.mark.asyncio
+    async def test_carrier_id_outside_memberships_returns_empty_page(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Naming another tenant's carrier narrows to nothing — no leak, no error."""
+        own = await _make_carrier(db, name="Scope Own", usdot="MF2001")
+        other = await _make_carrier(db, name="Scope Other", usdot="MF2002")
+        user, token = await _make_user(db, email="scope_outside@example.com")
+        await _give_carrier_access(db, user, own)
+
+        tmpl = await _make_template(db, other.id, name="Other Tmpl")
+        await _make_agreement(db, other.id, tmpl.id)
+
+        resp = await client.get(
+            f"/api/v1/esign/my-agreements?carrier_id={other.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 0
+        assert data["items"] == []
+
+    @pytest.mark.asyncio
+    async def test_repeated_agreement_status_returns_each_named_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """pending + partially_signed is the 'Out for signature' tab."""
+        carrier = await _make_carrier(db, name="Scope Status", usdot="MF3001")
+        user, token = await _make_user(db, email="scope_status@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Status Scope Tmpl")
+        pending = await _make_agreement(db, carrier.id, tmpl.id, status="pending")
+        partial = await _make_agreement(
+            db, carrier.id, tmpl.id, status="partially_signed"
+        )
+        await _make_agreement(db, carrier.id, tmpl.id, status="completed")
+        await _make_agreement(db, carrier.id, tmpl.id, status="voided")
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements"
+            "?agreement_status=pending&agreement_status=partially_signed",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 2
+        assert {item["id"] for item in data["items"]} == {pending.id, partial.id}
+
+    @pytest.mark.asyncio
+    async def test_pages_cover_every_agreement_once_when_created_at_ties(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Agreements sent together share created_at; paging must still be exact."""
+        carrier = await _make_carrier(db, name="Scope Paging", usdot="MF4001")
+        user, token = await _make_user(db, email="scope_paging@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Paging Tmpl")
+        sent_at = datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
+        created_ids = set()
+        for _ in range(5):
+            a = await _make_agreement(db, carrier.id, tmpl.id)
+            a.created_at = sent_at
+            await a.save(db)
+            created_ids.add(a.id)
+
+        seen: list[int] = []
+        for page in (1, 2, 3):
+            resp = await client.get(
+                f"/api/v1/esign/my-agreements?page={page}&size=2",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["total"] == 5
+            assert data["pages"] == 3
+            seen.extend(item["id"] for item in data["items"])
+
+        assert len(seen) == 5
+        assert set(seen) == created_ids
+
+
+class TestMyAgreementStatsServerSideScope:
+    """carrier_id and search on /my-stats count what /my-agreements lists."""
+
+    @pytest.mark.asyncio
+    async def test_stats_carrier_id_counts_only_that_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier_a = await _make_carrier(db, name="Stats Scope A", usdot="MF5001")
+        carrier_b = await _make_carrier(db, name="Stats Scope B", usdot="MF5002")
+        user, token = await _make_user(db, email="stats_scope@example.com")
+        await _give_carrier_access(db, user, carrier_a)
+        await _give_carrier_access(db, user, carrier_b)
+
+        tmpl_a = await _make_template(db, carrier_a.id, name="Stats Scope Tmpl A")
+        tmpl_b = await _make_template(db, carrier_b.id, name="Stats Scope Tmpl B")
+        await _make_agreement(db, carrier_a.id, tmpl_a.id, status="pending")
+        await _make_agreement(db, carrier_a.id, tmpl_a.id, status="completed")
+        await _make_agreement(db, carrier_b.id, tmpl_b.id, status="pending")
+        await _make_agreement(db, carrier_b.id, tmpl_b.id, status="voided")
+
+        resp = await client.get(
+            f"/api/v1/esign/my-stats?carrier_id={carrier_a.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["out_for_signature"] == 1
+        assert data["completed"] == 1
+        assert data["dismissed"] == 0
+        assert data["total"] == 2
+
+    @pytest.mark.asyncio
+    async def test_stats_carrier_id_outside_memberships_counts_zero(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        own = await _make_carrier(db, name="Stats Own", usdot="MF6001")
+        other = await _make_carrier(db, name="Stats Other", usdot="MF6002")
+        user, token = await _make_user(db, email="stats_outside@example.com")
+        await _give_carrier_access(db, user, own)
+
+        tmpl = await _make_template(db, other.id, name="Stats Other Tmpl")
+        await _make_agreement(db, other.id, tmpl.id, status="pending")
+
+        resp = await client.get(
+            f"/api/v1/esign/my-stats?carrier_id={other.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_stats_search_counts_what_the_list_returns(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier = await _make_carrier(db, name="Stats Search Co", usdot="MF7001")
+        user, token = await _make_user(db, email="stats_search@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Stats Search Tmpl")
+        await _make_agreement(
+            db, carrier.id, tmpl.id, status="pending", name="Lease Zephyr"
+        )
+        await _make_agreement(
+            db, carrier.id, tmpl.id, status="completed", name="W-9 Zephyr"
+        )
+        await _make_agreement(
+            db, carrier.id, tmpl.id, status="pending", name="Unrelated Doc"
+        )
+
+        headers = {"Authorization": f"Bearer {token}"}
+        stats = (
+            await client.get("/api/v1/esign/my-stats?search=zephyr", headers=headers)
+        ).json()
+        listed = (
+            await client.get(
+                "/api/v1/esign/my-agreements?search=zephyr", headers=headers
+            )
+        ).json()
+
+        assert stats["out_for_signature"] == 1
+        assert stats["completed"] == 1
+        assert stats["total"] == listed["total"] == 2
