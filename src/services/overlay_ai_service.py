@@ -47,9 +47,11 @@ AI_DETECT_BATCH_TIMEOUT_SECONDS = 90.0
 AI_DETECT_DEADLINE_SECONDS = 780.0
 OVERLAY_AI_MODEL = "claude-sonnet-4-5"
 OVERLAY_AI_MODEL_SPEC = f"anthropic:{OVERLAY_AI_MODEL}"
-# Served when the Claude call errors (credit balance exhausted, 5xx, rate
-# limit) or when no Anthropic key is configured. Timeouts are NOT covered —
-# the per-batch asyncio.timeout wraps the whole fallback chain.
+# Served when the Claude call fails fast (e.g. the 400 "credit balance is too
+# low" behind ENG-896) or when no Anthropic key is configured. Not covered: a
+# timeout, or a 429/5xx the Anthropic client's own retries (honouring
+# retry-after) stretch past the per-batch asyncio.timeout, which wraps the
+# whole fallback chain.
 OVERLAY_AI_FALLBACK_MODEL = "gemini-2.5-pro"
 OVERLAY_AI_FALLBACK_MODEL_SPEC = f"google-gla:{OVERLAY_AI_FALLBACK_MODEL}"
 # Gemini 2.5 Pro cannot disable thinking, and thinking tokens count against
@@ -1507,7 +1509,7 @@ async def detect_overlay_fields(
             "anthropic_api_key / google_api_key in APP_AGENTS_CONFIG)."
         )
     if not google_api_key:
-        logger.warning("overlay_ai_no_fallback_model", reason="google_api_key_missing")
+        logger.info("overlay_ai_no_fallback_model", reason="google_api_key_missing")
 
     max_pages = settings.MAX_AI_DETECT_PAGES
     pages_per_batch = _coerce_positive_int(

@@ -155,3 +155,54 @@ class TestEnqueueOverlayAiDetect:
             ):
                 await enqueue_overlay_ai_detect("job1")
         assert exc.value.status_code == 503
+
+
+class TestRunOverlayAiDetectJobUsage:
+    @pytest.mark.asyncio
+    async def test_records_usage_under_the_model_that_served(self, monkeypatch) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+
+        from src.services import overlay_ai_jobs as jobs
+        from src.services.overlay_ai_service import OVERLAY_AI_FALLBACK_MODEL_SPEC
+
+        redis = FakeRedis()
+        await save_job(
+            redis,  # type: ignore[arg-type]
+            {
+                "job_id": "job1",
+                "status": "queued",
+                "client_id": 5,
+                "user_id": 7,
+                "s3_key": "esign/5/template.pdf",
+            },
+        )
+        monkeypatch.setattr(jobs, "make_redis", lambda: redis)
+
+        async def _detect(*, pdf_bytes, fields_definition, on_progress, usage):
+            usage.update(
+                input_tokens=100,
+                output_tokens=40,
+                model_spec=OVERLAY_AI_FALLBACK_MODEL_SPEC,
+            )
+            return {"page_count": 1}, 100, 40, {}
+
+        s3 = MagicMock()
+        s3.download_file.return_value = b"%PDF-1.4"
+        record_usage = AsyncMock()
+        monkeypatch.setattr(jobs, "_record_usage", record_usage)
+        with (
+            patch("fleetmule_core.integrations.s3.get_s3_service", return_value=s3),
+            patch(
+                "src.services.overlay_ai_service.detect_overlay_fields",
+                side_effect=_detect,
+            ),
+        ):
+            await jobs.run_overlay_ai_detect_job("job1")
+
+        record_usage.assert_awaited_once_with(
+            client_id=5,
+            user_id=7,
+            input_tokens=100,
+            output_tokens=40,
+            model_spec=OVERLAY_AI_FALLBACK_MODEL_SPEC,
+        )
