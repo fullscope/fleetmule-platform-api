@@ -37,6 +37,7 @@ from src.workers.headless_run import (
     HeadlessOutputError,
     HeadlessPreflightError,
     _looks_interactive,
+    build_headless_deps,
     preflight_headless_run,
     resolve_system_run_identity,
     run_headless_orchestrator,
@@ -383,3 +384,46 @@ class TestRunIdentity:
 
         picked = {(await resolve_system_run_identity(db, task)).id for _ in range(3)}
         assert picked == {min(first.id, second.id)}
+
+
+class TestHeadlessDeps:
+    def test_a_headless_run_is_marked_unattended(self):
+        """Tools that need a person's yes read this to refuse instead of
+        taking the model's word; a caller's own metadata cannot turn it off."""
+        settings = MagicMock()
+        settings.BOT_API_KEY.get_secret_value.return_value = "bot-key"
+        with patch("src.settings.get_settings", return_value=settings):
+            deps = build_headless_deps(
+                user=MagicMock(id=1, role=None),
+                client_id=5,
+                db=MagicMock(),
+                surface_name="cron_agent",
+                metadata={"run_id": 3, "unattended": False},
+            )
+
+        assert deps.metadata["unattended"] is True
+        assert deps.metadata["surface"] == "cron_agent"
+        assert deps.metadata["run_id"] == 3
+
+    def test_fleetmule_agents_reads_it_as_unattended(self):
+        """The key is a contract with fleetmule-agents, which reads it; checked
+        against the installed release once it carries the reader. Keyed on the
+        reader rather than a version: fleetmule-agents' patch releases come
+        from automated manifest syncs, so no version number marks its arrival.
+        """
+        deps_module = pytest.importorskip("fleetmule_agents.core.deps")
+        reader = getattr(deps_module, "run_is_unattended", None)
+        if reader is None:
+            pytest.skip("the pinned fleetmule-agents predates the unattended key")
+        settings = MagicMock()
+        settings.BOT_API_KEY.get_secret_value.return_value = "bot-key"
+        with patch("src.settings.get_settings", return_value=settings):
+            deps = build_headless_deps(
+                user=MagicMock(id=1, role=None),
+                client_id=5,
+                db=MagicMock(),
+                surface_name="cron_agent",
+                metadata={},
+            )
+
+        assert reader(deps) is True

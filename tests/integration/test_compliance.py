@@ -2772,6 +2772,29 @@ class TestAlertAcknowledgeEndpoints:
         assert reopened.json()["acknowledged_at"] is None
 
     @pytest.mark.asyncio
+    async def test_reopen_without_a_body(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The note is optional, so no body at all is a valid call."""
+        carrier = await _make_client_with_dot(db, usdot="7720009")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        alert = await _make_alert_row(
+            db, carrier, category="cdl", entity_type="driver", entity_id=1
+        )
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        base = f"/api/v1/carriers/{carrier.id}/compliance/alerts/{alert.id}"
+
+        await client.post(f"{base}/acknowledge", headers=headers, json={})
+        reopened = await client.post(f"{base}/reopen", headers=headers)
+
+        assert reopened.status_code == 200, reopened.text
+        assert reopened.json()["status"] == "active"
+
+    @pytest.mark.asyncio
     async def test_history_records_acknowledge_then_reopen(
         self,
         client: AsyncClient,

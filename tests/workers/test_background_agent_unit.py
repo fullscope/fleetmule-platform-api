@@ -463,6 +463,21 @@ class TestSuccessPath:
         assert kwargs["source"] == "background_agent"
         assert kwargs["carrier_id"] == 10
 
+    async def test_the_run_is_marked_unattended(self):
+        """Nobody is present to confirm anything in a background run."""
+        redis = FakeRedis()
+        _seed_job(redis)
+        seen = {}
+
+        async def _capture(orchestrator, task, *, deps, **kwargs):
+            seen["metadata"] = dict(deps.metadata)
+            return _outcome()
+
+        with _patch_stack(_make_mock_db(), redis, run_side_effect=_capture):
+            await _execute_background_agent_async("job1")
+
+        assert seen["metadata"]["unattended"] is True
+
     async def test_notification_is_scoped_to_the_carrier_that_did_the_work(self):
         """A job submitted from a global (carrier-less) conversation still
         belongs to the carrier it ran against; only the deep link follows the

@@ -5243,7 +5243,9 @@ async def cancel_medstop_test_request(
     client: ClientDep,
     candidate: CandidateDep,
     settings: SettingsDep,
-    body: MedStopCancelTestRequestBody,
+    # Defaulted because every field is optional, so a bare call is a valid
+    # one; required, a bare call was a 422 naming only the body.
+    body: MedStopCancelTestRequestBody = MedStopCancelTestRequestBody(),
 ) -> MedStopCancelTestRequestResponse:
     """Cancel a scheduled MedStop drug-test request via ``POST /request/status/wiz``."""
     from fleetmule_core.services.medstop_service import (

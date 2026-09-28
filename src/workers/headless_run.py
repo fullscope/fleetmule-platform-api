@@ -383,6 +383,12 @@ async def close_run_while_paused(
     return True
 
 
+#: Set to ``True`` in the metadata of a run nobody is present for. The name is
+#: fleetmule-agents' ``UNATTENDED_METADATA_KEY``, read from the gh-190 release
+#: on by the tools that need a person's yes; an older release ignores it.
+UNATTENDED_METADATA_KEY = "unattended"
+
+
 def build_headless_deps(
     *,
     user: User,
@@ -422,7 +428,9 @@ def build_headless_deps(
         frontend_base_url=settings.FRONTEND_BASE_URL,
         client_id=client_id,
         progress_callback=None,
-        metadata={"surface": surface_name, **metadata},
+        # Nobody is present to answer a question or confirm an action. Last,
+        # so a caller's metadata cannot say otherwise.
+        metadata={"surface": surface_name, **metadata, UNATTENDED_METADATA_KEY: True},
         db=db,
         user=user,
         system_role=getattr(user, "role", None),

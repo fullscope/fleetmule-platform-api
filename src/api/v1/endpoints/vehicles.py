@@ -755,7 +755,10 @@ async def archive_vehicle(
     vehicle: VehicleDep,
     current_user: CurrentUser,
     db: AsyncSessionDep,
-    data: ArchiveReason,
+    # Defaulted because its only field is optional: required, the body made a
+    # bare POST a 422, and the agent surface — which sends no body when the
+    # model gives no reason — could not archive a vehicle at all.
+    data: ArchiveReason = ArchiveReason(),
 ):
     """Archive a vehicle (soft delete)."""
     return await fleet_service.archive_vehicle(

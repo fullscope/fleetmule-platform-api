@@ -277,6 +277,9 @@ async def _execute_background_agent_async(job_id: str):
                 )
 
                 from src.settings import get_settings  # noqa: PLC0415
+                from src.workers.headless_run import (  # noqa: PLC0415
+                    UNATTENDED_METADATA_KEY,
+                )
 
                 settings = get_settings()
 
@@ -321,6 +324,8 @@ async def _execute_background_agent_async(job_id: str):
                     client_id=client_id,
                     metadata={
                         "surface": "background_agent",
+                        # Nobody is present to confirm anything.
+                        UNATTENDED_METADATA_KEY: True,
                         "job_id": job_id,
                         "conversation_id": conversation_id,
                         COST_BUCKET_KEY: cost_bucket,
