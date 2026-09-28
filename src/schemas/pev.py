@@ -251,8 +251,8 @@ class PevLinkConversationRequest(SQLModel):
 
     Sent by the PEV screen the moment it opens a call or a text, so the thread
     is attributed by statement rather than deduced from the employer's phone
-    number and the carrier on the message — neither of which is available on the
-    shared platform inbox.
+    number, which may later be edited. The conversation must be the carrier's
+    own.
     """
 
     model_config = ConfigDict(extra="ignore")

@@ -1192,7 +1192,7 @@ async def cancel_pev_schedule(
     response_model=PevConversationLinkRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="link_pev_conversation",
-    openapi_extra=agent_action("NO_SIDE_EFFECT"),
+    openapi_extra=agent_action("add_note"),
 )
 async def link_pev_conversation(
     db: AsyncSessionDep,
@@ -1205,23 +1205,23 @@ async def link_pev_conversation(
     """Record that a UnifiedChat conversation was opened for this PEV.
 
     Called by the PEV screen the moment it starts a call or a text. Every other
-    tie between a PEV and a thread is inferred from the employer's phone number
-    and the carrier stamped on the message — and a conversation opened on the
-    shared platform inbox carries no carrier at all, so without this the call
-    would reach the Inbox and nothing else. Stating the link also survives the
-    employer's number later being corrected.
+    tie between a PEV and a thread is inferred from the employer's phone number.
+    Stating it survives that number later being corrected, and says which PEV a
+    thread was opened for when two share a number.
+
+    Only a conversation belonging to this carrier can be linked. A conversation
+    on the shared platform inbox belongs to no carrier and is refused.
 
     Idempotent: linking the same thread twice returns the existing row.
     """
     pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
 
     conversation = await UcConversation.find(db, body.conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    # A conversation on the shared platform inbox has no carrier of its own, and
-    # that is the case this route exists for — so only a conversation claimed by
-    # *another* carrier is refused.
-    if conversation.carrier_id is not None and conversation.carrier_id != client.id:
+    # The platform inbox's conversations carry no carrier, and one is reused per
+    # employer contact by every carrier's admins, so linking one would put
+    # another carrier's calls and texts on this PEV. The same 404 for all three
+    # cases, so a conversation id guessed from the sequence confirms nothing.
+    if conversation is None or conversation.carrier_id != client.id:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     link = await pev_service.link_conversation(

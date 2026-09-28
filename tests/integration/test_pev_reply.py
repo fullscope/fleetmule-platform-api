@@ -122,11 +122,14 @@ async def _reply_and_refresh(db, **kwargs):
 
     ``record_inbound_reply`` stores the message; the summary and the task are
     the PEV's and are refreshed by the caller (``compliance_inbound`` in
-    production). Tests go through both so they exercise the real sequence.
+    production), which therefore opts out of core's per-reply task. Tests go
+    through both so they exercise the real sequence.
     """
     from src.services.pev_contact_history import refresh_pev_summary
 
-    response = await pev_service.handle_inbound_reply(db, **kwargs)
+    response = await pev_service.handle_inbound_reply(
+        db, per_reply_task=False, **kwargs
+    )
     if response is not None:
         await refresh_pev_summary(db, response.pev_request_id)
     return response
@@ -196,6 +199,7 @@ class TestHandleInboundReply:
 
         response = await pev_service.handle_inbound_reply(
             db,
+            per_reply_task=False,
             thread_id=None,
             in_reply_to=None,
             recipients=[tagged],
@@ -221,6 +225,7 @@ class TestHandleInboundReply:
         forged = f"molly+pev-{pev.id}-deadbeef@fleetmule.com"
         response = await pev_service.handle_inbound_reply(
             db,
+            per_reply_task=False,
             thread_id=None,
             in_reply_to=None,
             recipients=[forged],
@@ -241,6 +246,7 @@ class TestHandleInboundReply:
 
         response = await pev_service.handle_inbound_reply(
             db,
+            per_reply_task=False,
             thread_id="unrelated-thread",
             in_reply_to="msg-out-1",  # matches pev.provider_message_id
             from_email="hr@oldtrucking.example.com",
@@ -261,6 +267,7 @@ class TestHandleInboundReply:
 
         response = await pev_service.handle_inbound_reply(
             db,
+            per_reply_task=False,
             thread_id="does-not-exist",
             in_reply_to="also-nope",
             from_email="stranger@example.com",
@@ -287,8 +294,12 @@ class TestHandleInboundReply:
             "body_text": "Duplicate delivery",
             "message_id": "msg-dup-1",
         }
-        first = await pev_service.handle_inbound_reply(db, **kwargs)
-        second = await pev_service.handle_inbound_reply(db, **kwargs)
+        first = await pev_service.handle_inbound_reply(
+            db, per_reply_task=False, **kwargs
+        )
+        second = await pev_service.handle_inbound_reply(
+            db, per_reply_task=False, **kwargs
+        )
 
         assert first is not None and second is not None
         assert first.id == second.id

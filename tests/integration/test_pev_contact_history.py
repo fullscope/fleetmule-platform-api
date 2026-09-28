@@ -1268,28 +1268,38 @@ class TestNoResponseSummary:
         assert summary["contact_count"] >= 1
 
 
-class TestPlatformInboxConversationLink:
-    """The shared platform inbox carries no carrier — the link is what covers it.
+OFF_RECORD_E164 = "+15557770000"
 
-    Every other route from a call to a PEV is inferred, and inference needs the
-    message to be carrier-scoped. A conversation opened on the platform inbox is
-    not: its contact, conversation and messages all hold ``carrier_id = NULL``.
-    Before the link, a recruiter at a carrier with no number of its own could
-    call an employer from the PEV screen and have none of it arrive.
+
+class TestConversationLink:
+    """A thread opened from the PEV screen is tied to it by statement.
+
+    The link survives the employer's number being edited and ignores the
+    request's window, but never the carrier: only the carrier's own
+    conversation can be linked, and only the carrier's own messages in it are
+    read. The shared platform inbox is refused. Its threads carry no carrier
+    and one is reused per employer contact by every carrier's admins, so a link
+    to one would show one carrier's verification to another.
     """
 
+    def _url(self, carrier, driver, pev) -> str:
+        return (
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}"
+            f"/pev/{pev.id}/conversations"
+        )
+
     @pytest.mark.asyncio
-    async def test_unscoped_call_is_invisible_without_a_link(
+    async def test_a_call_off_the_employer_number_is_invisible_without_a_link(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """The gap itself, pinned so it cannot quietly come back."""
+        """What the link adds: the phone match alone cannot find this call."""
         carrier = await _make_carrier(db, admin_user)
         driver, _pev = await _make_pev(db, carrier)
-        await _make_call(db, carrier_id=None)
+        await _make_call(db, carrier_id=carrier.id, phone=OFF_RECORD_E164)
 
         resp = await client.get(
             f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
@@ -1298,7 +1308,7 @@ class TestPlatformInboxConversationLink:
         assert _call_events(resp.json()[0]) == []
 
     @pytest.mark.asyncio
-    async def test_linking_the_conversation_surfaces_the_unscoped_call(
+    async def test_linking_the_conversation_surfaces_the_call(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -1307,11 +1317,10 @@ class TestPlatformInboxConversationLink:
     ):
         carrier = await _make_carrier(db, admin_user)
         driver, pev = await _make_pev(db, carrier)
-        message = await _make_call(db, carrier_id=None)
+        message = await _make_call(db, carrier_id=carrier.id, phone=OFF_RECORD_E164)
 
         link = await client.post(
-            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}"
-            f"/pev/{pev.id}/conversations",
+            self._url(carrier, driver, pev),
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"conversation_id": message.conversation_id},
         )
@@ -1336,11 +1345,8 @@ class TestPlatformInboxConversationLink:
     ):
         carrier = await _make_carrier(db, admin_user)
         driver, pev = await _make_pev(db, carrier)
-        message = await _make_call(db, carrier_id=None)
-        url = (
-            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}"
-            f"/pev/{pev.id}/conversations"
-        )
+        message = await _make_call(db, carrier_id=carrier.id, phone=OFF_RECORD_E164)
+        url = self._url(carrier, driver, pev)
         headers = {"Authorization": f"Bearer {admin_token}"}
 
         first = await client.post(
@@ -1370,8 +1376,9 @@ class TestPlatformInboxConversationLink:
 
         carrier = await _make_carrier(db, admin_user)
         _driver, pev = await _make_pev(db, carrier)
-        # Unscoped thread on the platform inbox, as the shared number produces.
-        message = await _make_sms(db, carrier_id=None, body="Yes, 2021 to 2023.")
+        message = await _make_sms(
+            db, carrier_id=carrier.id, body="Yes, 2021 to 2023.", phone=OFF_RECORD_E164
+        )
         await pev_service.link_conversation(db, pev.id, message.conversation_id)
 
         with molly_reads():
@@ -1388,6 +1395,26 @@ class TestPlatformInboxConversationLink:
         assert pev.contact_task_id is not None
 
     @pytest.mark.asyncio
+    async def test_a_platform_inbox_conversation_cannot_be_linked(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Any carrier could otherwise claim a platform thread by guessing its id."""
+        carrier = await _make_carrier(db, admin_user)
+        driver, pev = await _make_pev(db, carrier)
+        message = await _make_call(db, carrier_id=None)
+
+        resp = await client.post(
+            self._url(carrier, driver, pev),
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"conversation_id": message.conversation_id},
+        )
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
     async def test_another_carriers_conversation_cannot_be_linked(
         self,
         client: AsyncClient,
@@ -1395,16 +1422,78 @@ class TestPlatformInboxConversationLink:
         admin_user: User,
         admin_token: str,
     ):
-        """An unclaimed thread may be linked; one another carrier owns may not."""
         carrier = await _make_carrier(db, admin_user)
         other = await _make_carrier(db, admin_user)
         driver, pev = await _make_pev(db, carrier)
         message = await _make_call(db, carrier_id=other.id)
 
         resp = await client.post(
-            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}"
-            f"/pev/{pev.id}/conversations",
+            self._url(carrier, driver, pev),
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"conversation_id": message.conversation_id},
         )
         assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", ["platform", "other carrier"])
+    async def test_a_link_row_never_reads_messages_outside_the_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        owner: str,
+    ):
+        """The read side holds on its own, whatever a link row says.
+
+        The row is written directly, as one made before the route checked the
+        carrier would have been.
+        """
+        from fleetmule_core.models.pev import PevConversationLink
+
+        carrier = await _make_carrier(db, admin_user)
+        driver, pev = await _make_pev(db, carrier)
+        carrier_id = (
+            None if owner == "platform" else (await _make_carrier(db, admin_user)).id
+        )
+        call = await _make_call(db, carrier_id=carrier_id)
+        text = await _make_sms(db, carrier_id=carrier_id, body="Yes, 2021 to 2023.")
+        for conversation_id in (call.conversation_id, text.conversation_id):
+            await PevConversationLink(
+                pev_request_id=pev.id, uc_conversation_id=conversation_id
+            ).save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        payload = resp.json()[0]
+        assert _call_events(payload) == []
+        assert _sms_events(payload) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", ["platform", "other carrier"])
+    async def test_a_text_outside_the_carrier_is_never_recorded_as_its_answer(
+        self, db: AsyncSession, admin_user: User, owner: str
+    ):
+        from fleetmule_core.models.pev import PevConversationLink
+
+        from src.services.pev_contact_history import handle_pev_sms
+
+        carrier = await _make_carrier(db, admin_user)
+        _driver, pev = await _make_pev(db, carrier)
+        carrier_id = (
+            None if owner == "platform" else (await _make_carrier(db, admin_user)).id
+        )
+        message = await _make_sms(db, carrier_id=carrier_id, body="Yes, 2021 to 2023.")
+        await PevConversationLink(
+            pev_request_id=pev.id, uc_conversation_id=message.conversation_id
+        ).save(db)
+
+        with molly_reads():
+            assert await handle_pev_sms(db, message) is False
+
+        responses = await db.exec(
+            select(PevResponse).where(PevResponse.pev_request_id == pev.id)
+        )
+        assert responses.all() == []

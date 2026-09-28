@@ -150,7 +150,7 @@ async def capture_compliance_reply(
 
     if match is not None and match.kind == "pev":
         pev_response = await pev_service.record_inbound_reply(
-            db, match.record_id, **reply
+            db, match.record_id, per_reply_task=False, **reply
         )
         if pev_response is not None:
             # The reply is recorded; now re-read the whole history it is part of

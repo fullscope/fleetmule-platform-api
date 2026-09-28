@@ -23,12 +23,12 @@ requires:
 
 - the message to be carrier-scoped to the request's carrier — the phone alone
   is not tenant-safe, since two carriers may both have worked with the same
-  employer. This is why inference alone is not enough: a conversation opened on
-  the *shared platform inbox* carries no carrier, so a carrier that has not
-  configured its own number would have none of its calls matched. Such a thread
-  is tied to the PEV by an explicit ``PevConversationLink``, recorded when the
-  recruiter starts it, and a linked thread skips both this rule and the window
-  below — it is stated rather than deduced;
+  employer. This one has no exceptions. A thread the recruiter opens from the
+  PEV screen is also tied to the PEV by an explicit ``PevConversationLink``,
+  which skips the phone match and the window below (it is stated rather than
+  deduced, so it survives the employer's number being edited) but never the
+  carrier. The shared platform inbox is therefore out of reach: its threads
+  carry no carrier and are shared by every carrier's admins;
 - it to have happened after the request existed, and (for a completed request)
   not after it was verified. One employer number can serve the PEV requests of
   two drivers who worked there, and without the window every call ever placed
@@ -347,21 +347,15 @@ async def _load_pev_calls(
     if not requests_for_contact and not pinned_ids and not linked_ids:
         return by_request, contacts, requests_for_contact
 
-    # Two branches, and the carrier filter belongs to only one of them. The
-    # inferred branch (phone match, or a message already recorded as a
-    # verification) must stay carrier-scoped: a phone number is not tenant-safe.
-    # The linked branch must not be — a conversation opened from the PEV screen
-    # on the shared platform inbox carries no carrier at all, which is the whole
-    # gap the link exists to close.
-    inferred = []
-    if requests_for_contact:
-        inferred.append(UcMessage.contact_id.in_(list(requests_for_contact)))
-    if pinned_ids:
-        inferred.append(UcMessage.id.in_(list(pinned_ids)))
-
+    # The carrier filter covers every branch. A phone number is not tenant-safe,
+    # and neither is a conversation id: the link route refuses a conversation
+    # that is not the carrier's own, and this filter is what still holds if a
+    # link row ever says otherwise.
     branches = []
-    if inferred:
-        branches.append(sa.and_(UcMessage.carrier_id == carrier_id, sa.or_(*inferred)))
+    if requests_for_contact:
+        branches.append(UcMessage.contact_id.in_(list(requests_for_contact)))
+    if pinned_ids:
+        branches.append(UcMessage.id.in_(list(pinned_ids)))
     if linked_ids:
         branches.append(UcMessage.conversation_id.in_(list(linked_ids)))
 
@@ -369,6 +363,7 @@ async def _load_pev_calls(
         select(UcMessage)
         .where(
             UcMessage.content_type == ContentType.voice_call,
+            UcMessage.carrier_id == carrier_id,
             sa.or_(*branches),
         )
         .order_by(UcMessage.created_at.desc())
@@ -458,18 +453,12 @@ async def _load_pev_sms(
     if not requests_for_contact and not pinned_ids and not linked_ids:
         return by_request
 
-    # Same split as the calls loader: the carrier filter guards the inferred
-    # branch only. A linked conversation is stated rather than deduced, and on
-    # the shared platform inbox it carries no carrier to compare.
-    inferred = []
-    if requests_for_contact:
-        inferred.append(UcMessage.contact_id.in_(list(requests_for_contact)))
-    if pinned_ids:
-        inferred.append(UcMessage.conversation_id.in_(list(pinned_ids)))
-
+    # Carrier-scoped on every branch, for the same reason as the calls loader.
     branches = []
-    if inferred:
-        branches.append(sa.and_(UcMessage.carrier_id == carrier_id, sa.or_(*inferred)))
+    if requests_for_contact:
+        branches.append(UcMessage.contact_id.in_(list(requests_for_contact)))
+    if pinned_ids:
+        branches.append(UcMessage.conversation_id.in_(list(pinned_ids)))
     if linked_ids:
         branches.append(UcMessage.conversation_id.in_(list(linked_ids)))
 
@@ -477,6 +466,7 @@ async def _load_pev_sms(
         select(UcMessage)
         .where(
             UcMessage.channel_type == ChannelType.sms,
+            UcMessage.carrier_id == carrier_id,
             sa.or_(*branches),
         )
         .order_by(UcMessage.created_at.desc())
@@ -784,19 +774,21 @@ async def match_pev_requests_for_contact(
     from fleetmule_core.models.driver_application import EmploymentHistory
     from fleetmule_core.models.pev import PevRequest, PevRequestStatus
 
-    # No early return on a missing carrier or contact. An unscoped message — the
-    # shared platform inbox stamps no carrier — is precisely what the explicit
-    # link exists to cover, so it has to reach the link lookup below. Only the
-    # *inferred* half needs those two fields.
+    # A message with no carrier is on the shared platform inbox, which no
+    # carrier's PEV may read, linked or not.
+    if message.carrier_id is None:
+        return []
 
-    # A conversation the recruiter opened *from* a PEV is stated, not inferred:
-    # it matches whatever the carrier column says, which is what makes the
-    # shared platform inbox usable at all. Checked first and unconditionally —
-    # the phone number on the application may since have been edited, and the
-    # message may carry no carrier to compare.
-    matched = list(await _linked_pev_request_ids(db, message.conversation_id))
+    # A conversation the recruiter opened *from* a PEV is stated, not inferred,
+    # so it is checked before the phone match: the number on the application
+    # may since have been edited.
+    matched = list(
+        await _linked_pev_request_ids(
+            db, message.conversation_id, carrier_id=message.carrier_id
+        )
+    )
 
-    if message.contact_id is None or message.carrier_id is None:
+    if message.contact_id is None:
         return matched
     contact = await UcContact.find(db, message.contact_id)
     digits = phone_match_digits(contact.phone_number if contact else None)
@@ -834,9 +826,9 @@ async def match_pev_requests_for_contact(
 
 
 async def _linked_pev_request_ids(
-    db: AsyncSession, conversation_id: int | None
+    db: AsyncSession, conversation_id: int | None, *, carrier_id: int
 ) -> set[int]:
-    """PEV requests this conversation was explicitly opened for."""
+    """This carrier's PEV requests the conversation was explicitly opened for."""
     from fleetmule_core.models.pev import (
         PevConversationLink,
         PevRequest,
@@ -850,6 +842,7 @@ async def _linked_pev_request_ids(
         .join(PevRequest, PevRequest.id == PevConversationLink.pev_request_id)
         .where(
             PevConversationLink.uc_conversation_id == conversation_id,
+            PevRequest.client_id == carrier_id,
             PevRequest.status != PevRequestStatus.voided,
         )
     )
@@ -875,9 +868,8 @@ async def handle_pev_sms(db: AsyncSession, message: UcMessage) -> bool:
     """
     if message.message_type != "incoming":
         return False
-    # No carrier check: a thread on the shared platform inbox carries none, and
-    # an explicit link is what ties it to a PEV. ``match_pev_requests_for_contact``
-    # applies the carrier scope to the inferred half only.
+    # The carrier scope is ``match_pev_requests_for_contact``'s, for both the
+    # linked and the inferred half.
     if not _sms_body(message):
         return False
 
@@ -1233,7 +1225,7 @@ async def handle_pev_call_outcome(db: AsyncSession, message: UcMessage) -> bool:
     exactly what the recruiter needs the summary to say. Called from the
     terminal-status webhook of both providers.
     """
-    # Deliberately no carrier check — see ``handle_pev_sms``.
+    # The carrier scope is ``match_pev_requests_for_contact``'s.
     try:
         pev_request_ids = await match_pev_requests_for_contact(db, message)
     except Exception:
