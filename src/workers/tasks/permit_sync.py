@@ -908,8 +908,13 @@ async def _persist_portal_inventory(
             if pdf_bytes:
                 try:
                     filename = _permit_doc_filename(permit_type, unit, vin, permit.id)
+                    # A fetch re-reads the permit the vehicle already has, so
+                    # the freshly downloaded PDF refreshes that document rather
+                    # than adding another copy of it — re-running the fetch used
+                    # to leave one more (superseded, but still listed) document
+                    # per vehicle per run (ENG-756).
                     doc = await attach_permit_document(
-                        db, permit, pdf_bytes, filename=filename
+                        db, permit, pdf_bytes, filename=filename, refresh_current=True
                     )
                     ppv.document_id = doc.id
                     document_count += 1

@@ -88,13 +88,13 @@ MIN_OBSERVED_DAYS = 0.25
 
 MAX_SAMPLE_TRACES = 3
 
-# Codes whose one-retry budget the orchestrator prompt allows. A repeat call
-# after any OTHER code is a retry-loop violation.
+# Codes whose one-retry budget the sub-agents' tool-error rules allow
+# (fleetmule-agents ``TOOL_ERROR_HANDLING``). A repeat call after any OTHER
+# code is a retry-loop violation.
 RETRYABLE_CODES = frozenset({"BAD_REQUEST", "VALIDATION"})
 
-# The orchestrator prompt's hard cap on delegations to one sub-agent per turn.
-# Kept in sync with the "NEVER call the same delegate_to_X more than 2 times"
-# rule the prompt states; a turn exceeding it is a measurable violation.
+# The orchestrator prompt's cap on calls to one specialist per turn, which the
+# prompt states as two; a turn exceeding it is a measurable violation.
 MAX_DELEGATIONS_PER_AGENT = 2
 
 # Namespaces this module derives from the call sequence rather than reading
@@ -446,7 +446,7 @@ def analyze_turns(window: TurnWindow, *, window_days: int) -> SignalReport:
             if calls < 2:
                 continue
             # A repeat call is only a violation when what came back was not
-            # retryable; the prompt grants exactly one retry on the others.
+            # retryable; the sub-agents' rules grant one retry on the others.
             failed_codes = {_code_of(key) for key in errors if key.endswith(f":{tool}")}
             if failed_codes - RETRYABLE_CODES - {"RETRY"}:
                 report.record(f"RETRY_LOOP:{tool}", row)

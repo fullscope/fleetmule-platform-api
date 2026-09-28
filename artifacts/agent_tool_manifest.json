@@ -57,7 +57,8 @@
           "client_id",
           "note"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/alerts/acknowledge-bulk",
       "risk_tier": "a",
@@ -112,7 +113,8 @@
           "client_id",
           "note"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/alerts/{alert_id}/comments",
       "risk_tier": "a",
@@ -170,7 +172,8 @@
           "client_id",
           "telegram_user_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/bot-dms/",
       "risk_tier": "b",
@@ -217,7 +220,8 @@
           "client_id",
           "user_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/bot-dms/from-member",
       "risk_tier": "b",
@@ -275,7 +279,8 @@
           "client_id",
           "telegram_group_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/bot-groups/",
       "risk_tier": "b",
@@ -343,7 +348,8 @@
           "client_id",
           "collection"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/application/{collection}",
       "risk_tier": "a",
@@ -413,7 +419,8 @@
           "document_id",
           "name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/labels",
       "risk_tier": "a",
@@ -475,7 +482,8 @@
           "client_id",
           "dot"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/psp-pev-comparison/add-employer",
       "risk_tier": "a",
@@ -581,7 +589,8 @@
           "client_id",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/add-vehicle",
       "risk_tier": "b",
@@ -660,7 +669,8 @@
           "client_id",
           "stage"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/advance",
       "risk_tier": "b",
@@ -768,7 +778,8 @@
           "client_id",
           "s3_key"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay",
       "risk_tier": "b",
@@ -978,7 +989,8 @@
           "mvr_reviewed",
           "review_frequency"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/review",
       "risk_tier": "a",
@@ -1391,7 +1403,8 @@
           "driver_id",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/assign",
       "risk_tier": "a",
@@ -1588,7 +1601,8 @@
           "client_id",
           "files"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/bulk-intake",
       "risk_tier": "b",
@@ -1651,7 +1665,8 @@
           "status",
           "task_ids"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/tasks/bulk-status",
       "risk_tier": "a",
@@ -2059,7 +2074,8 @@
           "client_id",
           "status"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/cdl-review",
       "risk_tier": "a",
@@ -2129,7 +2145,8 @@
           "to_status",
           "work_order_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/work-orders/{work_order_id}/status",
       "risk_tier": "b",
@@ -2205,7 +2222,8 @@
           "client_id",
           "step"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/complete-step",
       "risk_tier": "b",
@@ -2815,7 +2833,8 @@
           "first_name",
           "last_name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/",
       "risk_tier": "a",
@@ -2941,7 +2960,8 @@
           "incident_id",
           "kind"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/estimates",
       "risk_tier": "b",
@@ -3112,7 +3132,8 @@
           "event_type",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/events",
       "risk_tier": "a",
@@ -3266,7 +3287,8 @@
           "name",
           "role"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/stakeholders",
       "risk_tier": "b",
@@ -3378,7 +3400,8 @@
           "entity_id",
           "entity_type"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/",
       "risk_tier": "a",
@@ -3463,7 +3486,8 @@
           "mime_type",
           "s3_key"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/files",
       "risk_tier": "a",
@@ -3908,7 +3932,8 @@
           "first_name",
           "last_name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/drivers/",
       "risk_tier": "a",
@@ -4075,7 +4100,8 @@
           "external_driver_id",
           "integration_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/driver-mappings/",
       "risk_tier": "a",
@@ -4237,7 +4263,8 @@
           "client_id",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/dvir",
       "risk_tier": "b",
@@ -4395,7 +4422,8 @@
           "signers",
           "template_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements",
       "risk_tier": "b",
@@ -4524,7 +4552,8 @@
           "entity_type",
           "signers"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages",
       "risk_tier": "b",
@@ -4727,7 +4756,8 @@
           "client_id",
           "name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates",
       "risk_tier": "b",
@@ -4793,7 +4823,8 @@
           "name",
           "template_ids"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/template-packages",
       "risk_tier": "b",
@@ -4861,7 +4892,8 @@
           "message",
           "type"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/flags",
       "risk_tier": "a",
@@ -5517,7 +5549,8 @@
           "client_id",
           "incident_datetime"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents",
       "risk_tier": "b",
@@ -5627,7 +5660,8 @@
           "incident_id",
           "name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/adjusters",
       "risk_tier": "b",
@@ -5723,7 +5757,8 @@
           "client_id",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims",
       "risk_tier": "a",
@@ -5806,7 +5841,8 @@
           "client_id",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/notes",
       "risk_tier": "a",
@@ -5909,7 +5945,8 @@
           "client_id",
           "company_name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/insurance-contacts/",
       "risk_tier": "b",
@@ -6011,7 +6048,8 @@
           "email",
           "name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/lawyers",
       "risk_tier": "b",
@@ -6114,7 +6152,8 @@
           "performed_at",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/maintenance-records",
       "risk_tier": "b",
@@ -6369,7 +6408,8 @@
           "inspection_date",
           "report_number"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections",
       "risk_tier": "b",
@@ -6505,7 +6545,8 @@
           "request_time",
           "search_zip"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/create-test-request",
       "risk_tier": "b",
@@ -6602,7 +6643,8 @@
           "event_names",
           "name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/notification-automations/",
       "risk_tier": "b",
@@ -6686,7 +6728,8 @@
           "permit_type",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/permits/vehicles/{vehicle_id}",
       "risk_tier": "b",
@@ -6774,7 +6817,8 @@
           "client_id",
           "permit_type"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/permits/config",
       "risk_tier": "b",
@@ -6859,7 +6903,8 @@
           "note",
           "pev_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/call-logs",
       "risk_tier": "a",
@@ -6926,7 +6971,8 @@
           "driver_id",
           "employer_name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/",
       "risk_tier": "a",
@@ -6986,7 +7032,8 @@
           "pev_id",
           "scheduled_at"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/schedules",
       "risk_tier": "a",
@@ -7138,7 +7185,8 @@
           "service_name",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules",
       "risk_tier": "b",
@@ -7206,7 +7254,8 @@
           "name",
           "permission_keys"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{carrier_id}/roles",
       "risk_tier": "b",
@@ -7427,7 +7476,8 @@
           "name",
           "task_type"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/",
       "risk_tier": "b",
@@ -7501,7 +7551,8 @@
           "client_id",
           "name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/maintenance/service-types",
       "risk_tier": "b",
@@ -7567,7 +7618,8 @@
           "task_id",
           "title"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/subtasks",
       "risk_tier": "a",
@@ -7704,7 +7756,8 @@
           "client_id",
           "title"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/tasks/",
       "risk_tier": "a",
@@ -8000,6 +8053,7 @@
             "anyOf": [
               {
                 "maxLength": 17,
+                "minLength": 17,
                 "type": "string"
               },
               {
@@ -8024,7 +8078,8 @@
           "client_id",
           "unit_number"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/",
       "risk_tier": "b",
@@ -8248,7 +8303,8 @@
           "title",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/work-orders",
       "risk_tier": "b",
@@ -10517,7 +10573,8 @@
           "dispute_id",
           "lawyer_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/disputes/{dispute_id}/escalate",
       "risk_tier": "b",
@@ -10706,7 +10763,8 @@
           "client_id",
           "template_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/generate",
       "risk_tier": "a",
@@ -10830,7 +10888,8 @@
           "entity_type",
           "filename"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/presign",
       "summary": "Generate a presigned S3 URL for upload."
@@ -13927,7 +13986,8 @@
           "candidate_id",
           "client_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/schedule-prefill",
       "summary": "Defaults for the MedStop schedule sheet (phone/email/ZIP + applicant id)."
@@ -14203,7 +14263,8 @@
           "client_id",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/get-document",
       "risk_tier": "b",
@@ -15622,7 +15683,8 @@
         "required": [
           "s3_key"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/esign/ai-detect-overlay",
       "risk_tier": "b",
@@ -15850,7 +15912,8 @@
           "entity_id",
           "entity_type"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/link",
       "risk_tier": "a",
@@ -15903,7 +15966,8 @@
           "driver_id",
           "inspection_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}/link-driver",
       "risk_tier": "a",
@@ -15973,7 +16037,8 @@
           "entity_id",
           "entity_type"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}/link-to-entity",
       "risk_tier": "a",
@@ -16043,7 +16108,8 @@
           "entity_type",
           "package_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages/{package_id}/link-to-entity",
       "risk_tier": "a",
@@ -16096,7 +16162,8 @@
           "inspection_id",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}/link-vehicle",
       "risk_tier": "a",
@@ -23311,7 +23378,8 @@
           "client_id",
           "violation_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/violations/{violation_id}/disputes",
       "risk_tier": "b",
@@ -24434,7 +24502,8 @@
           "request_time",
           "search_zip"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/order",
       "risk_tier": "b",
@@ -24831,7 +24900,8 @@
           "client_id",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/pay-past-due-fee",
       "risk_tier": "b",
@@ -24964,7 +25034,8 @@
           "filename",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/attachments/presign",
       "summary": "Presign Incident Attachment Upload"
@@ -25021,7 +25092,8 @@
           "filename",
           "task_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/attachments/presign",
       "summary": "Generate a presigned S3 URL for browser-direct upload."
@@ -25291,7 +25363,8 @@
           "client_id",
           "result"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/result",
       "risk_tier": "a",
@@ -25359,7 +25432,8 @@
           "client_id",
           "result"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/record-insurance-response",
       "risk_tier": "a",
@@ -25432,7 +25506,8 @@
           "miles",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/odometer",
       "risk_tier": "b",
@@ -25779,7 +25854,8 @@
           "client_id",
           "result"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/orientation/result",
       "risk_tier": "a",
@@ -26086,7 +26162,8 @@
           "client_id",
           "result"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/road-test/result",
       "risk_tier": "a",
@@ -26154,7 +26231,8 @@
           "size_bytes",
           "task_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/attachments",
       "risk_tier": "a",
@@ -26513,7 +26591,8 @@
           "state",
           "zip"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/register-applicant",
       "risk_tier": "b",
@@ -26726,7 +26805,8 @@
           "client_id",
           "permit_type"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/remove-vehicle",
       "risk_tier": "b",
@@ -26786,7 +26866,8 @@
           "file_id",
           "filename"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/files/{file_id}",
       "risk_tier": "a",
@@ -26950,7 +27031,8 @@
           "subtask_ids",
           "task_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/subtasks/reorder",
       "risk_tier": "a",
@@ -27008,7 +27090,8 @@
           "document_types",
           "driver_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/request",
       "risk_tier": "b",
@@ -27256,7 +27339,8 @@
           "dispute_id",
           "resolution"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/disputes/{dispute_id}/resolve",
       "risk_tier": "b",
@@ -27835,7 +27919,8 @@
           "client_id",
           "front"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/scan-cdl",
       "summary": "Scan CDL front (and optional back) to extract candidate data. No DB writes."
@@ -27897,7 +27982,8 @@
           "client_id",
           "front"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/drivers/scan-cdl",
       "summary": "Scan CDL front (and optional back) to extract driver data. No DB writes."
@@ -27947,7 +28033,8 @@
           "client_id",
           "file"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/scan",
       "summary": "Extract incident fields from an uploaded document for auto-fill."
@@ -28021,7 +28108,8 @@
           "client_id",
           "scheduling_url"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/schedule",
       "risk_tier": "a",
@@ -28321,7 +28409,8 @@
           "client_id",
           "collection_site_link_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/i3screen/schedule",
       "risk_tier": "b",
@@ -28385,7 +28474,8 @@
           "client_id",
           "scheduled_date"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/orientation/schedule",
       "risk_tier": "a",
@@ -28449,7 +28539,8 @@
           "client_id",
           "scheduled_date"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/road-test/schedule",
       "risk_tier": "a",
@@ -28595,7 +28686,8 @@
           "client_id",
           "zip"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/search-locations",
       "summary": "Geocode ZIP and return nearby MedStop/FormFox testing locations."
@@ -29131,7 +29223,8 @@
         "required": [
           "conversation_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/unifiedchat/conversations/{conversation_id}/messages/",
       "risk_tier": "b",
@@ -29276,7 +29369,8 @@
           "client_id",
           "sms_type"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/send-sms",
       "risk_tier": "b",
@@ -29394,7 +29488,8 @@
           "enabled",
           "vehicle_ids"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/binder/documents/toggle",
       "risk_tier": "a",
@@ -29459,7 +29554,8 @@
           "enabled",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/binder/vehicles/{vehicle_id}/documents",
       "risk_tier": "a",
@@ -29529,7 +29625,8 @@
           "has_chains",
           "vehicle_ids"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/chains",
       "risk_tier": "b",
@@ -29762,7 +29859,8 @@
           "driver_id",
           "termination_date"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/terminate",
       "risk_tier": "b",
@@ -29916,7 +30014,8 @@
           "client_id",
           "target_carrier_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/transfer",
       "risk_tier": "b",
@@ -30194,7 +30293,8 @@
           "driver_id",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/unassign",
       "risk_tier": "a",
@@ -30270,7 +30370,8 @@
           "client_id",
           "step"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/undo-step",
       "risk_tier": "b",
@@ -30445,7 +30546,8 @@
         "required": [
           "client_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/application-link",
       "risk_tier": "b",
@@ -30515,7 +30617,8 @@
           "client_id",
           "dm_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/bot-dms/{dm_id}",
       "risk_tier": "b",
@@ -30585,7 +30688,8 @@
           "client_id",
           "group_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/bot-groups/{group_id}",
       "risk_tier": "b",
@@ -31151,7 +31255,8 @@
           "candidate_id",
           "client_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}",
       "risk_tier": "a",
@@ -32561,7 +32666,8 @@
           "candidate_id",
           "client_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/application",
       "risk_tier": "a",
@@ -32635,7 +32741,8 @@
           "collection",
           "entry_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/application/{collection}/{entry_id}",
       "risk_tier": "a",
@@ -32804,7 +32911,8 @@
         "required": [
           "carrier_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{carrier_id}",
       "risk_tier": "b",
@@ -33483,7 +33591,8 @@
         "required": [
           "carrier_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{carrier_id}/settings",
       "risk_tier": "b",
@@ -33618,7 +33727,8 @@
           "estimate_id",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/estimates/{estimate_id}",
       "risk_tier": "b",
@@ -33760,7 +33870,8 @@
           "event_id",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/events/{event_id}",
       "risk_tier": "a",
@@ -34015,7 +34126,8 @@
           "client_id",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}",
       "risk_tier": "b",
@@ -34187,7 +34299,8 @@
           "incident_id",
           "stakeholder_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/stakeholders/{stakeholder_id}",
       "risk_tier": "b",
@@ -34366,7 +34479,8 @@
           "client_id",
           "dispute_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/disputes/{dispute_id}",
       "risk_tier": "b",
@@ -34540,7 +34654,8 @@
           "client_id",
           "document_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}",
       "risk_tier": "a",
@@ -34616,7 +34731,8 @@
           "label_index",
           "name"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/labels/{label_index}",
       "risk_tier": "a",
@@ -35183,7 +35299,8 @@
           "client_id",
           "driver_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}",
       "risk_tier": "a",
@@ -35259,7 +35376,8 @@
           "client_id",
           "defect_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/dvir-defects/{defect_id}",
       "risk_tier": "b",
@@ -35346,7 +35464,8 @@
           "client_id",
           "dvir_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/dvir/{dvir_id}",
       "risk_tier": "b",
@@ -35405,7 +35524,8 @@
           "agreement_id",
           "client_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}",
       "risk_tier": "b",
@@ -35659,7 +35779,8 @@
           "client_id",
           "template_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/{template_id}",
       "risk_tier": "b",
@@ -35743,7 +35864,8 @@
           "client_id",
           "template_package_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/template-packages/{template_package_id}",
       "risk_tier": "b",
@@ -35810,7 +35932,8 @@
             "title": "Telegram"
           }
         },
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/users/me/inbox-channel-notifications",
       "risk_tier": "b",
@@ -36478,7 +36601,8 @@
           "client_id",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}",
       "risk_tier": "b",
@@ -36600,7 +36724,8 @@
           "client_id",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/adjusters/{adjuster_id}",
       "risk_tier": "b",
@@ -36678,7 +36803,8 @@
           "client_id",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/attachments/{attachment_id}",
       "risk_tier": "a",
@@ -36773,7 +36899,8 @@
           "incident_id",
           "note_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/notes/{note_id}",
       "risk_tier": "a",
@@ -36832,7 +36959,8 @@
           "client_id",
           "inspection_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}",
       "risk_tier": "b",
@@ -36965,7 +37093,8 @@
           "client_id",
           "contact_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/insurance-contacts/{contact_id}",
       "risk_tier": "b",
@@ -37091,7 +37220,8 @@
           "client_id",
           "lawyer_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/lawyers/{lawyer_id}",
       "risk_tier": "b",
@@ -37144,7 +37274,8 @@
           "client_id",
           "is_read"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/maintenance-alerts/{alert_id}",
       "risk_tier": "a",
@@ -37277,7 +37408,8 @@
           "automation_id",
           "client_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/notification-automations/{automation_id}",
       "risk_tier": "b",
@@ -37324,7 +37456,8 @@
         "required": [
           "preferences"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/users/me/notification-preferences",
       "risk_tier": "b",
@@ -37496,7 +37629,8 @@
           "client_id",
           "permit_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/permits/{permit_id}",
       "risk_tier": "b",
@@ -37600,7 +37734,8 @@
           "client_id",
           "config_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/permits/config/{config_id}",
       "risk_tier": "b",
@@ -37677,7 +37812,8 @@
           "driver_id",
           "pev_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}",
       "risk_tier": "a",
@@ -37848,7 +37984,8 @@
           "pm_schedule_id",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules/{pm_schedule_id}",
       "risk_tier": "b",
@@ -37915,7 +38052,8 @@
           "permission_keys",
           "role_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{carrier_id}/roles/{role_id}",
       "risk_tier": "b",
@@ -38158,7 +38296,8 @@
           "client_id",
           "scheduled_task_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}",
       "risk_tier": "b",
@@ -38245,7 +38384,8 @@
           "subtask_id",
           "task_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/subtasks/{subtask_id}",
       "risk_tier": "a",
@@ -38419,7 +38559,8 @@
           "client_id",
           "task_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}",
       "risk_tier": "a",
@@ -38755,6 +38896,7 @@
             "anyOf": [
               {
                 "maxLength": 17,
+                "minLength": 17,
                 "type": "string"
               },
               {
@@ -38779,7 +38921,8 @@
           "client_id",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}",
       "risk_tier": "b",
@@ -38920,7 +39063,8 @@
           "client_id",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/permits/vehicles/{vehicle_id}/irp",
       "risk_tier": "b",
@@ -38974,7 +39118,8 @@
           "miles",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/odometer",
       "risk_tier": "b",
@@ -39127,7 +39272,8 @@
           "client_id",
           "work_order_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/work-orders/{work_order_id}",
       "risk_tier": "b",
@@ -39203,7 +39349,8 @@
           "file",
           "vehicle_ids"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/binder/documents/upload",
       "risk_tier": "a",
@@ -39262,7 +39409,8 @@
           "dispute_id",
           "file"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/disputes/{dispute_id}/documents/upload",
       "risk_tier": "a",
@@ -39332,7 +39480,8 @@
           "entity_type",
           "file"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/documents/upload",
       "risk_tier": "a",
@@ -39380,7 +39529,8 @@
           "client_id",
           "file"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/esign/attachments/upload",
       "risk_tier": "a",
@@ -39470,7 +39620,8 @@
           "file",
           "incident_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/attachments",
       "risk_tier": "a",
@@ -39524,7 +39675,8 @@
           "file",
           "task_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/attachments/upload",
       "risk_tier": "a",
@@ -39601,7 +39753,8 @@
           "file",
           "vehicle_id"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/binder/vehicles/{vehicle_id}/documents",
       "risk_tier": "a",
@@ -39662,7 +39815,8 @@
           "client_id",
           "zip"
         ],
-        "type": "object"
+        "type": "object",
+        "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/validate-zip",
       "summary": "Look up city/state for a ZIP via MedStop ``GET /location/zip/{zip}/{country}``."

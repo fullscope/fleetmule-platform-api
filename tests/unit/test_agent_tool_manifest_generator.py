@@ -342,6 +342,110 @@ class TestEveryParameterCanBePlaced:
         assert unfillable == []
 
 
+def _body_schema(body: dict[str, Any] | None) -> dict[str, Any]:
+    """One agent-tagged POST whose ``requestBody`` is *body* (omitted if None)."""
+    operation: dict[str, Any] = {
+        "tags": ["fleet", "agent:fleet"],
+        "description": "Do a thing.",
+        "operationId": "archive_thing",
+        "x-agent-action": "other",
+        "parameters": [
+            {
+                "name": "thing_id",
+                "in": "path",
+                "required": True,
+                "schema": {"type": "integer"},
+            }
+        ],
+    }
+    if body is not None:
+        operation["requestBody"] = body
+    return {
+        "components": {},
+        "paths": {"/api/v1/things/{thing_id}/archive": {"post": operation}},
+    }
+
+
+# Every field optional: flattened, nothing in ``required`` names the body.
+_OPTIONAL_FIELDS = {
+    "application/json": {
+        "schema": {"type": "object", "properties": {"reason": {"type": "string"}}}
+    }
+}
+
+
+def _committed_manifest() -> dict[str, Any]:
+    import json  # noqa: PLC0415
+
+    manifest_path = (
+        Path(__file__).resolve().parents[2] / "artifacts" / "agent_tool_manifest.json"
+    )
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+class TestARequiredBodyIsMarked:
+    """A required body survives flattening as ``x-body-required``.
+
+    With every body field optional, ``required`` names only path parameters,
+    so a consumer reading it sends no body and the route answers 422.
+    """
+
+    def test_a_required_body_with_only_optional_fields_is_marked(self, generator):
+        manifest, unusable = generator.build_manifest(
+            _body_schema({"required": True, "content": _OPTIONAL_FIELDS})
+        )
+
+        assert unusable == []
+        schema = manifest["tools"][0]["parameters_json_schema"]
+        assert schema["x-body-required"] is True
+        assert schema["required"] == ["thing_id"]
+        # A flag beside the properties, never a property the model could fill.
+        assert "x-body-required" not in schema["properties"]
+
+    def test_an_optional_body_is_not_marked(self, generator):
+        manifest, _ = generator.build_manifest(
+            _body_schema({"content": _OPTIONAL_FIELDS})
+        )
+
+        schema = manifest["tools"][0]["parameters_json_schema"]
+        assert "reason" in schema["properties"]
+        assert "x-body-required" not in schema
+
+    def test_an_operation_without_a_body_is_not_marked(self, generator):
+        manifest, _ = generator.build_manifest(_body_schema(None))
+
+        assert "x-body-required" not in manifest["tools"][0]["parameters_json_schema"]
+
+    def test_the_committed_marker_matches_the_live_schema_both_ways(self):
+        """Marked exactly where the route requires a body — no more, no fewer."""
+        from src.main import app  # noqa: PLC0415
+
+        operations = {
+            op["operationId"]: op
+            for item in app.openapi()["paths"].values()
+            for op in item.values()
+            if isinstance(op, dict) and "operationId" in op
+        }
+        marked, optional_body, wrong = set(), set(), []
+        for tool in _committed_manifest()["tools"]:
+            request_body = operations[tool["operation_id"]].get("requestBody")
+            live = bool((request_body or {}).get("required"))
+            flag = tool["parameters_json_schema"].get("x-body-required", False)
+            if flag:
+                marked.add(tool["operation_id"])
+            elif request_body is not None:
+                optional_body.add(tool["operation_id"])
+            if flag is not live:
+                wrong.append(tool["operation_id"])
+
+        assert wrong == []
+        # Both sides must be populated, or the comparison checked nothing: an
+        # operation with a body that is optional is the one the flag must
+        # leave alone, and without one here that half is untested.
+        assert marked
+        assert optional_body
+
+
 class TestGeneratedManifestIsClean:
     """The committed manifest must not carry generator bookkeeping."""
 

@@ -229,6 +229,7 @@ class TestLicenceIssueDateRoundTrip:
             json={
                 "first_name": "Murod",
                 "last_name": "Arslanov",
+                "email": "murod.arslanov@example.com",
                 "license_expiry": "2029-01-23T00:00:00Z",
                 "license_issue_date": "2025-02-13",
             },

@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -101,6 +102,62 @@ class _NoVehicleNotesParams:
 
 VehicleNotesParams: type = (
     _VehicleNotesParams if VEHICLE_NOTES_IN_CORE else _NoVehicleNotesParams
+)
+
+
+#: Whether the pinned fleetmule-core can exclude a status from the vehicle
+#: listing (ENG-615). Keyed on the service's own signature: that release ships
+#: neither a new module nor a new constant, only a keyword, so there is nothing
+#: for ``find_spec`` or a ``getattr`` to see.
+#:
+#: The pin bump that carries it retires all of it: take ``exclude_status`` back
+#: into the handler signature and pass it straight through, drop
+#: ``VEHICLE_EXCLUDE_STATUS_IN_CORE`` and ``_NoVehicleStatusExclusionParams``,
+#: and remove ``requires_eng615_core`` from ``tests/conftest.py``.
+VEHICLE_EXCLUDE_STATUS_IN_CORE = (
+    "exclude_status" in inspect.signature(fleet_service.list_vehicles_stmt).parameters
+)
+
+
+@dataclass
+class _VehicleStatusExclusionParams:
+    """The list's status *exclusion*, as its own dependency so it can disappear.
+
+    Absent rather than refused at a core that cannot honour it, for the same
+    reason as ``has_notes`` above: a parameter the service ignores is worse
+    than one the caller never sees, since a fleet list asking to leave inactive
+    units out and being handed them anyway is a wrong answer rather than an
+    error.
+    """
+
+    exclude_status: VehicleStatus | None = Query(
+        None,
+        description=(
+            "Leave out units in this status. The complement of ``status``, "
+            "for the lists that are not one status: the fleet's in-service "
+            "units are everything that is not ``inactive``, since a unit on "
+            "``maintenance`` or ``out_of_service`` is still the carrier's."
+        ),
+    )
+
+    def service_kwargs(self) -> dict[str, Any]:
+        if self.exclude_status is None:
+            return {}
+        return {"exclude_status": self.exclude_status}
+
+
+@dataclass
+class _NoVehicleStatusExclusionParams:
+    """What the list takes at a core without the exclusion: nothing."""
+
+    def service_kwargs(self) -> dict[str, Any]:
+        return {}
+
+
+VehicleStatusExclusionParams: type = (
+    _VehicleStatusExclusionParams
+    if VEHICLE_EXCLUDE_STATUS_IN_CORE
+    else _NoVehicleStatusExclusionParams
 )
 
 
@@ -382,6 +439,7 @@ async def list_vehicles(
         None, description="Filter by winter-chain tag (true = tagged)."
     ),
     notes: VehicleNotesParams = Depends(),
+    exclusion: VehicleStatusExclusionParams = Depends(),
 ):
     """List all vehicles for a carrier.
 
@@ -397,6 +455,7 @@ async def list_vehicles(
         archived_only=archived_only,
         has_chains=has_chains,
         **notes.service_kwargs(),
+        **exclusion.service_kwargs(),
     )
 
     # Permit-count plumbing (denominator + document_type map), computed once and
@@ -696,7 +755,10 @@ async def archive_vehicle(
     vehicle: VehicleDep,
     current_user: CurrentUser,
     db: AsyncSessionDep,
-    data: ArchiveReason,
+    # Defaulted because its only field is optional: required, the body made a
+    # bare POST a 422, and the agent surface — which sends no body when the
+    # model gives no reason — could not archive a vehicle at all.
+    data: ArchiveReason = ArchiveReason(),
 ):
     """Archive a vehicle (soft delete)."""
     return await fleet_service.archive_vehicle(

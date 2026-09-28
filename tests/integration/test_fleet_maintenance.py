@@ -937,6 +937,40 @@ class TestWorkOrders:
         assert data["resolution_notes"] == "All fixed"
 
     @pytest.mark.asyncio
+    async def test_complete_work_order_without_a_body(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Notes and cost are optional, so no body at all is a valid call."""
+        tc = await _make_client(db, "WO950003", "WO Complete Bare")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V0952")
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers=headers,
+            json={"title": "Complete WO bare"},
+        )
+        wo_id = create_resp.json()["id"]
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}/status",
+            headers=headers,
+            json={"to_status": "in_progress"},
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}/complete",
+            headers=headers,
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "completed"
+
+    @pytest.mark.asyncio
     async def test_list_work_order_status_events(
         self,
         client: AsyncClient,

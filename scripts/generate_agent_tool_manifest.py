@@ -279,7 +279,10 @@ def _build_parameters_schema(
 
     The result is a ``type: object`` schema whose ``properties`` key maps
     parameter/field names to their resolved JSON schemas.  Required parameters
-    appear in the top-level ``required`` list.
+    appear in the top-level ``required`` list. When the operation's request
+    body is itself required, the schema also carries ``"x-body-required":
+    true`` beside ``properties`` — a fact flattening would otherwise lose
+    when none of the body's fields is required.
     """
     properties: dict[str, Any] = {}
     required: list[str] = []
@@ -321,6 +324,12 @@ def _build_parameters_schema(
     result: dict[str, Any] = {"type": "object", "properties": properties}
     if required:
         result["required"] = sorted(required)
+    # Flattening loses whether the body itself is required: when every body
+    # field is optional, nothing in ``required`` says a body must be sent, and
+    # a consumer that sends none gets a 422 for a call the model made
+    # correctly. Carry it as its own flag beside ``properties``.
+    if request_body.get("required"):
+        result["x-body-required"] = True
     return result
 
 
