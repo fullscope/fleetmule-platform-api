@@ -1345,6 +1345,276 @@ class TestAssigneeSelection:
         ).one()
         assert task.assignee_ids == [bob.id]
 
+    async def test_group_with_no_members_creates_task_unassigned(
+        self, db: AsyncSession
+    ):
+        """GROUP channel with no staff member recorded (staff chat from Telegram
+        accounts never linked to the platform): nobody is being passed over, so
+        the task is created unassigned rather than dropped (ENG-778)."""
+        conv, msg = await _make_conversation_with_message(
+            db, content="Brake light out on truck 214, got a warning at the scale."
+        )
+        conv.telegram_chat_type = "supergroup"
+        await conv.save(db)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Repair brake light on truck 214",
+            dedup_key="repair-brake-light-214",
+            assignee_id=None,
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == []
+
+    @pytest.mark.parametrize("task_warranted", [True, False])
+    async def test_processed_log_carries_the_models_verdict(
+        self, db: AsyncSession, task_warranted: bool
+    ):
+        """A warranted task that was not created is findable from the one log
+        line every pass writes (ENG-778)."""
+        from structlog.testing import capture_logs
+
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        output = _output(None).model_copy(update={"task_warranted": task_warranted})
+
+        with _patch_agent(output), capture_logs() as logs:
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        (processed,) = [
+            e for e in logs if e["event"] == "conversation_analysis_processed"
+        ]
+        assert processed["task_warranted"] is task_warranted
+        assert processed["tasks_created"] == 0
+
+    async def test_group_falls_back_to_conversation_assignee_outside_members(
+        self, db: AsyncSession
+    ):
+        """GROUP channel: a person assigned the conversation owns its task even
+        when they are not a recorded member — that is not a guess."""
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        alice = await _make_user(db, email="alice-g3@co.com", first_name="Alice")
+        bob = await _make_user(db, email="bob-g3@co.com", first_name="Bob")
+        carol = await _make_user(db, email="carol-g3@co.com", first_name="Carol")
+        await add_member(db, conv.id, alice.id)
+        await add_member(db, conv.id, bob.id)
+        conv.telegram_chat_type = "group"
+        conv.assignee_id = carol.id
+        await conv.save(db)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Follow up", dedup_key="follow-up-group3", assignee_id=None
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == [carol.id]
+
+    @pytest.mark.parametrize("kind", ["direct", "group"])
+    async def test_prompt_without_members_still_asks_for_the_task(self, kind: str):
+        """The model read 'no members' as 'no task' and withheld every task in
+        groups nobody had linked (ENG-778). With no members listed, the prompt
+        must still ask for the task and must not make one conditional on an
+        owner."""
+        prompt = analysis_mod._format_prompt(
+            transcript="[telegram incoming] Driver: brake light out on 214",
+            prior_summary=None,
+            existing_tasks_summary="",
+            entity_context="",
+            members_summary="",
+            today=date(2026, 9, 28),
+            conversation_kind=kind,
+        )
+        assert "still create any task the content warrants" in prompt
+        for veto in ("create no task", "MUST be assigned", "never leave it"):
+            assert veto not in prompt
+        assert "The assignee NEVER decides whether a task exists" in (
+            analysis_mod._SYSTEM_PROMPT
+        )
+        assert "do NOT create the task at all" not in analysis_mod._SYSTEM_PROMPT
+
+
+# ---------------------------------------------------------------------------
+# Several output calls in one response
+# ---------------------------------------------------------------------------
+
+
+_SUMMARY_ARGS = {"is_significant": True, "summary": "Driver is stuck.", "task": None}
+_TASK_ARGS = {
+    "is_significant": True,
+    "summary": "Driver is stuck.",
+    "task": {"title": "Get Thomas a trailer", "dedup_key": "trailer-thomas"},
+}
+
+
+async def _run_with_output_calls(*calls: dict):
+    """Run a real agent whose one response makes these output calls, in order,
+    under the name pydantic-ai itself gives its output tool."""
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    def respond(_messages, info):
+        name = info.output_tools[0].name
+        return ModelResponse(parts=[ToolCallPart(name, args) for args in calls])
+
+    agent = Agent(FunctionModel(respond), output_type=ConversationAnalysisOutput)
+    return await agent.run("transcript")
+
+
+class TestTaskFromALaterOutputCall:
+    """Gemini sometimes answers in two output calls — summary, then task — and
+    a run keeps the first that passes validation: with nothing refusing the
+    first, as in these runs of a bare agent, the task is lost (ENG-778)."""
+
+    async def test_task_in_the_second_call_is_kept(self):
+        result = await _run_with_output_calls(_SUMMARY_ARGS, _TASK_ARGS)
+        # The premise: pydantic-ai itself keeps the first call and loses the task.
+        assert result.output.task is None
+
+        output = analysis_mod._task_from_a_later_output_call(result)
+
+        assert output.task is not None
+        assert output.task.title == "Get Thomas a trailer"
+
+    async def test_a_single_call_without_a_task_stays_without_one(self):
+        result = await _run_with_output_calls(_SUMMARY_ARGS)
+        assert analysis_mod._task_from_a_later_output_call(result).task is None
+
+    async def test_the_first_call_wins_when_it_has_a_task(self):
+        other = {**_TASK_ARGS, "task": {"title": "Other", "dedup_key": "other"}}
+        result = await _run_with_output_calls(_TASK_ARGS, other)
+        output = analysis_mod._task_from_a_later_output_call(result)
+        assert output.task.title == "Get Thomas a trailer"
+
+
+class TestWarrantedTaskIsRequired:
+    """An output saying a task is warranted with no task is sent back once
+    (ENG-778) — through the production agent, in the order Gemini does it:
+    roster round, then that output, then the corrected one."""
+
+    @pytest.fixture
+    def agent(self, monkeypatch):
+        monkeypatch.setattr(analysis_mod, "_agent_singleton", None)
+        monkeypatch.setattr(
+            analysis_mod,
+            "get_settings",
+            lambda: SimpleNamespace(GOOGLE_API_KEY="test-key"),
+        )
+        return analysis_mod._get_agent()
+
+    async def _analyse(self, agent, *outputs: dict):
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        requests: list = []
+        self.tools_offered: list[list[str]] = []
+
+        def respond(messages, info):
+            requests.append(messages[-1])
+            self.tools_offered.append(sorted(t.name for t in info.function_tools))
+            if len(requests) == 1:
+                tools = [ToolCallPart(t.name, {}) for t in info.function_tools]
+                return ModelResponse(parts=tools)
+            args = outputs[len(requests) - 2]
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+        async def roster():
+            return "- id=501, name=Thomas Jhonson"
+
+        with agent.override(model=FunctionModel(respond)):
+            output, _usage = await analyse_conversation(
+                transcript="[telegram] [incoming] Thomas: no trailer, stuck 3h",
+                prior_summary=None,
+                existing_tasks_summary="",
+                entity_context="",
+                members_summary="",
+                deps=analysis_mod.AnalysisDeps(roster, roster),
+                today=date(2026, 9, 28),
+                conversation_kind="group",
+            )
+        return output, requests
+
+    async def test_warranted_without_a_task_is_sent_back(self, agent):
+        output, requests = await self._analyse(
+            agent,
+            {**_SUMMARY_ARGS, "task_warranted": True},
+            {**_TASK_ARGS, "task_warranted": True},
+        )
+        assert output.task is not None
+        assert output.task.title == "Get Thomas a trailer"
+        assert len(requests) == 3
+        retry = requests[2].parts[0]
+        assert type(retry).__name__ == "RetryPromptPart"
+        assert "task_warranted=true" in str(retry.content)
+
+    async def test_not_warranted_without_a_task_is_accepted(self, agent):
+        output, requests = await self._analyse(
+            agent, {**_SUMMARY_ARGS, "task_warranted": False}
+        )
+        assert output.task is None
+        assert len(requests) == 2
+
+    async def test_still_without_a_task_after_the_send_back_is_accepted(self, agent):
+        """Refusing it a second time would fail the whole pass, summary and
+        closes included, over the one task."""
+        warranted = {**_SUMMARY_ARGS, "task_warranted": True}
+        output, requests = await self._analyse(agent, warranted, warranted)
+        assert output.task is None
+        assert output.summary == "Driver is stuck."
+        assert len(requests) == 3
+
+    async def test_a_refused_output_call_gives_way_to_the_next_one(self, agent):
+        """Two output calls in one response, the first saying a task is
+        warranted with none: the validator refuses it and pydantic-ai itself
+        takes the next — read off the run, before any recovery of ours — so no
+        request is spent sending it back."""
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        calls = [{**_SUMMARY_ARGS, "task_warranted": True}, _TASK_ARGS]
+        requests: list = []
+
+        def respond(_messages, info):
+            requests.append(1)
+            name = info.output_tools[0].name
+            return ModelResponse(parts=[ToolCallPart(name, args) for args in calls])
+
+        with agent.override(model=FunctionModel(respond)):
+            result = await agent.run("transcript")
+
+        assert result.output.task.title == "Get Thomas a trailer"
+        assert len(requests) == 1
+
+    async def test_the_roster_is_offered_on_the_first_request_only(self, agent):
+        """So the request after a lookup, and a send-back, can only answer."""
+        await self._analyse(
+            agent,
+            {**_SUMMARY_ARGS, "task_warranted": True},
+            {**_TASK_ARGS, "task_warranted": True},
+        )
+        roster = sorted(["_list_carrier_drivers", "_list_carrier_candidates"])
+        assert self.tools_offered == [roster, [], []]
+
 
 # ---------------------------------------------------------------------------
 # Summary-only path (task creation disabled) — the LLM helper itself

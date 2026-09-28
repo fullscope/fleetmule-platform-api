@@ -34,7 +34,8 @@ Flow:
    whole roster every run. Also load the conversation's staff members (the
    people working it) — these are the candidate assignees for any task the run
    creates, listed in the prompt so the model can pick the best one.
-4. Run the combined agent (capped at one tool-call round, then output).
+4. Run the combined agent (at most one tool-call round, then output, which is
+   sent back once when it says a task is warranted and carries none).
 5. Persist the summary activity — only when the conversation is driver-linked
    and the model marked it significant. Persist each non-duplicate proposed
    task (+ assignee + subtasks + downloaded files). The assignee the model
@@ -463,11 +464,9 @@ class ConversationAnalysisService:
                     conversation_kind=conversation_kind,
                     conversation_id=conversation_id,
                 )
-                # Group channels: only create a task we can assign to a specific
-                # member. An ambiguous owner (no assignee resolved) means we drop
-                # the task rather than persist an unassigned/guessed one. Direct
-                # conversations always resolve an assignee (see _resolve_assignee).
-                if conversation_kind == "group" and assigned_to is None:
+                # Group channels: drop a task whose owner is ambiguous rather
+                # than persist a guessed one (see _owner_ambiguous).
+                if self._owner_ambiguous(assigned_to, member_ids, conversation_kind):
                     skipped_group_unassignable = True
                     logger.info(
                         "conversation_analysis_skip_group_task_no_assignee",
@@ -539,6 +538,9 @@ class ConversationAnalysisService:
             conversation_kind=conversation_kind,
             summary_added=activity is not None,
             proposed_tasks=1 if output.task is not None else 0,
+            # The model's own verdict, apart from what became of it: true
+            # beside tasks_created=0 is a task it judged due and none was made.
+            task_warranted=output.task_warranted,
             tasks_created=created_count,
             voice_messages_processed=voice_processed,
             voice_reviews_raised=voice_reviews,
@@ -760,17 +762,21 @@ class ConversationAnalysisService:
         it only when it really is one (guarding against a hallucinated id). When
         the model gives nothing usable, fall back to the conversation's own
         assignee if they are a member, then to the sole member when there is no
-        ambiguity. Members and the conversation's assignee both arrive limited
-        to people still at the carrier (``_load_assignee_pool``).
+        ambiguity.
+
+        Past the members, the conversation's own assignee owns the task in
+        either kind, member or not: a person picked them for this thread. Both
+        arrive already limited to people still at the carrier
+        (``_load_assignee_pool``).
 
         Direct vs group policy (requirements 4–6):
         - ``direct`` (phone call, email, SMS, private Telegram): ALWAYS resolve an
-          assignee — never return None. If no member matches, fall back to the
-          conversation's own assignee (even if not a recorded member), then to a
-          deterministic member pick. Only genuinely empty conversations (no
-          members and no conversation assignee) yield None.
-        - ``group`` (Telegram group/supergroup/channel): return None when the
-          owner is ambiguous; the caller then DROPS the task rather than guess.
+          assignee when there is anyone to pick, falling back to a deterministic
+          member pick. Only a conversation with no members and no assignee
+          yields None.
+        - ``group`` (Telegram group/supergroup/channel): return None rather than
+          pick between several members; ``_owner_ambiguous`` then decides
+          whether the task is dropped.
         """
         if proposed_id is not None and proposed_id in member_ids:
             return proposed_id
@@ -784,17 +790,32 @@ class ConversationAnalysisService:
             return conversation_assignee_id
         if len(member_ids) == 1:
             return next(iter(member_ids))
+        if conversation_assignee_id is not None:
+            return conversation_assignee_id
 
         # Direct conversations must always assign — reach past strict membership.
-        if conversation_kind == "direct":
-            if conversation_assignee_id is not None:
-                return conversation_assignee_id
-            if member_ids:
-                # Deterministic best-effort pick (lowest user id) so retries are
-                # stable; a 1:1 thread rarely has more than one member anyway.
-                return min(member_ids)
+        if conversation_kind == "direct" and member_ids:
+            # Deterministic best-effort pick (lowest user id) so retries are
+            # stable; a 1:1 thread rarely has more than one member anyway.
+            return min(member_ids)
 
         return None
+
+    @staticmethod
+    def _owner_ambiguous(
+        assignee_id: int | None, member_ids: set[int], conversation_kind: str
+    ) -> bool:
+        """Whether a group task goes undone for want of an owner (requirement 6).
+
+        Ambiguous means several staff members could own it and nothing picks
+        one, so any pick would be a guess. A group with no member recorded is
+        not that. Staff chatting from a Telegram account they never linked to
+        the platform are not recorded, so a carrier whose staff all work that
+        way has no members in any group, and dropping there dropped every
+        task those groups raised. Such a task is created unassigned, where the
+        carrier's owners and admins see it.
+        """
+        return conversation_kind == "group" and assignee_id is None and bool(member_ids)
 
     async def _format_driver_roster(self, carrier_id: int) -> str:
         """Tool body for ``list_carrier_drivers``: the carrier's active drivers.
@@ -1151,7 +1172,7 @@ class ConversationAnalysisService:
         review somebody finished would be raised again on the next message.
 
         Assigned like any other task here, with one exception to the group
-        rule. A group task nobody can be picked for is dropped, because a group
+        rule. A group task whose owner is ambiguous is dropped, because a group
         is where Molly would otherwise file every passing remark as work. That
         is the right trade for an unclear message and the wrong one for a
         possible accident: a safety review is raised unassigned rather than
@@ -1188,7 +1209,10 @@ class ConversationAnalysisService:
                 conversation_kind=conversation_kind,
                 conversation_id=conversation.id,
             )
-            if assignee_id is None and conversation_kind == "group" and not safety:
+            if (
+                self._owner_ambiguous(assignee_id, member_ids, conversation_kind)
+                and not safety
+            ):
                 logger.info(
                     "conversation_analysis_skip_voice_review_no_assignee",
                     conversation_id=conversation.id,

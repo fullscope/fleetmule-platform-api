@@ -19,10 +19,11 @@ It folds together what used to be two separate Gemini calls:
    never pulls the roster. Proposed tasks are de-duplicated against the tasks
    already created for the conversation.
 
-The agent is capped at ``_MAX_AGENT_REQUESTS`` (2) model requests, i.e. exactly
-one optional tool-call round: the model may fetch the rosters in a single step
-(both list tools at once) and must then emit the structured output. This keeps
-the run short and predictable — it can never loop through many tool rounds.
+The agent is capped at ``_MAX_AGENT_REQUESTS`` (3) model requests: the model
+may fetch the rosters in a single step (both list tools at once) and must then
+emit the structured output, with one request left over to send back an output
+that said a task was warranted and carried none. This keeps the run short and
+predictable — it can never loop through many tool rounds.
 
 The caller supplies the prior summary, the open tasks and those closed or
 deleted since the oldest message shown, the small entity context, the
@@ -46,10 +47,12 @@ import structlog
 from fleetmule_core.models.carrier_memory import CarrierMemoryCategory
 from fleetmule_core.models.task import TaskPriority
 from fleetmule_core.settings import get_settings
-from pydantic import BaseModel, Field
-from pydantic_ai import Agent, RunContext
+from pydantic import BaseModel, Field, ValidationError
+from pydantic_ai import Agent, AgentRunResult, ModelRetry, RunContext, Tool
+from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google import GoogleProvider
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 
 logger = structlog.get_logger(__name__)
@@ -61,11 +64,15 @@ ANALYSIS_MODEL_SPEC = "gemini-2.5-flash"
 _GEMINI_MAX_RETRIES = 1
 _GEMINI_BACKOFF_BASE = 3
 
-# Hard cap on the number of model requests per analysis run. Two requests allow
-# exactly one tool-call round: request 1 may call the roster tools, request 2
-# must emit the structured output. This keeps the agent short-running — it can
-# never loop through repeated tool rounds.
-_MAX_AGENT_REQUESTS = 2
+# Hard cap on the number of model requests per analysis run: request 1 may call
+# the roster tools (offered on that request only), the next emits the structured
+# output, and one more sends back an output that said a task was warranted and
+# carried none (_require_warranted_task). That is every request a run needs; a
+# model calling a tool it is no longer offered is what could still reach it.
+_MAX_AGENT_REQUESTS = 3
+
+# The name pydantic-ai gives the tool a structured output is returned through.
+_OUTPUT_TOOL_NAME = "final_result"
 
 
 @dataclass
@@ -195,7 +202,8 @@ class ProposedTask(BaseModel):
             "content to pick the staff person most responsible for the work. "
             "Null when there are no members or you genuinely cannot tell who "
             "should own it — NEVER guess an id, and only ever use a user_id that "
-            "appears in the members list."
+            "appears in the members list. A null assignee is never a reason to "
+            "leave the task out."
         ),
     )
     subtasks: list[ProposedSubtask] = Field(default_factory=list)
@@ -291,6 +299,16 @@ class ConversationSummaryOutput(BaseModel):
 
 class ConversationAnalysisOutput(ConversationSummaryOutput):
     # --- Task half (persisted whenever there is an owning carrier) ---
+    # Asked ahead of ``task`` so the model commits before it writes one; an
+    # output saying true with no task is sent back once (_require_warranted_task).
+    task_warranted: bool = Field(
+        default=False,
+        description=(
+            "Decide this BEFORE writing 'task': true when the new content "
+            "warrants a task under the TASKS rules. When true, 'task' MUST be "
+            "filled in this same output."
+        ),
+    )
     task: ProposedTask | None = Field(
         default=None,
         description=(
@@ -326,7 +344,10 @@ class ConversationAnalysisOutput(ConversationSummaryOutput):
     )
     reasoning: str | None = Field(
         default=None,
-        description="Brief note on what was found or why nothing was created.",
+        description=(
+            "ALWAYS fill this: one or two sentences on what was found and, when "
+            "task is null, why no task was created."
+        ),
     )
 
 
@@ -378,7 +399,16 @@ _SYSTEM_PROMPT = (
     "checking or verifying an external system or record (FMCSA Clearinghouse, "
     "MVR / driving record, background-check status, license verification) — "
     "even when phrased as an internal note to oneself — answering a pending "
-    "question, fixing a problem, or escalations. PRECISION OVER RECALL: only "
+    "question, fixing a problem, or escalations. SAFETY AND FLEET problems are "
+    "actionable the moment they are reported, even in passing, in a group, or "
+    "with nobody yet asked to act: an accident or injury, a breakdown or tow, "
+    "an equipment defect or failed repair (brakes, tires, lights, reflectors, "
+    "mudflaps), a roadside inspection with violations, a citation or an "
+    "out-of-service order, a load-securement, hours-of-service or ELD problem, a "
+    "missing or expired permit, registration or insurance document — someone at "
+    "the carrier must follow up, so create the task. A routine status update "
+    "(loaded, delivered, ETA, POD or BOL sent, a clean inspection or DVIR) is "
+    "not a problem and not a task. PRECISION OVER RECALL: only "
     "create a task when there is a CONCRETE, SPECIFIC next action someone must "
     "take — a named deliverable, a scheduled step, a verification, or an explicit "
     "commitment. Do NOT manufacture a task from a topic merely being mentioned, "
@@ -470,16 +500,19 @@ _SYSTEM_PROMPT = (
     "members, or when you genuinely cannot tell who should own it — NEVER "
     "invent a user_id, and only ever use an id that appears in the members "
     "list.\n"
-    "CONVERSATION KIND (critical for assignment): the prompt states whether this "
-    "is a DIRECT one-to-one conversation (phone call, email, SMS, or a private "
-    "Telegram chat) or a GROUP channel (Telegram group/supergroup/channel).\n"
-    "- DIRECT: the task MUST be assigned to a member — pick the best one and never "
-    "leave it unassigned.\n"
-    "- GROUP: only create a task you can confidently assign to ONE specific "
-    "member. If the right owner is genuinely ambiguous (several plausible members "
-    "and no clear signal), do NOT create the task at all — return task=null "
-    "instead of creating an unassigned or guessed-owner task. (Auto-closing an "
-    "already-open task via resolved_dedup_keys is still fine in a group.)\n\n"
+    "The assignee NEVER decides whether a task exists (critical): when the "
+    "content warrants a task, emit it — with assignee_id=null if you cannot pick "
+    "a member, and also when no members are listed at all. What happens to a task "
+    "without an owner is decided after your output, not by you; a task you "
+    "withhold because nobody could be assigned is lost.\n"
+    "CONVERSATION KIND: the prompt states whether this is a DIRECT one-to-one "
+    "conversation (phone call, email, SMS, or a private Telegram chat) or a GROUP "
+    "channel (Telegram group/supergroup/channel).\n"
+    "- DIRECT: assign the member handling the conversation whenever one is "
+    "listed.\n"
+    "- GROUP: many people talk here, so set assignee_id only when the content "
+    "clearly points to ONE member (the operator who made the commitment or is "
+    "handling the matter); otherwise leave it null rather than guess.\n\n"
     "ATTACHMENTS: when a message asks to upload/send/attach a file (e.g. "
     "'upload this CDL front and back to Andrew'), look at the "
     "[ATTACHMENTS msg=<id> files=...] marker on that message in the "
@@ -580,16 +613,54 @@ def _get_agent() -> Agent[AnalysisDeps, ConversationAnalysisOutput]:
     provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
     # The carrier roster is exposed as two tools rather than dumped into the
     # prompt, so the model only fetches it when a task needs an entity link. The
-    # run is capped at _MAX_AGENT_REQUESTS (see _run_agent_with_retry), giving at
-    # most one tool-call round before the structured output.
-    _agent_singleton = Agent(
+    # run is capped at _MAX_AGENT_REQUESTS (see _run_agent_with_retry).
+    agent = Agent(
         GoogleModel(ANALYSIS_MODEL_SPEC, provider=provider),
         deps_type=AnalysisDeps,
         output_type=ConversationAnalysisOutput,
-        tools=[_list_carrier_drivers, _list_carrier_candidates],
+        tools=[
+            Tool(_list_carrier_drivers, prepare=_on_the_first_request_only),
+            Tool(_list_carrier_candidates, prepare=_on_the_first_request_only),
+        ],
         system_prompt=_SYSTEM_PROMPT,
     )
+    agent.output_validator(_require_warranted_task)
+    _agent_singleton = agent
     return _agent_singleton
+
+
+async def _on_the_first_request_only(
+    ctx: RunContext[AnalysisDeps], tool_def: ToolDefinition
+) -> ToolDefinition | None:
+    """Offer a roster tool on the run's first request only.
+
+    The prompt allows one lookup step, and this holds the model to it: the
+    request after a lookup, and one sending an output back, can only answer.
+    """
+    return tool_def if ctx.run_step <= 1 else None
+
+
+def _require_warranted_task(
+    ctx: RunContext[AnalysisDeps], output: ConversationAnalysisOutput
+) -> ConversationAnalysisOutput:
+    """Send back, once, an output that says a task is warranted and carries none.
+
+    Gemini regularly writes that the content warrants a task — often right
+    after a roster lookup — and returns task=null, and that task is then
+    never created (ENG-778). One corrective request recovers it. An output
+    that still has none is accepted rather than refused again: refusing past
+    the retry budget fails the whole pass, summary and closes included.
+    """
+    if not output.task_warranted or output.task is not None:
+        return output
+    if ctx.retry:
+        logger.info("conversation_analysis_warranted_task_missing")
+        return output
+    logger.info("conversation_analysis_warranted_task_missing_retrying")
+    raise ModelRetry(
+        "You set task_warranted=true but left 'task' empty. Return the same "
+        "output with the task filled in."
+    )
 
 
 _summary_agent_singleton: Agent[None, ConversationSummaryOutput] | None = None
@@ -629,8 +700,8 @@ async def _run_agent_with_retry(
     Mirrors ``src/workers/tasks/agent_runner.py``: retries on
     RESOURCE_EXHAUSTED (429) with increasing delay, otherwise propagates. The
     run is capped at ``request_limit`` model requests — ``_MAX_AGENT_REQUESTS``
-    for the combined agent (one optional tool-call round before output), or 1
-    for the tool-free summary-only agent.
+    for the combined agent (one optional tool-call round, the output, and one
+    corrective retry), or 1 for the tool-free summary-only agent.
     """
     last_exc: Exception | None = None
     for attempt in range(_GEMINI_MAX_RETRIES):
@@ -676,14 +747,14 @@ def _format_prompt(
     parts = [f"Today's date is {today.isoformat()}."]
     if conversation_kind == "group":
         parts.append(
-            "Conversation kind: GROUP channel (multiple people). Only create a "
-            "task you can confidently assign to ONE specific member; if the owner "
-            "is ambiguous, create no task (see the ASSIGNEE rules)."
+            "Conversation kind: GROUP channel (multiple people). Set assignee_id "
+            "only when the content clearly points to ONE member (see the "
+            "ASSIGNEE rules)."
         )
     else:
         parts.append(
-            "Conversation kind: DIRECT one-to-one conversation. Any task you "
-            "create MUST be assigned to a member — never leave it unassigned."
+            "Conversation kind: DIRECT one-to-one conversation. Assign any task "
+            "you create to the member handling it when one is listed."
         )
     if prior_summary:
         parts.append(
@@ -732,7 +803,10 @@ def _format_prompt(
             "these user_ids):\n" + members_summary
         )
     else:
-        parts.append("Conversation members: (none recorded — leave assignee_id null)")
+        parts.append(
+            "Conversation members: (none recorded — leave assignee_id null, and "
+            "still create any task the content warrants)"
+        )
     # With no summary to bound the window these are the conversation's last
     # messages, and earlier passes may have read every one of them.
     lead = (
@@ -833,6 +907,40 @@ def _guard_empty_summary(
     return output
 
 
+def _task_from_a_later_output_call(
+    result: AgentRunResult[ConversationAnalysisOutput],
+) -> ConversationAnalysisOutput:
+    """The run's output, or a sibling output call's when only that one has a task.
+
+    Gemini sometimes answers with several output calls in one response — the
+    summary first with task=null, the task in the next — and the run keeps the
+    first that passes validation. One saying a task is warranted is refused
+    (``_require_warranted_task``) and the next is taken; one saying it is not
+    is kept, and the task the model did write is dropped. When the kept output
+    has no task, take the first output call of that same response that does.
+    """
+    output = result.output
+    if output.task is not None:
+        return output
+    response = next(
+        (m for m in reversed(result.all_messages()) if isinstance(m, ModelResponse)),
+        None,
+    )
+    if response is None:
+        return output
+    for part in response.parts:
+        if not isinstance(part, ToolCallPart) or part.tool_name != _OUTPUT_TOOL_NAME:
+            continue
+        try:
+            candidate = ConversationAnalysisOutput.model_validate(part.args_as_dict())
+        except ValidationError:
+            continue
+        if candidate.task is not None:
+            logger.info("conversation_analysis_task_from_later_output_call")
+            return candidate
+    return output
+
+
 async def analyse_conversation(
     *,
     transcript: str,
@@ -854,8 +962,9 @@ async def analyse_conversation(
     ones (``closed_tasks_summary``), the small ``entity_context`` (owning
     carrier + default linked person), the ``members_summary`` (the task's
     candidate assignees), and the roster-fetching ``deps``. The agent makes at
-    most ``_MAX_AGENT_REQUESTS`` model requests: one optional tool-call round and
-    a final structured-output request.
+    most ``_MAX_AGENT_REQUESTS`` model requests: one optional tool-call round, a
+    structured-output request, and one retry of an output that said a task was
+    warranted and carried none.
 
     With ``tasks_enabled=False`` (a conversation whose owner/admin turned off
     auto task creation) it runs the lean summary-only agent instead — no task
@@ -891,7 +1000,7 @@ async def analyse_conversation(
         closed_tasks_summary=closed_tasks_summary,
     )
     result = await _run_agent_with_retry(agent, prompt, deps=deps)
-    output = _guard_empty_summary(result.output)
+    output = _guard_empty_summary(_task_from_a_later_output_call(result))
     return output, _extract_usage(result)
 
 
