@@ -8,12 +8,21 @@ from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.models.test import TestModel
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas as rl_canvas
 
 import src.services.overlay_ai_service as svc_module
 from src.services.overlay_ai_service import (
     MAX_AI_DETECT_PDF_BYTES,
+    OVERLAY_AI_FALLBACK_MODEL,
+    OVERLAY_AI_FALLBACK_MODEL_SPEC,
+    OVERLAY_AI_MODEL,
     OVERLAY_AI_MODEL_SPEC,
     OVERLAY_AI_RENDER_DPI,
     DetectedCheckboxFieldPixel,
@@ -23,7 +32,11 @@ from src.services.overlay_ai_service import (
     OverlayAiPageLimitExceeded,
     PageRender,
     _anchor_bbox_to_underline_row,
+    _build_model,
     _get_agent,
+    _resolve_anthropic_api_key,
+    _resolve_google_api_key,
+    _served_model_spec,
     anthropic_vision_image_size,
     build_field_metadata_from_detected,
     detect_overlay_fields,
@@ -80,7 +93,7 @@ class TestMaxPdfBytesConstant:
 class TestGetAgentCaching:
     def setup_method(self) -> None:
         svc_module._cached_agent = None
-        svc_module._cached_agent_api_key = None
+        svc_module._cached_agent_api_keys = None
         svc_module._cached_prompt_version = None
         svc_module._cached_max_output_tokens = None
 
@@ -94,11 +107,114 @@ class TestGetAgentCaching:
         agent2 = _get_agent("test-api-key-abc", max_output_tokens=16384)
         assert agent1 is not agent2
 
+    def test_adding_google_key_rebuilds_agent(self) -> None:
+        agent1 = _get_agent("test-api-key-abc")
+        agent2 = _get_agent("test-api-key-abc", google_api_key="google-key")
+        assert agent1 is not agent2
+        assert isinstance(agent2.model, FallbackModel)
+
     def teardown_method(self) -> None:
         svc_module._cached_agent = None
-        svc_module._cached_agent_api_key = None
+        svc_module._cached_agent_api_keys = None
         svc_module._cached_prompt_version = None
         svc_module._cached_max_output_tokens = None
+
+
+class TestBuildModelFallback:
+    def test_both_keys_chain_claude_then_gemini(self) -> None:
+        model = _build_model("anthropic-key", "google-key")
+        assert isinstance(model, FallbackModel)
+        assert [type(m) for m in model.models] == [AnthropicModel, GoogleModel]
+        assert model.models[0].model_name == OVERLAY_AI_MODEL
+        assert model.models[1].model_name == OVERLAY_AI_FALLBACK_MODEL
+
+    def test_anthropic_only_uses_claude_without_chain(self) -> None:
+        model = _build_model("anthropic-key", None)
+        assert isinstance(model, AnthropicModel)
+
+    def test_google_only_uses_gemini(self) -> None:
+        model = _build_model(None, "google-key")
+        assert isinstance(model, GoogleModel)
+        assert model.model_name == OVERLAY_AI_FALLBACK_MODEL
+
+    def test_no_keys_raises(self) -> None:
+        with pytest.raises(RuntimeError):
+            _build_model(None, None)
+
+    @pytest.mark.asyncio
+    async def test_credit_balance_error_falls_back_to_gemini(self) -> None:
+        # The ENG-896 outage: Anthropic answers 400 "credit balance is too low".
+        def _out_of_credit(messages, info):
+            raise ModelHTTPError(
+                status_code=400,
+                model_name=OVERLAY_AI_MODEL,
+                body={"type": "invalid_request_error", "message": "credit balance"},
+            )
+
+        gemini = TestModel()
+        svc_module._cached_agent = None
+        try:
+            with (
+                patch.object(
+                    svc_module,
+                    "AnthropicModel",
+                    side_effect=lambda *a, **k: FunctionModel(_out_of_credit),
+                ),
+                patch.object(
+                    svc_module, "GoogleModel", side_effect=lambda *a, **k: gemini
+                ),
+            ):
+                agent = _get_agent("anthropic-key", google_api_key="google-key")
+                result = await agent.run(["detect"])
+        finally:
+            svc_module._cached_agent = None
+            svc_module._cached_agent_api_keys = None
+
+        assert isinstance(result.output, DetectedOverlayConfig)
+        assert gemini.last_model_request_parameters is not None
+
+
+class TestServedModelSpec:
+    def test_google_response_maps_to_fallback_spec(self) -> None:
+        result = MagicMock()
+        result.response.provider_name = "google-gla"
+        assert _served_model_spec(result) == OVERLAY_AI_FALLBACK_MODEL_SPEC
+
+    def test_anthropic_response_maps_to_primary_spec(self) -> None:
+        result = MagicMock()
+        result.response.provider_name = "anthropic"
+        assert _served_model_spec(result) == OVERLAY_AI_MODEL_SPEC
+
+    def test_unknown_response_defaults_to_primary_spec(self) -> None:
+        assert _served_model_spec(object()) == OVERLAY_AI_MODEL_SPEC
+
+
+class TestResolveApiKeys:
+    def _settings(self, *, anthropic: str | None, google: str | None, config=None):
+        settings = MagicMock()
+        for name, value in (
+            ("ANTHROPIC_API_KEY", anthropic),
+            ("GOOGLE_API_KEY", google),
+        ):
+            if value is None:
+                setattr(settings, name, None)
+            else:
+                secret = MagicMock()
+                secret.get_secret_value.return_value = value
+                setattr(settings, name, secret)
+        settings.AGENTS_CONFIG = config
+        return settings
+
+    def test_google_key_from_env(self) -> None:
+        settings = self._settings(anthropic=None, google="g-env")
+        assert _resolve_google_api_key(settings) == "g-env"
+
+    def test_google_key_from_agents_config(self) -> None:
+        settings = self._settings(
+            anthropic=None, google=None, config={"google_api_key": "g-cfg"}
+        )
+        assert _resolve_google_api_key(settings) == "g-cfg"
+        assert _resolve_anthropic_api_key(settings) is None
 
 
 class TestChunkAndMergeDetectedConfigs:
@@ -158,12 +274,11 @@ class TestDetectOverlayFieldsNoApiKey:
     async def test_raises_when_no_api_key_configured(self) -> None:
         mock_settings = MagicMock()
         mock_settings.ANTHROPIC_API_KEY = None
+        mock_settings.GOOGLE_API_KEY = None
         mock_settings.AGENTS_CONFIG = None
 
         with patch("src.settings.get_settings", return_value=mock_settings):
-            with pytest.raises(
-                RuntimeError, match="Anthropic API key is not configured"
-            ):
+            with pytest.raises(RuntimeError, match="No overlay AI model API key"):
                 await detect_overlay_fields(pdf_bytes=b"%PDF-1.4 fake")
 
     @pytest.mark.asyncio
@@ -880,6 +995,46 @@ class TestDetectOverlayFieldsIntegration:
             for p in captured_parts
         )
         assert mock_agent.run.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_google_only_runs_and_records_fallback_model_spec(self) -> None:
+        mock_settings = MagicMock()
+        google_secret = MagicMock()
+        google_secret.get_secret_value.return_value = "google-key"
+        mock_settings.ANTHROPIC_API_KEY = None
+        mock_settings.GOOGLE_API_KEY = google_secret
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 15
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 10
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+
+        mock_agent_result = MagicMock()
+        mock_agent_result.output = DetectedOverlayConfig(page_count=1)
+        mock_agent_result.usage = MagicMock(
+            return_value=MagicMock(input_tokens=10, output_tokens=5)
+        )
+        mock_agent_result.response.provider_name = "google-gla"
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock(return_value=mock_agent_result)
+        usage: dict = {}
+
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ) as get_agent,
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=_letter_page_renders(1),
+            ),
+        ):
+            await detect_overlay_fields(pdf_bytes=_make_blank_pdf(1), usage=usage)
+
+        get_agent.assert_called_once_with(
+            None, google_api_key="google-key", max_output_tokens=16384
+        )
+        assert usage["model_spec"] == OVERLAY_AI_FALLBACK_MODEL_SPEC
+        assert usage["input_tokens"] == 10
 
     @pytest.mark.asyncio
     async def test_batches_large_pdfs_into_multiple_agent_runs(self) -> None:

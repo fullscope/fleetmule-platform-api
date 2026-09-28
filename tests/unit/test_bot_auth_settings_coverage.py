@@ -540,7 +540,7 @@ class TestDetectOverlayFieldsWithFieldHints:
 
         # Reset agent cache
         svc_module._cached_agent = None
-        svc_module._cached_agent_api_key = None
+        svc_module._cached_agent_api_keys = None
         svc_module._cached_prompt_version = None
         svc_module._cached_max_output_tokens = None
 

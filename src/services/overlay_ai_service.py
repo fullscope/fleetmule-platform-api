@@ -12,8 +12,12 @@ import structlog
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from pydantic_ai.messages import BinaryContent
+from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.google import GoogleProvider
 
 from src.services.esign_auto_fill_catalog import (
     format_auto_fill_prompt_section,
@@ -43,6 +47,14 @@ AI_DETECT_BATCH_TIMEOUT_SECONDS = 90.0
 AI_DETECT_DEADLINE_SECONDS = 780.0
 OVERLAY_AI_MODEL = "claude-sonnet-4-5"
 OVERLAY_AI_MODEL_SPEC = f"anthropic:{OVERLAY_AI_MODEL}"
+# Served when the Claude call errors (credit balance exhausted, 5xx, rate
+# limit) or when no Anthropic key is configured. Timeouts are NOT covered —
+# the per-batch asyncio.timeout wraps the whole fallback chain.
+OVERLAY_AI_FALLBACK_MODEL = "gemini-2.5-pro"
+OVERLAY_AI_FALLBACK_MODEL_SPEC = f"google-gla:{OVERLAY_AI_FALLBACK_MODEL}"
+# Gemini 2.5 Pro cannot disable thinking, and thinking tokens count against
+# max_output_tokens — cap it so dense pages keep room for the JSON output.
+OVERLAY_AI_FALLBACK_THINKING_BUDGET = 2048
 OVERLAY_AI_RENDER_DPI = 150
 # Claude standard-tier vision limits (see Anthropic vision-coordinates docs).
 OVERLAY_AI_VISION_MAX_LONG_EDGE = 1568
@@ -457,53 +469,101 @@ OVERLAY_DETECTION_SYSTEM_PROMPT = _OVERLAY_DETECTION_SYSTEM_PROMPT_TEMPLATE.form
 
 
 _cached_agent: Agent[None, DetectedOverlayConfig] | None = None
-_cached_agent_api_key: str | None = None
+_cached_agent_api_keys: tuple[str | None, str | None] | None = None
 _cached_prompt_version: int | None = None
 _cached_max_output_tokens: int | None = None
 
 
-def _resolve_anthropic_api_key(settings: Any) -> str | None:
-    """Resolve Anthropic API key from settings (env var or AGENTS_CONFIG)."""
-    if settings.ANTHROPIC_API_KEY is not None:
-        key = settings.ANTHROPIC_API_KEY.get_secret_value()
+def _resolve_api_key(settings: Any, setting_name: str, config_key: str) -> str | None:
+    """Resolve a provider API key from settings (env var or AGENTS_CONFIG)."""
+    secret = getattr(settings, setting_name, None)
+    if secret is not None:
+        key = secret.get_secret_value()
         if key:
             return key
     if settings.AGENTS_CONFIG:
-        key = settings.AGENTS_CONFIG.get("anthropic_api_key")
+        key = settings.AGENTS_CONFIG.get(config_key)
         if key:
             return str(key)
     return None
 
 
+def _resolve_anthropic_api_key(settings: Any) -> str | None:
+    """Resolve Anthropic API key from settings (env var or AGENTS_CONFIG)."""
+    return _resolve_api_key(settings, "ANTHROPIC_API_KEY", "anthropic_api_key")
+
+
+def _resolve_google_api_key(settings: Any) -> str | None:
+    """Resolve Google (Gemini) API key from settings (env var or AGENTS_CONFIG)."""
+    return _resolve_api_key(settings, "GOOGLE_API_KEY", "google_api_key")
+
+
+def _build_model(anthropic_api_key: str | None, google_api_key: str | None) -> Model:
+    """Claude first, Gemini as fallback; either alone when only one key is set."""
+    models: list[Model] = []
+    if anthropic_api_key:
+        models.append(
+            AnthropicModel(
+                OVERLAY_AI_MODEL,
+                provider=AnthropicProvider(api_key=anthropic_api_key),
+            )
+        )
+    if google_api_key:
+        models.append(
+            GoogleModel(
+                OVERLAY_AI_FALLBACK_MODEL,
+                provider=GoogleProvider(api_key=google_api_key),
+                settings=GoogleModelSettings(
+                    google_thinking_config={
+                        "thinking_budget": OVERLAY_AI_FALLBACK_THINKING_BUDGET,
+                    },
+                ),
+            )
+        )
+    if not models:
+        raise RuntimeError("No overlay AI model API key configured")
+    if len(models) == 1:
+        return models[0]
+    return FallbackModel(*models)
+
+
 def _get_agent(
-    api_key: str,
+    anthropic_api_key: str | None,
     *,
+    google_api_key: str | None = None,
     max_output_tokens: int = DEFAULT_AI_DETECT_MAX_OUTPUT_TOKENS,
 ) -> Agent[None, DetectedOverlayConfig]:
     """Return a cached Agent instance (avoids re-construction per call)."""
-    global _cached_agent, _cached_agent_api_key, _cached_prompt_version  # noqa: PLW0603
+    global _cached_agent, _cached_agent_api_keys, _cached_prompt_version  # noqa: PLW0603
     global _cached_max_output_tokens  # noqa: PLW0603
     from pydantic_ai.settings import ModelSettings
 
+    api_keys = (anthropic_api_key, google_api_key)
     if (
         _cached_agent is None
-        or _cached_agent_api_key != api_key
+        or _cached_agent_api_keys != api_keys
         or _cached_prompt_version != _PROMPT_VERSION
         or _cached_max_output_tokens != max_output_tokens
     ):
-        provider = AnthropicProvider(api_key=api_key)
-        model = AnthropicModel(OVERLAY_AI_MODEL, provider=provider)
         _cached_agent = Agent(
-            model,
+            _build_model(anthropic_api_key, google_api_key),
             output_type=DetectedOverlayConfig,
             system_prompt=OVERLAY_DETECTION_SYSTEM_PROMPT,
             retries=2,
             model_settings=ModelSettings(max_tokens=max_output_tokens),
         )
-        _cached_agent_api_key = api_key
+        _cached_agent_api_keys = api_keys
         _cached_prompt_version = _PROMPT_VERSION
         _cached_max_output_tokens = max_output_tokens
     return _cached_agent
+
+
+def _served_model_spec(result: Any) -> str:
+    """Model spec that actually answered a run (post-FallbackModel resolution)."""
+    provider = getattr(getattr(result, "response", None), "provider_name", None)
+    if isinstance(provider, str) and provider.startswith("google"):
+        return OVERLAY_AI_FALLBACK_MODEL_SPEC
+    return OVERLAY_AI_MODEL_SPEC
 
 
 def _chunk_page_renders(
@@ -1414,7 +1474,7 @@ async def detect_overlay_fields(
     fields_definition: dict | None = None,
     *,
     on_progress: OverlayAiProgressCallback | None = None,
-    usage: dict[str, int] | None = None,
+    usage: dict[str, Any] | None = None,
 ) -> tuple[dict, int, int, dict]:
     """Analyze a PDF and detect form fields using vision-grounded AI.
 
@@ -1426,8 +1486,8 @@ async def detect_overlay_fields(
         fields_definition: Optional fields_definition with field IDs/labels as context
         on_progress: Optional callback for per-batch UI progress updates
         usage: Optional dict updated with running ``input_tokens`` /
-            ``output_tokens`` after each batch (so failed jobs still record
-            partial usage)
+            ``output_tokens`` (and the served ``model_spec``) after each batch
+            (so failed jobs still record partial usage)
 
     Returns:
         A 4-tuple of overlay_config, input_tokens, output_tokens, metadata
@@ -1439,11 +1499,15 @@ async def detect_overlay_fields(
     settings = get_settings()
 
     anthropic_api_key = _resolve_anthropic_api_key(settings)
-    if not anthropic_api_key:
+    google_api_key = _resolve_google_api_key(settings)
+    if not anthropic_api_key and not google_api_key:
         raise RuntimeError(
-            "Anthropic API key is not configured. "
-            "Set APP_ANTHROPIC_API_KEY or include anthropic_api_key in APP_AGENTS_CONFIG."
+            "No overlay AI model API key is configured. "
+            "Set APP_ANTHROPIC_API_KEY and/or APP_GOOGLE_API_KEY (or include "
+            "anthropic_api_key / google_api_key in APP_AGENTS_CONFIG)."
         )
+    if not google_api_key:
+        logger.warning("overlay_ai_no_fallback_model", reason="google_api_key_missing")
 
     max_pages = settings.MAX_AI_DETECT_PAGES
     pages_per_batch = _coerce_positive_int(
@@ -1492,7 +1556,11 @@ async def detect_overlay_fields(
         for r in page_renders
     ]
 
-    agent = _get_agent(anthropic_api_key, max_output_tokens=max_output_tokens)
+    agent = _get_agent(
+        anthropic_api_key,
+        google_api_key=google_api_key,
+        max_output_tokens=max_output_tokens,
+    )
     batches = _chunk_page_renders(page_renders, pages_per_batch)
     batch_results: list[DetectedOverlayConfig] = []
     input_tokens = 0
@@ -1501,10 +1569,14 @@ async def detect_overlay_fields(
     skipped_pages: list[int] = []
     deadline = time.monotonic() + AI_DETECT_DEADLINE_SECONDS
 
+    served_model_spec: str | None = None
+
     def _publish_usage() -> None:
         if usage is not None:
             usage["input_tokens"] = input_tokens
             usage["output_tokens"] = output_tokens
+            if served_model_spec is not None:
+                usage["model_spec"] = served_model_spec
 
     logger.info(
         "overlay_ai_detect_start",
@@ -1515,7 +1587,8 @@ async def detect_overlay_fields(
         batch_count=len(batches),
         max_output_tokens=max_output_tokens,
         has_fields_definition=fields_definition is not None,
-        model=OVERLAY_AI_MODEL_SPEC,
+        model=OVERLAY_AI_MODEL_SPEC if anthropic_api_key else None,
+        fallback_model=OVERLAY_AI_FALLBACK_MODEL_SPEC if google_api_key else None,
     )
 
     await _emit_progress(
@@ -1593,6 +1666,12 @@ async def detect_overlay_fields(
         batch_in, batch_out = _usage_tokens(result)
         input_tokens += batch_in
         output_tokens += batch_out
+        batch_model_spec = _served_model_spec(result)
+        if batch_model_spec == OVERLAY_AI_FALLBACK_MODEL_SPEC:
+            # Sticky: a run that needed the fallback once is recorded as such.
+            served_model_spec = batch_model_spec
+        elif served_model_spec is None:
+            served_model_spec = batch_model_spec
         _publish_usage()
         counts = field_counts_by_page(batch_detected)
         batch_counts = {idx: counts.get(idx, 0) for idx in page_indexes}
@@ -1604,6 +1683,7 @@ async def detect_overlay_fields(
             signatures_count=len(batch_detected.signatures),
             input_tokens=batch_in,
             output_tokens=batch_out,
+            model=batch_model_spec,
         )
         await _emit_progress(
             on_progress,

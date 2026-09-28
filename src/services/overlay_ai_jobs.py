@@ -258,6 +258,7 @@ async def _record_usage(
     user_id: int,
     input_tokens: int,
     output_tokens: int,
+    model_spec: str | None = None,
 ) -> None:
     if client_id <= 0:
         return
@@ -287,7 +288,7 @@ async def _record_usage(
                 source=SOURCE_DOC_EXTRACTION,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                model_spec=OVERLAY_AI_MODEL_SPEC,
+                model_spec=model_spec or OVERLAY_AI_MODEL_SPEC,
             )
             await db.commit()
     except Exception:
@@ -301,7 +302,7 @@ async def _record_usage(
 async def run_overlay_ai_detect_job(job_id: str) -> None:
     """Execute a queued overlay AI job and persist progress/result to Redis."""
     redis = make_redis()
-    usage = {"input_tokens": 0, "output_tokens": 0}
+    usage: dict[str, Any] = {"input_tokens": 0, "output_tokens": 0}
     client_id = 0
     user_id = 0
     try:
@@ -390,6 +391,7 @@ async def run_overlay_ai_detect_job(job_id: str) -> None:
             user_id=user_id,
             input_tokens=int(usage.get("input_tokens") or 0),
             output_tokens=int(usage.get("output_tokens") or 0),
+            model_spec=usage.get("model_spec"),
         )
         await redis.aclose()
 
