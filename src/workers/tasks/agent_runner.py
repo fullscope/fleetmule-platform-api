@@ -81,7 +81,7 @@ def _build_cron_prompt_prefix(client_name: str, client_id: int) -> str:
 
 @app.task(
     name="src.workers.tasks.agent_runner.execute_cron_agent",
-    # Molly orchestrator runs (7 sub-agents, multi-delegation reports) need
+    # Molly orchestrator runs (multi-delegation reports) need
     # much more headroom than the old bespoke-tool-registry agent. 1500s/1800s
     # mirrors the automation_runner document_ai_backfill precedent.
     soft_time_limit=1500,

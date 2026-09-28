@@ -22,6 +22,7 @@ the normal manual release.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from datetime import UTC, datetime, timedelta
@@ -49,6 +50,11 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 PROMPT_PATH = "src/fleetmule_agents/data/prompts/orchestrator_global.md"
+# Routing lives in the orchestrator's delegate_to_* descriptions rather than
+# in the prompt, so the curator reads them too, at the commit the proposal is
+# built on: shown the prompt alone it would propose routing bullets that
+# duplicate or contradict them.
+ORCHESTRATOR_PATH = "src/fleetmule_agents/orchestrator.py"
 LEDGER_PATH = "src/fleetmule_agents/data/prompts/orchestrator_global.ledger.json"
 
 # The repository whose prompt this pass curates. A constant, not a setting:
@@ -71,6 +77,57 @@ _OPS_BLOCK_RE = re.compile(r"<!-- prompt-evolution:ops\n(.*?)\n-->", re.DOTALL)
 
 def _ops_block(ops_payload: list[dict[str, Any]]) -> str:
     return "<!-- prompt-evolution:ops\n" + json.dumps(ops_payload, indent=2) + "\n-->"
+
+
+def delegation_descriptions(source: str) -> str:
+    """The docstring of every ``delegate_to_*`` function in ``orchestrator.py``.
+
+    The delegations are closures inside ``build_orchestrator`` whose
+    docstrings are their tool descriptions, so they are read off the source
+    rather than imported — which is also what lets this read the revision
+    being curated instead of the installed release. A description set any
+    other way would be missed; ``test_prompt_evolution_pipeline`` compares
+    this against the registered tools.
+    """
+    blocks = [
+        f"### {node.name}\n{doc}"
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
+        and node.name.startswith("delegate_to_")
+        and (doc := ast.get_docstring(node))
+    ]
+    return "\n\n".join(sorted(blocks))
+
+
+async def _curator_context(
+    github: GitHubAppClient, prompt_text: str, *, ref: str
+) -> str:
+    """The human-owned text the curator must not duplicate: the prompt, and
+    the delegation descriptions the routing lives in.
+
+    Without the descriptions the curator still works, on the prompt alone —
+    worse at spotting a duplicate, not wrong — so any failure to read them is
+    logged rather than allowed to stop the pass.
+    """
+    try:
+        routing = delegation_descriptions(
+            await github.get_file_text(ORCHESTRATOR_PATH, ref=ref)
+        )
+    except Exception:
+        logger.warning(
+            "prompt_evolution_delegations_unread", path=ORCHESTRATOR_PATH, exc_info=True
+        )
+        return prompt_text
+    if not routing:
+        logger.warning("prompt_evolution_delegations_not_found", path=ORCHESTRATOR_PATH)
+        return prompt_text
+    # Nested under the prompt rather than a section of its own: the curator
+    # is told never to duplicate or contradict the human-owned prompt, and
+    # these descriptions are that too.
+    return (
+        f"{prompt_text}\n\n## Delegation tool descriptions — also human-owned: "
+        f"never duplicate or contradict them\n\n{routing}"
+    )
 
 
 def rejected_texts_from_bodies(bodies: list[str]) -> list[str]:
@@ -316,6 +373,10 @@ async def _propose(
     ):
         return {"skipped": "no_evidence"}
 
+    # Read before any model is paid for, and at base_sha: the commit the
+    # proposal lands on, not whatever the branch has moved to by then.
+    curator_context = await _curator_context(github, prompt_text, ref=base_sha)
+
     # LLM stages need the worker's agents configuration.
     from src.agents_setup import configure_agents, is_agents_configured
 
@@ -352,7 +413,7 @@ async def _propose(
     )
 
     proposal = await run_curator(
-        core_prompt=prompt_text,
+        core_prompt=curator_context,
         bullets=bullets,
         lessons=lessons,
         grades=grades,

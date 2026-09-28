@@ -338,3 +338,326 @@ class TestSupersedeExistingPermitDocuments:
         )
 
         assert count == 2
+
+
+class TestRefreshCurrentPermitDocument:
+    """``refresh_current=True`` — the re-fetch path (ENG-756).
+
+    A carrier re-running "Fetch Inventory" re-reads the permit the vehicle
+    already has, so the download must refresh that document instead of leaving
+    one more superseded copy behind on every run.
+    """
+
+    @staticmethod
+    async def _docs_for(db, permit):
+        from fleetmule_core.models.document import EntityDocument, EntityType
+        from sqlmodel import select
+
+        result = await db.execute(
+            select(EntityDocument).where(
+                EntityDocument.client_id == permit.client_id,
+                EntityDocument.entity_type == EntityType.vehicle,
+                EntityDocument.entity_id == permit.vehicle_id,
+            )
+        )
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def _files_for(db, document_id):
+        from fleetmule_core.models.document import EntityDocumentFile
+        from sqlmodel import select
+
+        result = await db.execute(
+            select(EntityDocumentFile).where(
+                EntityDocumentFile.document_id == document_id
+            )
+        )
+        return list(result.scalars().all())
+
+    async def test_refetch_reuses_the_live_document(self, db):
+        """A second fetch returns the same document — one document, one file."""
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.kentucky)
+
+        first = await attach_permit_document(
+            db, permit, b"first pdf", filename="ky.pdf", refresh_current=True
+        )
+        second = await attach_permit_document(
+            db, permit, b"second pdf is longer", filename="ky.pdf", refresh_current=True
+        )
+
+        assert first.id == second.id
+        assert len(await self._docs_for(db, permit)) == 1
+        files = await self._files_for(db, second.id)
+        assert len(files) == 1
+        assert files[0].size_bytes == len(b"second pdf is longer")
+
+    async def test_refresh_keeps_the_document_out_of_review_again(self, db):
+        """Refreshing must not reset a reviewer's verdict on the document.
+
+        The old behaviour queued a fresh ``pending_review`` row per fetch; the
+        point of refreshing in place is that a reviewed permit stays reviewed.
+        """
+        from fleetmule_core.models.document import DocumentStatus
+
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.oregon)
+        doc = await attach_permit_document(db, permit, b"pdf", refresh_current=True)
+        doc.status = DocumentStatus.valid
+        await doc.save(db)
+
+        refreshed = await attach_permit_document(
+            db, permit, b"pdf v2", refresh_current=True
+        )
+
+        assert refreshed.id == doc.id
+        assert refreshed.status == DocumentStatus.valid
+
+    async def test_refresh_links_the_permit_to_the_reused_document(self, db):
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.oregon)
+
+        first = await attach_permit_document(db, permit, b"pdf", refresh_current=True)
+        permit.document_id = None
+        second = await attach_permit_document(
+            db, permit, b"pdf v2", refresh_current=True
+        )
+
+        assert second.id == first.id
+        assert permit.document_id == first.id
+
+    async def test_refresh_collapses_copies_left_by_earlier_runs(self, db):
+        """Documents already accumulated stay, but as superseded copies.
+
+        The refreshed one is the newest live document; every other live copy
+        is expired, so the vehicle ends with exactly one current permit.
+        """
+        from fleetmule_core.models.document import (
+            DocumentStatus,
+            EntityDocument,
+            EntityType,
+        )
+
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.oregon)
+        # A live copy from before the supersede behaviour existed, plus the
+        # document a recent fetch left behind.
+        older = EntityDocument(
+            client_id=permit.client_id,
+            entity_type=EntityType.vehicle,
+            entity_id=permit.vehicle_id,
+            document_type="oregon Permit",
+        )
+        await older.save(db)
+        newer = await attach_permit_document(db, permit, b"run 2")
+        await db.refresh(older)
+        older.status = DocumentStatus.pending_review
+        await older.save(db)
+
+        refreshed = await attach_permit_document(
+            db, permit, b"run 3", refresh_current=True
+        )
+
+        assert refreshed.id == newer.id
+        await db.refresh(older)
+        assert older.status == DocumentStatus.expired
+        live = [
+            d
+            for d in await self._docs_for(db, permit)
+            if d.status != DocumentStatus.expired
+        ]
+        assert [d.id for d in live] == [newer.id]
+
+    async def test_refresh_with_no_existing_document_creates_one(self, db):
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.new_mexico)
+
+        doc = await attach_permit_document(db, permit, b"pdf", refresh_current=True)
+
+        assert doc.id is not None
+        assert len(await self._files_for(db, doc.id)) == 1
+
+    async def test_refresh_does_not_revive_a_rejected_document(self, db):
+        """A reviewer rejected that copy — the fresh fetch is its own document."""
+        from fleetmule_core.models.document import (
+            DocumentStatus,
+            EntityDocument,
+            EntityType,
+        )
+
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.oregon)
+        rejected = EntityDocument(
+            client_id=permit.client_id,
+            entity_type=EntityType.vehicle,
+            entity_id=permit.vehicle_id,
+            document_type="Oregon weight-mile tax permit",
+            status=DocumentStatus.rejected,
+        )
+        await rejected.save(db)
+
+        doc = await attach_permit_document(db, permit, b"pdf", refresh_current=True)
+
+        assert doc.id != rejected.id
+        await db.refresh(rejected)
+        assert rejected.status == DocumentStatus.rejected
+
+    async def test_refresh_leaves_an_operators_own_files_alone(self, db):
+        """Files an operator added to the permit document are not overwritten."""
+        from fleetmule_core.models.document import EntityDocumentFile
+
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.oregon)
+        doc = await attach_permit_document(db, permit, b"pdf", refresh_current=True)
+        operator_file = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key="clients/10/vehicle/20/Permit/operator-scan.pdf",
+            filename="operator-scan.pdf",
+            mime_type="application/pdf",
+            size_bytes=11,
+        )
+        await operator_file.save(db)
+
+        await attach_permit_document(db, permit, b"fresh pdf", refresh_current=True)
+
+        await db.refresh(operator_file)
+        assert operator_file.filename == "operator-scan.pdf"
+        assert operator_file.size_bytes == 11
+        assert len(await self._files_for(db, doc.id)) == 2
+
+    async def test_refresh_appends_beside_an_operators_own_upload(self, db):
+        """An operator's permit scan is their file, not one to overwrite.
+
+        Filing a permit by hand puts a single file on the document under the
+        upload endpoint's own S3 namespace (``…/{document_type}/…``). A fetch
+        adds the portal's PDF alongside it rather than rewriting that row out
+        from under them.
+        """
+        from fleetmule_core.models.document import (
+            EntityDocument,
+            EntityDocumentFile,
+            EntityType,
+        )
+
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.oregon)
+        doc = EntityDocument(
+            client_id=permit.client_id,
+            entity_type=EntityType.vehicle,
+            entity_id=permit.vehicle_id,
+            document_type="Oregon weight-mile tax permit",
+        )
+        await doc.save(db)
+        operator_file = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key="clients/10/vehicle/20/Oregon weight-mile tax permit/scan.pdf",
+            filename="scan.pdf",
+            mime_type="application/pdf",
+            size_bytes=7,
+            uploaded_by_id="42",
+        )
+        await operator_file.save(db)
+
+        refreshed = await attach_permit_document(
+            db, permit, b"portal pdf", refresh_current=True
+        )
+
+        assert refreshed.id == doc.id
+        await db.refresh(operator_file)
+        assert operator_file.filename == "scan.pdf"
+        assert operator_file.size_bytes == 7
+        files = await self._files_for(db, doc.id)
+        assert len(files) == 2
+        assert any(f.s3_key.startswith("permits/") for f in files)
+
+    async def test_appending_beside_an_operators_primary_keeps_one_primary(self, db):
+        """The appended portal file must not become a second primary."""
+        from fleetmule_core.models.document import (
+            EntityDocument,
+            EntityDocumentFile,
+            EntityType,
+        )
+
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.oregon)
+        doc = EntityDocument(
+            client_id=permit.client_id,
+            entity_type=EntityType.vehicle,
+            entity_id=permit.vehicle_id,
+            document_type="Oregon weight-mile tax permit",
+        )
+        await doc.save(db)
+        operator_file = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key="clients/10/vehicle/20/Oregon weight-mile tax permit/scan.pdf",
+            filename="scan.pdf",
+            mime_type="application/pdf",
+            size_bytes=7,
+            is_primary=True,
+            uploaded_by_id="42",
+        )
+        await operator_file.save(db)
+
+        await attach_permit_document(db, permit, b"portal pdf", refresh_current=True)
+
+        files = await self._files_for(db, doc.id)
+        assert len(files) == 2
+        assert [f.s3_key for f in files if f.is_primary] == [operator_file.s3_key]
+
+    async def test_refresh_reuses_a_document_written_by_the_browser_path(self, db):
+        """The browser/portal paths write one file under ``…/Permit/…`` and no
+        primary flag — a later fetch refreshes that file rather than adding to
+        it.
+        """
+        from fleetmule_core.models.document import (
+            EntityDocument,
+            EntityDocumentFile,
+            EntityType,
+        )
+
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.oregon)
+        doc = EntityDocument(
+            client_id=permit.client_id,
+            entity_type=EntityType.vehicle,
+            entity_id=permit.vehicle_id,
+            document_type="Oregon weight-mile tax permit",
+        )
+        await doc.save(db)
+        portal_file = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key="clients/10/vehicle/20/Permit/oregon_permit_2026-09-09.pdf",
+            filename="oregon_permit_2026-09-09.pdf",
+            mime_type="application/pdf",
+            size_bytes=7,
+            uploaded_by_id="42",
+        )
+        await portal_file.save(db)
+
+        await attach_permit_document(db, permit, b"portal pdf", refresh_current=True)
+
+        assert len(await self._files_for(db, doc.id)) == 1
+        await db.refresh(portal_file)
+        assert portal_file.s3_key.startswith("permits/")
+        assert portal_file.size_bytes == len(b"portal pdf")
+
+    async def test_default_still_creates_a_new_document(self, db):
+        """Acquisition paths are untouched: a new permit is a new document."""
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.oregon)
+
+        first = await attach_permit_document(db, permit, b"pdf")
+        second = await attach_permit_document(db, permit, b"pdf v2")
+
+        assert first.id != second.id
