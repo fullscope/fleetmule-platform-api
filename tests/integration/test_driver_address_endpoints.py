@@ -85,6 +85,7 @@ class TestDriverAddressWriteThrough:
             json={
                 "first_name": "Sam",
                 "last_name": "Rivera",
+                "email": "sam.rivera@example.com",
                 "endorsements": "M, N",
                 **_ADDRESS,
             },
@@ -161,7 +162,12 @@ class TestDriverAddressWriteThrough:
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/candidates/",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"first_name": "Jordan", "last_name": "Quinn", **_ADDRESS},
+            json={
+                "first_name": "Jordan",
+                "last_name": "Quinn",
+                "email": "jordan.quinn@example.com",
+                **_ADDRESS,
+            },
         )
 
         assert response.status_code == 201, response.text
