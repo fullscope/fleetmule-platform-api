@@ -4492,60 +4492,48 @@ async def get_ai_detect_overlay_job(
 # ---------------------------------------------------------------------------
 
 
-@global_router.get(
-    "/my-agreements",
-    response_model=FleetPage[MyAgreementRead],
-    operation_id="list_my_esign_agreements",
-    tags=["esign"],
-)
-async def list_my_agreements(
+async def _my_carrier_ids(
     db: AsyncSessionDep,
-    current_user: CurrentUser,
-    sort: SortParams = Depends(),
-    agreement_status: EsignAgreementStatus | None = Query(default=None),
-    archived: bool = Query(default=False),
-    search: str | None = Query(None, max_length=256),
-) -> Any:
-    """List eSign agreements across ALL carriers the current user has membership in.
+    user_id: int,
+    carrier_id: int | None,
+) -> list[int]:
+    """The carriers a cross-carrier MuleSign read covers for *user_id*.
 
-    Requires the user to have at least one carrier role membership. Results are
-    filtered to the user's own carrier memberships so no cross-tenant data leaks.
-    Optionally filter by a free-text ``search`` query matched against the
-    agreement name, template name, carrier name, and signer name/email.
+    The caller's own memberships, narrowed to ``carrier_id`` when one is given.
+    A carrier the caller does not belong to narrows to nothing rather than
+    raising, so the answer is the same empty result a carrier with no
+    agreements gets and says nothing about whether it exists.
     """
-    from fleetmule_core.models.carrier import Carrier
     from fleetmule_core.models.user_carrier_role import UserCarrierRole
 
-    # Collect carrier IDs for this user
-    carrier_id_result = await db.execute(
-        select(UserCarrierRole.carrier_id).where(
-            UserCarrierRole.user_id == current_user.id
-        )
+    result = await db.execute(
+        select(UserCarrierRole.carrier_id).where(UserCarrierRole.user_id == user_id)
     )
-    carrier_ids = list({row[0] for row in carrier_id_result.all()})
+    carrier_ids = {row[0] for row in result.all()}
+    if carrier_id is not None:
+        return [carrier_id] if carrier_id in carrier_ids else []
+    return list(carrier_ids)
 
-    if not carrier_ids:
-        # Return a properly structured empty page consistent with FleetPage
-        return await paginate(
-            db,
-            select(EsignAgreement).where(EsignAgreement.id == -1),
-        )
 
-    stmt = (
-        select(EsignAgreement)
-        .where(EsignAgreement.client_id.in_(carrier_ids))
-        .options(
-            selectinload(EsignAgreement.template),
-        )
-    )
+def _my_agreements_where(
+    carrier_ids: list[int],
+    *,
+    archived: bool,
+    search: str | None,
+) -> list[Any]:
+    """WHERE clauses shared by ``/my-agreements`` and ``/my-stats``.
 
-    if archived:
-        stmt = stmt.where(EsignAgreement.archived_at.is_not(None))
-    else:
-        stmt = stmt.where(EsignAgreement.archived_at.is_(None))
+    One definition, so the KPI cards count exactly the rows the list pages
+    through for the same carrier and search.
+    """
+    from fleetmule_core.models.carrier import Carrier
 
-    if agreement_status is not None:
-        stmt = stmt.where(EsignAgreement.status == agreement_status)
+    clauses: list[Any] = [
+        EsignAgreement.client_id.in_(carrier_ids),
+        EsignAgreement.archived_at.is_not(None)
+        if archived
+        else EsignAgreement.archived_at.is_(None),
+    ]
 
     if search:
         pattern = f"%{escape_ilike(search)}%"
@@ -4575,16 +4563,81 @@ async def list_my_agreements(
             )
             .distinct()
         )
-        stmt = stmt.where(EsignAgreement.id.in_(matching_ids))
+        clauses.append(EsignAgreement.id.in_(matching_ids))
 
+    return clauses
+
+
+@global_router.get(
+    "/my-agreements",
+    response_model=FleetPage[MyAgreementRead],
+    operation_id="list_my_esign_agreements",
+    tags=["esign"],
+)
+async def list_my_agreements(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    sort: SortParams = Depends(),
+    agreement_status: list[EsignAgreementStatus] | None = Query(
+        default=None,
+        description=(
+            "Only agreements in these statuses. Repeat the parameter for more "
+            "than one: pending and partially_signed together are the MuleSign "
+            "'Out for signature' tab."
+        ),
+    ),
+    carrier_id: int | None = Query(
+        default=None,
+        description=(
+            "Only this carrier's agreements. A carrier the caller does not "
+            "belong to returns an empty page."
+        ),
+    ),
+    archived: bool = Query(default=False),
+    search: str | None = Query(None, max_length=256),
+) -> Any:
+    """List eSign agreements across ALL carriers the current user has membership in.
+
+    Requires the user to have at least one carrier role membership. Results are
+    filtered to the user's own carrier memberships so no cross-tenant data leaks.
+    Optionally narrow to one ``carrier_id``, to ``agreement_status``, and by a
+    free-text ``search`` query matched against the agreement name, template
+    name, carrier name, and signer name/email. Totals for the KPI cards come
+    from ``/my-stats`` with the same ``carrier_id`` and ``search`` — never from
+    paging through this list.
+    """
+    from fleetmule_core.models.carrier import Carrier
+
+    carrier_ids = await _my_carrier_ids(db, current_user.id, carrier_id)
+
+    if not carrier_ids:
+        # Return a properly structured empty page consistent with FleetPage
+        return await paginate(
+            db,
+            select(EsignAgreement).where(EsignAgreement.id == -1),
+        )
+
+    stmt = (
+        select(EsignAgreement)
+        .where(*_my_agreements_where(carrier_ids, archived=archived, search=search))
+        .options(
+            selectinload(EsignAgreement.template),
+        )
+    )
+
+    if agreement_status:
+        stmt = stmt.where(EsignAgreement.status.in_(agreement_status))
+
+    # ``id`` breaks ties: agreements sent together share a created_at, and
+    # without a total order an offset page can repeat or skip them.
     stmt = apply_sorting(
         stmt,
         sort,
         allowed_columns={
-            "created_at": EsignAgreement.created_at,
-            "status": EsignAgreement.status,
+            "created_at": (EsignAgreement.created_at, EsignAgreement.id),
+            "status": (EsignAgreement.status, EsignAgreement.id),
         },
-        default_column=EsignAgreement.created_at,
+        default_column=(EsignAgreement.created_at, EsignAgreement.id),
     )
 
     # Build a carrier name lookup
@@ -4649,27 +4702,29 @@ async def list_my_agreements(
 async def get_my_agreement_stats(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    carrier_id: int | None = Query(
+        default=None,
+        description=(
+            "Only this carrier's agreements. A carrier the caller does not "
+            "belong to counts as zero."
+        ),
+    ),
+    search: str | None = Query(None, max_length=256),
 ) -> Any:
-    """Return aggregate agreement counts across all of the user's carriers."""
-    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+    """Return aggregate agreement counts across all of the user's carriers.
 
-    # Collect carrier IDs for this user
-    carrier_id_result = await db.execute(
-        select(UserCarrierRole.carrier_id).where(
-            UserCarrierRole.user_id == current_user.id
-        )
-    )
-    carrier_ids = list({row[0] for row in carrier_id_result.all()})
+    Takes the same ``carrier_id`` and ``search`` as ``/my-agreements`` and
+    counts the same rows, in one GROUP BY, so MuleSign's KPI cards match the
+    list without fetching it.
+    """
+    carrier_ids = await _my_carrier_ids(db, current_user.id, carrier_id)
 
     if not carrier_ids:
         return MyAgreementStatsRead()
 
     result = await db.execute(
         select(EsignAgreement.status, func.count(EsignAgreement.id))
-        .where(
-            EsignAgreement.client_id.in_(carrier_ids),
-            EsignAgreement.archived_at.is_(None),
-        )
+        .where(*_my_agreements_where(carrier_ids, archived=False, search=search))
         .group_by(EsignAgreement.status)
     )
     rows = result.all()
@@ -4707,6 +4762,13 @@ async def list_my_packages(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     sort: SortParams = Depends(),
+    carrier_id: int | None = Query(
+        default=None,
+        description=(
+            "Only this carrier's packages. A carrier the caller does not "
+            "belong to returns an empty page."
+        ),
+    ),
     archived: bool = Query(default=False),
     search: str | None = Query(None, max_length=256),
 ) -> Any:
@@ -4714,18 +4776,12 @@ async def list_my_packages(
 
     Each package includes its agreements with per-agreement status so MuleSign can
     render the signing progress without extra round-trips.  Results are filtered to
-    the user's own carrier memberships — no cross-tenant data ever leaks.
+    the user's own carrier memberships — no cross-tenant data ever leaks — and
+    optionally narrowed to one ``carrier_id``.
     """
     from fleetmule_core.models.carrier import Carrier
-    from fleetmule_core.models.user_carrier_role import UserCarrierRole
 
-    # Collect carrier IDs for this user
-    carrier_id_result = await db.execute(
-        select(UserCarrierRole.carrier_id).where(
-            UserCarrierRole.user_id == current_user.id
-        )
-    )
-    carrier_ids = list({row[0] for row in carrier_id_result.all()})
+    carrier_ids = await _my_carrier_ids(db, current_user.id, carrier_id)
 
     if not carrier_ids:
         return await paginate(
@@ -4761,11 +4817,11 @@ async def list_my_packages(
         stmt,
         sort,
         allowed_columns={
-            "created_at": EsignPackage.created_at,
-            "title": EsignPackage.name,
-            "status": EsignPackage.status,
+            "created_at": (EsignPackage.created_at, EsignPackage.id),
+            "title": (EsignPackage.name, EsignPackage.id),
+            "status": (EsignPackage.status, EsignPackage.id),
         },
-        default_column=EsignPackage.created_at,
+        default_column=(EsignPackage.created_at, EsignPackage.id),
     )
 
     # Build a carrier name lookup for all the user's carriers

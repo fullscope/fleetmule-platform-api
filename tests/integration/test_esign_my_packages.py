@@ -713,3 +713,55 @@ class TestMyPackagesEndpoint:
         assert resp.status_code == 200
         for item in resp.json()["items"]:
             assert "signer_token" not in item, "signer_token must not be exposed"
+
+
+class TestMyPackagesCarrierScope:
+    """carrier_id on /my-packages — the MuleSign carrier chip filters server-side."""
+
+    @pytest.mark.asyncio
+    async def test_carrier_id_returns_only_that_carriers_packages(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier_a = await _make_carrier(db, name="Pkg Scope A", usdot="PKGC1001")
+        carrier_b = await _make_carrier(db, name="Pkg Scope B", usdot="PKGC1002")
+        user, token = await _make_user(db, email="pkg_scope@example.com")
+        await _give_carrier_access(db, user, carrier_a)
+        await _give_carrier_access(db, user, carrier_b)
+
+        pkg_a = await _make_package(db, carrier_a.id, name="Scope Package A")
+        await _make_package(db, carrier_b.id, name="Scope Package B")
+
+        resp = await client.get(
+            f"/api/v1/esign/my-packages?carrier_id={carrier_a.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        assert [item["id"] for item in data["items"]] == [pkg_a.id]
+
+    @pytest.mark.asyncio
+    async def test_carrier_id_outside_memberships_returns_empty_page(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        own = await _make_carrier(db, name="Pkg Scope Own", usdot="PKGC2001")
+        other = await _make_carrier(db, name="Pkg Scope Other", usdot="PKGC2002")
+        user, token = await _make_user(db, email="pkg_scope_outside@example.com")
+        await _give_carrier_access(db, user, own)
+
+        await _make_package(db, other.id, name="Other Tenant Package")
+
+        resp = await client.get(
+            f"/api/v1/esign/my-packages?carrier_id={other.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 0
+        assert data["items"] == []
