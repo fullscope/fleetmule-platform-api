@@ -16,6 +16,7 @@ from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.test import TestModel
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas as rl_canvas
+from structlog.testing import capture_logs
 
 import src.services.overlay_ai_service as svc_module
 from src.services.overlay_ai_service import (
@@ -163,6 +164,7 @@ class TestBuildModelFallback:
                 patch.object(
                     svc_module, "GoogleModel", side_effect=lambda *a, **k: gemini
                 ),
+                capture_logs() as logs,
             ):
                 agent = _get_agent("anthropic-key", google_api_key="google-key")
                 result = await agent.run(["detect"])
@@ -172,6 +174,16 @@ class TestBuildModelFallback:
 
         assert isinstance(result.output, DetectedOverlayConfig)
         assert gemini.last_model_request_parameters is not None
+        failures = [e for e in logs if e["event"] == "overlay_ai_primary_model_failed"]
+        assert len(failures) == 1
+        assert failures[0]["log_level"] == "warning"
+        assert failures[0]["status_code"] == 400
+        assert "credit balance" in failures[0]["error"]
+
+    def test_non_api_errors_do_not_fall_back(self) -> None:
+        with capture_logs() as logs:
+            assert svc_module._log_primary_model_failure(ValueError("bug")) is False
+        assert logs == []
 
 
 class TestServedModelSpec:
@@ -1027,14 +1039,109 @@ class TestDetectOverlayFieldsIntegration:
                 "src.services.overlay_ai_service.render_pdf_pages_to_png",
                 return_value=_letter_page_renders(1),
             ),
+            capture_logs() as logs,
         ):
             await detect_overlay_fields(pdf_bytes=_make_blank_pdf(1), usage=usage)
 
         get_agent.assert_called_once_with(
             None, google_api_key="google-key", max_output_tokens=16384
         )
-        assert usage["model_spec"] == OVERLAY_AI_FALLBACK_MODEL_SPEC
+        assert usage["by_model"] == {
+            OVERLAY_AI_FALLBACK_MODEL_SPEC: {"input_tokens": 10, "output_tokens": 5}
+        }
         assert usage["input_tokens"] == 10
+        warnings = {e["event"] for e in logs if e["log_level"] == "warning"}
+        assert "overlay_ai_no_primary_model" in warnings
+        # Gemini-only is a config state, not a Claude outage.
+        assert "overlay_ai_fallback_served" not in warnings
+
+    @pytest.mark.asyncio
+    async def test_mixed_run_splits_usage_and_warns_on_fallback(self) -> None:
+        mock_settings = MagicMock()
+        anthropic_secret = MagicMock()
+        anthropic_secret.get_secret_value.return_value = "anthropic-key"
+        mock_settings.ANTHROPIC_API_KEY = anthropic_secret
+        mock_settings.GOOGLE_API_KEY = None
+        mock_settings.AGENTS_CONFIG = {"google_api_key": "google-key"}
+        mock_settings.MAX_AI_DETECT_PAGES = 15
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 1
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+
+        def _result(provider: str, tokens_in: int, tokens_out: int) -> MagicMock:
+            result = MagicMock()
+            result.output = DetectedOverlayConfig(page_count=2)
+            result.usage = MagicMock(
+                return_value=MagicMock(input_tokens=tokens_in, output_tokens=tokens_out)
+            )
+            result.response.provider_name = provider
+            return result
+
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock(
+            side_effect=[_result("anthropic", 100, 40), _result("google-gla", 70, 20)]
+        )
+        usage: dict = {}
+
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=_letter_page_renders(2),
+            ),
+            capture_logs() as logs,
+        ):
+            await detect_overlay_fields(pdf_bytes=_make_blank_pdf(2), usage=usage)
+
+        assert usage["by_model"] == {
+            OVERLAY_AI_MODEL_SPEC: {"input_tokens": 100, "output_tokens": 40},
+            OVERLAY_AI_FALLBACK_MODEL_SPEC: {"input_tokens": 70, "output_tokens": 20},
+        }
+        assert (usage["input_tokens"], usage["output_tokens"]) == (170, 60)
+        served = [e for e in logs if e["event"] == "overlay_ai_fallback_served"]
+        assert len(served) == 1
+        assert served[0]["log_level"] == "warning"
+        assert served[0]["batch_index"] == 1
+
+    @pytest.mark.asyncio
+    async def test_missing_google_key_warns(self) -> None:
+        mock_settings = MagicMock()
+        anthropic_secret = MagicMock()
+        anthropic_secret.get_secret_value.return_value = "anthropic-key"
+        mock_settings.ANTHROPIC_API_KEY = anthropic_secret
+        mock_settings.GOOGLE_API_KEY = None
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 15
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 10
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+
+        mock_agent_result = MagicMock()
+        mock_agent_result.output = DetectedOverlayConfig(page_count=1)
+        mock_agent_result.usage = MagicMock(
+            return_value=MagicMock(input_tokens=10, output_tokens=5)
+        )
+        mock_agent_result.response.provider_name = "anthropic"
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock(return_value=mock_agent_result)
+
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=_letter_page_renders(1),
+            ),
+            capture_logs() as logs,
+        ):
+            await detect_overlay_fields(pdf_bytes=_make_blank_pdf(1))
+
+        missing = [e for e in logs if e["event"] == "overlay_ai_no_fallback_model"]
+        assert len(missing) == 1
+        assert missing[0]["log_level"] == "warning"
 
     @pytest.mark.asyncio
     async def test_batches_large_pdfs_into_multiple_agent_runs(self) -> None:

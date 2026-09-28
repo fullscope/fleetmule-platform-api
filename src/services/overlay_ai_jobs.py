@@ -299,6 +299,31 @@ async def _record_usage(
         )
 
 
+def _usage_by_model(usage: dict[str, Any]) -> list[tuple[str | None, int, int]]:
+    """Split a job's token usage per served model (Claude vs. Gemini fallback).
+
+    Falls back to the job totals under the default model spec when no batch
+    finished (e.g. a failure before the first model call).
+    """
+    by_model = usage.get("by_model") or {}
+    if by_model:
+        return [
+            (
+                spec,
+                int(tokens.get("input_tokens") or 0),
+                int(tokens.get("output_tokens") or 0),
+            )
+            for spec, tokens in by_model.items()
+        ]
+    return [
+        (
+            None,
+            int(usage.get("input_tokens") or 0),
+            int(usage.get("output_tokens") or 0),
+        )
+    ]
+
+
 async def run_overlay_ai_detect_job(job_id: str) -> None:
     """Execute a queued overlay AI job and persist progress/result to Redis."""
     redis = make_redis()
@@ -386,13 +411,14 @@ async def run_overlay_ai_detect_job(job_id: str) -> None:
             "AI overlay detection is temporarily unavailable",
         )
     finally:
-        await _record_usage(
-            client_id=client_id,
-            user_id=user_id,
-            input_tokens=int(usage.get("input_tokens") or 0),
-            output_tokens=int(usage.get("output_tokens") or 0),
-            model_spec=usage.get("model_spec"),
-        )
+        for model_spec, input_tokens, output_tokens in _usage_by_model(usage):
+            await _record_usage(
+                client_id=client_id,
+                user_id=user_id,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                model_spec=model_spec,
+            )
         await redis.aclose()
 
 

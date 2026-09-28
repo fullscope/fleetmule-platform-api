@@ -11,6 +11,7 @@ from typing import Any
 import structlog
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
+from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
@@ -526,7 +527,27 @@ def _build_model(anthropic_api_key: str | None, google_api_key: str | None) -> M
         raise RuntimeError("No overlay AI model API key configured")
     if len(models) == 1:
         return models[0]
-    return FallbackModel(*models)
+    return FallbackModel(*models, fallback_on=_log_primary_model_failure)
+
+
+def _log_primary_model_failure(exc: Exception) -> bool:
+    """FallbackModel handler: surface the Claude error the fallback would swallow.
+
+    Same fallback condition as pydantic-ai's default (``ModelAPIError``), but
+    logged at warning level so an outage like ENG-896 (400 "credit balance is
+    too low") is alarmable instead of silently served by Gemini.
+    """
+    if not isinstance(exc, ModelAPIError):
+        return False
+    logger.warning(
+        "overlay_ai_primary_model_failed",
+        model=OVERLAY_AI_MODEL_SPEC,
+        fallback_model=OVERLAY_AI_FALLBACK_MODEL_SPEC,
+        status_code=getattr(exc, "status_code", None),
+        error_type=type(exc).__name__,
+        error=str(exc)[:500],
+    )
+    return True
 
 
 def _get_agent(
@@ -1488,8 +1509,9 @@ async def detect_overlay_fields(
         fields_definition: Optional fields_definition with field IDs/labels as context
         on_progress: Optional callback for per-batch UI progress updates
         usage: Optional dict updated with running ``input_tokens`` /
-            ``output_tokens`` (and the served ``model_spec``) after each batch
-            (so failed jobs still record partial usage)
+            ``output_tokens`` (plus a per-served-model split under
+            ``by_model``) after each batch (so failed jobs still record
+            partial usage)
 
     Returns:
         A 4-tuple of overlay_config, input_tokens, output_tokens, metadata
@@ -1509,7 +1531,11 @@ async def detect_overlay_fields(
             "anthropic_api_key / google_api_key in APP_AGENTS_CONFIG)."
         )
     if not google_api_key:
-        logger.info("overlay_ai_no_fallback_model", reason="google_api_key_missing")
+        logger.warning("overlay_ai_no_fallback_model", reason="google_api_key_missing")
+    if not anthropic_api_key:
+        logger.warning(
+            "overlay_ai_no_primary_model", reason="anthropic_api_key_missing"
+        )
 
     max_pages = settings.MAX_AI_DETECT_PAGES
     pages_per_batch = _coerce_positive_int(
@@ -1571,14 +1597,16 @@ async def detect_overlay_fields(
     skipped_pages: list[int] = []
     deadline = time.monotonic() + AI_DETECT_DEADLINE_SECONDS
 
-    served_model_spec: str | None = None
+    # Per served model, so a mixed Claude/Gemini run is priced per model.
+    tokens_by_model: dict[str, dict[str, int]] = {}
 
     def _publish_usage() -> None:
         if usage is not None:
             usage["input_tokens"] = input_tokens
             usage["output_tokens"] = output_tokens
-            if served_model_spec is not None:
-                usage["model_spec"] = served_model_spec
+            usage["by_model"] = {
+                spec: dict(tokens) for spec, tokens in tokens_by_model.items()
+            }
 
     logger.info(
         "overlay_ai_detect_start",
@@ -1669,12 +1697,20 @@ async def detect_overlay_fields(
         input_tokens += batch_in
         output_tokens += batch_out
         batch_model_spec = _served_model_spec(result)
-        if batch_model_spec == OVERLAY_AI_FALLBACK_MODEL_SPEC:
-            # Sticky: a run that needed the fallback once is recorded as such.
-            served_model_spec = batch_model_spec
-        elif served_model_spec is None:
-            served_model_spec = batch_model_spec
+        model_tokens = tokens_by_model.setdefault(
+            batch_model_spec, {"input_tokens": 0, "output_tokens": 0}
+        )
+        model_tokens["input_tokens"] += batch_in
+        model_tokens["output_tokens"] += batch_out
         _publish_usage()
+        if anthropic_api_key and batch_model_spec == OVERLAY_AI_FALLBACK_MODEL_SPEC:
+            logger.warning(
+                "overlay_ai_fallback_served",
+                batch_index=batch_index,
+                page_indexes=page_indexes,
+                model=OVERLAY_AI_MODEL_SPEC,
+                fallback_model=OVERLAY_AI_FALLBACK_MODEL_SPEC,
+            )
         counts = field_counts_by_page(batch_detected)
         batch_counts = {idx: counts.get(idx, 0) for idx in page_indexes}
         logger.info(

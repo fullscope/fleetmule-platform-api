@@ -160,10 +160,13 @@ class TestEnqueueOverlayAiDetect:
 class TestRunOverlayAiDetectJobUsage:
     @pytest.mark.asyncio
     async def test_records_usage_under_the_model_that_served(self, monkeypatch) -> None:
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock, MagicMock, call
 
         from src.services import overlay_ai_jobs as jobs
-        from src.services.overlay_ai_service import OVERLAY_AI_FALLBACK_MODEL_SPEC
+        from src.services.overlay_ai_service import (
+            OVERLAY_AI_FALLBACK_MODEL_SPEC,
+            OVERLAY_AI_MODEL_SPEC,
+        )
 
         redis = FakeRedis()
         await save_job(
@@ -180,11 +183,17 @@ class TestRunOverlayAiDetectJobUsage:
 
         async def _detect(*, pdf_bytes, fields_definition, on_progress, usage):
             usage.update(
-                input_tokens=100,
-                output_tokens=40,
-                model_spec=OVERLAY_AI_FALLBACK_MODEL_SPEC,
+                input_tokens=170,
+                output_tokens=60,
+                by_model={
+                    OVERLAY_AI_MODEL_SPEC: {"input_tokens": 100, "output_tokens": 40},
+                    OVERLAY_AI_FALLBACK_MODEL_SPEC: {
+                        "input_tokens": 70,
+                        "output_tokens": 20,
+                    },
+                },
             )
-            return {"page_count": 1}, 100, 40, {}
+            return {"page_count": 1}, 170, 60, {}
 
         s3 = MagicMock()
         s3.download_file.return_value = b"%PDF-1.4"
@@ -199,10 +208,26 @@ class TestRunOverlayAiDetectJobUsage:
         ):
             await jobs.run_overlay_ai_detect_job("job1")
 
-        record_usage.assert_awaited_once_with(
-            client_id=5,
-            user_id=7,
-            input_tokens=100,
-            output_tokens=40,
-            model_spec=OVERLAY_AI_FALLBACK_MODEL_SPEC,
-        )
+        assert record_usage.await_args_list == [
+            call(
+                client_id=5,
+                user_id=7,
+                input_tokens=100,
+                output_tokens=40,
+                model_spec=OVERLAY_AI_MODEL_SPEC,
+            ),
+            call(
+                client_id=5,
+                user_id=7,
+                input_tokens=70,
+                output_tokens=20,
+                model_spec=OVERLAY_AI_FALLBACK_MODEL_SPEC,
+            ),
+        ]
+
+    def test_usage_without_finished_batches_uses_totals(self) -> None:
+        from src.services.overlay_ai_jobs import _usage_by_model
+
+        assert _usage_by_model({"input_tokens": 3, "output_tokens": 0}) == [
+            (None, 3, 0)
+        ]
