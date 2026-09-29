@@ -82,6 +82,7 @@ from fleetmule_core.services import (
     hiring_service,
     notification_service,
 )
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -193,6 +194,35 @@ _CANDIDATE_STAGES = frozenset(
 # exceeds it we log and truncate rather than blow up the context. Revisit with
 # a search tool if real carriers routinely run past this.
 _ROSTER_LIMIT = 200
+
+
+# The length ``tasks.ai_dedup_key`` holds, read off the column rather than
+# restated, so a scoped key can never outgrow it.
+_TASK_KEY_MAX_LENGTH = Task.__table__.c.ai_dedup_key.type.length
+
+
+def _task_key(conversation_id: int, key: str | None) -> str:
+    """The ``ai_dedup_key`` an analysis task is stored and compared under.
+
+    The model's slug names a piece of work within one conversation, and is
+    compared against that conversation's tasks only. ``ai_dedup_key`` is unique
+    per carrier among open tasks, though, so a bare slug another conversation
+    already held — two chats about one truck, or just "follow-up" — failed the
+    insert and the whole pass with it. Prefixing the conversation keeps them
+    apart; the prefix is terse because task auto-close matches keywords as
+    substrings of the key.
+
+    Takes a bare slug or a stored key, so every comparison goes through here:
+    a key stored before the prefix existed maps to the same value as its slug.
+    """
+    prefix = f"c{conversation_id}:"
+    slug = (key or "").strip().lower().removeprefix(prefix)
+    return f"{prefix}{slug}"[:_TASK_KEY_MAX_LENGTH] if slug else ""
+
+
+def _task_slug(conversation_id: int, key: str | None) -> str:
+    """The model-facing slug of a stored key — what the prompt lists as ``key=``."""
+    return _task_key(conversation_id, key).removeprefix(f"c{conversation_id}:")
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -388,7 +418,7 @@ class ConversationAnalysisService:
         skipped_group_unassignable = False
         proposed = output.task
         if proposed is not None:
-            key = self._normalize_key(proposed.dedup_key)
+            key = _task_key(conversation_id, proposed.dedup_key)
             if key and key in existing_keys:
                 logger.info(
                     "conversation_analysis_skip_duplicate_task",
@@ -775,7 +805,7 @@ class ConversationAnalysisService:
         # Tasks come newest-first; keep every key for dedup but only list the
         # latest few in the prompt to bound context size.
         for t in tasks:
-            key = self._normalize_key(t.ai_dedup_key)
+            key = _task_key(conversation_id, t.ai_dedup_key)
             if key:
                 keys.add(key)
             if len(lines) >= MAX_EXISTING_TASKS_FOR_PROMPT:
@@ -785,7 +815,8 @@ class ConversationAnalysisService:
                 if t.linked_entity_type
                 else ""
             )
-            lines.append(f"- (key={t.ai_dedup_key or 'none'}) {t.title}{entity}")
+            slug = _task_slug(conversation_id, t.ai_dedup_key) or "none"
+            lines.append(f"- (key={slug}) {t.title}{entity}")
         return keys, "\n".join(lines)
 
     async def _load_carrier_memories(self, carrier_id: int) -> tuple[set[str], str]:
@@ -914,9 +945,7 @@ class ConversationAnalysisService:
         so the timeline reads "Molly (AI Assistant) closed this task". Returns how
         many tasks were closed. Unknown keys are ignored.
         """
-        wanted = {
-            self._normalize_key(k) for k in resolved_keys if self._normalize_key(k)
-        }
+        wanted = {_task_key(conversation_id, k) for k in resolved_keys} - {""}
         if not wanted:
             return 0
 
@@ -929,12 +958,11 @@ class ConversationAnalysisService:
         now = datetime.now(UTC)
         closed = 0
         for task in result.all():
-            key = self._normalize_key(task.ai_dedup_key)
-            if key not in wanted:
+            if _task_key(conversation_id, task.ai_dedup_key) not in wanted:
                 continue
             # Somebody has to listen to the recording: a later message that
             # seems to cover it is not evidence that anyone did.
-            if voice_transcription.is_review_task_key(key):
+            if voice_transcription.is_review_task_key(task.ai_dedup_key):
                 logger.info(
                     "conversation_analysis_voice_review_not_autoclosed",
                     conversation_id=conversation_id,
@@ -1320,6 +1348,8 @@ class ConversationAnalysisService:
         assignee_id: int | None,
         message_by_id: dict[int, UcMessage],
     ) -> Task | None:
+        """Create the proposed task; ``None`` when a concurrent pass got there first."""
+        conversation_id = conversation.id
         # AI tasks always carry a deadline — fall back to a near-term default
         # when the model could not derive one from the conversation.
         due_date = proposed.due_date or (
@@ -1332,7 +1362,7 @@ class ConversationAnalysisService:
         if source_message_id is not None and source_message_id not in message_by_id:
             logger.info(
                 "conversation_analysis_source_message_not_in_batch",
-                conversation_id=conversation.id,
+                conversation_id=conversation_id,
                 proposed_source_message_id=source_message_id,
             )
             source_message_id = None
@@ -1350,11 +1380,31 @@ class ConversationAnalysisService:
             assignee_ids=[assignee_id] if assignee_id is not None else [],
             created_by=None,
             created_source=TaskCreatedSource.ai_agent,
-            source_conversation_id=conversation.id,
+            source_conversation_id=conversation_id,
             source_message_id=source_message_id,
             ai_dedup_key=dedup_key or None,
         )
-        await task.save(self.db)
+        # The key is scoped to this conversation, so the only open task that
+        # can already hold it is one a concurrent pass over the same messages
+        # just created: that is this task, and the loser skips it.
+        await self.db.flush()
+        try:
+            async with self.db.begin_nested():
+                self.db.add(task)
+                await self.db.flush()
+        except IntegrityError:
+            holder = await self._open_ai_task_with_key(carrier_id, dedup_key)
+            if holder is None:
+                raise
+            logger.info(
+                "conversation_analysis_task_lost_race",
+                conversation_id=conversation_id,
+                dedup_key=dedup_key,
+                task_id=holder,
+            )
+            return None
+        await self.db.commit()
+        await self.db.refresh(task)
 
         # Record provenance in the task history so it reads "Molly (AI Assistant)
         # created this task". Best-effort — a history write must not fail the run.
@@ -1368,7 +1418,7 @@ class ConversationAnalysisService:
                 target_id=task.id,
                 client_id=carrier_id,
                 metadata={
-                    "source_conversation_id": conversation.id,
+                    "source_conversation_id": conversation_id,
                     "dedup_key": dedup_key or None,
                     "assignee_id": assignee_id,
                     "created_source": TaskCreatedSource.ai_agent.value,
@@ -1414,6 +1464,20 @@ class ConversationAnalysisService:
             await self._notify_assigned(task, carrier_id, assignee_id)
 
         return task
+
+    async def _open_ai_task_with_key(
+        self, carrier_id: int, dedup_key: str | None
+    ) -> int | None:
+        """Id of the carrier's open task holding *dedup_key*, if any."""
+        if not dedup_key:
+            return None
+        result = await self.db.exec(
+            select(Task.id)
+            .where(Task.client_id == carrier_id)
+            .where(Task.ai_dedup_key == dedup_key)
+            .where(Task.status.in_(_OPEN_STATUSES))  # type: ignore[attr-defined]
+        )
+        return result.first()
 
     async def _track_usage(
         self,

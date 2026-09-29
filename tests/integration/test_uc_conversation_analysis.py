@@ -28,6 +28,7 @@ from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.usage_record import UsageRecord
 from fleetmule_core.services import carrier_memory_service
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -362,8 +363,8 @@ class TestTaskCreation:
                 )
             ).all()
         }
-        assert by_key["collect-cdl-shown"].source_message_id == msg.id
-        assert by_key["verify-mvr-foreign"].source_message_id is None
+        assert by_key[f"c{conv.id}:collect-cdl-shown"].source_message_id == msg.id
+        assert by_key[f"c{conv.id}:verify-mvr-foreign"].source_message_id is None
 
     async def test_creates_ai_task_with_provenance_and_subtasks(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(db)
@@ -394,7 +395,7 @@ class TestTaskCreation:
         assert t.created_by is None
         assert t.client_id == CARRIER_ID
         assert t.module == "unifiedchat"
-        assert t.ai_dedup_key == "collect-cdl-andrew"
+        assert t.ai_dedup_key == f"c{conv.id}:collect-cdl-andrew"
         assert t.linked_entity_type == "candidate"
         assert t.linked_entity_id == 99
 
@@ -517,6 +518,118 @@ class TestTaskCreation:
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).all()
         assert len(tasks) == 1  # no duplicate created
+
+    async def test_same_slug_in_two_conversations_creates_both(self, db: AsyncSession):
+        """``ai_dedup_key`` is unique per carrier among open tasks, and the
+        model's slug only per conversation: stored bare, the second chat about
+        one truck failed its insert and the whole pass with it."""
+        first, first_msg = await _make_conversation_with_message(db)
+        second, second_msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Fix brake light", dedup_key="brake-light-214")
+
+        for conv, msg in ((first, first_msg), (second, second_msg)):
+            with _patch_agent(_output(proposed)):
+                await service.process(
+                    {"conversation_id": conv.id, "trigger_message_id": msg.id}
+                )
+
+        keys = {
+            t.source_conversation_id: t.ai_dedup_key
+            for t in (await db.exec(select(Task))).all()
+        }
+        assert keys == {
+            first.id: f"c{first.id}:brake-light-214",
+            second.id: f"c{second.id}:brake-light-214",
+        }
+
+    async def test_the_model_sees_and_closes_by_the_bare_slug(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Collect CDL", dedup_key="collect-cdl-andrew")
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        agent = AsyncMock(
+            return_value=(_output(resolved_dedup_keys=["collect-cdl-andrew"]), _usage())
+        )
+        with patch.object(svc_mod, "analyse_conversation", new=agent):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        listed = agent.await_args.kwargs["existing_tasks_summary"]
+        assert "(key=collect-cdl-andrew)" in listed
+        assert f"c{conv.id}:" not in listed
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.status == TaskStatus.done
+
+    async def test_a_pass_that_loses_the_race_skips_the_task(self, db: AsyncSession):
+        """A concurrent pass created the task after this one loaded the open
+        keys: the insert collides, and this pass carries on without it."""
+        conv, msg = await _make_conversation_with_message(db)
+        await Task(
+            client_id=CARRIER_ID,
+            title="Won the race",
+            status=TaskStatus.todo,
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            ai_dedup_key=f"c{conv.id}:collect-cdl-andrew",
+        ).save(db)
+        service, dispatcher = _make_service(db)
+        proposed = ProposedTask(title="Collect CDL", dedup_key="collect-cdl-andrew")
+
+        with (
+            _patch_agent(_output(proposed)),
+            patch.object(
+                service, "_load_existing_ai_tasks", AsyncMock(return_value=(set(), ""))
+            ),
+        ):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        titles = [
+            t.title
+            for t in (
+                await db.exec(
+                    select(Task).where(Task.source_conversation_id == conv.id)
+                )
+            ).all()
+        ]
+        assert titles == ["Won the race"]
+        dispatcher.dispatch.assert_not_awaited()
+
+    async def test_a_collision_with_no_open_holder_is_raised(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        await Task(
+            client_id=CARRIER_ID,
+            title="Holder",
+            status=TaskStatus.todo,
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            ai_dedup_key=f"c{conv.id}:collect-cdl-andrew",
+        ).save(db)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Collect CDL", dedup_key="collect-cdl-andrew")
+
+        with (
+            _patch_agent(_output(proposed)),
+            patch.object(
+                service, "_load_existing_ai_tasks", AsyncMock(return_value=(set(), ""))
+            ),
+            patch.object(
+                service, "_open_ai_task_with_key", AsyncMock(return_value=None)
+            ),
+            pytest.raises(IntegrityError),
+        ):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
 
     async def test_retry_is_idempotent(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(db)

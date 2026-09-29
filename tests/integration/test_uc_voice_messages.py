@@ -908,7 +908,7 @@ class TestVoiceReview:
                 {"conversation_id": conv.id, "trigger_message_id": msg.id}
             )
         keys = sorted(t.ai_dedup_key for t in await _tasks(db, conv))
-        assert keys == ["call-driver", vt.review_task_key(msg.id)]
+        assert keys == [f"c{conv.id}:call-driver", vt.review_task_key(msg.id)]
 
 
 class TestVoiceBacklog:
