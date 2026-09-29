@@ -345,6 +345,15 @@ make every call fail. The guard, `VehicleNotesParams` and
 `requires_eng809_core` all go with the pin bump — the comment on the guard
 lists them.
 
+A truck's ELD tablets and toll transponders are `/carriers/{client_id}/equipment`
+(`endpoints/vehicle_equipment.py`, ENG-807), tagged `agent:fleet`, gated on
+`fleet.view` / `fleet.manage`. Each vehicle-list row and `get_vehicle` carry
+`equipment_types`; every other route answering with `VehicleRead` leaves it
+`null`, because `[]` there would say "no devices" about a truck nobody looked
+up. Every id a handler takes — the body's `vehicle_id`, a move's target, the
+path's `equipment_id` — is checked against the carrier, and the create and move
+targets against the unit being archived.
+
 The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
 ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
 `license_expiry` (`src/api/v1/person_date_params.py`, fm-core's
@@ -380,6 +389,11 @@ committing a regenerated manifest: doing so drops the new values, and the next
 push to `main` after the pin bump regenerates them straight back, so the only
 thing achieved is a manifest that was briefly wrong in the other direction. Fix
 it by merging the pin bump, which is what the merge order in the PR says.
+That holds for a value inside a route the pin already mounts, not for a route
+mounted behind an `*_IN_CORE` flag: its entry must stay out of the committed
+manifest until the pin carries it, because
+`test_the_committed_marker_matches_the_live_schema_both_ways` looks every
+committed tool up in the live schema and fails on one that is not mounted.
 
 Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
 
