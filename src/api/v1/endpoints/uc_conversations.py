@@ -55,10 +55,7 @@ from src.services.unifiedchat_service.channel_permissions import (
 )
 from src.services.unifiedchat_service.contact_resolver import (
     digits_only,
-    find_contact_for_carrier,
-    find_driver_for_phone,
-    normalize_email,
-    normalize_phone,
+    find_or_create_contact,
 )
 from src.services.unifiedchat_service.conversation_member_service import (
     add_member,
@@ -315,111 +312,6 @@ class ConversationStartRequest(BaseModel):
 class ConversationStartResponse(BaseModel):
     conversation: ConversationRead
     created: bool
-
-
-async def _driver_id_for_phone(
-    db: AsyncSession,
-    carrier_id: int | None,
-    norm_phone: str | None,
-) -> int | None:
-    """Driver id for ``norm_phone`` under ``carrier_id``, when exactly one matches.
-
-    Starting a thread by typing a number should reach the same person as an
-    inbound message from it, so this mirrors the inbound builder's link step
-    for the case where the operator did not launch from a driver profile.
-    """
-    if carrier_id is None or not norm_phone:
-        return None
-    driver = await find_driver_for_phone(
-        db, carrier_id=carrier_id, phone_number=norm_phone
-    )
-    return driver.id if driver is not None else None
-
-
-async def _find_or_create_contact(
-    db: AsyncSession,
-    email: str | None,
-    phone_number: str | None,
-    name: str | None,
-    carrier_id: int | None,
-    driver_id: int | None = None,
-) -> UcContact:
-    """Find an existing contact by (carrier_id, email OR phone) or create one.
-
-    The OR'd lookup ensures a person who already has a contact under this
-    carrier (matched by either identifier) is reused, even when only the
-    other identifier was provided originally. When creating a new contact
-    and both identifiers are present, both are stored so the next inbound
-    message on the other channel finds the same row.
-
-    When ``driver_id`` is provided (launch from a driver / candidate profile
-    page), the contact is linked to that driver row and promoted out of
-    guest status. An existing match is backfilled with the link when it
-    was previously unlinked.
-    """
-    norm_email = normalize_email(email)
-    norm_phone = normalize_phone(phone_number)
-
-    norm_name = (name or "").strip() or None
-
-    existing = await find_contact_for_carrier(
-        db,
-        carrier_id=carrier_id,
-        email=norm_email,
-        phone_number=norm_phone,
-    )
-    if existing:
-        # Backfill the channel that was missing on the existing row so a
-        # subsequent inbound on that channel matches by direct lookup.
-        changed = False
-        if norm_email and not existing.email:
-            existing.email = norm_email
-            changed = True
-        if norm_phone and not existing.phone_number:
-            existing.phone_number = norm_phone
-            changed = True
-        if norm_name and not existing.name:
-            existing.name = norm_name
-            changed = True
-        resolved_driver_id = driver_id
-        if resolved_driver_id is None and existing.driver_id is None:
-            resolved_driver_id = await _driver_id_for_phone(db, carrier_id, norm_phone)
-        if resolved_driver_id is not None and existing.driver_id is None:
-            existing.driver_id = resolved_driver_id
-            existing.is_guest = False
-            changed = True
-        if changed:
-            await existing.save(db)
-            logger.info(
-                "uc_contact_backfilled",
-                contact_id=existing.id,
-                carrier_id=carrier_id,
-                driver_id=existing.driver_id,
-            )
-        return existing
-
-    if driver_id is None:
-        driver_id = await _driver_id_for_phone(db, carrier_id, norm_phone)
-
-    contact = UcContact(
-        name=norm_name,
-        email=norm_email,
-        phone_number=norm_phone,
-        is_guest=carrier_id is None and driver_id is None,
-        carrier_id=carrier_id,
-        driver_id=driver_id,
-    )
-    await contact.save(db)
-    logger.info(
-        "uc_contact_created",
-        contact_id=contact.id,
-        carrier_id=carrier_id,
-        driver_id=driver_id,
-        is_guest=contact.is_guest,
-        has_email=bool(norm_email),
-        has_phone=bool(norm_phone),
-    )
-    return contact
 
 
 def _member_exists_clause(user_id: int):
@@ -871,7 +763,7 @@ async def start_conversation(
     # a channel it isn't allowed to send on.
     await assert_can_send_channel(db, current_user, inbox, channel_type)
 
-    contact = await _find_or_create_contact(
+    contact = await find_or_create_contact(
         db=db,
         email=body.email,
         phone_number=body.phone_number,
