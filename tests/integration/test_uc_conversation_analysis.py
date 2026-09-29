@@ -1051,16 +1051,27 @@ async def _make_user(
     email: str,
     first_name: str = "Staff",
     last_name: str = "Member",
+    carrier_id: int | None = CARRIER_ID,
 ):
+    """A user holding a role at *carrier_id* — ``None`` for one who has left."""
+    from fleetmule_core.models.carrier import Carrier
     from fleetmule_core.models.user import SystemRoleEnum, User
 
-    return await User(
+    from tests.conftest import give_carrier_access
+
+    user = await User(
         email=email,
         first_name=first_name,
         last_name=last_name,
         role=SystemRoleEnum.user,
         is_active=True,
     ).save(db)
+    if carrier_id is not None:
+        carrier = await Carrier.find(db, carrier_id) or await Carrier(
+            id=carrier_id, name="Test Carrier", usdot_number=f"98{carrier_id:05d}"
+        ).save(db)
+        await give_carrier_access(db, user, carrier)
+    return user
 
 
 class TestAssigneeSelection:
@@ -1077,7 +1088,7 @@ class TestAssigneeSelection:
         await add_member(db, conv.id, alice.id)
         service, _ = _make_service(db)
 
-        members = await service._load_conversation_members(conv.id)
+        members, _assignee = await service._load_assignee_pool(conv, CARRIER_ID)
         ctx = service._format_members_context(members)
 
         assert f"user_id={alice.id}" in ctx
@@ -1166,6 +1177,71 @@ class TestAssigneeSelection:
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).one()
         assert task.assignee_ids == [bob.id]
+
+    @pytest.mark.parametrize("gone", ["left the carrier", "deactivated"])
+    async def test_a_member_who_is_gone_is_not_offered_or_assigned(
+        self, db: AsyncSession, gone: str
+    ):
+        """Membership is checked when it is recorded, not since: a task handed
+        to somebody who has gone notifies them of the carrier's work."""
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        alice = await _make_user(
+            db,
+            email="alice-gone@co.com",
+            first_name="Alice",
+            carrier_id=None if gone == "left the carrier" else CARRIER_ID,
+        )
+        if gone == "deactivated":
+            alice.is_active = False
+            await alice.save(db)
+        await add_member(db, conv.id, alice.id)
+        service, _ = _make_service(db)
+        agent = AsyncMock(
+            return_value=(
+                _output(
+                    ProposedTask(title="Follow up", dedup_key="f", assignee_id=alice.id)
+                ),
+                _usage(),
+            )
+        )
+
+        with (
+            patch.object(svc_mod, "analyse_conversation", new=agent),
+            patch.object(service, "_notify_assigned", AsyncMock()) as notify,
+        ):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        assert agent.await_args.kwargs["members_summary"] == ""
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == []
+        notify.assert_not_awaited()
+
+    async def test_a_conversation_assignee_who_left_is_not_used(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        carol = await _make_user(
+            db, email="carol-gone@co.com", first_name="Carol", carrier_id=None
+        )
+        conv.assignee_id = carol.id
+        await conv.save(db)
+        service, _ = _make_service(db)
+
+        with _patch_agent(_output(ProposedTask(title="Follow up", dedup_key="f"))):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == []
 
     async def test_no_members_leaves_assignee_null(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(db)

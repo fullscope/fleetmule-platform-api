@@ -76,6 +76,7 @@ from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_message import ContentType, UcMessage
 from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.services import (
     agent_task_service,
     audit_service,
@@ -108,6 +109,7 @@ from src.services.unifiedchat_service.usage_tracking import (
     track_conversation_analysis_tokens,
 )
 from src.utils.email_quotes import strip_quoted_reply
+from src.utils.service_accounts import not_service_account
 
 logger = structlog.get_logger(__name__)
 
@@ -364,13 +366,16 @@ class ConversationAnalysisService:
         carrier_memories_summary = ""
         carrier_mem_keys: set[str] = set()
         member_ids: set[int] = set()
+        conversation_assignee_id: int | None = None
         deps: AnalysisDeps | None = None
         if tasks_enabled:
             prior_tasks = await self._load_prior_ai_tasks(
                 conversation_id, carrier_id, since=messages[0].created_at
             )
             entity_context = await self._build_entity_context(carrier_id, driver)
-            members = await self._load_conversation_members(conversation_id)
+            members, conversation_assignee_id = await self._load_assignee_pool(
+                conversation, carrier_id
+            )
             members_summary = self._format_members_context(members)
             member_ids = {m.id for m in members}
             (
@@ -452,7 +457,11 @@ class ConversationAnalysisService:
                 )
             else:
                 assigned_to = self._resolve_assignee(
-                    proposed.assignee_id, member_ids, conversation, conversation_kind
+                    proposed.assignee_id,
+                    member_ids=member_ids,
+                    conversation_assignee_id=conversation_assignee_id,
+                    conversation_kind=conversation_kind,
+                    conversation_id=conversation_id,
                 )
                 # Group channels: only create a task we can assign to a specific
                 # member. An ambiguous owner (no assignee resolved) means we drop
@@ -684,20 +693,38 @@ class ConversationAnalysisService:
 
         return "\n\n".join(sections)
 
-    async def _load_conversation_members(self, conversation_id: int) -> list[User]:
-        """Load the conversation's staff members (the task's assignee pool).
+    async def _load_assignee_pool(
+        self, conversation: UcConversation, carrier_id: int
+    ) -> tuple[list[User], int | None]:
+        """The people a task here may go to: members, and the conversation's assignee.
 
         Members are the carrier users actively working the conversation (anyone
-        who sent an outgoing message, answered a call, or was added manually).
-        Returned in assignment order (oldest first), matching the order
-        ``list_member_user_ids`` yields. Empty when the conversation has none.
+        who sent an outgoing message, answered a call, or was added manually),
+        in assignment order (oldest first), as ``list_member_user_ids`` yields
+        them. The assignee is ``None`` when the conversation has none.
+
+        Both are checked when they are written, not since: somebody who has left
+        the carrier stays a member and can stay the assignee, and a task handed
+        to them notifies them of the carrier's work and is seen by nobody it
+        was meant for. So each counts only while they are still an active
+        person at *carrier_id*.
         """
-        user_ids = await list_member_user_ids(self.db, conversation_id)
-        if not user_ids:
-            return []
-        result = await self.db.exec(select(User).where(User.id.in_(user_ids)))
-        by_id = {u.id: u for u in result.all()}
-        return [by_id[uid] for uid in user_ids if uid in by_id]
+        member_ids = await list_member_user_ids(self.db, conversation.id)
+        candidates = {*member_ids, conversation.assignee_id} - {None}
+        if not candidates:
+            return [], None
+        result = await self.db.exec(
+            select(User)
+            .join(UserCarrierRole, UserCarrierRole.user_id == User.id)
+            .where(UserCarrierRole.carrier_id == carrier_id)
+            .where(User.id.in_(candidates))  # type: ignore[attr-defined]
+            .where(User.is_active.is_(True))  # type: ignore[attr-defined]
+            .where(not_service_account())
+        )
+        staff = {u.id: u for u in result.all()}
+        members = [staff[uid] for uid in member_ids if uid in staff]
+        assignee_id = conversation.assignee_id
+        return members, assignee_id if assignee_id in staff else None
 
     @staticmethod
     def _format_members_context(members: Sequence[User]) -> str:
@@ -721,9 +748,11 @@ class ConversationAnalysisService:
     def _resolve_assignee(
         self,
         proposed_id: int | None,
+        *,
         member_ids: set[int],
-        conversation: UcConversation,
+        conversation_assignee_id: int | None,
         conversation_kind: str,
+        conversation_id: int,
     ) -> int | None:
         """Pick the task's assignee, authoritatively constrained to members.
 
@@ -731,7 +760,8 @@ class ConversationAnalysisService:
         it only when it really is one (guarding against a hallucinated id). When
         the model gives nothing usable, fall back to the conversation's own
         assignee if they are a member, then to the sole member when there is no
-        ambiguity.
+        ambiguity. Members and the conversation's assignee both arrive limited
+        to people still at the carrier (``_load_assignee_pool``).
 
         Direct vs group policy (requirements 4–6):
         - ``direct`` (phone call, email, SMS, private Telegram): ALWAYS resolve an
@@ -747,18 +777,18 @@ class ConversationAnalysisService:
         if proposed_id is not None:
             logger.info(
                 "conversation_analysis_assignee_not_member",
-                conversation_id=conversation.id,
+                conversation_id=conversation_id,
                 proposed_assignee_id=proposed_id,
             )
-        if conversation.assignee_id in member_ids:
-            return conversation.assignee_id
+        if conversation_assignee_id in member_ids:
+            return conversation_assignee_id
         if len(member_ids) == 1:
             return next(iter(member_ids))
 
         # Direct conversations must always assign — reach past strict membership.
         if conversation_kind == "direct":
-            if conversation.assignee_id is not None:
-                return conversation.assignee_id
+            if conversation_assignee_id is not None:
+                return conversation_assignee_id
             if member_ids:
                 # Deterministic best-effort pick (lowest user id) so retries are
                 # stable; a 1:1 thread rarely has more than one member anyway.
@@ -1142,16 +1172,21 @@ class ConversationAnalysisService:
 
         # Loaded here: the caller loads members further down, behind early
         # returns this step must not wait on.
-        member_ids = {
-            u.id for u in await self._load_conversation_members(conversation.id)
-        }
+        members, conversation_assignee_id = await self._load_assignee_pool(
+            conversation, carrier_id
+        )
+        member_ids = {u.id for u in members}
         conversation_kind = self._conversation_kind(conversation)
         default_name = self._default_sender_name(contact, driver)
         raised = 0
         for m, record in owed:
             safety = bool(record.get("safety_concern"))
             assignee_id = self._resolve_assignee(
-                None, member_ids, conversation, conversation_kind
+                None,
+                member_ids=member_ids,
+                conversation_assignee_id=conversation_assignee_id,
+                conversation_kind=conversation_kind,
+                conversation_id=conversation.id,
             )
             if assignee_id is None and conversation_kind == "group" and not safety:
                 logger.info(
