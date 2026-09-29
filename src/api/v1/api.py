@@ -38,6 +38,7 @@ from src.api.v1.endpoints import (
     compliance,
     compliance_disputes,
     credentials,
+    document_exports,
     document_templates,
     documents,
     driver_mappings,
@@ -354,6 +355,13 @@ api_router.include_router(
     carrier_billing.router,
     prefix="/carriers/{client_id}/billing",
     tags=["billing"],
+)
+# document exports: untagged, so off the agent tool surface. Mounted before
+# documents.router, whose /{document_id} routes would otherwise claim "exports".
+api_router.include_router(
+    document_exports.router,
+    prefix="/carriers/{client_id}/documents/exports",
+    tags=["documents"],
 )
 # documents: docs_esign owns workflow; driver_ops attaches/lists CDLs, MVRs
 api_router.include_router(

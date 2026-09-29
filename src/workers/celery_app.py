@@ -99,6 +99,12 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.permit_retry.process_permit_retries",
         "schedule": 120.0,
     },
+    "sweep-document-exports": {
+        # Delete export zips past their download window. Hourly against a 24h
+        # retention, so a deploy resetting the countdown costs one pass.
+        "task": "src.workers.tasks.document_export.sweep_document_exports",
+        "schedule": 3600.0,
+    },
     "sweep-stale-hut-requests": {
         # Fail NY OSCAR fetches still waiting for the vehicle-list CSV email past
         # the timeout (OSCAR never emailed it). 30 min is well below the default
@@ -337,6 +343,8 @@ app.conf.include = [
     "src.workers.tasks.autopilot",
     # Notification dispatch (email, Telegram, automation rules)
     "src.workers.tasks.notification_dispatch",
+    # Carrier document export zips (built on request, swept hourly)
+    "src.workers.tasks.document_export",
     # Deferred post-save work triggered by driver updates
     "src.workers.tasks.agent_work_sweep",
     "src.workers.tasks.driver_post_save",
