@@ -24,9 +24,11 @@ one optional tool-call round: the model may fetch the rosters in a single step
 (both list tools at once) and must then emit the structured output. This keeps
 the run short and predictable — it can never loop through many tool rounds.
 
-The caller supplies the prior summary, the open-task list, the small entity
-context, the roster-fetching callables (in ``AnalysisDeps``), and only the
-conversation's new messages (incoming and outgoing) since the last summary.
+The caller supplies the prior summary, the open tasks and those closed or
+deleted since the oldest message shown, the small entity context, the
+roster-fetching callables (in ``AnalysisDeps``), and the conversation's
+messages (incoming and outgoing) since the last summary — or its last few when
+there is none, in which case every pass re-reads them.
 The caller decides which half of the output to persist: the summary only when
 the conversation is driver-linked, the tasks whenever there is an owning
 carrier.
@@ -400,10 +402,14 @@ _SYSTEM_PROMPT = (
     "the overall goal (e.g. 'Collect onboarding documents from Andrew') and "
     "put each individual item in that task's SUBTASKS. Reserve the single task "
     "for the most important actionable thread when unrelated asks appear.\n\n"
-    "DEDUPLICATION (critical): you are given the list of tasks already "
-    "auto-created for this conversation. Return task=null ONLY when an "
-    "existing open task already covers the SAME SPECIFIC action or "
-    "deliverable — compare the concrete work, not the general topic. A broad "
+    "DEDUPLICATION (critical): you are given the tasks already auto-created for "
+    "this conversation — the open ones, and those closed or deleted since the "
+    "oldest message you are shown. Return task=null ONLY when one of them "
+    "already covers the SAME SPECIFIC action or deliverable — compare the "
+    "concrete work, not the general topic. A closed or deleted one was handled "
+    "or dismissed: never create it again from the messages that raised it; only "
+    "a message posted after the time it shows, raising the problem again, is new "
+    "work, and gets a NEW dedup_key. A broad "
     "or umbrella task (e.g. 'Process the candidate's application', 'Onboard "
     "the driver') does NOT cover a specific, distinct follow-up (e.g. 'Check "
     "Arnold's medical card when it arrives', 'Verify the MVR result'): create "
@@ -665,6 +671,7 @@ def _format_prompt(
     today: date,
     conversation_kind: str = "direct",
     carrier_memories_summary: str = "",
+    closed_tasks_summary: str = "",
 ) -> str:
     parts = [f"Today's date is {today.isoformat()}."]
     if conversation_kind == "group":
@@ -691,11 +698,18 @@ def _format_prompt(
         )
     if existing_tasks_summary:
         parts.append(
-            "Tasks already auto-created for this conversation (do NOT recreate "
-            "equivalent work):\n" + existing_tasks_summary
+            "Open tasks already auto-created for this conversation (do NOT "
+            "recreate equivalent work):\n" + existing_tasks_summary
         )
     else:
-        parts.append("No tasks have been auto-created for this conversation yet.")
+        parts.append("No open tasks have been auto-created for this conversation.")
+    if closed_tasks_summary:
+        parts.append(
+            "Tasks auto-created since the oldest message below and since closed "
+            "or deleted, each with when that happened (do NOT create them again "
+            "from the messages that raised them; see DEDUPLICATION):\n"
+            + closed_tasks_summary
+        )
     if carrier_memories_summary:
         parts.append(
             "Known carrier knowledge (durable facts already recorded for this "
@@ -719,12 +733,21 @@ def _format_prompt(
         )
     else:
         parts.append("Conversation members: (none recorded — leave assignee_id null)")
+    # With no summary to bound the window these are the conversation's last
+    # messages, and earlier passes may have read every one of them.
+    lead = (
+        "New messages since the previous summary (oldest first; "
+        if prior_summary
+        else "The conversation's most recent messages — earlier passes may "
+        "already have read them, and the tasks listed above are what came of "
+        "them (oldest first; "
+    )
     parts.append(
-        "New messages since the previous summary (oldest first; each line is "
+        lead + "each line is "
         "one message tagged with channel, direction, timestamp, and sender — "
         "incoming is from the contact, outgoing is the carrier's operator. "
         "Lines with files carry an [ATTACHMENTS msg=<id> files=...] marker). "
-        "The prior summary and open tasks above already reflect everything "
+        "The prior summary and the tasks above already reflect everything "
         "before these messages — analyse what these add:\n\n"
         f"{transcript}"
     )
@@ -822,16 +845,17 @@ async def analyse_conversation(
     tasks_enabled: bool = True,
     conversation_kind: str = "direct",
     carrier_memories_summary: str = "",
+    closed_tasks_summary: str = "",
 ) -> tuple[ConversationAnalysisOutput, dict]:
     """Run the analysis agent and return ``(output, usage)``.
 
     With ``tasks_enabled=True`` (the default) this runs the combined agent: the
-    caller supplies the prior summary, the open-task list, the small
-    ``entity_context`` (owning carrier + default linked person), the
-    ``members_summary`` (the task's candidate assignees), and the
-    roster-fetching ``deps``. The agent makes at most ``_MAX_AGENT_REQUESTS``
-    model requests: one optional tool-call round and a final structured-output
-    request.
+    caller supplies the prior summary, the open tasks and the recently closed
+    ones (``closed_tasks_summary``), the small ``entity_context`` (owning
+    carrier + default linked person), the ``members_summary`` (the task's
+    candidate assignees), and the roster-fetching ``deps``. The agent makes at
+    most ``_MAX_AGENT_REQUESTS`` model requests: one optional tool-call round and
+    a final structured-output request.
 
     With ``tasks_enabled=False`` (a conversation whose owner/admin turned off
     auto task creation) it runs the lean summary-only agent instead — no task
@@ -864,6 +888,7 @@ async def analyse_conversation(
         today,
         conversation_kind,
         carrier_memories_summary,
+        closed_tasks_summary=closed_tasks_summary,
     )
     result = await _run_agent_with_retry(agent, prompt, deps=deps)
     output = _guard_empty_summary(result.output)

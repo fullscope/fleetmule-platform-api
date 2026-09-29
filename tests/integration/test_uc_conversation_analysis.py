@@ -586,7 +586,9 @@ class TestTaskCreation:
         with (
             _patch_agent(_output(proposed)),
             patch.object(
-                service, "_load_existing_ai_tasks", AsyncMock(return_value=(set(), ""))
+                service,
+                "_load_prior_ai_tasks",
+                AsyncMock(return_value=svc_mod._NO_PRIOR_AI_TASKS),
             ),
         ):
             await service.process(
@@ -620,7 +622,9 @@ class TestTaskCreation:
         with (
             _patch_agent(_output(proposed)),
             patch.object(
-                service, "_load_existing_ai_tasks", AsyncMock(return_value=(set(), ""))
+                service,
+                "_load_prior_ai_tasks",
+                AsyncMock(return_value=svc_mod._NO_PRIOR_AI_TASKS),
             ),
             patch.object(
                 service, "_open_ai_task_with_key", AsyncMock(return_value=None)
@@ -872,6 +876,102 @@ class TestRosterTools:
 # ---------------------------------------------------------------------------
 # New-content selection
 # ---------------------------------------------------------------------------
+
+
+class TestClosedTasksAreNotRaisedAgain:
+    """A conversation with no prior summary is re-read from its last messages on
+    every pass, so a task somebody closed or deleted must not come back from the
+    message that raised it."""
+
+    async def _pass(self, service, conv, msg, proposed: ProposedTask):
+        agent = AsyncMock(return_value=(_output(proposed), _usage()))
+        with patch.object(svc_mod, "analyse_conversation", new=agent):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+        return agent.await_args.kwargs
+
+    async def _tasks(self, db, conv) -> list[Task]:
+        return list(
+            (
+                await db.exec(
+                    select(Task).where(Task.source_conversation_id == conv.id)
+                )
+            ).all()
+        )
+
+    async def test_a_task_marked_done(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Fix brake light", dedup_key="brake-light")
+        await self._pass(service, conv, msg, proposed)
+        (task,) = await self._tasks(db, conv)
+        task.status = TaskStatus.done
+        task.completed_at = datetime.now(UTC)
+        await task.save(db)
+
+        prompt = await self._pass(service, conv, msg, proposed)
+
+        assert [t.id for t in await self._tasks(db, conv)] == [task.id]
+        assert (
+            "(key=brake-light) Fix brake light — done "
+            in (prompt["closed_tasks_summary"])
+        )
+
+    async def test_a_task_deleted_through_the_route(
+        self, db: AsyncSession, client, admin_user, admin_token
+    ):
+        from fleetmule_core.models.carrier import Carrier
+
+        from tests.conftest import give_carrier_access
+
+        carrier = await Carrier(name="Wenz", usdot_number="9977001").save(db)
+        await give_carrier_access(db, admin_user, carrier)
+        conv, msg = await _make_conversation_with_message(db, carrier_id=carrier.id)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Fix brake light", dedup_key="brake-light")
+        await self._pass(service, conv, msg, proposed)
+        (task,) = await self._tasks(db, conv)
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 204
+        prompt = await self._pass(service, conv, msg, proposed)
+
+        assert await self._tasks(db, conv) == []
+        assert (
+            "(key=brake-light) Fix brake light — deleted "
+            in (prompt["closed_tasks_summary"])
+        )
+
+    async def test_a_task_closed_before_the_oldest_message_shown(
+        self, db: AsyncSession
+    ):
+        """It cannot have come from these messages, so a new report of the same
+        problem is new work, whatever key the model gives it."""
+        conv, msg = await _make_conversation_with_message(db)
+        await Task(
+            client_id=CARRIER_ID,
+            title="Fix brake light",
+            status=TaskStatus.done,
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            ai_dedup_key=f"c{conv.id}:brake-light",
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        ).save(db)
+        service, _ = _make_service(db)
+
+        prompt = await self._pass(
+            service,
+            conv,
+            msg,
+            ProposedTask(title="Fix brake light", dedup_key="brake-light"),
+        )
+
+        assert len(await self._tasks(db, conv)) == 2
+        assert prompt["closed_tasks_summary"] == ""
 
 
 class TestNewMessageSelection:

@@ -57,8 +57,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from typing import NamedTuple
 
 import structlog
+from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_memory import CarrierMemory, CarrierMemorySource
@@ -225,9 +227,26 @@ def _task_slug(conversation_id: int, key: str | None) -> str:
     return _task_key(conversation_id, key).removeprefix(f"c{conversation_id}:")
 
 
+class _PriorAiTasks(NamedTuple):
+    """The conversation's earlier AI tasks, as dedup keys and prompt listings."""
+
+    open_keys: set[str]
+    open_summary: str
+    closed_keys: set[str]
+    closed_summary: str
+
+
+_NO_PRIOR_AI_TASKS = _PriorAiTasks(set(), "", set(), "")
+
+
 def _as_utc(value: datetime) -> datetime:
     """``value`` as an aware UTC instant; a naive one is taken to be UTC."""
     return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _stamp(value: datetime) -> str:
+    """An instant in UTC, for the model to set against the transcript's times."""
+    return f"{_as_utc(value):%Y-%m-%d %H:%M} UTC"
 
 
 class ConversationAnalysisService:
@@ -339,8 +358,7 @@ class ConversationAnalysisService:
         # Task-only context (existing tasks, entity roster, member assignees) is
         # built only when task creation is enabled — the summary-only run does
         # not use it, so loading it would be wasted DB work and prompt tokens.
-        existing_keys: set[str] = set()
-        existing_summary = ""
+        prior_tasks = _NO_PRIOR_AI_TASKS
         entity_context = ""
         members_summary = ""
         carrier_memories_summary = ""
@@ -348,8 +366,8 @@ class ConversationAnalysisService:
         member_ids: set[int] = set()
         deps: AnalysisDeps | None = None
         if tasks_enabled:
-            existing_keys, existing_summary = await self._load_existing_ai_tasks(
-                conversation_id
+            prior_tasks = await self._load_prior_ai_tasks(
+                conversation_id, carrier_id, since=messages[0].created_at
             )
             entity_context = await self._build_entity_context(carrier_id, driver)
             members = await self._load_conversation_members(conversation_id)
@@ -370,7 +388,8 @@ class ConversationAnalysisService:
             output, usage = await analyse_conversation(
                 transcript=transcript,
                 prior_summary=prior_summary,
-                existing_tasks_summary=existing_summary,
+                existing_tasks_summary=prior_tasks.open_summary,
+                closed_tasks_summary=prior_tasks.closed_summary,
                 entity_context=entity_context,
                 members_summary=members_summary,
                 deps=deps,
@@ -419,9 +438,15 @@ class ConversationAnalysisService:
         proposed = output.task
         if proposed is not None:
             key = _task_key(conversation_id, proposed.dedup_key)
-            if key and key in existing_keys:
+            if key and key in prior_tasks.open_keys:
                 logger.info(
                     "conversation_analysis_skip_duplicate_task",
+                    conversation_id=conversation_id,
+                    dedup_key=key,
+                )
+            elif key and key in prior_tasks.closed_keys:
+                logger.info(
+                    "conversation_analysis_skip_closed_task",
                     conversation_id=conversation_id,
                     dedup_key=key,
                 )
@@ -516,7 +541,7 @@ class ConversationAnalysisService:
             # created — the key signal when proposed_tasks=0 (model declined vs.
             # already covered by an existing task).
             task_reasoning=output.reasoning,
-            existing_open_task_count=len(existing_keys),
+            existing_open_task_count=len(prior_tasks.open_keys),
             messages_analysed=len(messages),
             memories_created=mem_created,
             memories_updated=mem_updated,
@@ -788,22 +813,75 @@ class ConversationAnalysisService:
         bits.append(f"stage={d.lifecycle_stage}")
         return "- " + ", ".join(bits)
 
-    async def _load_existing_ai_tasks(
-        self, conversation_id: int
-    ) -> tuple[set[str], str]:
-        """Return ``(open_dedup_keys, prompt_summary)`` for prior AI tasks."""
-        result = await self.db.exec(
+    async def _load_prior_ai_tasks(
+        self, conversation_id: int, carrier_id: int, *, since: datetime
+    ) -> _PriorAiTasks:
+        """This conversation's earlier AI tasks: the open ones, and those closed.
+
+        Open tasks are what the model must not duplicate. Closed ones are the
+        tasks done, removed or deleted that were created no earlier than
+        *since*, the oldest message this pass reads, and so may have come from
+        those very messages. A pass re-reads a conversation's recent messages
+        whatever earlier passes made of them — every pass, where no summary
+        bounds the window — so without these a task somebody finished or
+        deleted comes back on the next message in the thread.
+
+        A deleted task leaves no row: its key is read off the ``task.deleted``
+        entry the delete route records.
+        """
+        base = (
             select(Task)
             .where(Task.source_conversation_id == conversation_id)
             .where(Task.created_source == TaskCreatedSource.ai_agent)
-            .where(Task.status.in_(_OPEN_STATUSES))  # type: ignore[attr-defined]
             .order_by(desc(Task.created_at))
         )
-        tasks = list(result.all())
+        is_open = Task.status.in_(_OPEN_STATUSES)  # type: ignore[attr-defined]
+        open_tasks = (await self.db.exec(base.where(is_open))).all()
+        closed_tasks = (
+            await self.db.exec(base.where(~is_open).where(Task.created_at >= since))
+        ).all()
+        origin = AuditLog.metadata_["source_conversation_id"]  # type: ignore[index]
+        deletions = (
+            await self.db.exec(
+                select(AuditLog)
+                .where(AuditLog.client_id == carrier_id)
+                .where(AuditLog.action == "task.deleted")
+                .where(AuditLog.created_at >= since)
+                .where(origin.as_integer() == conversation_id)
+                .order_by(desc(AuditLog.created_at))
+            )
+        ).all()
+
+        open_keys, open_lines = self._list_tasks(conversation_id, open_tasks)
+        closed_keys, closed_lines = self._list_tasks(
+            conversation_id, closed_tasks, closed=True
+        )
+        for entry in deletions:
+            meta = entry.metadata_ or {}
+            key = _task_key(conversation_id, meta.get("ai_dedup_key"))
+            if not key:
+                continue
+            closed_keys.add(key)
+            if len(closed_lines) < MAX_EXISTING_TASKS_FOR_PROMPT:
+                closed_lines.append(
+                    f"- (key={_task_slug(conversation_id, key)}) "
+                    f"{meta.get('title') or ''} — deleted {_stamp(entry.created_at)}"
+                )
+        return _PriorAiTasks(
+            open_keys, "\n".join(open_lines), closed_keys, "\n".join(closed_lines)
+        )
+
+    @staticmethod
+    def _list_tasks(
+        conversation_id: int, tasks: Sequence[Task], *, closed: bool = False
+    ) -> tuple[set[str], list[str]]:
+        """``(keys, prompt lines)`` for *tasks*, newest first.
+
+        Every key is kept for dedup; only the newest few are listed, to bound
+        the prompt. A *closed* task's line ends with its status and when.
+        """
         keys: set[str] = set()
         lines: list[str] = []
-        # Tasks come newest-first; keep every key for dedup but only list the
-        # latest few in the prompt to bound context size.
         for t in tasks:
             key = _task_key(conversation_id, t.ai_dedup_key)
             if key:
@@ -815,9 +893,13 @@ class ConversationAnalysisService:
                 if t.linked_entity_type
                 else ""
             )
-            slug = _task_slug(conversation_id, t.ai_dedup_key) or "none"
-            lines.append(f"- (key={slug}) {t.title}{entity}")
-        return keys, "\n".join(lines)
+            slug = _task_slug(conversation_id, key) or "none"
+            line = f"- (key={slug}) {t.title}{entity}"
+            if closed:
+                closed_at = t.completed_at or t.updated_at
+                line += f" — {t.status.value} {_stamp(closed_at)}"
+            lines.append(line)
+        return keys, lines
 
     async def _load_carrier_memories(self, carrier_id: int) -> tuple[set[str], str]:
         """Return ``(existing_keys, prompt_summary)`` for the carrier's knowledge.
