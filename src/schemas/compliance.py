@@ -633,34 +633,46 @@ class CsaTrendResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# BASIC measure monthly prediction (SMS aging + clean Level-1 inspections)
+# BASIC measure trajectory (SearchMule SMS profile projection)
 # ---------------------------------------------------------------------------
 
 
-class BasicPredictionAssumptions(BaseModel):
-    """Assumptions used for the local SMS BASIC trajectory forecast."""
+class BasicsTrajectoryPoint(BaseModel):
+    """One SMS release on the trajectory — the current one, or one projected.
 
-    no_new_violations: bool = True
-    power_units_unchanged: bool = True
-    clean_level1_inspection_per_month: bool = True
-    months_ahead: int = 12
+    Measures only. The upstream's projected percentiles are estimates against
+    the current release's peer group, so they are not reported here.
+    """
+
+    snapshot_date: date
+    """SMS release date the measures describe."""
+
+    projected: bool
+    """False for the current (published) release, true for every later one."""
+
+    measures: dict[str, float] = {}
+    """Measure keyed by BASIC ``category_key``. A BASIC with no measure is absent."""
 
 
-class BasicPredictionMonth(BaseModel):
-    """One monthly SMS snapshot in the BASIC prediction timeline."""
+class BasicsTrajectoryResponse(BaseModel):
+    """Response for GET /compliance/basics/trajectory.
 
-    offset_months: int
-    snap_date: date
-    basics: list[BasicScoreItem] = []
-
-
-class BasicPredictionResponse(BaseModel):
-    """Response for POST /compliance/basics/predict."""
+    ``available`` is false — with an empty ``points`` list and a 200 — when
+    SearchMule holds no SMS profile for the carrier's DOT.
+    """
 
     carrier_id: int
-    computed_at: datetime
-    assumptions: BasicPredictionAssumptions
-    months: list[BasicPredictionMonth] = []
+    source: str = "searchmule"
+    snapshot_date: date | None = None
+    """The current release the projection starts from."""
+
+    assumption: str | None = None
+    """What the projection assumes, as the source states it."""
+
+    points: list[BasicsTrajectoryPoint] = []
+    """Oldest first; the first point is the current release."""
+
+    available: bool = False
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import inspect
 import time
 from dataclasses import dataclass
@@ -48,7 +49,7 @@ from fleetmule_core.services.sms_clean_rate import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
-from src.api.agent_action import NO_SIDE_EFFECT, agent_action
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -68,11 +69,10 @@ from src.schemas.compliance import (
     BasicCsaTrend,
     BasicMeasureHistoryPoint,
     BasicPercentileScore,
-    BasicPredictionAssumptions,
-    BasicPredictionMonth,
-    BasicPredictionResponse,
     BasicsByVinResponse,
     BasicsMeasureHistoryResponse,
+    BasicsTrajectoryPoint,
+    BasicsTrajectoryResponse,
     BasicTrendWindow,
     CarrierProfileRead,
     CarrierSafetyOverview,
@@ -284,6 +284,32 @@ async def _dispute_adjustment_cache_version(db: AsyncSession, client_id: int) ->
         return "0"
 
 
+@functools.cache
+def _sms_profile_available() -> bool:
+    """Whether the pinned ``fleetmule-core`` has the SearchMule SMS profile client.
+
+    It arrives in three merges — the core change and its release tag, then a
+    pin bump here, then this code — and nothing enforces that order: this
+    repo's test job is disabled, so a branch that lands before the pin bump
+    gets a green tick. Without this check, every carrier USDOT change would 500
+    *after* committing, and every FMCSA sync would silently skip its CarrierOK
+    and carrier refresh, both on an ``ImportError`` from cache invalidation.
+
+    Imports the *submodule*, not a name from the package: a missing name raises
+    plain ``ImportError``, which the narrow catch below would not see. And
+    ``ModuleNotFoundError`` only, as in ``domain_event_relay._outbox_available``
+    — a module that is there and fails to import is a broken release, and must
+    propagate rather than be relabelled "not yet". Cached, because Python does
+    not cache a missing module and this runs on every sync.
+    """
+    try:
+        import fleetmule_core.integrations.searchmule.sms_profile  # noqa: F401
+    except ModuleNotFoundError:
+        logger.warning("searchmule_sms_profile_not_in_pinned_core")
+        return False
+    return True
+
+
 def invalidate_basics_caches(*dot_numbers: str) -> None:
     """Drop in-process BASIC / SMS Output / SearchMule caches for these USDOTs."""
     from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
@@ -293,6 +319,12 @@ def invalidate_basics_caches(*dot_numbers: str) -> None:
         clear_basics_history_cache,
         clear_basics_percentiles_cache,
     )
+
+    clear_sms_profile_cache = None
+    if _sms_profile_available():
+        from fleetmule_core.integrations.searchmule.sms_profile import (
+            clear_sms_profile_cache,
+        )
 
     seen: set[str] = set()
     for raw in dot_numbers:
@@ -306,8 +338,10 @@ def invalidate_basics_caches(*dot_numbers: str) -> None:
         clear_basics_percentiles_cache(dot)
         # Held for 30 minutes like the percentile cache, so a sync that skips
         # it leaves the History tab showing pre-sync numbers while every other
-        # tab has moved.
+        # tab has moved. Same for the Trajectory tab's SMS profile.
         clear_basics_history_cache(dot)
+        if clear_sms_profile_cache is not None:
+            clear_sms_profile_cache(dot)
 
 
 async def _with_carrierok_sms_overlay(
@@ -1094,104 +1128,69 @@ async def get_basic_percentiles(
     )
 
 
-@router.post(
-    "/basics/predict",
-    response_model=BasicPredictionResponse,
+@router.get(
+    "/basics/trajectory",
+    response_model=BasicsTrajectoryResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
-    operation_id="predict_basic_scores",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    operation_id="get_basics_trajectory",
 )
-async def predict_basic_scores(
+async def get_basics_trajectory(
     current_user: CurrentUser,
     client: ClientDep,
-    db: AsyncSessionDep,
-    months_ahead: int = 12,
-    include_adjusted: bool = Query(
-        False,
-        description=(
-            "Include dispute-adjusted series from resolved DataQs alongside "
-            "the current trajectory."
-        ),
-    ),
-) -> BasicPredictionResponse:
-    """Project local SMS BASIC measures for the next N months.
+) -> BasicsTrajectoryResponse:
+    """Projected SMS BASIC *measures* for the next 12 monthly releases.
 
-    Assumptions:
-    - No new violations
-    - Power units / mileage unchanged
-    - One clean Level-1 inspection each future month (driver + vehicle relevant)
+    From SearchMule's SMS profile, assuming no new inspections or crashes. The
+    first point is the current release; each later one is a projected release
+    date. Measures only — projected percentiles are estimates and are not
+    returned.
 
-    Uses local SMS Methodology equations (not published SMS Output percentiles).
-    Computation can take a few seconds; intended to be user-triggered.
+    Answers 503 when SearchMule cannot be reached, is unconfigured, or the
+    pinned core predates the client — unlike ``/basics/history``, which
+    degrades a failure to an empty 200, because this tab has no second source
+    and offers a retry instead. A DOT SearchMule has no profile for is a 200
+    with ``available`` false.
     """
-    if months_ahead < 0 or months_ahead > 24:
+    if not client.usdot_number:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="months_ahead must be between 0 and 24",
+            detail="Client has no DOT number configured",
         )
 
-    from fleetmule_core.services.basic_measure_service import (
-        project_basic_measures_monthly,
-    )
-
-    profile_result = await db.execute(
-        select(FmcsaCarrierProfile).where(FmcsaCarrierProfile.client_id == client.id)
-    )
-    profile = profile_result.scalar_one_or_none()
-    pu = profile.total_power_units if profile is not None else None
-    mileage = profile.mcs150_mileage if profile is not None else None
-
-    try:
-        predict_kwargs = _attach_include_dispute_adjustments(
-            {
-                "db": db,
-                "client_id": client.id,
-                "months_ahead": months_ahead,
-                "total_power_units": pu,
-                "mcs150_mileage": mileage,
-                "dot_number": client.usdot_number,
-            },
-            project_basic_measures_monthly,
-            include_adjusted=include_adjusted,
-            client_id=client.id,
-            unsupported_log_event=(
-                "adjusted_prediction_requested_but_core_does_not_support_it"
-            ),
+    result = None
+    if _sms_profile_available():
+        from fleetmule_core.integrations.searchmule.sms_profile import (
+            fetch_basics_trajectory,
         )
-        projections = await project_basic_measures_monthly(**predict_kwargs)
-    except ValueError as exc:
+
+        result = await fetch_basics_trajectory(client.usdot_number)
+    if result is None:
+        # Unconfigured, the upstream failed, or the pinned core predates the
+        # client — not "this carrier has no trajectory", which is a 200 with
+        # ``available`` false below. Deliberately unlike ``/basics/history``,
+        # which degrades a failure to that empty 200: the Trajectory tab has no
+        # second source to fall back on, so it offers a retry instead.
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-    except Exception as exc:
-        logger.error(
-            "basic_prediction_failed",
-            client_id=client.id,
-            error=str(exc),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="BASIC trajectory is temporarily unavailable",
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to compute BASIC score prediction",
-        ) from exc
 
-    return BasicPredictionResponse(
+    if not result.available:
+        return BasicsTrajectoryResponse(carrier_id=client.id)
+
+    return BasicsTrajectoryResponse(
         carrier_id=client.id,
-        computed_at=datetime.now(UTC),
-        assumptions=BasicPredictionAssumptions(
-            no_new_violations=True,
-            power_units_unchanged=True,
-            clean_level1_inspection_per_month=True,
-            months_ahead=months_ahead,
-        ),
-        months=[
-            BasicPredictionMonth(
-                offset_months=p.offset_months,
-                snap_date=p.snap_date,
-                basics=p.basics,
+        snapshot_date=result.snapshot_date,
+        assumption=result.assumption,
+        points=[
+            BasicsTrajectoryPoint(
+                snapshot_date=point.snapshot_date,
+                projected=point.snapshot_date != result.snapshot_date,
+                measures=point.measures,
             )
-            for p in projections
+            for point in result.points
         ],
+        available=True,
     )
 
 
