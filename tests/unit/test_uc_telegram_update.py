@@ -86,6 +86,28 @@ class TestTelegramUpdateMessageService:
         msg.save.assert_awaited_once_with(db)
 
     @pytest.mark.asyncio
+    async def test_edited_rich_message_updates_content(self):
+        """An edited rich message carries no ``text``; its blocks are the edit."""
+        db = AsyncMock()
+        msg = _mock_message(source_id="43", content="original")
+        mock_result = MagicMock()
+        mock_result.first.return_value = msg
+        db.exec.return_value = mock_result
+
+        svc = _build_service(db=db)
+        await svc.process(
+            {
+                "message_id": 43,
+                "rich_message": {
+                    "blocks": [{"type": "paragraph", "text": ["edited rich"]}]
+                },
+            }
+        )
+
+        assert msg.content == "edited rich"
+        msg.save.assert_awaited_once_with(db)
+
+    @pytest.mark.asyncio
     async def test_message_id_converted_to_string(self):
         """message_id (int) is converted to str for UcMessage.source_id lookup."""
         db = AsyncMock()

@@ -22,6 +22,9 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.conversation_member_service import add_member
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
+from src.services.unifiedchat_service.telegram.rich_message import (
+    rich_message_to_text,
+)
 from src.settings import settings as uc_settings
 
 logger = structlog.get_logger(__name__)
@@ -165,8 +168,11 @@ class TelegramIncomingMessageService:
                 reply_sender.get("last_name", ""),
             ]
             # Resolve the best available text from the replied-to message:
-            # text > caption (photo/video replies) > forum topic name
+            # text > rich message (Molly's answers) > caption (photo/video
+            # replies) > forum topic name
             reply_text = reply_to.get("text")
+            if not reply_text:
+                reply_text = rich_message_to_text(reply_to.get("rich_message"))
             if not reply_text:
                 reply_text = reply_to.get("caption")
             if not reply_text and reply_to.get("forum_topic_created"):
@@ -370,6 +376,9 @@ class TelegramIncomingMessageService:
     ) -> tuple[str | None, ContentType, dict | None]:
         """Extract content, content_type, and optional media attributes."""
         if text := message_data.get("text"):
+            return text, ContentType.text, None
+        # A Bot API 10.1 rich message carries no ``text``; see rich_message.py.
+        if text := rich_message_to_text(message_data.get("rich_message")):
             return text, ContentType.text, None
         if photos := message_data.get("photo"):
             caption = message_data.get("caption", "")

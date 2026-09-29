@@ -3,6 +3,10 @@ from fleetmule_core.models.uc_message import UcMessage
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services.unifiedchat_service.telegram.rich_message import (
+    rich_message_to_text,
+)
+
 logger = structlog.get_logger(__name__)
 
 
@@ -14,7 +18,9 @@ class TelegramUpdateMessageService:
 
     async def process(self, edited_message: dict):
         message_id = str(edited_message.get("message_id", ""))
-        new_text = edited_message.get("text")
+        new_text = edited_message.get("text") or rich_message_to_text(
+            edited_message.get("rich_message")
+        )
 
         if not message_id or not new_text:
             return
