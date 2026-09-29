@@ -259,7 +259,7 @@ class ChainsSummaryRead(BaseModel):
     total: int = 0
 
 
-def _require_chains_enabled(client) -> None:
+def require_chains_enabled(client) -> None:
     """400 unless the carrier switched winter chains on in Settings.
 
     Keeps a disabled carrier's data untouched: with the feature off there is no
@@ -518,7 +518,7 @@ async def create_vehicle(
     client_id, user_id = client.id, current_user.id
     try:
         if vehicle_in.has_chains:
-            _require_chains_enabled(client)
+            require_chains_enabled(client)
         return await fleet_service.create_vehicle(
             db,
             actor=current_user,
@@ -612,7 +612,7 @@ async def set_chains_tag(
     from fleetmule_core.models.driver import Vehicle
     from sqlmodel import select
 
-    _require_chains_enabled(client)
+    require_chains_enabled(client)
 
     rows = await db.execute(
         select(Vehicle).where(
@@ -710,7 +710,7 @@ async def update_vehicle(
             and (data["chains_note"] or None) != vehicle.chains_note
         )
         if chains_changed or note_changed:
-            _require_chains_enabled(client)
+            require_chains_enabled(client)
         if not chains_changed:
             data.pop("has_chains", None)
         elif data["has_chains"]:

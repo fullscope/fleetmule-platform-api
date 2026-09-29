@@ -364,6 +364,31 @@ boundary. It has its own router rather than living on `usage`, because
 role; it is gated on `fleet.view` and `drivers.read` and tagged `agent:fleet`
 and `agent:driver_ops`.
 
+Winter-chain driver outreach (`endpoints/chains_outreach.py`, ENG-805) asks each
+unit's driver by SMS or email whether chains are on board and reads their reply.
+fleetmule-core owns who is asked and what an answer means; this repo owns the
+send and the ear. `driver_outreach_channel.send_to_driver` sends from the
+carrier's default inbox as a normal conversation, linking the contact to the
+driver — the reply is matched by that link — and it is registered with core at
+app startup and in each worker, since Molly's scheduled runs can start an
+outreach. The start route refuses (400/403) before anything is queued when the
+Inbox cannot send on a requested channel or the caller's role may not, rather
+than letting every driver come back `not_sent`. It sends nothing itself: it
+records the batch and hands it to `tasks/chains_outreach.send_outreach`, because
+one provider call per driver outlasts the agent surface's 30-second request
+timeout long before the cap, and a timed-out call reads to Molly as a failure
+while the messages go out anyway. If the hand-off fails, the route closes the
+queued rows and answers 503 saying nothing was sent.
+`events/listeners/chains_outreach_reply` enqueues `tasks/chains_outreach` only
+for an incoming message with text from a driver with an open question — on
+creation, or on the update that brings a call-back's transcript. Every incoming
+message event still costs a session and up to four indexed lookups (message,
+contact, sometimes conversation, then the open-question check); a sender with no
+open question costs no task and no model call. The routes are tagged
+`agent:fleet` alone, unlike the vehicles router: the fleet agent is the one
+taught to use them, as `start_chains_outreach` and
+`get_chains_outreach_results`.
+
 VIN decode answers at two paths and both are real. `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment, so the historical spelling is the doubled `/api/v1/vehicles/vehicles/vin-decode`; `/api/v1/vehicles/vin-decode` is registered alongside it as an alias for callers that write the URL by hand. Neither may be removed: the doubled one is what the committed agent tool manifest carries and `fleetmule-agents` consumes that manifest by pin, so it stays the only one in the OpenAPI schema — the alias is `include_in_schema=False` so the manifest sees one route rather than two tools for one call. When `fleetmule-agents` is next re-released off a regenerated manifest, the doubled path can become the alias and the tidy one the documented route.
 
 Until ENG-643 only the doubled path existed and the tidy one 404'd, which is what stopped the add-vehicle form filling Model. It ran that way unnoticed because the caller treats a failed decode as "the card's own fields stand" — `fleetmule-platform-web` now says so in the scan banner, but a 404 here is still easy to miss from this side. There is no server span for it: the `http_request` structlog record is the only place in Logfire it appears, carrying `attributes->>'path'`, `status_code` and `user_agent`.

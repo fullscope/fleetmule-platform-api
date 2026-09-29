@@ -34,6 +34,7 @@ from src.api.v1.endpoints import (
     carrier_billing,
     carrier_memories,
     carriers,
+    chains_outreach,
     claim_pipeline,
     client_users,
     compliance,
@@ -421,6 +422,16 @@ api_router.include_router(
     esign.router,
     prefix="/carriers/{client_id}/esign",
     tags=["esign", "agent:docs_esign"],
+)
+# chains outreach: ahead of vehicles.router, whose ``/{vehicle_id}`` would
+# otherwise take ``/chains-outreach`` and answer 422. Fleet only, unlike the
+# vehicles router: the fleet agent is the one whose prompt teaches these tools,
+# and a sub-agent holding a messaging tool it was never taught is how drivers
+# get texted without anyone meaning to.
+api_router.include_router(
+    chains_outreach.router,
+    prefix="/carriers/{client_id}/vehicles/chains-outreach",
+    tags=["vehicles", "agent:fleet"],
 )
 # vehicles scan: untagged on purpose (see vehicles.scan_router), and mounted
 # ahead of vehicles.router so a POST /{vehicle_id} added there later cannot
