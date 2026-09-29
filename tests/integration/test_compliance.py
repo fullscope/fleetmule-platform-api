@@ -3226,6 +3226,36 @@ class TestGetBasicScoresIncludeAdjusted:
         assert response.status_code == 200
         assert response.json()["basic_scores"] == []
 
+    @pytest.mark.asyncio
+    async def test_predict_include_adjusted_returns_adjusted_hos(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST /basics/predict?include_adjusted=true wires the same overlay."""
+        carrier = await _make_client_with_dot(db, usdot="ADJHTTP5")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await self._seed_hos_removed(db, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/basics/predict",
+            params={"months_ahead": 0, "include_adjusted": "true"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        months = response.json()["months"]
+        assert len(months) == 1
+        hos = next(
+            b for b in months[0]["basics"] if b["category_key"] == "hos_compliance"
+        )
+        assert hos["measure"] == 5.0
+        assert hos["adjusted_measure"] == 0.0
+        assert hos["adjusted_delta_pct"] == -100.0
+        assert hos["dispute_adjusted_violation_count"] == 1
+
 
 class TestBasicsMeasureHistoryEndpoint:
     """GET /compliance/basics/history — published SMS measures per month.
@@ -3813,29 +3843,6 @@ class TestBasicsTrajectoryEndpoint:
         assert response.status_code == 503
 
     @pytest.mark.asyncio
-    async def test_carrier_without_dot_is_400(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        carrier = await _make_client_with_dot(db, usdot="9920004")
-        await _add_carrier_owner_access(db, admin_user, carrier)
-        # The column is NOT NULL; a blank DOT is what reaches the guard.
-        carrier.usdot_number = ""
-        await carrier.save(db)
-
-        with patch(self.FETCH, new_callable=AsyncMock) as fetch:
-            response = await client.get(
-                f"/api/v1/carriers/{carrier.id}/compliance/basics/trajectory",
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
-
-        assert response.status_code == 400
-        fetch.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_another_carriers_trajectory_is_not_reachable(
         self,
         client: AsyncClient,
@@ -3882,19 +3889,58 @@ class TestBasicsTrajectoryPinWindow:
         assert response.status_code == 503
 
     @pytest.mark.asyncio
-    async def test_old_predict_route_is_gone(
+    @pytest.mark.parametrize("usdot", ["", "   "])
+    async def test_carrier_without_dot_is_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        usdot: str,
+    ):
+        """A whitespace-only DOT is "no DOT" (400), not an upstream failure (503)."""
+        carrier = await _make_client_with_dot(db, usdot=f"99200{len(usdot) + 40}")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        # The column is NOT NULL; a blank DOT is what reaches the guard.
+        carrier.usdot_number = usdot
+        await carrier.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.compliance._sms_profile_available"
+        ) as available:
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/trajectory",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 400
+        available.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_predict_is_still_served_and_marked_deprecated(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
+        """Web main and the agents manifest still call it, so it stays for one
+        release — marked deprecated so the next caller does not start."""
+        from src.main import app
+
+        operation = app.openapi()["paths"][
+            "/api/v1/carriers/{client_id}/compliance/basics/predict"
+        ]["post"]
+        assert operation["deprecated"] is True
+        assert operation["operationId"] == "predict_basic_scores"
+
         carrier = await _make_client_with_dot(db, usdot="9920006")
         await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/compliance/basics/predict",
+            params={"months_ahead": 0},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
-        assert response.status_code in (404, 405)
+        assert response.status_code == 200

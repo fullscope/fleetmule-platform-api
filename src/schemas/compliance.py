@@ -633,6 +633,37 @@ class CsaTrendResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# BASIC measure monthly prediction (SMS aging + clean Level-1 inspections)
+# ---------------------------------------------------------------------------
+
+
+class BasicPredictionAssumptions(BaseModel):
+    """Assumptions used for the local SMS BASIC trajectory forecast."""
+
+    no_new_violations: bool = True
+    power_units_unchanged: bool = True
+    clean_level1_inspection_per_month: bool = True
+    months_ahead: int = 12
+
+
+class BasicPredictionMonth(BaseModel):
+    """One monthly SMS snapshot in the BASIC prediction timeline."""
+
+    offset_months: int
+    snap_date: date
+    basics: list[BasicScoreItem] = []
+
+
+class BasicPredictionResponse(BaseModel):
+    """Response for POST /compliance/basics/predict (deprecated)."""
+
+    carrier_id: int
+    computed_at: datetime
+    assumptions: BasicPredictionAssumptions
+    months: list[BasicPredictionMonth] = []
+
+
+# ---------------------------------------------------------------------------
 # BASIC measure trajectory (SearchMule SMS profile projection)
 # ---------------------------------------------------------------------------
 

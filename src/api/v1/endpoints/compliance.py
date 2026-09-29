@@ -49,7 +49,7 @@ from fleetmule_core.services.sms_clean_rate import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -69,6 +69,9 @@ from src.schemas.compliance import (
     BasicCsaTrend,
     BasicMeasureHistoryPoint,
     BasicPercentileScore,
+    BasicPredictionAssumptions,
+    BasicPredictionMonth,
+    BasicPredictionResponse,
     BasicsByVinResponse,
     BasicsMeasureHistoryResponse,
     BasicsTrajectoryPoint,
@@ -1128,6 +1131,113 @@ async def get_basic_percentiles(
     )
 
 
+@router.post(
+    "/basics/predict",
+    response_model=BasicPredictionResponse,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="predict_basic_scores",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    deprecated=True,
+)
+async def predict_basic_scores(
+    current_user: CurrentUser,
+    client: ClientDep,
+    db: AsyncSessionDep,
+    months_ahead: int = 12,
+    include_adjusted: bool = Query(
+        False,
+        description=(
+            "Include dispute-adjusted series from resolved DataQs alongside "
+            "the current trajectory."
+        ),
+    ),
+) -> BasicPredictionResponse:
+    """Project local SMS BASIC measures for the next N months.
+
+    **Deprecated** — use GET /basics/trajectory. Kept for one release while
+    web main and the fleetmule-agents manifest (predict_basic_scores) still
+    call it; removed, with core's project_basic_measures_monthly, once both
+    have moved.
+
+    Assumptions:
+    - No new violations
+    - Power units / mileage unchanged
+    - One clean Level-1 inspection each future month (driver + vehicle relevant)
+
+    Uses local SMS Methodology equations (not published SMS Output percentiles).
+    Computation can take a few seconds; intended to be user-triggered.
+    """
+    if months_ahead < 0 or months_ahead > 24:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="months_ahead must be between 0 and 24",
+        )
+
+    from fleetmule_core.services.basic_measure_service import (
+        project_basic_measures_monthly,
+    )
+
+    profile_result = await db.execute(
+        select(FmcsaCarrierProfile).where(FmcsaCarrierProfile.client_id == client.id)
+    )
+    profile = profile_result.scalar_one_or_none()
+    pu = profile.total_power_units if profile is not None else None
+    mileage = profile.mcs150_mileage if profile is not None else None
+
+    try:
+        predict_kwargs = _attach_include_dispute_adjustments(
+            {
+                "db": db,
+                "client_id": client.id,
+                "months_ahead": months_ahead,
+                "total_power_units": pu,
+                "mcs150_mileage": mileage,
+                "dot_number": client.usdot_number,
+            },
+            project_basic_measures_monthly,
+            include_adjusted=include_adjusted,
+            client_id=client.id,
+            unsupported_log_event=(
+                "adjusted_prediction_requested_but_core_does_not_support_it"
+            ),
+        )
+        projections = await project_basic_measures_monthly(**predict_kwargs)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "basic_prediction_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to compute BASIC score prediction",
+        ) from exc
+
+    return BasicPredictionResponse(
+        carrier_id=client.id,
+        computed_at=datetime.now(UTC),
+        assumptions=BasicPredictionAssumptions(
+            no_new_violations=True,
+            power_units_unchanged=True,
+            clean_level1_inspection_per_month=True,
+            months_ahead=months_ahead,
+        ),
+        months=[
+            BasicPredictionMonth(
+                offset_months=p.offset_months,
+                snap_date=p.snap_date,
+                basics=p.basics,
+            )
+            for p in projections
+        ],
+    )
+
+
 @router.get(
     "/basics/trajectory",
     response_model=BasicsTrajectoryResponse,
@@ -1145,13 +1255,16 @@ async def get_basics_trajectory(
     date. Measures only — projected percentiles are estimates and are not
     returned.
 
-    Answers 503 when SearchMule cannot be reached, is unconfigured, or the
-    pinned core predates the client — unlike ``/basics/history``, which
+    Answers 503 when SearchMule cannot be reached, is unconfigured, answers
+    with an error payload, or the pinned core predates the client — unlike ``/basics/history``, which
     degrades a failure to an empty 200, because this tab has no second source
     and offers a retry instead. A DOT SearchMule has no profile for is a 200
     with ``available`` false.
     """
-    if not client.usdot_number:
+    # Stripped: a whitespace-only DOT passes a bare truthiness check, and the
+    # client strips it to nothing — a 503 for what is a configuration problem.
+    usdot_number = (client.usdot_number or "").strip()
+    if not usdot_number:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Client has no DOT number configured",
@@ -1163,7 +1276,7 @@ async def get_basics_trajectory(
             fetch_basics_trajectory,
         )
 
-        result = await fetch_basics_trajectory(client.usdot_number)
+        result = await fetch_basics_trajectory(usdot_number)
     if result is None:
         # Unconfigured, the upstream failed, or the pinned core predates the
         # client — not "this carrier has no trajectory", which is a 200 with
