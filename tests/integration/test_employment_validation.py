@@ -300,10 +300,10 @@ class TestEmploymentUpdateOverlapValidation:
 class TestEmploymentCoverageCalculation:
     """employment_validation dict in _build_app_response."""
 
-    async def test_empty_application_coverage_is_insufficient(
+    async def test_empty_application_owes_no_minimum_coverage(
         self, client: AsyncClient, db: AsyncSession
     ):
-        """A fresh application with no employment history reports insufficient coverage."""
+        """No minimum length of history: zero months covered is not a blocker."""
         driver = await _make_driver_with_app(db, usdot="3000001")
         token = driver.application_token
 
@@ -313,8 +313,8 @@ class TestEmploymentCoverageCalculation:
         )
         assert r.status_code == 200
         ev = r.json()["employment_validation"]
-        assert ev["months_required"] == 36
-        assert ev["is_sufficient"] is False
+        assert ev["months_required"] == 0
+        assert ev["is_sufficient"] is True
         assert ev["total_months_covered"] == 0
         assert "earliest_required_date" in ev
 

@@ -32304,6 +32304,17 @@
             ],
             "title": "Mvr Release Consent"
           },
+          "no_previous_employment": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "No Previous Employment"
+          },
           "other_compensated_work_consent": {
             "anyOf": [
               {
