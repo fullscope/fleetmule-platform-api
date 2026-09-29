@@ -2658,12 +2658,20 @@ def _normalize_portal_vehicle(raw: dict) -> dict:
                 return text
         return None
 
+    def _year(text: str | None) -> str | None:
+        # Scraped grids (New Mexico's) format the year like any other number,
+        # so "2018" arrives as "2,018". Anything else is kept as sent.
+        if text is None:
+            return None
+        plain = text.replace(",", "")
+        return plain if len(plain) == 4 and plain.isdigit() else text
+
     return {
         "vin": _s(raw.get("VIN"), raw.get("vin")),
         "unit_number": _s(raw.get("UnitNumber"), raw.get("unit_number")),
         "plate_number": _s(raw.get("PlateNumber"), raw.get("plate_number")),
         "registered_state": _s(raw.get("RegisteredState"), raw.get("registered_state")),
-        "model_year": _s(raw.get("ModelYear"), raw.get("model_year")),
+        "model_year": _year(_s(raw.get("ModelYear"), raw.get("model_year"))),
         "make": _s(raw.get("MakeDescription"), raw.get("Make"), raw.get("make")),
         "portal_guid": _s(
             raw.get("Guid"), raw.get("PortalGUID"), raw.get("portal_guid")
