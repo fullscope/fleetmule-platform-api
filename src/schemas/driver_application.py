@@ -817,6 +817,9 @@ class DriverApplicationRead(BaseModel):
     country: str | None = None
     residence_3plus_years: bool | None = None
 
+    # Employment — true lets an empty employment history count as complete
+    no_previous_employment: bool | None = None
+
     # License
     license_number: str | None = None
     license_state: str | None = None
@@ -986,6 +989,9 @@ class DriverApplicationUpdate(BaseModel):
     zip_postal: str | None = None
     country: str | None = None
     residence_3plus_years: bool | None = None
+
+    # Employment — true lets an empty employment history count as complete
+    no_previous_employment: bool | None = None
 
     # License
     license_number: str | None = None
