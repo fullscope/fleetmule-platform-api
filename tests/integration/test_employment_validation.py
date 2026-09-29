@@ -694,3 +694,76 @@ class TestEmploymentGapDetection:
         ev = r.json()["employment_validation"]
         assert ev["has_gaps"] is False
         assert ev["gap_periods"] == []
+
+
+class TestNoPreviousEmployment:
+    """The driver's "I have no previous employment" answer on the public form.
+
+    Ticked, an application with no employers owes no employment history;
+    unticked, at least one employer is still required. It only stands in for an
+    empty employer list: employers, once listed, are checked as usual.
+    """
+
+    async def test_an_empty_history_is_owed_without_the_box(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        driver = await _make_driver_with_app(db, usdot="5000001")
+        token = driver.application_token
+
+        r = await client.get(f"/api/v1/public/apply/{token}/application")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["no_previous_employment"] is None
+        assert "employment_history" in body["missing_fields"]
+
+    async def test_the_box_round_trips_and_completes_an_empty_history(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        driver = await _make_driver_with_app(db, usdot="5000002")
+        token = driver.application_token
+
+        patched = await client.patch(
+            f"/api/v1/public/apply/{token}/application",
+            json={"no_previous_employment": True},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["no_previous_employment"] is True
+        assert "employment_history" not in patched.json()["missing_fields"]
+
+        r = await client.get(f"/api/v1/public/apply/{token}/application")
+        assert r.status_code == 200, r.text
+        assert r.json()["no_previous_employment"] is True
+        assert "employment_history" not in r.json()["missing_fields"]
+
+    async def test_the_box_can_be_unticked(self, client: AsyncClient, db: AsyncSession):
+        driver = await _make_driver_with_app(db, usdot="5000003")
+        token = driver.application_token
+
+        await client.patch(
+            f"/api/v1/public/apply/{token}/application",
+            json={"no_previous_employment": True},
+        )
+        r = await client.patch(
+            f"/api/v1/public/apply/{token}/application",
+            json={"no_previous_employment": False},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["no_previous_employment"] is False
+        assert "employment_history" in r.json()["missing_fields"]
+
+    async def test_the_box_does_not_excuse_a_listed_employer(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        driver = await _make_driver_with_app(db, usdot="5000004")
+        token = driver.application_token
+
+        await client.patch(
+            f"/api/v1/public/apply/{token}/application",
+            json={"no_previous_employment": True},
+        )
+        r = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={"employer_name": "Only Employer"},  # no dates — incomplete
+        )
+        assert r.status_code == 200, r.text
+        assert "employment_entry_1_details" in r.json()["missing_fields"]

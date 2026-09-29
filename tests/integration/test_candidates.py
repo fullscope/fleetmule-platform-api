@@ -800,6 +800,36 @@ class TestApplicationEditEndpoint:
         assert get_resp.json()["emergency_contact_name"] == "Bob Driver"
 
     @pytest.mark.asyncio
+    async def test_patch_application_persists_no_previous_employment(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A recruiter can tick "no previous employment" for a driver, and untick it."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="APP100007")
+        driver, app = await _make_candidate_with_application(db, c.id)
+        url = f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        resp = await client.patch(
+            url, headers=headers, json={"no_previous_employment": True}
+        )
+        assert resp.status_code == 200
+        assert resp.json()["no_previous_employment"] is True
+
+        get_resp = await client.get(url, headers=headers)
+        assert get_resp.status_code == 200
+        assert get_resp.json()["no_previous_employment"] is True
+
+        resp = await client.patch(
+            url, headers=headers, json={"no_previous_employment": False}
+        )
+        assert resp.status_code == 200
+        assert resp.json()["no_previous_employment"] is False
+
+    @pytest.mark.asyncio
     async def test_patch_application_requires_permission(
         self,
         client: AsyncClient,
