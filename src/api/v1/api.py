@@ -50,6 +50,7 @@ from src.api.v1.endpoints import (
     insurance_contacts,
     integrations,
     integrations_hub,
+    lead_prequal,
     mcp_connectors,
     molly_memories,
     motive_oauth,
@@ -364,6 +365,16 @@ api_router.include_router(
 api_router.include_router(
     application_questions.router,
     prefix="/carriers/{client_id}/application-questions",
+    tags=["candidates"],
+)
+# lead pre-qualification: a carrier's yes/no questions for drivers applying,
+# each with the answer it wants. Untagged for the same reason as the
+# application questions above: the wording every applicant is asked is a
+# recruiter's editorial decision, and the delete is destructive. What an agent
+# needs — how a candidate answered — is on the candidate and driver reads.
+api_router.include_router(
+    lead_prequal.router,
+    prefix="/carriers/{client_id}/lead-prequal",
     tags=["candidates"],
 )
 # pev: candidate-scoped concern, owned by hiring
