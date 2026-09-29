@@ -28,6 +28,7 @@ from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.usage_record import UsageRecord
 from fleetmule_core.services import carrier_memory_service
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -362,8 +363,8 @@ class TestTaskCreation:
                 )
             ).all()
         }
-        assert by_key["collect-cdl-shown"].source_message_id == msg.id
-        assert by_key["verify-mvr-foreign"].source_message_id is None
+        assert by_key[f"c{conv.id}:collect-cdl-shown"].source_message_id == msg.id
+        assert by_key[f"c{conv.id}:verify-mvr-foreign"].source_message_id is None
 
     async def test_creates_ai_task_with_provenance_and_subtasks(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(db)
@@ -394,7 +395,7 @@ class TestTaskCreation:
         assert t.created_by is None
         assert t.client_id == CARRIER_ID
         assert t.module == "unifiedchat"
-        assert t.ai_dedup_key == "collect-cdl-andrew"
+        assert t.ai_dedup_key == f"c{conv.id}:collect-cdl-andrew"
         assert t.linked_entity_type == "candidate"
         assert t.linked_entity_id == 99
 
@@ -517,6 +518,122 @@ class TestTaskCreation:
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).all()
         assert len(tasks) == 1  # no duplicate created
+
+    async def test_same_slug_in_two_conversations_creates_both(self, db: AsyncSession):
+        """``ai_dedup_key`` is unique per carrier among open tasks, and the
+        model's slug only per conversation: stored bare, the second chat about
+        one truck failed its insert and the whole pass with it."""
+        first, first_msg = await _make_conversation_with_message(db)
+        second, second_msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Fix brake light", dedup_key="brake-light-214")
+
+        for conv, msg in ((first, first_msg), (second, second_msg)):
+            with _patch_agent(_output(proposed)):
+                await service.process(
+                    {"conversation_id": conv.id, "trigger_message_id": msg.id}
+                )
+
+        keys = {
+            t.source_conversation_id: t.ai_dedup_key
+            for t in (await db.exec(select(Task))).all()
+        }
+        assert keys == {
+            first.id: f"c{first.id}:brake-light-214",
+            second.id: f"c{second.id}:brake-light-214",
+        }
+
+    async def test_the_model_sees_and_closes_by_the_bare_slug(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Collect CDL", dedup_key="collect-cdl-andrew")
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        agent = AsyncMock(
+            return_value=(_output(resolved_dedup_keys=["collect-cdl-andrew"]), _usage())
+        )
+        with patch.object(svc_mod, "analyse_conversation", new=agent):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        listed = agent.await_args.kwargs["existing_tasks_summary"]
+        assert "(key=collect-cdl-andrew)" in listed
+        assert f"c{conv.id}:" not in listed
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.status == TaskStatus.done
+
+    async def test_a_pass_that_loses_the_race_skips_the_task(self, db: AsyncSession):
+        """A concurrent pass created the task after this one loaded the open
+        keys: the insert collides, and this pass carries on without it."""
+        conv, msg = await _make_conversation_with_message(db)
+        await Task(
+            client_id=CARRIER_ID,
+            title="Won the race",
+            status=TaskStatus.todo,
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            ai_dedup_key=f"c{conv.id}:collect-cdl-andrew",
+        ).save(db)
+        service, dispatcher = _make_service(db)
+        proposed = ProposedTask(title="Collect CDL", dedup_key="collect-cdl-andrew")
+
+        with (
+            _patch_agent(_output(proposed)),
+            patch.object(
+                service,
+                "_load_prior_ai_tasks",
+                AsyncMock(return_value=svc_mod._NO_PRIOR_AI_TASKS),
+            ),
+        ):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        titles = [
+            t.title
+            for t in (
+                await db.exec(
+                    select(Task).where(Task.source_conversation_id == conv.id)
+                )
+            ).all()
+        ]
+        assert titles == ["Won the race"]
+        dispatcher.dispatch.assert_not_awaited()
+
+    async def test_a_collision_with_no_open_holder_is_raised(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        await Task(
+            client_id=CARRIER_ID,
+            title="Holder",
+            status=TaskStatus.todo,
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            ai_dedup_key=f"c{conv.id}:collect-cdl-andrew",
+        ).save(db)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Collect CDL", dedup_key="collect-cdl-andrew")
+
+        with (
+            _patch_agent(_output(proposed)),
+            patch.object(
+                service,
+                "_load_prior_ai_tasks",
+                AsyncMock(return_value=svc_mod._NO_PRIOR_AI_TASKS),
+            ),
+            patch.object(
+                service, "_open_ai_task_with_key", AsyncMock(return_value=None)
+            ),
+            pytest.raises(IntegrityError),
+        ):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
 
     async def test_retry_is_idempotent(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(db)
@@ -761,6 +878,102 @@ class TestRosterTools:
 # ---------------------------------------------------------------------------
 
 
+class TestClosedTasksAreNotRaisedAgain:
+    """A conversation with no prior summary is re-read from its last messages on
+    every pass, so a task somebody closed or deleted must not come back from the
+    message that raised it."""
+
+    async def _pass(self, service, conv, msg, proposed: ProposedTask):
+        agent = AsyncMock(return_value=(_output(proposed), _usage()))
+        with patch.object(svc_mod, "analyse_conversation", new=agent):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+        return agent.await_args.kwargs
+
+    async def _tasks(self, db, conv) -> list[Task]:
+        return list(
+            (
+                await db.exec(
+                    select(Task).where(Task.source_conversation_id == conv.id)
+                )
+            ).all()
+        )
+
+    async def test_a_task_marked_done(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Fix brake light", dedup_key="brake-light")
+        await self._pass(service, conv, msg, proposed)
+        (task,) = await self._tasks(db, conv)
+        task.status = TaskStatus.done
+        task.completed_at = datetime.now(UTC)
+        await task.save(db)
+
+        prompt = await self._pass(service, conv, msg, proposed)
+
+        assert [t.id for t in await self._tasks(db, conv)] == [task.id]
+        assert (
+            "(key=brake-light) Fix brake light — done "
+            in (prompt["closed_tasks_summary"])
+        )
+
+    async def test_a_task_deleted_through_the_route(
+        self, db: AsyncSession, client, admin_user, admin_token
+    ):
+        from fleetmule_core.models.carrier import Carrier
+
+        from tests.conftest import give_carrier_access
+
+        carrier = await Carrier(name="Wenz", usdot_number="9977001").save(db)
+        await give_carrier_access(db, admin_user, carrier)
+        conv, msg = await _make_conversation_with_message(db, carrier_id=carrier.id)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Fix brake light", dedup_key="brake-light")
+        await self._pass(service, conv, msg, proposed)
+        (task,) = await self._tasks(db, conv)
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 204
+        prompt = await self._pass(service, conv, msg, proposed)
+
+        assert await self._tasks(db, conv) == []
+        assert (
+            "(key=brake-light) Fix brake light — deleted "
+            in (prompt["closed_tasks_summary"])
+        )
+
+    async def test_a_task_closed_before_the_oldest_message_shown(
+        self, db: AsyncSession
+    ):
+        """It cannot have come from these messages, so a new report of the same
+        problem is new work, whatever key the model gives it."""
+        conv, msg = await _make_conversation_with_message(db)
+        await Task(
+            client_id=CARRIER_ID,
+            title="Fix brake light",
+            status=TaskStatus.done,
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            ai_dedup_key=f"c{conv.id}:brake-light",
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        ).save(db)
+        service, _ = _make_service(db)
+
+        prompt = await self._pass(
+            service,
+            conv,
+            msg,
+            ProposedTask(title="Fix brake light", dedup_key="brake-light"),
+        )
+
+        assert len(await self._tasks(db, conv)) == 2
+        assert prompt["closed_tasks_summary"] == ""
+
+
 class TestNewMessageSelection:
     async def test_incoming_and_outgoing_analysed_activity_excluded(
         self, db: AsyncSession
@@ -838,16 +1051,27 @@ async def _make_user(
     email: str,
     first_name: str = "Staff",
     last_name: str = "Member",
+    carrier_id: int | None = CARRIER_ID,
 ):
+    """A user holding a role at *carrier_id* — ``None`` for one who has left."""
+    from fleetmule_core.models.carrier import Carrier
     from fleetmule_core.models.user import SystemRoleEnum, User
 
-    return await User(
+    from tests.conftest import give_carrier_access
+
+    user = await User(
         email=email,
         first_name=first_name,
         last_name=last_name,
         role=SystemRoleEnum.user,
         is_active=True,
     ).save(db)
+    if carrier_id is not None:
+        carrier = await Carrier.find(db, carrier_id) or await Carrier(
+            id=carrier_id, name="Test Carrier", usdot_number=f"98{carrier_id:05d}"
+        ).save(db)
+        await give_carrier_access(db, user, carrier)
+    return user
 
 
 class TestAssigneeSelection:
@@ -864,7 +1088,7 @@ class TestAssigneeSelection:
         await add_member(db, conv.id, alice.id)
         service, _ = _make_service(db)
 
-        members = await service._load_conversation_members(conv.id)
+        members, _assignee = await service._load_assignee_pool(conv, CARRIER_ID)
         ctx = service._format_members_context(members)
 
         assert f"user_id={alice.id}" in ctx
@@ -953,6 +1177,71 @@ class TestAssigneeSelection:
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).one()
         assert task.assignee_ids == [bob.id]
+
+    @pytest.mark.parametrize("gone", ["left the carrier", "deactivated"])
+    async def test_a_member_who_is_gone_is_not_offered_or_assigned(
+        self, db: AsyncSession, gone: str
+    ):
+        """Membership is checked when it is recorded, not since: a task handed
+        to somebody who has gone notifies them of the carrier's work."""
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        alice = await _make_user(
+            db,
+            email="alice-gone@co.com",
+            first_name="Alice",
+            carrier_id=None if gone == "left the carrier" else CARRIER_ID,
+        )
+        if gone == "deactivated":
+            alice.is_active = False
+            await alice.save(db)
+        await add_member(db, conv.id, alice.id)
+        service, _ = _make_service(db)
+        agent = AsyncMock(
+            return_value=(
+                _output(
+                    ProposedTask(title="Follow up", dedup_key="f", assignee_id=alice.id)
+                ),
+                _usage(),
+            )
+        )
+
+        with (
+            patch.object(svc_mod, "analyse_conversation", new=agent),
+            patch.object(service, "_notify_assigned", AsyncMock()) as notify,
+        ):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        assert agent.await_args.kwargs["members_summary"] == ""
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == []
+        notify.assert_not_awaited()
+
+    async def test_a_conversation_assignee_who_left_is_not_used(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        carol = await _make_user(
+            db, email="carol-gone@co.com", first_name="Carol", carrier_id=None
+        )
+        conv.assignee_id = carol.id
+        await conv.save(db)
+        service, _ = _make_service(db)
+
+        with _patch_agent(_output(ProposedTask(title="Follow up", dedup_key="f"))):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == []
 
     async def test_no_members_leaves_assignee_null(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(db)
@@ -1055,6 +1344,276 @@ class TestAssigneeSelection:
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).one()
         assert task.assignee_ids == [bob.id]
+
+    async def test_group_with_no_members_creates_task_unassigned(
+        self, db: AsyncSession
+    ):
+        """GROUP channel with no staff member recorded (staff chat from Telegram
+        accounts never linked to the platform): nobody is being passed over, so
+        the task is created unassigned rather than dropped (ENG-778)."""
+        conv, msg = await _make_conversation_with_message(
+            db, content="Brake light out on truck 214, got a warning at the scale."
+        )
+        conv.telegram_chat_type = "supergroup"
+        await conv.save(db)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Repair brake light on truck 214",
+            dedup_key="repair-brake-light-214",
+            assignee_id=None,
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == []
+
+    @pytest.mark.parametrize("task_warranted", [True, False])
+    async def test_processed_log_carries_the_models_verdict(
+        self, db: AsyncSession, task_warranted: bool
+    ):
+        """A warranted task that was not created is findable from the one log
+        line every pass writes (ENG-778)."""
+        from structlog.testing import capture_logs
+
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        output = _output(None).model_copy(update={"task_warranted": task_warranted})
+
+        with _patch_agent(output), capture_logs() as logs:
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        (processed,) = [
+            e for e in logs if e["event"] == "conversation_analysis_processed"
+        ]
+        assert processed["task_warranted"] is task_warranted
+        assert processed["tasks_created"] == 0
+
+    async def test_group_falls_back_to_conversation_assignee_outside_members(
+        self, db: AsyncSession
+    ):
+        """GROUP channel: a person assigned the conversation owns its task even
+        when they are not a recorded member — that is not a guess."""
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        alice = await _make_user(db, email="alice-g3@co.com", first_name="Alice")
+        bob = await _make_user(db, email="bob-g3@co.com", first_name="Bob")
+        carol = await _make_user(db, email="carol-g3@co.com", first_name="Carol")
+        await add_member(db, conv.id, alice.id)
+        await add_member(db, conv.id, bob.id)
+        conv.telegram_chat_type = "group"
+        conv.assignee_id = carol.id
+        await conv.save(db)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Follow up", dedup_key="follow-up-group3", assignee_id=None
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == [carol.id]
+
+    @pytest.mark.parametrize("kind", ["direct", "group"])
+    async def test_prompt_without_members_still_asks_for_the_task(self, kind: str):
+        """The model read 'no members' as 'no task' and withheld every task in
+        groups nobody had linked (ENG-778). With no members listed, the prompt
+        must still ask for the task and must not make one conditional on an
+        owner."""
+        prompt = analysis_mod._format_prompt(
+            transcript="[telegram incoming] Driver: brake light out on 214",
+            prior_summary=None,
+            existing_tasks_summary="",
+            entity_context="",
+            members_summary="",
+            today=date(2026, 9, 28),
+            conversation_kind=kind,
+        )
+        assert "still create any task the content warrants" in prompt
+        for veto in ("create no task", "MUST be assigned", "never leave it"):
+            assert veto not in prompt
+        assert "The assignee NEVER decides whether a task exists" in (
+            analysis_mod._SYSTEM_PROMPT
+        )
+        assert "do NOT create the task at all" not in analysis_mod._SYSTEM_PROMPT
+
+
+# ---------------------------------------------------------------------------
+# Several output calls in one response
+# ---------------------------------------------------------------------------
+
+
+_SUMMARY_ARGS = {"is_significant": True, "summary": "Driver is stuck.", "task": None}
+_TASK_ARGS = {
+    "is_significant": True,
+    "summary": "Driver is stuck.",
+    "task": {"title": "Get Thomas a trailer", "dedup_key": "trailer-thomas"},
+}
+
+
+async def _run_with_output_calls(*calls: dict):
+    """Run a real agent whose one response makes these output calls, in order,
+    under the name pydantic-ai itself gives its output tool."""
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    def respond(_messages, info):
+        name = info.output_tools[0].name
+        return ModelResponse(parts=[ToolCallPart(name, args) for args in calls])
+
+    agent = Agent(FunctionModel(respond), output_type=ConversationAnalysisOutput)
+    return await agent.run("transcript")
+
+
+class TestTaskFromALaterOutputCall:
+    """Gemini sometimes answers in two output calls — summary, then task — and
+    a run keeps the first that passes validation: with nothing refusing the
+    first, as in these runs of a bare agent, the task is lost (ENG-778)."""
+
+    async def test_task_in_the_second_call_is_kept(self):
+        result = await _run_with_output_calls(_SUMMARY_ARGS, _TASK_ARGS)
+        # The premise: pydantic-ai itself keeps the first call and loses the task.
+        assert result.output.task is None
+
+        output = analysis_mod._task_from_a_later_output_call(result)
+
+        assert output.task is not None
+        assert output.task.title == "Get Thomas a trailer"
+
+    async def test_a_single_call_without_a_task_stays_without_one(self):
+        result = await _run_with_output_calls(_SUMMARY_ARGS)
+        assert analysis_mod._task_from_a_later_output_call(result).task is None
+
+    async def test_the_first_call_wins_when_it_has_a_task(self):
+        other = {**_TASK_ARGS, "task": {"title": "Other", "dedup_key": "other"}}
+        result = await _run_with_output_calls(_TASK_ARGS, other)
+        output = analysis_mod._task_from_a_later_output_call(result)
+        assert output.task.title == "Get Thomas a trailer"
+
+
+class TestWarrantedTaskIsRequired:
+    """An output saying a task is warranted with no task is sent back once
+    (ENG-778) — through the production agent, in the order Gemini does it:
+    roster round, then that output, then the corrected one."""
+
+    @pytest.fixture
+    def agent(self, monkeypatch):
+        monkeypatch.setattr(analysis_mod, "_agent_singleton", None)
+        monkeypatch.setattr(
+            analysis_mod,
+            "get_settings",
+            lambda: SimpleNamespace(GOOGLE_API_KEY="test-key"),
+        )
+        return analysis_mod._get_agent()
+
+    async def _analyse(self, agent, *outputs: dict):
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        requests: list = []
+        self.tools_offered: list[list[str]] = []
+
+        def respond(messages, info):
+            requests.append(messages[-1])
+            self.tools_offered.append(sorted(t.name for t in info.function_tools))
+            if len(requests) == 1:
+                tools = [ToolCallPart(t.name, {}) for t in info.function_tools]
+                return ModelResponse(parts=tools)
+            args = outputs[len(requests) - 2]
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+        async def roster():
+            return "- id=501, name=Thomas Jhonson"
+
+        with agent.override(model=FunctionModel(respond)):
+            output, _usage = await analyse_conversation(
+                transcript="[telegram] [incoming] Thomas: no trailer, stuck 3h",
+                prior_summary=None,
+                existing_tasks_summary="",
+                entity_context="",
+                members_summary="",
+                deps=analysis_mod.AnalysisDeps(roster, roster),
+                today=date(2026, 9, 28),
+                conversation_kind="group",
+            )
+        return output, requests
+
+    async def test_warranted_without_a_task_is_sent_back(self, agent):
+        output, requests = await self._analyse(
+            agent,
+            {**_SUMMARY_ARGS, "task_warranted": True},
+            {**_TASK_ARGS, "task_warranted": True},
+        )
+        assert output.task is not None
+        assert output.task.title == "Get Thomas a trailer"
+        assert len(requests) == 3
+        retry = requests[2].parts[0]
+        assert type(retry).__name__ == "RetryPromptPart"
+        assert "task_warranted=true" in str(retry.content)
+
+    async def test_not_warranted_without_a_task_is_accepted(self, agent):
+        output, requests = await self._analyse(
+            agent, {**_SUMMARY_ARGS, "task_warranted": False}
+        )
+        assert output.task is None
+        assert len(requests) == 2
+
+    async def test_still_without_a_task_after_the_send_back_is_accepted(self, agent):
+        """Refusing it a second time would fail the whole pass, summary and
+        closes included, over the one task."""
+        warranted = {**_SUMMARY_ARGS, "task_warranted": True}
+        output, requests = await self._analyse(agent, warranted, warranted)
+        assert output.task is None
+        assert output.summary == "Driver is stuck."
+        assert len(requests) == 3
+
+    async def test_a_refused_output_call_gives_way_to_the_next_one(self, agent):
+        """Two output calls in one response, the first saying a task is
+        warranted with none: the validator refuses it and pydantic-ai itself
+        takes the next — read off the run, before any recovery of ours — so no
+        request is spent sending it back."""
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        calls = [{**_SUMMARY_ARGS, "task_warranted": True}, _TASK_ARGS]
+        requests: list = []
+
+        def respond(_messages, info):
+            requests.append(1)
+            name = info.output_tools[0].name
+            return ModelResponse(parts=[ToolCallPart(name, args) for args in calls])
+
+        with agent.override(model=FunctionModel(respond)):
+            result = await agent.run("transcript")
+
+        assert result.output.task.title == "Get Thomas a trailer"
+        assert len(requests) == 1
+
+    async def test_the_roster_is_offered_on_the_first_request_only(self, agent):
+        """So the request after a lookup, and a send-back, can only answer."""
+        await self._analyse(
+            agent,
+            {**_SUMMARY_ARGS, "task_warranted": True},
+            {**_TASK_ARGS, "task_warranted": True},
+        )
+        roster = sorted(["_list_carrier_drivers", "_list_carrier_candidates"])
+        assert self.tools_offered == [roster, [], []]
 
 
 # ---------------------------------------------------------------------------

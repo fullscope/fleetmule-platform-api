@@ -34,7 +34,8 @@ Flow:
    whole roster every run. Also load the conversation's staff members (the
    people working it) — these are the candidate assignees for any task the run
    creates, listed in the prompt so the model can pick the best one.
-4. Run the combined agent (capped at one tool-call round, then output).
+4. Run the combined agent (at most one tool-call round, then output, which is
+   sent back once when it says a task is warranted and carries none).
 5. Persist the summary activity — only when the conversation is driver-linked
    and the model marked it significant. Persist each non-duplicate proposed
    task (+ assignee + subtasks + downloaded files). The assignee the model
@@ -57,8 +58,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from typing import NamedTuple
 
 import structlog
+from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_memory import CarrierMemory, CarrierMemorySource
@@ -74,6 +77,7 @@ from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_message import ContentType, UcMessage
 from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.services import (
     agent_task_service,
     audit_service,
@@ -82,6 +86,7 @@ from fleetmule_core.services import (
     hiring_service,
     notification_service,
 )
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -105,6 +110,7 @@ from src.services.unifiedchat_service.usage_tracking import (
     track_conversation_analysis_tokens,
 )
 from src.utils.email_quotes import strip_quoted_reply
+from src.utils.service_accounts import not_service_account
 
 logger = structlog.get_logger(__name__)
 
@@ -195,9 +201,55 @@ _CANDIDATE_STAGES = frozenset(
 _ROSTER_LIMIT = 200
 
 
+# The length ``tasks.ai_dedup_key`` holds, read off the column rather than
+# restated, so a scoped key can never outgrow it.
+_TASK_KEY_MAX_LENGTH = Task.__table__.c.ai_dedup_key.type.length
+
+
+def _task_key(conversation_id: int, key: str | None) -> str:
+    """The ``ai_dedup_key`` an analysis task is stored and compared under.
+
+    The model's slug names a piece of work within one conversation, and is
+    compared against that conversation's tasks only. ``ai_dedup_key`` is unique
+    per carrier among open tasks, though, so a bare slug another conversation
+    already held — two chats about one truck, or just "follow-up" — failed the
+    insert and the whole pass with it. Prefixing the conversation keeps them
+    apart; the prefix is terse because task auto-close matches keywords as
+    substrings of the key.
+
+    Takes a bare slug or a stored key, so every comparison goes through here:
+    a key stored before the prefix existed maps to the same value as its slug.
+    """
+    prefix = f"c{conversation_id}:"
+    slug = (key or "").strip().lower().removeprefix(prefix)
+    return f"{prefix}{slug}"[:_TASK_KEY_MAX_LENGTH] if slug else ""
+
+
+def _task_slug(conversation_id: int, key: str | None) -> str:
+    """The model-facing slug of a stored key — what the prompt lists as ``key=``."""
+    return _task_key(conversation_id, key).removeprefix(f"c{conversation_id}:")
+
+
+class _PriorAiTasks(NamedTuple):
+    """The conversation's earlier AI tasks, as dedup keys and prompt listings."""
+
+    open_keys: set[str]
+    open_summary: str
+    closed_keys: set[str]
+    closed_summary: str
+
+
+_NO_PRIOR_AI_TASKS = _PriorAiTasks(set(), "", set(), "")
+
+
 def _as_utc(value: datetime) -> datetime:
     """``value`` as an aware UTC instant; a naive one is taken to be UTC."""
     return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _stamp(value: datetime) -> str:
+    """An instant in UTC, for the model to set against the transcript's times."""
+    return f"{_as_utc(value):%Y-%m-%d %H:%M} UTC"
 
 
 class ConversationAnalysisService:
@@ -309,20 +361,22 @@ class ConversationAnalysisService:
         # Task-only context (existing tasks, entity roster, member assignees) is
         # built only when task creation is enabled — the summary-only run does
         # not use it, so loading it would be wasted DB work and prompt tokens.
-        existing_keys: set[str] = set()
-        existing_summary = ""
+        prior_tasks = _NO_PRIOR_AI_TASKS
         entity_context = ""
         members_summary = ""
         carrier_memories_summary = ""
         carrier_mem_keys: set[str] = set()
         member_ids: set[int] = set()
+        conversation_assignee_id: int | None = None
         deps: AnalysisDeps | None = None
         if tasks_enabled:
-            existing_keys, existing_summary = await self._load_existing_ai_tasks(
-                conversation_id
+            prior_tasks = await self._load_prior_ai_tasks(
+                conversation_id, carrier_id, since=messages[0].created_at
             )
             entity_context = await self._build_entity_context(carrier_id, driver)
-            members = await self._load_conversation_members(conversation_id)
+            members, conversation_assignee_id = await self._load_assignee_pool(
+                conversation, carrier_id
+            )
             members_summary = self._format_members_context(members)
             member_ids = {m.id for m in members}
             (
@@ -340,7 +394,8 @@ class ConversationAnalysisService:
             output, usage = await analyse_conversation(
                 transcript=transcript,
                 prior_summary=prior_summary,
-                existing_tasks_summary=existing_summary,
+                existing_tasks_summary=prior_tasks.open_summary,
+                closed_tasks_summary=prior_tasks.closed_summary,
                 entity_context=entity_context,
                 members_summary=members_summary,
                 deps=deps,
@@ -388,22 +443,30 @@ class ConversationAnalysisService:
         skipped_group_unassignable = False
         proposed = output.task
         if proposed is not None:
-            key = self._normalize_key(proposed.dedup_key)
-            if key and key in existing_keys:
+            key = _task_key(conversation_id, proposed.dedup_key)
+            if key and key in prior_tasks.open_keys:
                 logger.info(
                     "conversation_analysis_skip_duplicate_task",
                     conversation_id=conversation_id,
                     dedup_key=key,
                 )
+            elif key and key in prior_tasks.closed_keys:
+                logger.info(
+                    "conversation_analysis_skip_closed_task",
+                    conversation_id=conversation_id,
+                    dedup_key=key,
+                )
             else:
                 assigned_to = self._resolve_assignee(
-                    proposed.assignee_id, member_ids, conversation, conversation_kind
+                    proposed.assignee_id,
+                    member_ids=member_ids,
+                    conversation_assignee_id=conversation_assignee_id,
+                    conversation_kind=conversation_kind,
+                    conversation_id=conversation_id,
                 )
-                # Group channels: only create a task we can assign to a specific
-                # member. An ambiguous owner (no assignee resolved) means we drop
-                # the task rather than persist an unassigned/guessed one. Direct
-                # conversations always resolve an assignee (see _resolve_assignee).
-                if conversation_kind == "group" and assigned_to is None:
+                # Group channels: drop a task whose owner is ambiguous rather
+                # than persist a guessed one (see _owner_ambiguous).
+                if self._owner_ambiguous(assigned_to, member_ids, conversation_kind):
                     skipped_group_unassignable = True
                     logger.info(
                         "conversation_analysis_skip_group_task_no_assignee",
@@ -475,6 +538,9 @@ class ConversationAnalysisService:
             conversation_kind=conversation_kind,
             summary_added=activity is not None,
             proposed_tasks=1 if output.task is not None else 0,
+            # The model's own verdict, apart from what became of it: true
+            # beside tasks_created=0 is a task it judged due and none was made.
+            task_warranted=output.task_warranted,
             tasks_created=created_count,
             voice_messages_processed=voice_processed,
             voice_reviews_raised=voice_reviews,
@@ -486,7 +552,7 @@ class ConversationAnalysisService:
             # created — the key signal when proposed_tasks=0 (model declined vs.
             # already covered by an existing task).
             task_reasoning=output.reasoning,
-            existing_open_task_count=len(existing_keys),
+            existing_open_task_count=len(prior_tasks.open_keys),
             messages_analysed=len(messages),
             memories_created=mem_created,
             memories_updated=mem_updated,
@@ -629,20 +695,38 @@ class ConversationAnalysisService:
 
         return "\n\n".join(sections)
 
-    async def _load_conversation_members(self, conversation_id: int) -> list[User]:
-        """Load the conversation's staff members (the task's assignee pool).
+    async def _load_assignee_pool(
+        self, conversation: UcConversation, carrier_id: int
+    ) -> tuple[list[User], int | None]:
+        """The people a task here may go to: members, and the conversation's assignee.
 
         Members are the carrier users actively working the conversation (anyone
-        who sent an outgoing message, answered a call, or was added manually).
-        Returned in assignment order (oldest first), matching the order
-        ``list_member_user_ids`` yields. Empty when the conversation has none.
+        who sent an outgoing message, answered a call, or was added manually),
+        in assignment order (oldest first), as ``list_member_user_ids`` yields
+        them. The assignee is ``None`` when the conversation has none.
+
+        Both are checked when they are written, not since: somebody who has left
+        the carrier stays a member and can stay the assignee, and a task handed
+        to them notifies them of the carrier's work and is seen by nobody it
+        was meant for. So each counts only while they are still an active
+        person at *carrier_id*.
         """
-        user_ids = await list_member_user_ids(self.db, conversation_id)
-        if not user_ids:
-            return []
-        result = await self.db.exec(select(User).where(User.id.in_(user_ids)))
-        by_id = {u.id: u for u in result.all()}
-        return [by_id[uid] for uid in user_ids if uid in by_id]
+        member_ids = await list_member_user_ids(self.db, conversation.id)
+        candidates = {*member_ids, conversation.assignee_id} - {None}
+        if not candidates:
+            return [], None
+        result = await self.db.exec(
+            select(User)
+            .join(UserCarrierRole, UserCarrierRole.user_id == User.id)
+            .where(UserCarrierRole.carrier_id == carrier_id)
+            .where(User.id.in_(candidates))  # type: ignore[attr-defined]
+            .where(User.is_active.is_(True))  # type: ignore[attr-defined]
+            .where(not_service_account())
+        )
+        staff = {u.id: u for u in result.all()}
+        members = [staff[uid] for uid in member_ids if uid in staff]
+        assignee_id = conversation.assignee_id
+        return members, assignee_id if assignee_id in staff else None
 
     @staticmethod
     def _format_members_context(members: Sequence[User]) -> str:
@@ -666,9 +750,11 @@ class ConversationAnalysisService:
     def _resolve_assignee(
         self,
         proposed_id: int | None,
+        *,
         member_ids: set[int],
-        conversation: UcConversation,
+        conversation_assignee_id: int | None,
         conversation_kind: str,
+        conversation_id: int,
     ) -> int | None:
         """Pick the task's assignee, authoritatively constrained to members.
 
@@ -678,38 +764,58 @@ class ConversationAnalysisService:
         assignee if they are a member, then to the sole member when there is no
         ambiguity.
 
+        Past the members, the conversation's own assignee owns the task in
+        either kind, member or not: a person picked them for this thread. Both
+        arrive already limited to people still at the carrier
+        (``_load_assignee_pool``).
+
         Direct vs group policy (requirements 4–6):
         - ``direct`` (phone call, email, SMS, private Telegram): ALWAYS resolve an
-          assignee — never return None. If no member matches, fall back to the
-          conversation's own assignee (even if not a recorded member), then to a
-          deterministic member pick. Only genuinely empty conversations (no
-          members and no conversation assignee) yield None.
-        - ``group`` (Telegram group/supergroup/channel): return None when the
-          owner is ambiguous; the caller then DROPS the task rather than guess.
+          assignee when there is anyone to pick, falling back to a deterministic
+          member pick. Only a conversation with no members and no assignee
+          yields None.
+        - ``group`` (Telegram group/supergroup/channel): return None rather than
+          pick between several members; ``_owner_ambiguous`` then decides
+          whether the task is dropped.
         """
         if proposed_id is not None and proposed_id in member_ids:
             return proposed_id
         if proposed_id is not None:
             logger.info(
                 "conversation_analysis_assignee_not_member",
-                conversation_id=conversation.id,
+                conversation_id=conversation_id,
                 proposed_assignee_id=proposed_id,
             )
-        if conversation.assignee_id in member_ids:
-            return conversation.assignee_id
+        if conversation_assignee_id in member_ids:
+            return conversation_assignee_id
         if len(member_ids) == 1:
             return next(iter(member_ids))
+        if conversation_assignee_id is not None:
+            return conversation_assignee_id
 
         # Direct conversations must always assign — reach past strict membership.
-        if conversation_kind == "direct":
-            if conversation.assignee_id is not None:
-                return conversation.assignee_id
-            if member_ids:
-                # Deterministic best-effort pick (lowest user id) so retries are
-                # stable; a 1:1 thread rarely has more than one member anyway.
-                return min(member_ids)
+        if conversation_kind == "direct" and member_ids:
+            # Deterministic best-effort pick (lowest user id) so retries are
+            # stable; a 1:1 thread rarely has more than one member anyway.
+            return min(member_ids)
 
         return None
+
+    @staticmethod
+    def _owner_ambiguous(
+        assignee_id: int | None, member_ids: set[int], conversation_kind: str
+    ) -> bool:
+        """Whether a group task goes undone for want of an owner (requirement 6).
+
+        Ambiguous means several staff members could own it and nothing picks
+        one, so any pick would be a guess. A group with no member recorded is
+        not that. Staff chatting from a Telegram account they never linked to
+        the platform are not recorded, so a carrier whose staff all work that
+        way has no members in any group, and dropping there dropped every
+        task those groups raised. Such a task is created unassigned, where the
+        carrier's owners and admins see it.
+        """
+        return conversation_kind == "group" and assignee_id is None and bool(member_ids)
 
     async def _format_driver_roster(self, carrier_id: int) -> str:
         """Tool body for ``list_carrier_drivers``: the carrier's active drivers.
@@ -758,24 +864,77 @@ class ConversationAnalysisService:
         bits.append(f"stage={d.lifecycle_stage}")
         return "- " + ", ".join(bits)
 
-    async def _load_existing_ai_tasks(
-        self, conversation_id: int
-    ) -> tuple[set[str], str]:
-        """Return ``(open_dedup_keys, prompt_summary)`` for prior AI tasks."""
-        result = await self.db.exec(
+    async def _load_prior_ai_tasks(
+        self, conversation_id: int, carrier_id: int, *, since: datetime
+    ) -> _PriorAiTasks:
+        """This conversation's earlier AI tasks: the open ones, and those closed.
+
+        Open tasks are what the model must not duplicate. Closed ones are the
+        tasks done, removed or deleted that were created no earlier than
+        *since*, the oldest message this pass reads, and so may have come from
+        those very messages. A pass re-reads a conversation's recent messages
+        whatever earlier passes made of them — every pass, where no summary
+        bounds the window — so without these a task somebody finished or
+        deleted comes back on the next message in the thread.
+
+        A deleted task leaves no row: its key is read off the ``task.deleted``
+        entry the delete route records.
+        """
+        base = (
             select(Task)
             .where(Task.source_conversation_id == conversation_id)
             .where(Task.created_source == TaskCreatedSource.ai_agent)
-            .where(Task.status.in_(_OPEN_STATUSES))  # type: ignore[attr-defined]
             .order_by(desc(Task.created_at))
         )
-        tasks = list(result.all())
+        is_open = Task.status.in_(_OPEN_STATUSES)  # type: ignore[attr-defined]
+        open_tasks = (await self.db.exec(base.where(is_open))).all()
+        closed_tasks = (
+            await self.db.exec(base.where(~is_open).where(Task.created_at >= since))
+        ).all()
+        origin = AuditLog.metadata_["source_conversation_id"]  # type: ignore[index]
+        deletions = (
+            await self.db.exec(
+                select(AuditLog)
+                .where(AuditLog.client_id == carrier_id)
+                .where(AuditLog.action == "task.deleted")
+                .where(AuditLog.created_at >= since)
+                .where(origin.as_integer() == conversation_id)
+                .order_by(desc(AuditLog.created_at))
+            )
+        ).all()
+
+        open_keys, open_lines = self._list_tasks(conversation_id, open_tasks)
+        closed_keys, closed_lines = self._list_tasks(
+            conversation_id, closed_tasks, closed=True
+        )
+        for entry in deletions:
+            meta = entry.metadata_ or {}
+            key = _task_key(conversation_id, meta.get("ai_dedup_key"))
+            if not key:
+                continue
+            closed_keys.add(key)
+            if len(closed_lines) < MAX_EXISTING_TASKS_FOR_PROMPT:
+                closed_lines.append(
+                    f"- (key={_task_slug(conversation_id, key)}) "
+                    f"{meta.get('title') or ''} — deleted {_stamp(entry.created_at)}"
+                )
+        return _PriorAiTasks(
+            open_keys, "\n".join(open_lines), closed_keys, "\n".join(closed_lines)
+        )
+
+    @staticmethod
+    def _list_tasks(
+        conversation_id: int, tasks: Sequence[Task], *, closed: bool = False
+    ) -> tuple[set[str], list[str]]:
+        """``(keys, prompt lines)`` for *tasks*, newest first.
+
+        Every key is kept for dedup; only the newest few are listed, to bound
+        the prompt. A *closed* task's line ends with its status and when.
+        """
         keys: set[str] = set()
         lines: list[str] = []
-        # Tasks come newest-first; keep every key for dedup but only list the
-        # latest few in the prompt to bound context size.
         for t in tasks:
-            key = self._normalize_key(t.ai_dedup_key)
+            key = _task_key(conversation_id, t.ai_dedup_key)
             if key:
                 keys.add(key)
             if len(lines) >= MAX_EXISTING_TASKS_FOR_PROMPT:
@@ -785,8 +944,13 @@ class ConversationAnalysisService:
                 if t.linked_entity_type
                 else ""
             )
-            lines.append(f"- (key={t.ai_dedup_key or 'none'}) {t.title}{entity}")
-        return keys, "\n".join(lines)
+            slug = _task_slug(conversation_id, key) or "none"
+            line = f"- (key={slug}) {t.title}{entity}"
+            if closed:
+                closed_at = t.completed_at or t.updated_at
+                line += f" — {t.status.value} {_stamp(closed_at)}"
+            lines.append(line)
+        return keys, lines
 
     async def _load_carrier_memories(self, carrier_id: int) -> tuple[set[str], str]:
         """Return ``(existing_keys, prompt_summary)`` for the carrier's knowledge.
@@ -914,9 +1078,7 @@ class ConversationAnalysisService:
         so the timeline reads "Molly (AI Assistant) closed this task". Returns how
         many tasks were closed. Unknown keys are ignored.
         """
-        wanted = {
-            self._normalize_key(k) for k in resolved_keys if self._normalize_key(k)
-        }
+        wanted = {_task_key(conversation_id, k) for k in resolved_keys} - {""}
         if not wanted:
             return 0
 
@@ -929,12 +1091,11 @@ class ConversationAnalysisService:
         now = datetime.now(UTC)
         closed = 0
         for task in result.all():
-            key = self._normalize_key(task.ai_dedup_key)
-            if key not in wanted:
+            if _task_key(conversation_id, task.ai_dedup_key) not in wanted:
                 continue
             # Somebody has to listen to the recording: a later message that
             # seems to cover it is not evidence that anyone did.
-            if voice_transcription.is_review_task_key(key):
+            if voice_transcription.is_review_task_key(task.ai_dedup_key):
                 logger.info(
                     "conversation_analysis_voice_review_not_autoclosed",
                     conversation_id=conversation_id,
@@ -1011,7 +1172,7 @@ class ConversationAnalysisService:
         review somebody finished would be raised again on the next message.
 
         Assigned like any other task here, with one exception to the group
-        rule. A group task nobody can be picked for is dropped, because a group
+        rule. A group task whose owner is ambiguous is dropped, because a group
         is where Molly would otherwise file every passing remark as work. That
         is the right trade for an unclear message and the wrong one for a
         possible accident: a safety review is raised unassigned rather than
@@ -1032,18 +1193,26 @@ class ConversationAnalysisService:
 
         # Loaded here: the caller loads members further down, behind early
         # returns this step must not wait on.
-        member_ids = {
-            u.id for u in await self._load_conversation_members(conversation.id)
-        }
+        members, conversation_assignee_id = await self._load_assignee_pool(
+            conversation, carrier_id
+        )
+        member_ids = {u.id for u in members}
         conversation_kind = self._conversation_kind(conversation)
         default_name = self._default_sender_name(contact, driver)
         raised = 0
         for m, record in owed:
             safety = bool(record.get("safety_concern"))
             assignee_id = self._resolve_assignee(
-                None, member_ids, conversation, conversation_kind
+                None,
+                member_ids=member_ids,
+                conversation_assignee_id=conversation_assignee_id,
+                conversation_kind=conversation_kind,
+                conversation_id=conversation.id,
             )
-            if assignee_id is None and conversation_kind == "group" and not safety:
+            if (
+                self._owner_ambiguous(assignee_id, member_ids, conversation_kind)
+                and not safety
+            ):
                 logger.info(
                     "conversation_analysis_skip_voice_review_no_assignee",
                     conversation_id=conversation.id,
@@ -1320,6 +1489,8 @@ class ConversationAnalysisService:
         assignee_id: int | None,
         message_by_id: dict[int, UcMessage],
     ) -> Task | None:
+        """Create the proposed task; ``None`` when a concurrent pass got there first."""
+        conversation_id = conversation.id
         # AI tasks always carry a deadline — fall back to a near-term default
         # when the model could not derive one from the conversation.
         due_date = proposed.due_date or (
@@ -1332,7 +1503,7 @@ class ConversationAnalysisService:
         if source_message_id is not None and source_message_id not in message_by_id:
             logger.info(
                 "conversation_analysis_source_message_not_in_batch",
-                conversation_id=conversation.id,
+                conversation_id=conversation_id,
                 proposed_source_message_id=source_message_id,
             )
             source_message_id = None
@@ -1350,11 +1521,31 @@ class ConversationAnalysisService:
             assignee_ids=[assignee_id] if assignee_id is not None else [],
             created_by=None,
             created_source=TaskCreatedSource.ai_agent,
-            source_conversation_id=conversation.id,
+            source_conversation_id=conversation_id,
             source_message_id=source_message_id,
             ai_dedup_key=dedup_key or None,
         )
-        await task.save(self.db)
+        # The key is scoped to this conversation, so the only open task that
+        # can already hold it is one a concurrent pass over the same messages
+        # just created: that is this task, and the loser skips it.
+        await self.db.flush()
+        try:
+            async with self.db.begin_nested():
+                self.db.add(task)
+                await self.db.flush()
+        except IntegrityError:
+            holder = await self._open_ai_task_with_key(carrier_id, dedup_key)
+            if holder is None:
+                raise
+            logger.info(
+                "conversation_analysis_task_lost_race",
+                conversation_id=conversation_id,
+                dedup_key=dedup_key,
+                task_id=holder,
+            )
+            return None
+        await self.db.commit()
+        await self.db.refresh(task)
 
         # Record provenance in the task history so it reads "Molly (AI Assistant)
         # created this task". Best-effort — a history write must not fail the run.
@@ -1368,7 +1559,7 @@ class ConversationAnalysisService:
                 target_id=task.id,
                 client_id=carrier_id,
                 metadata={
-                    "source_conversation_id": conversation.id,
+                    "source_conversation_id": conversation_id,
                     "dedup_key": dedup_key or None,
                     "assignee_id": assignee_id,
                     "created_source": TaskCreatedSource.ai_agent.value,
@@ -1414,6 +1605,20 @@ class ConversationAnalysisService:
             await self._notify_assigned(task, carrier_id, assignee_id)
 
         return task
+
+    async def _open_ai_task_with_key(
+        self, carrier_id: int, dedup_key: str | None
+    ) -> int | None:
+        """Id of the carrier's open task holding *dedup_key*, if any."""
+        if not dedup_key:
+            return None
+        result = await self.db.exec(
+            select(Task.id)
+            .where(Task.client_id == carrier_id)
+            .where(Task.ai_dedup_key == dedup_key)
+            .where(Task.status.in_(_OPEN_STATUSES))  # type: ignore[attr-defined]
+        )
+        return result.first()
 
     async def _track_usage(
         self,

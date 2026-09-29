@@ -10,7 +10,12 @@ from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.dispute import Dispute, Lawyer
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.subtask import Subtask
-from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
+from fleetmule_core.models.task import (
+    Task,
+    TaskCreatedSource,
+    TaskPriority,
+    TaskStatus,
+)
 from fleetmule_core.models.task_attachment import TaskAttachment
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services import audit_service, notification_service
@@ -699,6 +704,13 @@ async def delete_task(
             )
         title = task.title
         task_id = task.id
+        metadata: dict = {"title": title}
+        # The row goes, and inbox analysis re-reads a conversation's recent
+        # messages on every pass: the key and conversation recorded here are
+        # what stop it raising the task somebody just deleted again.
+        if task.created_source == TaskCreatedSource.ai_agent:
+            metadata["ai_dedup_key"] = task.ai_dedup_key
+            metadata["source_conversation_id"] = task.source_conversation_id
         await audit_service.record(
             db,
             actor=current_user,
@@ -706,7 +718,7 @@ async def delete_task(
             target_type="task",
             target_id=task_id,
             client_id=task.client_id,
-            metadata={"title": title},
+            metadata=metadata,
         )
         # Use db.delete + single commit to keep audit + delete atomic
         # (CRUDMixin.delete commits internally, which would split the transaction)
