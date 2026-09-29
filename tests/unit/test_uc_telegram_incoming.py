@@ -351,6 +351,54 @@ class TestTelegramProcessMessageAttributes:
         assert reply["text"] == "beach"
         assert reply["has_photo"] is True
 
+    async def test_reply_to_rich_message_quotes_its_text(self):
+        """A reply to one of Molly's rich-message answers quotes that answer,
+        not an empty box."""
+        dispatcher = mock_dispatcher()
+        svc = _service(dispatcher=dispatcher)
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+        create_mock = AsyncMock(return_value=msg)
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 1, "first_name": "A"},
+                    "text": "thanks",
+                    "message_id": 70,
+                    "reply_to_message": {
+                        "message_id": 69,
+                        "from": {"first_name": "Molly", "last_name": "Fleetmule"},
+                        "rich_message": {
+                            "blocks": [
+                                {"type": "paragraph", "text": ["Got the Google Doc!"]}
+                            ]
+                        },
+                    },
+                }
+            )
+
+        reply = create_mock.call_args[1]["content_attributes"]["reply_to_message"]
+        assert reply["sender_name"] == "Molly Fleetmule"
+        assert reply["text"] == "Got the Google Doc!"
+
     async def test_quote_stored_in_content_attributes(self):
         dispatcher = mock_dispatcher()
         svc = _service(dispatcher=dispatcher)
