@@ -2516,15 +2516,10 @@
             ]
           },
           "email": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Email"
+            "description": "Driver's email address. Required — the driver signs in to the driver portal with it, and it is how their application is matched to this record. Ask for it if you do not have it.",
+            "format": "email",
+            "title": "Email",
+            "type": "string"
           },
           "emergency_contact": {
             "anyOf": [
@@ -2830,6 +2825,7 @@
         },
         "required": [
           "client_id",
+          "email",
           "first_name",
           "last_name"
         ],
@@ -3615,15 +3611,10 @@
             ]
           },
           "email": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Email"
+            "description": "Driver's email address. Required — the driver signs in to the driver portal with it, and it is how their application is matched to this record. Ask for it if you do not have it.",
+            "format": "email",
+            "title": "Email",
+            "type": "string"
           },
           "emergency_contact": {
             "anyOf": [
@@ -3929,6 +3920,7 @@
         },
         "required": [
           "client_id",
+          "email",
           "first_name",
           "last_name"
         ],
@@ -22768,6 +22760,26 @@
             "title": "Env",
             "x-param-in": "query"
           },
+          "exclude_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "active",
+                  "inactive",
+                  "maintenance",
+                  "out_of_service"
+                ],
+                "title": "VehicleStatus",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Leave out units in this status. The complement of ``status``, for the lists that are not one status: the fleet's in-service units are everything that is not ``inactive``, since a unit on ``maintenance`` or ``out_of_service`` is still the carrier's.",
+            "title": "Exclude Status",
+            "x-param-in": "query"
+          },
           "has_chains": {
             "anyOf": [
               {
@@ -32303,6 +32315,17 @@
               }
             ],
             "title": "Mvr Release Consent"
+          },
+          "no_previous_employment": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "No Previous Employment"
           },
           "other_compensated_work_consent": {
             "anyOf": [

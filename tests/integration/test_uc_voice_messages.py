@@ -694,6 +694,13 @@ class TestVoiceReview:
         """The ticket's case: an Uzbek voice note nobody could follow, which
         sounds like an accident, in a group with no clear owner."""
         conv, msg = await _voice_conversation(db)
+        # Two members and nothing to pick between them: the ambiguity the group
+        # rule drops a task for, so only the safety exemption can raise this.
+        for name in ("Alice", "Bob"):
+            staff = await _make_user(
+                db, email=f"{name.lower()}-safety@co.com", first_name=name
+            )
+            await add_member(db, conv.id, staff.id)
         heard = _heard(
             clarity="unintelligible",
             transcript="",
@@ -712,8 +719,8 @@ class TestVoiceReview:
         assert task.priority == TaskPriority.urgent
         assert task.status == TaskStatus.todo
         assert task.due_date == datetime.now(UTC).date()
-        # A group with nobody to pick: raised anyway, because a possible
-        # accident is not the kind of task the group rule exists to drop.
+        # An ambiguous owner: raised anyway, because a possible accident is
+        # not the kind of task the group rule exists to drop.
         assert task.assignee_ids == []
         assert task.title == (
             "Possible safety issue: listen to Akbar's voice message in Wenz Drivers"
@@ -734,10 +741,29 @@ class TestVoiceReview:
         assert payload["tasks_created"] == 1
         assert "[POSSIBLE SAFETY CONCERN" in agent.await_args.kwargs["transcript"]
 
-    async def test_unclear_message_in_a_group_with_no_owner_is_not_raised(
+    async def test_unclear_message_in_a_group_with_no_members_is_raised_unassigned(
+        self, db: AsyncSession
+    ):
+        """Nobody recorded in the group is not an ambiguous owner — nobody is
+        being passed over — so the review is raised with no assignee."""
+        conv, msg = await _voice_conversation(db)
+        with _patch_fetch(), _patch_hear(_heard(clarity="partial", transcript="…")):
+            await _run(db, conv, msg)
+
+        task = (await _tasks(db, conv))[0]
+        assert task.assignee_ids == []
+        assert task.module == "unifiedchat"
+        assert task.priority == TaskPriority.normal
+
+    async def test_unclear_message_in_a_group_with_an_ambiguous_owner_is_not_raised(
         self, db: AsyncSession
     ):
         conv, msg = await _voice_conversation(db)
+        for name in ("Alice", "Bob"):
+            staff = await _make_user(
+                db, email=f"{name.lower()}-unclear@co.com", first_name=name
+            )
+            await add_member(db, conv.id, staff.id)
         with _patch_fetch(), _patch_hear(_heard(clarity="partial")):
             await _run(db, conv, msg)
         assert await _tasks(db, conv) == []
@@ -908,7 +934,7 @@ class TestVoiceReview:
                 {"conversation_id": conv.id, "trigger_message_id": msg.id}
             )
         keys = sorted(t.ai_dedup_key for t in await _tasks(db, conv))
-        assert keys == ["call-driver", vt.review_task_key(msg.id)]
+        assert keys == [f"c{conv.id}:call-driver", vt.review_task_key(msg.id)]
 
 
 class TestVoiceBacklog:
