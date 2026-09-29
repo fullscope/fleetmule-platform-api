@@ -372,6 +372,24 @@ it by merging the pin bump, which is what the merge order in the PR says.
 
 Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
 
+`document_exports.router` (`/carriers/{client_id}/documents/exports`) is untagged
+for a different reason: it zips every stored file a carrier holds, by category,
+and handing a model a link to the whole set is not a tool anyone has decided to
+give it — its three operations are in `CRITICAL_OPERATION_IDS`. It is mounted
+**before** `documents.router`, whose `/{document_id}` routes would otherwise
+claim the `exports` segment. The zip is built by
+`tasks/document_export.build_document_export` and downloaded from a presigned
+URL, not streamed from the request: the web app authenticates with a bearer
+header, so a streamed response could only arrive as an in-memory blob, and a
+whole carrier's files are the size at which that tab dies. **One export runs at a
+time, platform-wide**: the build holds a default-queue slot for up to half an
+hour, and that queue is a two-slot worker shared with notifications and the
+event relay. Job state is Redis-only (`services/document_export.py`) and
+expires after 24 hours, with the zip; the hourly `sweep_document_exports` beat
+deletes the objects under `document-exports/`. An active job older than the
+slot's TTL reads as failed, since a lost message or a killed worker would
+otherwise show "preparing" for the whole day.
+
 `scheduled_tasks.brief_router` uses that same pattern as a **security**
 boundary rather than a usability one, and the distinction matters. It carries
 the daily brief's enable/disable route: the brief is seeded paused

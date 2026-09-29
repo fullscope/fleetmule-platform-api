@@ -23,10 +23,13 @@ class FakeRedis:
     async def mget(self, keys):
         return [self.kv.get(k) for k in keys]
 
-    async def set(self, key, value, ex=None):
+    async def set(self, key, value, ex=None, nx=False):
+        if nx and key in self.kv:
+            return None
         self.kv[key] = value
         if ex is not None:
             self.ttls[key] = ex
+        return True
 
     async def delete(self, key):
         self.kv.pop(key, None)

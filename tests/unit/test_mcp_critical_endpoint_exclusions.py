@@ -109,6 +109,13 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         # carrier scope of its own.
         "get_portal_login_setup",
         "submit_portal_login_setup",
+        # document export — one call builds a zip of every file the carrier
+        # holds and the reads hand back a link to it. Nobody has decided to
+        # give a model that, and the start holds the platform's single export
+        # slot for up to half an hour.
+        "start_document_export",
+        "get_document_export",
+        "get_latest_document_export",
     }
 )
 
