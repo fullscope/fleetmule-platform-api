@@ -82,6 +82,13 @@ class TestNormalizePortalVehicle:
         norm = _normalize_portal_vehicle({})
         assert all(v is None for v in norm.values())
 
+    def test_model_year_drops_thousands_separator(self):
+        assert _normalize_portal_vehicle({"model_year": "2,018"})["model_year"] == "2018"
+        assert _normalize_portal_vehicle({"ModelYear": 2018})["model_year"] == "2018"
+        # Not a four-digit year once unformatted → kept exactly as the portal sent it.
+        assert _normalize_portal_vehicle({"model_year": "18"})["model_year"] == "18"
+        assert _normalize_portal_vehicle({"model_year": "12,345"})["model_year"] == "12,345"
+
     def test_make_falls_back_through_candidates(self):
         # MakeDescription missing → falls back to Make, then make.
         assert _normalize_portal_vehicle({"Make": "Peterbilt"})["make"] == "Peterbilt"
