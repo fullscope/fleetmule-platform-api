@@ -21,7 +21,11 @@ from fleetmule_core.models.chat import ChatConversation, ChatMessage
 from fleetmule_core.models.user import User
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.services.chat.attachments import build_attached_file_resolver
+from src.services.chat.attachments import (
+    ChatFileOffer,
+    build_attached_file_resolver,
+    note_block,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -156,3 +160,52 @@ class TestResolvingAFileFromAnEarlierTurn:
 
         assert resolved is None
         s3.return_value.download_object.assert_not_called()
+
+
+class TestTheModelCopiesTheWholeNote:
+    """File tools ask for the reference "copied exactly from the attachment
+    note", and the model copies the note. Production sent the whole block to
+    ``scan_candidate_cdl`` and it was refused as never offered (ENG-912)."""
+
+    @staticmethod
+    def _offer(reference: str = "web-abc123") -> ChatFileOffer:
+        return ChatFileOffer(
+            reference=reference,
+            filename="cdl, front.jpg",
+            mime="image/jpeg",
+            s3_key=None,
+            content=b"JPEG",
+        )
+
+    @classmethod
+    def _spellings(cls, reference: str) -> list[str]:
+        """What the model passed back, built from the note the model was shown."""
+        note = note_block(cls._offer(reference))
+        body = note[note.index("file_id=") : -1]
+        return [note, body, f"file_id={reference}", f" {reference} ", reference]
+
+    @pytest.mark.parametrize("index", range(5))
+    async def test_each_spelling_resolves_the_offered_file(self, index: int):
+        resolver = build_attached_file_resolver(
+            [self._offer()], conversation_id=uuid.uuid4()
+        )
+
+        result = await resolver(self._spellings("web-abc123")[index])
+
+        assert result == (b"JPEG", "cdl, front.jpg", "image/jpeg")
+
+    @pytest.mark.parametrize("index", range(5))
+    async def test_a_note_naming_a_file_never_offered_is_still_refused(
+        self, index: int
+    ):
+        """Unwrapping must not widen what resolves: the id inside is checked."""
+        resolver = build_attached_file_resolver(
+            [self._offer()], conversation_id=uuid.uuid4()
+        )
+        lookup = AsyncMock(return_value=None)
+
+        with patch("src.services.chat.attachments._lookup_earlier_turn", lookup):
+            result = await resolver(self._spellings("web-someone-elses")[index])
+
+        assert result is None
+        assert lookup.await_args.args[0] == "web-someone-elses"
