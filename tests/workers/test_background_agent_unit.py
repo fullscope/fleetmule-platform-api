@@ -617,6 +617,8 @@ class TestFailurePaths:
         (message,) = _added_models(mock_db, ChatMessage)
         assert "failed" in message.content
         assert "deactivated" in message.content
+        # Asking again is refused the same way until the account changes.
+        assert "run it again" not in message.content
         assert _job_state(redis)["status"] == store.STATUS_FAILED
 
     async def test_no_carrier_membership_posts_failure_message(self):
@@ -630,6 +632,7 @@ class TestFailurePaths:
 
         (message,) = _added_models(mock_db, ChatMessage)
         assert "no longer have access" in message.content
+        assert "run it again" not in message.content
         assert _job_state(redis)["status"] == store.STATUS_FAILED
 
     async def test_unopenable_session_marks_the_job_failed(self):

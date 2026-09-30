@@ -354,7 +354,8 @@ async def _execute_background_agent_async(job_id: str):
                 # An expected refusal (deactivated account, revoked carrier
                 # access, credit limit). The message is written for the user
                 # and reaches them verbatim, so this is not an error-level
-                # event for operators.
+                # event for operators. Not retryable: asking again is refused
+                # the same way until the condition changes.
                 logger.warning(
                     "bg_agent_preflight_failed",
                     job_id=job_id,
@@ -362,6 +363,7 @@ async def _execute_background_agent_async(job_id: str):
                     user_id=user_id,
                     reason=str(exc),
                 )
+                retryable = False
                 error_message = str(exc)
                 await db.rollback()
             except UsageLimitExceeded as exc:
