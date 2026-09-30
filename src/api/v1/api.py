@@ -384,9 +384,10 @@ api_router.include_router(
     prefix="/esign",
     tags=["esign"],
 )
-# Designer PDF page insert/delete: same prefix as esign.router but no agent:*
-# tag. Overlay remapping is browser-only; exposing this as a Molly tool would
-# let a model rewrite s3_key and silently shift every later placement.
+# Same prefix as esign.router but no agent:* tag. Designer PDF page
+# insert/delete: overlay remapping is browser-only; exposing this as a Molly
+# tool would let a model rewrite s3_key and silently shift every later
+# placement. Package "Download All": a zip, which a tool would read as text.
 api_router.include_router(
     esign_pages_router,
     prefix="/carriers/{client_id}/esign",
