@@ -374,3 +374,42 @@ class TestCountsMoMResponse:
         else:
             assert previous_date.year == current_date.year
             assert previous_date.month == current_date.month - 1
+
+
+class TestCountsMoMPreviousExcludesParkedUnits:
+    @pytest.mark.asyncio
+    async def test_unit_parked_before_the_month_is_not_in_previous(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Taken out of service without archiving, before the month ended, and
+        untouched since: it was not active at the month's end."""
+        carrier = await _make_carrier(db, usdot="7720008")
+        await _give_access(db, admin_user, carrier)
+        month_start = datetime.now(UTC).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+        long_ago = month_start - timedelta(days=60)
+        await _make_active_vehicle(
+            db, carrier, suffix="run", moved_to_active_at=long_ago
+        )
+        parked = await _make_active_vehicle(
+            db,
+            carrier,
+            suffix="parked",
+            moved_to_active_at=long_ago,
+            status=VehicleStatus.inactive,
+        )
+        parked.updated_at = month_start - timedelta(days=10)
+        await parked.save(db)
+
+        mom = (
+            await client.get(
+                f"/api/v1/carriers/{carrier.id}/usage/counts-mom",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        ).json()
+        assert mom["active_units"]["previous"] == 1
