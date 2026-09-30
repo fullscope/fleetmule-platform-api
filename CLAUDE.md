@@ -353,6 +353,17 @@ ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
 issue-date sort — exactly as before — so the app still boots; the tests carry
 `requires_eng677_core`. Delete both with the pin bump past that release.
 
+`GET /carriers/{client_id}/active-counts?dates=…` answers "how many drivers,
+tractors and trailers were active on these dates" — up to 31, none after today
+UTC. Nothing stores a daily count, so `services/active_counts.py` rebuilds each
+from the rows' dates, and a past date is an estimate the response marks
+`estimated`; that module says which way it can be wrong and which term is
+exact. `usage/counts-mom`'s previous month is the same helper at the month
+boundary. It has its own router rather than living on `usage`, because
+`usage.view` is billing data withheld from fleet managers and from Molly's own
+role; it is gated on `fleet.view` and `drivers.read` and tagged `agent:fleet`
+and `agent:driver_ops`.
+
 VIN decode answers at two paths and both are real. `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment, so the historical spelling is the doubled `/api/v1/vehicles/vehicles/vin-decode`; `/api/v1/vehicles/vin-decode` is registered alongside it as an alias for callers that write the URL by hand. Neither may be removed: the doubled one is what the committed agent tool manifest carries and `fleetmule-agents` consumes that manifest by pin, so it stays the only one in the OpenAPI schema — the alias is `include_in_schema=False` so the manifest sees one route rather than two tools for one call. When `fleetmule-agents` is next re-released off a regenerated manifest, the doubled path can become the alias and the tidy one the documented route.
 
 Until ENG-643 only the doubled path existed and the tidy one 404'd, which is what stopped the add-vehicle form filling Model. It ran that way unnoticed because the caller treats a failed decode as "the card's own fields stand" — `fleetmule-platform-web` now says so in the scan banner, but a 404 here is still easy to miss from this side. There is no server span for it: the `http_request` structlog record is the only place in Logfire it appears, carrying `attributes->>'path'`, `status_code` and `user_agent`.

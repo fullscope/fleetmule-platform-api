@@ -660,7 +660,8 @@ async def get_counts_mom(
     current_units = int(cur_unit_result.one() or 0)
 
     # ── Previous cycle: active at end of previous month ──────────────────────
-    # Reconstructed — nothing stores a past count. See ``active_counts``.
+    # Reconstructed — nothing stores a past count. The same helper serves the
+    # active-counts route, so this equals its figure for the month's last day.
     (previous,) = await active_counts.count_active_at(
         db, client_id=client.id, instants=[current_month_start_dt]
     )
