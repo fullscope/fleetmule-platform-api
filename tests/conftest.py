@@ -230,8 +230,7 @@ requires_screening_accounts_core = pytest.mark.skipif(
 #: ``src/api/v1/api.py`` mounts the merge routes on the identical check.
 #: Delete it with the pin bump past that release.
 DRIVER_MERGE_IN_CORE = (
-    importlib.util.find_spec("fleetmule_core.services.driver_merge_service")
-    is not None
+    importlib.util.find_spec("fleetmule_core.services.driver_merge_service") is not None
 )
 requires_driver_merge_core = pytest.mark.skipif(
     not DRIVER_MERGE_IN_CORE,
