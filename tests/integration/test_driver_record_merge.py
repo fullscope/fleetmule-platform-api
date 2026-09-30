@@ -6,19 +6,23 @@ and tested in fleetmule-core; these pin the HTTP contract — who may, which
 records, and what comes back.
 """
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import EntityDocument, EntityType
 from fleetmule_core.models.driver import Driver, LifecycleStage
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from src.core.security import create_access_token
 from tests.conftest import requires_driver_merge_core
 
 pytestmark = [pytest.mark.asyncio, requires_driver_merge_core]
@@ -49,6 +53,26 @@ async def _person(db: AsyncSession, carrier: Client, **overrides) -> Driver:
 
 def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
+
+
+async def _member_token(
+    db: AsyncSession, carrier: Client, owner: User, role: str, email: str
+) -> str:
+    """A carrier member holding just ``role``, and a token for them."""
+    user = await User(
+        email=email,
+        first_name="Member",
+        last_name="User",
+        role=SystemRoleEnum.user,
+        is_active=True,
+    ).save(db)
+    await UserClientMembership(
+        user_id=user.id, client_id=carrier.id, access_scope="full"
+    ).save(db)
+    await assign_carrier_role(
+        db, user=user, carrier_id=carrier.id, role_name=role, actor=owner
+    )
+    return create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
 
 
 class TestMergeCandidate:
@@ -204,3 +228,115 @@ class TestMergeDriver:
         )
 
         assert response.status_code == 403
+
+
+class TestMergeNeedsTheArchivePermissionOfBothRecords:
+    """A merge archives one record and rewrites the other.
+
+    Neither route's own gate looks at the stage, so each route also asks for
+    the permission that archives each record directly: ``hiring.manage`` for
+    a candidate, ``drivers.delete`` for a driver.
+    """
+
+    async def test_a_recruiter_cannot_archive_a_driver_through_candidates(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        carrier = await _carrier(db, admin_user, "MG300001")
+        token = await _member_token(
+            db, carrier, admin_user, "recruiter", "recruiter@example.com"
+        )
+        candidate = await _person(db, carrier)
+        hired = await _person(
+            db,
+            carrier,
+            email="richard.p@gmail.com",
+            lifecycle_stage=LifecycleStage.active,
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/merge",
+            json={"duplicate_id": hired.id},
+            headers=_auth(token),
+        )
+
+        assert response.status_code == 403
+        await db.refresh(hired)
+        assert hired.archived_at is None
+
+    async def test_a_recruiter_cannot_fold_records_into_a_driver_through_candidates(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        carrier = await _carrier(db, admin_user, "MG300002")
+        token = await _member_token(
+            db, carrier, admin_user, "recruiter", "recruiter2@example.com"
+        )
+        hired = await _person(db, carrier, lifecycle_stage=LifecycleStage.active)
+        candidate = await _person(db, carrier, email="richard.p@gmail.com")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{hired.id}/merge",
+            json={"duplicate_id": candidate.id},
+            headers=_auth(token),
+        )
+
+        assert response.status_code == 403
+        await db.refresh(candidate)
+        assert candidate.archived_at is None
+
+    async def test_driver_ops_cannot_archive_a_candidate_through_drivers(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        carrier = await _carrier(db, admin_user, "MG300003")
+        token = await _member_token(
+            db, carrier, admin_user, "driver_ops", "ops@example.com"
+        )
+        hired = await _person(db, carrier, lifecycle_stage=LifecycleStage.active)
+        candidate = await _person(db, carrier, email="richard.p@gmail.com")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{hired.id}/merge",
+            json={"duplicate_id": candidate.id},
+            headers=_auth(token),
+        )
+
+        assert response.status_code == 403
+        await db.refresh(candidate)
+        assert candidate.archived_at is None
+
+    async def test_a_recruiter_can_merge_two_candidates(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        carrier = await _carrier(db, admin_user, "MG300004")
+        token = await _member_token(
+            db, carrier, admin_user, "recruiter", "recruiter3@example.com"
+        )
+        kept = await _person(db, carrier)
+        twin = await _person(db, carrier, email="richard.p@gmail.com")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{kept.id}/merge",
+            json={"duplicate_id": twin.id},
+            headers=_auth(token),
+        )
+
+        assert response.status_code == 200, response.text
+
+    async def test_someone_holding_both_can_merge_a_driver_into_a_candidate(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user, "MG300005")
+        candidate = await _person(db, carrier)
+        hired = await _person(
+            db,
+            carrier,
+            email="richard.p@gmail.com",
+            lifecycle_stage=LifecycleStage.active,
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/merge",
+            json={"duplicate_id": hired.id},
+            headers=_auth(admin_token),
+        )
+
+        assert response.status_code == 200, response.text

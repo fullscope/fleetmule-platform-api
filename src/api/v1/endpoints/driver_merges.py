@@ -44,7 +44,8 @@ async def merge_driver_records(
     are filled from the other record, and the other record's application,
     documents, PEV, activity and history move here. The other record is then
     archived and cannot be restored. Gated on ``drivers.delete``, the
-    permission that archives a driver.
+    permission that archives a driver — and, when the other record is still a
+    candidate, on ``hiring.manage`` too (``record_merge``).
     """
     return await record_merge.merge_into(
         db, actor=current_user, survivor=driver, duplicate_id=body.duplicate_id
@@ -66,7 +67,8 @@ async def merge_candidate_records(
     """Merge another record for the same person into this candidate.
 
     Same as the driver route, gated on ``hiring.manage``, the permission that
-    archives a candidate.
+    archives a candidate — and, when either record is already a driver, on
+    ``drivers.delete`` too (``record_merge``).
     """
     return await record_merge.merge_into(
         db, actor=current_user, survivor=candidate, duplicate_id=body.duplicate_id
