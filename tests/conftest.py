@@ -30,6 +30,7 @@ from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.rbac.seed import seed_rbac_v2
+from fleetmule_core.schemas.driver import CDLScanResult
 from httpx import ASGITransport, AsyncClient
 from moto import mock_aws
 from sqlalchemy import JSON
@@ -135,6 +136,18 @@ ENG615_IN_CORE = (
 requires_eng615_core = pytest.mark.skipif(
     not ENG615_IN_CORE,
     reason="fleetmule-core pin predates ENG-615's release",
+)
+
+#: Whether the pinned ``fleetmule-core`` carries ENG-912's release: the holder's
+#: address on ``CDLScanResult``. At an older core the scan routes pass it and
+#: the schema drops it, so the response has no address to assert on. Keyed on
+#: the field; fm-core's ``tests/schemas/test_cdl_scan_result.py`` pins its name,
+#: so a rename there fails that suite rather than re-arming this skip. Delete it
+#: in the commit that moves the pin past that release.
+ENG912_IN_CORE = "street_address" in CDLScanResult.model_fields
+requires_eng912_core = pytest.mark.skipif(
+    not ENG912_IN_CORE,
+    reason="fleetmule-core pin predates ENG-912's release",
 )
 
 #: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which

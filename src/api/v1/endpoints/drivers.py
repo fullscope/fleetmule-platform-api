@@ -828,6 +828,10 @@ async def scan_cdl(
                     "state",
                     "expiration_date",
                     "cdl_class",
+                    "address_street",
+                    "address_city",
+                    "address_state",
+                    "address_zip",
                 )
                 for field in supplement_fields:
                     if not getattr(cdl_data, field) and getattr(back_data, field):
@@ -846,6 +850,10 @@ async def scan_cdl(
         license_class=cdl_data.cdl_class,
         license_expiry=str(exp) if exp else None,
         license_issue_date=(str(cdl_data.issue_date) if cdl_data.issue_date else None),
+        street_address=cdl_data.address_street,
+        city=cdl_data.address_city,
+        state_province=cdl_data.address_state,
+        zip_postal=cdl_data.address_zip,
         endorsements=cdl_data.endorsements,
         confidence_score=cdl_data.confidence_score,
         document_type=doc_validation.document_type,
