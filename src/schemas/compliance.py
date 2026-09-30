@@ -655,12 +655,55 @@ class BasicPredictionMonth(BaseModel):
 
 
 class BasicPredictionResponse(BaseModel):
-    """Response for POST /compliance/basics/predict."""
+    """Response for POST /compliance/basics/predict (deprecated)."""
 
     carrier_id: int
     computed_at: datetime
     assumptions: BasicPredictionAssumptions
     months: list[BasicPredictionMonth] = []
+
+
+# ---------------------------------------------------------------------------
+# BASIC measure trajectory (SearchMule SMS profile projection)
+# ---------------------------------------------------------------------------
+
+
+class BasicsTrajectoryPoint(BaseModel):
+    """One SMS release on the trajectory — the current one, or one projected.
+
+    Measures only. The upstream's projected percentiles are estimates against
+    the current release's peer group, so they are not reported here.
+    """
+
+    snapshot_date: date
+    """SMS release date the measures describe."""
+
+    projected: bool
+    """False for the current (published) release, true for every later one."""
+
+    measures: dict[str, float] = {}
+    """Measure keyed by BASIC ``category_key``. A BASIC with no measure is absent."""
+
+
+class BasicsTrajectoryResponse(BaseModel):
+    """Response for GET /compliance/basics/trajectory.
+
+    ``available`` is false — with an empty ``points`` list and a 200 — when
+    SearchMule holds no SMS profile for the carrier's DOT.
+    """
+
+    carrier_id: int
+    source: str = "searchmule"
+    snapshot_date: date | None = None
+    """The current release the projection starts from."""
+
+    assumption: str | None = None
+    """What the projection assumes, as the source states it."""
+
+    points: list[BasicsTrajectoryPoint] = []
+    """Oldest first; the first point is the current release."""
+
+    available: bool = False
 
 
 # ---------------------------------------------------------------------------

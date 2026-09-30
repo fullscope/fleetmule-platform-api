@@ -170,6 +170,35 @@ def test_invalidate_basics_caches_drops_both_dots() -> None:
     _basics_cache.clear()
 
 
+def test_invalidate_basics_caches_drops_the_trajectory_profile() -> None:
+    """Same for the Trajectory tab's SearchMule profile, once core carries it."""
+    pytest.importorskip("fleetmule_core.integrations.searchmule.sms_profile")
+    with patch(
+        "fleetmule_core.integrations.searchmule.sms_profile.clear_sms_profile_cache"
+    ) as trajectory:
+        invalidate_basics_caches("111", "222", "", "111")
+    assert trajectory.call_count == 2
+
+
+def test_invalidate_basics_caches_survives_a_core_without_the_profile() -> None:
+    """Before the pin bump: the other caches still drop, and nothing raises.
+
+    An ``ImportError`` here is a 500 on a USDOT change that has already
+    committed, and a sync that silently skips its CarrierOK refresh.
+    """
+    with (
+        patch(
+            "src.api.v1.endpoints.compliance._sms_profile_available",
+            return_value=False,
+        ),
+        patch(
+            "fleetmule_core.integrations.searchmule.clear_basics_history_cache"
+        ) as history,
+    ):
+        invalidate_basics_caches("111")
+    assert history.call_count == 1
+
+
 @pytest.mark.asyncio
 async def test_percentiles_falls_through_to_searchmule_when_carrierok_empty() -> None:
     client = MagicMock()
