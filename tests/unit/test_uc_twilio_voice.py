@@ -24,8 +24,12 @@ def _build_app() -> FastAPI:
 
     from src.api.deps import get_uc_redis
 
+    redis = AsyncMock()
+    # First mint of the minute, so the per-user mint budget never refuses.
+    redis.incr = AsyncMock(return_value=1)
+
     async def _fake_redis():
-        return AsyncMock()
+        return redis
 
     app.dependency_overrides[get_uc_redis] = _fake_redis
     return app
@@ -67,13 +71,21 @@ def _mock_inbox(twiml_app_sid: str | None = "AP_test_sid", inbox_id: int = 7):
 
 
 def _override_auth(app: FastAPI, user: MagicMock):
-    """Override the get_current_active_user dependency to return our mock user."""
-    from src.api.deps import get_current_active_user
+    """Override both auth dependencies to resolve to our mock user.
+
+    ``get_current_user_id`` is the JWT-only path the mint's rate limit
+    keys on; ``get_current_active_user`` is the DB-backed one.
+    """
+    from src.api.deps import get_current_active_user, get_current_user_id
 
     async def _fake_user():
         return user
 
+    async def _fake_user_id():
+        return user.id
+
     app.dependency_overrides[get_current_active_user] = _fake_user
+    app.dependency_overrides[get_current_user_id] = _fake_user_id
 
 
 def _override_db(app: FastAPI, db: AsyncMock | None = None):

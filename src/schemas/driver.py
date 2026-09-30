@@ -63,6 +63,28 @@ class PossibleDuplicateRead(BaseModel):
     lifecycle_stage: str | None = None
     status: str | None = None
     created_at: datetime | None = None
-    #: Stable keys explaining the match: ``email``, ``license_number``,
-    #: ``name_and_dob``.
+    #: Stable keys explaining the match: ``driver_account``, ``email``,
+    #: ``license_number``, ``name_and_dob``, ``name_and_phone``.
     match_reasons: list[str] = Field(default_factory=list)
+
+
+class DriverMergeRequest(BaseModel):
+    """Which record to fold into the one in the path."""
+
+    duplicate_id: int = Field(
+        description=(
+            "The other record for the same person. Its data moves to the record "
+            "in the path and it is archived."
+        )
+    )
+
+
+class DriverMergeRead(BaseModel):
+    """What a merge did: the record kept, the one archived, what crossed."""
+
+    survivor_id: int
+    merged_id: int
+    #: Columns on the kept record that were blank and are now filled.
+    filled_fields: list[str] = Field(default_factory=list)
+    #: Rows re-pointed at the kept record, by table.
+    moved: dict[str, int] = Field(default_factory=dict)

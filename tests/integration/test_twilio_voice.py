@@ -9,6 +9,7 @@ Covers:
   5. Identity reuse when caller passes their own identity.
   6. Foreign identity is ignored (fresh one issued).
   7. Heartbeat / offline identity-ownership enforcement.
+  8. Per-user mint budget: refused past the limit before any DB work.
 """
 
 from __future__ import annotations
@@ -41,6 +42,9 @@ def fake_redis():
     redis.zrangebyscore = AsyncMock(return_value=[])
     redis.zrevrangebyscore = AsyncMock(return_value=[])
     redis.zremrangebyscore = AsyncMock(return_value=0)
+    # The mint budget's per-minute counter; 1 = first mint of the minute.
+    redis.incr = AsyncMock(return_value=1)
+    redis.expire = AsyncMock(return_value=True)
 
     async def _override():
         return redis
@@ -220,6 +224,152 @@ class TestMintVoiceTokens:
         identity = resp.json()["tokens"][0]["identity"]
         assert identity != foreign
         assert identity.startswith(f"operator-{admin_user.id}-1-")
+
+
+class TestMintVoiceTokensRateLimit:
+    """POST /api/v1/unifiedchat/voice/tokens — per-user minute budget (ENG-890)."""
+
+    async def test_mint_at_the_limit_is_served(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        """The last mint inside the budget still gets its tokens."""
+        from src.api.v1.endpoints.uc_twilio_voice import VOICE_TOKEN_MINTS_PER_MINUTE
+
+        fake_redis.incr.return_value = VOICE_TOKEN_MINTS_PER_MINUTE
+        with (
+            patch(_PATCH_SETTINGS, _mock_settings()),
+            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=[_mock_inbox("AP123")])),
+        ):
+            resp = await client.post(
+                URL,
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"identities": []},
+            )
+
+        assert resp.status_code == 200
+        assert len(resp.json()["tokens"]) == 1
+        # Counted per user and per clock minute; only the first mint of the
+        # minute sets the counter's expiry.
+        key = fake_redis.incr.await_args.args[0]
+        assert key.startswith(f"uc:voice:mints:{admin_user.id}:")
+        fake_redis.expire.assert_not_awaited()
+
+    async def test_first_mint_of_the_minute_sets_the_counter_expiry(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        """Without an expiry every user-minute would leave a key behind."""
+        with (
+            patch(_PATCH_SETTINGS, _mock_settings()),
+            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=[_mock_inbox("AP123")])),
+        ):
+            resp = await client.post(
+                URL,
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"identities": []},
+            )
+
+        assert resp.status_code == 200
+        key = fake_redis.incr.await_args.args[0]
+        fake_redis.expire.assert_awaited_once_with(key, 120)
+
+    async def test_mint_past_the_limit_is_refused_before_any_db_work(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        """Over budget → 429 with Retry-After, and neither the user lookup
+        nor the inbox query runs: a refused call must not take a pooled
+        connection, since connection exhaustion is what the limit is for."""
+        from src.api.deps import get_current_active_user
+        from src.api.v1.endpoints.uc_twilio_voice import VOICE_TOKEN_MINTS_PER_MINUTE
+
+        fake_redis.incr.return_value = VOICE_TOKEN_MINTS_PER_MINUTE + 1
+        # A plain function, not an AsyncMock: FastAPI reads a mock's
+        # ``*args, **kwargs`` as query parameters and never calls it.
+        user_lookups: list[int] = []
+
+        async def user_lookup() -> User:
+            user_lookups.append(admin_user.id)
+            return admin_user
+
+        app.dependency_overrides[get_current_active_user] = user_lookup
+        resolver = AsyncMock(return_value=[_mock_inbox("AP123")])
+        try:
+            with (
+                patch(_PATCH_SETTINGS, _mock_settings()),
+                patch(_PATCH_RESOLVER, new=resolver),
+            ):
+                resp = await client.post(
+                    URL,
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                    json={"identities": []},
+                )
+        finally:
+            app.dependency_overrides.pop(get_current_active_user, None)
+
+        assert resp.status_code == 429
+        assert resp.headers["Retry-After"] == "60"
+        assert user_lookups == []
+        resolver.assert_not_awaited()
+        fake_redis.zadd.assert_not_called()
+
+    async def test_mint_proceeds_when_the_counter_is_unavailable(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        """A Redis failure on the counter lets the mint through — the budget
+        is a load guard, and failing closed would take calling down with it."""
+        fake_redis.incr.side_effect = ConnectionError("redis down")
+        with (
+            patch(_PATCH_SETTINGS, _mock_settings()),
+            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=[_mock_inbox("AP123")])),
+        ):
+            resp = await client.post(
+                URL,
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"identities": []},
+            )
+
+        assert resp.status_code == 200
+        assert len(resp.json()["tokens"]) == 1
+
+    async def test_heartbeat_is_not_counted_against_the_mint_budget(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        """Presence keeps working while the user is over the mint budget."""
+        from src.api.v1.endpoints.uc_twilio_voice import VOICE_TOKEN_MINTS_PER_MINUTE
+
+        fake_redis.incr.return_value = VOICE_TOKEN_MINTS_PER_MINUTE + 50
+        resp = await client.post(
+            HEARTBEAT_URL,
+            json={"identities": [f"operator-{admin_user.id}-1-deadbeef"]},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        fake_redis.incr.assert_not_called()
 
 
 class TestVoicePresence:

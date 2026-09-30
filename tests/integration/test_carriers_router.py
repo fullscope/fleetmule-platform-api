@@ -13,6 +13,7 @@ is now the sole canonical mount.
 """
 
 from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
@@ -1119,3 +1120,60 @@ class TestCarrierPhoneField:
             headers={"Authorization": f"Bearer {token}"},
         )
         assert response.status_code == 422
+
+
+class TestUpdateCarrierUsdotChange:
+    """PATCH /carriers/{id} with a new USDOT drops both DOTs' BASIC caches.
+
+    The drop runs after the commit with nothing around it, so a failure there
+    is a 500 over a change that was saved.
+    """
+
+    @staticmethod
+    async def _owned_carrier(db: AsyncSession, email: str) -> tuple[User, Client]:
+        owner = await _make_user(db, email=email)
+        carrier = await _make_carrier(db, name="USDOT Change Carrier")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await db.commit()
+        return owner, carrier
+
+    @pytest.mark.asyncio
+    async def test_usdot_change_drops_the_old_and_new_dots(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        owner, carrier = await self._owned_carrier(db, "usdot_change@example.com")
+        old_usdot = carrier.usdot_number
+
+        with patch(
+            "src.api.v1.endpoints.compliance.invalidate_basics_caches"
+        ) as invalidate:
+            response = await client.patch(
+                f"/api/v1/carriers/{carrier.id}",
+                json={"usdot_number": "88990011"},
+                headers={"Authorization": f"Bearer {_token_for(owner)}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["usdot_number"] == "88990011"
+        invalidate.assert_called_once_with(old_usdot, "88990011")
+
+    @pytest.mark.asyncio
+    async def test_usdot_change_before_the_core_pin_bump_is_200(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A core without the SMS profile client must not turn a save into a 500."""
+        owner, carrier = await self._owned_carrier(db, "usdot_window@example.com")
+
+        with patch(
+            "src.api.v1.endpoints.compliance._sms_profile_available",
+            return_value=False,
+        ):
+            response = await client.patch(
+                f"/api/v1/carriers/{carrier.id}",
+                json={"usdot_number": "88990022"},
+                headers={"Authorization": f"Bearer {_token_for(owner)}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["usdot_number"] == "88990022"

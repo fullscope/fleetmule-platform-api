@@ -352,9 +352,10 @@ async def _execute_background_agent_async(job_id: str):
 
             except _BackgroundPreflightError as exc:
                 # An expected refusal (deactivated account, revoked carrier
-                # access, credit limit). The message is written for the user
-                # and reaches them verbatim, so this is not an error-level
-                # event for operators.
+                # access). The message is written for the user and reaches
+                # them verbatim, so this is not an error-level event for
+                # operators. Not retryable: asking again is refused the same
+                # way until the account or its access is restored.
                 logger.warning(
                     "bg_agent_preflight_failed",
                     job_id=job_id,
@@ -362,6 +363,7 @@ async def _execute_background_agent_async(job_id: str):
                     user_id=user_id,
                     reason=str(exc),
                 )
+                retryable = False
                 error_message = str(exc)
                 await db.rollback()
             except UsageLimitExceeded as exc:
@@ -462,20 +464,17 @@ async def _preflight(db, *, user_id: int, client_id: int):
     """Return the requesting user, or refuse the run.
 
     These are the conditions that can change between a job being queued and
-    being executed: the account was deactivated, its carrier access was
-    revoked, or the carrier exhausted its monthly AI credit. Each raises
-    ``_BackgroundPreflightError`` carrying a sentence written for the user,
-    since it reaches them verbatim in the conversation.
+    being executed: the account was deactivated, or its carrier access was
+    revoked. Each raises ``_BackgroundPreflightError`` carrying a sentence
+    written for the user, since it reaches them verbatim in the conversation.
+
+    Credit is not re-checked here: it was judged when the job was submitted
+    (``submit_background_task``), and re-judging it now charges the job for
+    the turn that queued it.
     """
     from fleetmule_core.models.user import User  # noqa: PLC0415
     from fleetmule_core.models.user_carrier_role import (  # noqa: PLC0415
         UserCarrierRole,
-    )
-    from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
-        CATEGORY_MOLLY_AGENT,
-    )
-    from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
-        check_credit_limit,
     )
     from sqlmodel import select  # noqa: PLC0415
 
@@ -493,14 +492,6 @@ async def _preflight(db, *, user_id: int, client_id: int):
     )
     if membership.first() is None:
         raise _BackgroundPreflightError("you no longer have access to this carrier.")
-
-    allowed, _used, _limit = await check_credit_limit(
-        db, client_id, CATEGORY_MOLLY_AGENT
-    )
-    if not allowed:
-        raise _BackgroundPreflightError(
-            "the monthly AI agent credit limit for this carrier has been reached."
-        )
 
     return user
 

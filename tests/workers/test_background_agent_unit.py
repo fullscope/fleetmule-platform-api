@@ -176,10 +176,6 @@ def _patch_stack(
             return_value=None,
         ),
         patch(
-            "fleetmule_core.services.usage.usage_service.check_credit_limit",
-            AsyncMock(return_value=(True, 0, None)),
-        ),
-        patch(
             "fleetmule_core.services.usage.usage_service.record_usage",
             AsyncMock(),
         ),
@@ -339,6 +335,7 @@ class TestSubmitToDelivery:
 
         with (
             patch("src.services.chat.background_tasks.make_redis", return_value=redis),
+            patch.object(store, "_within_credit_limit", AsyncMock(return_value=True)),
             patch(
                 "src.workers.tasks.background_agent.execute_background_agent",
                 enqueued,
@@ -373,6 +370,7 @@ class TestSubmitToDelivery:
 
         with (
             patch("src.services.chat.background_tasks.make_redis", return_value=redis),
+            patch.object(store, "_within_credit_limit", AsyncMock(return_value=True)),
             patch(
                 "src.workers.tasks.background_agent.execute_background_agent",
                 enqueued,
@@ -617,6 +615,8 @@ class TestFailurePaths:
         (message,) = _added_models(mock_db, ChatMessage)
         assert "failed" in message.content
         assert "deactivated" in message.content
+        # Asking again is refused the same way until the account changes.
+        assert "run it again" not in message.content
         assert _job_state(redis)["status"] == store.STATUS_FAILED
 
     async def test_no_carrier_membership_posts_failure_message(self):
@@ -630,6 +630,7 @@ class TestFailurePaths:
 
         (message,) = _added_models(mock_db, ChatMessage)
         assert "no longer have access" in message.content
+        assert "run it again" not in message.content
         assert _job_state(redis)["status"] == store.STATUS_FAILED
 
     async def test_unopenable_session_marks_the_job_failed(self):
@@ -762,20 +763,31 @@ class TestDeliverOutcome:
         assert delivered is False
 
 
-class TestPreflightRefusals:
-    async def test_exhausted_credit_limit_is_refused_in_the_users_words(self):
-        from src.workers.tasks.background_agent import (
-            _BackgroundPreflightError,
-            _preflight,
-        )
+class TestCreditIsJudgedAtSubmission:
+    """ENG-913: a job queued by a turn that then booked the carrier past its
+    monthly limit was refused when the worker picked it up — the job paid for
+    the turn that promised it. Credit is judged once, at submission."""
 
+    async def test_a_queued_job_runs_after_the_carrier_crosses_its_limit(self):
+        from fleetmule_core.models.chat import ChatMessage
+
+        redis = FakeRedis()
+        _seed_job(redis)
         mock_db = _make_mock_db()
-        with patch(
-            "fleetmule_core.services.usage.usage_service.check_credit_limit",
-            AsyncMock(return_value=(False, 100, 100)),
+        over_limit = AsyncMock(return_value=(False, 500_604, 500_000))
+        with (
+            _patch_stack(mock_db, redis, outcome=_outcome()),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                over_limit,
+            ),
         ):
-            with pytest.raises(_BackgroundPreflightError, match="credit limit"):
-                await _preflight(mock_db, user_id=5, client_id=10)
+            await _execute_background_agent_async("job1")
+
+        over_limit.assert_not_awaited()
+        (message,) = _added_models(mock_db, ChatMessage)
+        assert "background task result" in message.content
+        assert _job_state(redis)["status"] == store.STATUS_SUCCEEDED
 
 
 class TestDeliveryFailureIsRecorded:
