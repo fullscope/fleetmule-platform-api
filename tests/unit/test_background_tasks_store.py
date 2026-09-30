@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -61,6 +61,13 @@ class TestJobStore:
 
 
 class TestSubmitBackgroundTask:
+    @pytest.fixture(autouse=True)
+    def _credit(self):
+        """The carrier has credit left unless a test says otherwise."""
+        self.credit = AsyncMock(return_value=True)
+        with patch.object(store, "_within_credit_limit", self.credit):
+            yield
+
     async def test_missing_client_id_returns_sentinel(self):
         redis = FakeRedis()
         with patch.object(store, "make_redis", return_value=redis):
@@ -72,6 +79,57 @@ class TestSubmitBackgroundTask:
                 task="Do it.",
             )
         assert ack.startswith("[ERROR:BACKGROUND_SUBMIT_FAILED]")
+        assert not redis.kv
+        self.credit.assert_not_awaited()
+
+    async def test_exhausted_credit_queues_nothing(self):
+        redis = FakeRedis()
+        task_mock = MagicMock()
+        self.credit.return_value = False
+        with (
+            patch.object(store, "make_redis", return_value=redis),
+            patch(
+                "src.workers.tasks.background_agent.execute_background_agent",
+                task_mock,
+            ),
+        ):
+            ack = await store.submit_background_task(
+                user_id=1,
+                client_id=10,
+                conversation_id="conv",
+                title="Audit",
+                task="Do it.",
+            )
+        assert ack.startswith("[ERROR:CREDIT_LIMIT_REACHED]")
+        # Retrying cannot succeed, and doing it inline spends the same credit.
+        assert "resets on the 1st" in ack
+        assert "Do not do the work in this conversation" in ack
+        self.credit.assert_awaited_once_with(10)
+        task_mock.delay.assert_not_called()
+        assert not redis.kv
+
+    async def test_failed_credit_lookup_raises_and_queues_nothing(self):
+        """The calling tool turns a raise into "do the work inline"; a lookup
+        that failed must not queue a job nobody judged."""
+        redis = FakeRedis()
+        task_mock = MagicMock()
+        self.credit.side_effect = RuntimeError("database down")
+        with (
+            patch.object(store, "make_redis", return_value=redis),
+            patch(
+                "src.workers.tasks.background_agent.execute_background_agent",
+                task_mock,
+            ),
+            pytest.raises(RuntimeError, match="database down"),
+        ):
+            await store.submit_background_task(
+                user_id=1,
+                client_id=10,
+                conversation_id="conv",
+                title="Audit",
+                task="Do it.",
+            )
+        task_mock.delay.assert_not_called()
         assert not redis.kv
 
     async def test_happy_path_persists_then_enqueues_then_acks(self):
@@ -152,6 +210,27 @@ class TestSubmitBackgroundTask:
         # may sit in "queued" forever.
         assert not [k for k in redis.kv if k.startswith("bg_agent:job:")]
         assert not redis.sets.get(store.USER_JOBS_KEY.format(user_id=1))
+
+
+class TestWithinCreditLimit:
+    @pytest.mark.parametrize("allowed", [False, True])
+    async def test_asks_for_the_carriers_molly_budget_on_its_own_session(self, allowed):
+        from fleetmule_core.services.usage.constants import CATEGORY_MOLLY_AGENT
+
+        session = MagicMock()
+        factory = MagicMock()
+        factory.return_value.__aenter__ = AsyncMock(return_value=session)
+        factory.return_value.__aexit__ = AsyncMock(return_value=False)
+        check = AsyncMock(return_value=(allowed, 499_100, 500_000))
+        with (
+            patch("fleetmule_core.db.session.async_session_factory", factory),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                check,
+            ),
+        ):
+            assert await store._within_credit_limit(63) is allowed
+        check.assert_awaited_once_with(session, 63, CATEGORY_MOLLY_AGENT)
 
 
 class TestCorruptState:
