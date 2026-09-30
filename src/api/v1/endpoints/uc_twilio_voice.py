@@ -24,7 +24,7 @@ import asyncio
 import secrets
 import time
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import httpx
 import structlog
@@ -105,6 +105,61 @@ VOICE_BUSY_KEY = "uc:voice:busy"
 # comfortably exceed the heartbeat interval (60 s on the frontend) so a
 # dropped heartbeat doesn't immediately evict an otherwise-healthy Device.
 VOICE_PRESENCE_TTL_SECONDS = 120
+
+# Per-user ceiling on ``POST /voice/tokens`` per clock minute. A healthy
+# browser mints once per tab when it loads and once an hour after, so this
+# is far above normal use. It exists because a web build that re-minted on
+# every leftover ``tokenWillExpire`` timer reached hundreds of mints a minute
+# from one user's browser, and those requests held the API's connection
+# pool and pushed the database past its connection limit for every service
+# sharing it (ENG-890). Open tabs keep running the bundle they loaded, so
+# the server bounds it rather than waiting for them to reload.
+VOICE_TOKEN_MINTS_PER_MINUTE = 20
+VOICE_TOKEN_MINT_KEY = "uc:voice:mints:{user_id}:{minute}"
+
+
+async def _limit_voice_token_mints(
+    user_id: CurrentUserId,
+    redis: Any = Depends(get_uc_redis),
+) -> None:
+    """Refuse a mint past the per-user minute budget, before any DB work.
+
+    Resolved from the JWT and Redis alone, and declared ahead of
+    ``CurrentUser`` on the route, so a refused call never takes a pooled
+    connection. That ordering is why this is a dependency rather than
+    slowapi's decorator, which checks only once every dependency — the
+    user lookup included — has run; this app's limiter also counts in
+    process memory, not across API tasks.
+
+    A refused refresh leaves the browser's current token in place; a
+    refused first mint leaves that tab without calling until it reloads,
+    which at this budget only a runaway client reaches. Clock-minute
+    windows admit up to twice the budget across a boundary: a guardrail,
+    not an exact rate. Redis absent or failing lets the mint through,
+    because this is a load guard, not an access check.
+    """
+    if redis is None:
+        return
+    key = VOICE_TOKEN_MINT_KEY.format(user_id=user_id, minute=int(time.time()) // 60)
+    try:
+        count = await redis.incr(key)
+        if count == 1:
+            # Outlive the minute the key counts, then go.
+            await redis.expire(key, 120)
+    except Exception:
+        logger.warning("twilio_voice_mint_limit_unavailable", exc_info=True)
+        return
+    if count > VOICE_TOKEN_MINTS_PER_MINUTE:
+        if count == VOICE_TOKEN_MINTS_PER_MINUTE + 1:
+            logger.warning(
+                "twilio_voice_mint_rate_limited",
+                limit=VOICE_TOKEN_MINTS_PER_MINUTE,
+            )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many voice token requests; retry in a minute.",
+            headers={"Retry-After": "60"},
+        )
 
 
 class VoiceTokensRequest(BaseModel):
@@ -327,6 +382,8 @@ def _voice_sdk_creds_for_inbox(
 
 @router.post("/tokens", response_model=VoiceTokensResponse)
 async def mint_voice_tokens(
+    # First, so the budget is spent before ``CurrentUser`` reads the DB.
+    _rate_limit: Annotated[None, Depends(_limit_voice_token_mints)],
     current_user: CurrentUser,
     db: AsyncSessionDep,
     body: VoiceTokensRequest | None = None,
