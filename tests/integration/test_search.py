@@ -584,6 +584,42 @@ class TestSearchBasic:
 # ---------------------------------------------------------------------------
 
 
+class TestSearchByLicenceNumber:
+    """A CDL is found whichever way round it was typed and stored."""
+
+    @pytest.mark.asyncio
+    async def test_the_printed_form_finds_the_stored_form(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="9920771")
+        await _give_carrier_access(db, admin_user, carrier)
+        await _make_driver(
+            db,
+            carrier,
+            first_name="Richard",
+            last_name="Petersen",
+            license_number="Z333525223",
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/search/",
+            params={"q": "Z-333-52-5223"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        titles = [
+            r["title"]
+            for r in response.json()["results"]
+            if r["entity_type"] == "driver"
+        ]
+        assert any("Petersen" in t for t in titles)
+
+
 class TestSearchTypeFilter:
     """type= filter restricts results to a single entity type."""
 
@@ -926,7 +962,9 @@ class TestSearchResultShape:
         assert len(driver_results) >= 1
         subtitle = driver_results[0]["subtitle"]
         assert subtitle is not None
-        assert "CDL-XYZ" in subtitle
+        # Stored normalised (``CDLXYZ``) once fleetmule-core normalises
+        # licence numbers on write; as typed before that pin.
+        assert "CDLXYZ" in subtitle.replace("-", "")
         assert "subtitle@example.com" in subtitle
 
     @pytest.mark.asyncio
