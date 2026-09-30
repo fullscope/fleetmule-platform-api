@@ -18392,6 +18392,19 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "document_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only documents of this type, as the slot names it (e.g. \"IRP apportioned registration cab card\"); case is ignored.",
+            "title": "Document Type",
+            "x-param-in": "query"
+          },
           "entity_id": {
             "anyOf": [
               {
@@ -18481,7 +18494,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/",
-      "summary": "List documents for a specific entity or all client documents."
+      "summary": "List documents for a specific entity or all client documents. Pass ``document_type`` to list one type's copies only — current and expired — rather than paging through an entity's whole history."
     },
     {
       "agent_domains": [
@@ -22599,7 +22612,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/binder/vehicles/{vehicle_id}/documents",
-      "summary": "Every slot in this truck's binder — filled, empty, on, and off."
+      "summary": "Every slot in this truck's binder — filled, empty, on, and off — with the newest expired copies of each type still on file listed apart, under ``expired_documents``: an old document's id is there, not in ``documents``."
     },
     {
       "agent_domains": [
