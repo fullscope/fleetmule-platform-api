@@ -435,8 +435,11 @@ class TestTheGate:
     ):
         carrier, owner = await _setup(db, govern, "AA100006")
 
+        # Signing a URL files nothing. The empty body is refused by validation,
+        # which runs after the gate — a governed route would have answered 409.
         response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/compliance/basics/predict",
+            f"/api/v1/carriers/{carrier.id}/documents/presign",
+            json={},
             headers=_as_bot(owner),
         )
 

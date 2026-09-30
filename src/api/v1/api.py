@@ -8,6 +8,7 @@ from src.api.agent_action import (
     AGENT_DIGEST_IN_CORE,
 )
 from src.api.v1.endpoints import (
+    active_counts,
     activity_log,
     admin,
     admin_analytics,
@@ -723,6 +724,13 @@ api_router.include_router(
     search_global_router,
     prefix="/search",
     tags=["search"],
+)
+# active counts: drivers and units on past dates. Fleet owns units, driver_ops
+# drivers, and a "how many were active last week" reaches either.
+api_router.include_router(
+    active_counts.router,
+    prefix="/carriers/{client_id}/active-counts",
+    tags=["active-counts", "agent:fleet", "agent:driver_ops"],
 )
 # usage: per-carrier AI credit and count usage reporting (settings UI)
 api_router.include_router(

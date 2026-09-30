@@ -34,7 +34,7 @@ Workers live in `src/workers/` (app in `src/workers/celery_app.py`). Docker comp
 Two task modules run the Molly orchestrator headlessly, and both bootstrap it through `src/workers/agent_support.py` (workers never run the FastAPI lifespan, so agents are configured lazily on first use and run models are built fresh per task rather than from the process cache):
 
 - `tasks/agent_runner.py` — scheduled `cron_agent` automations, tracked in `scheduled_task_runs`.
-- `tasks/background_agent.py` — ad-hoc long jobs Molly routes off an interactive chat turn via `start_background_task`. Job state is Redis-only (`src/services/chat/background_tasks.py`); the result is delivered back into the originating conversation as an assistant message plus a notification. A job found already `running` is re-run, not skipped: one job is carried by one Celery message and the hard time limit sits under the broker's redelivery window, so redelivery means the previous worker died.
+- `tasks/background_agent.py` — ad-hoc long jobs Molly routes off an interactive chat turn via `start_background_task`. Job state is Redis-only (`src/services/chat/background_tasks.py`); the result is delivered back into the originating conversation as an assistant message plus a notification. A job found already `running` is re-run, not skipped: one job is carried by one Celery message and the hard time limit sits under the broker's redelivery window, so redelivery means the previous worker died. Monthly Molly credit is checked once, at submission — never when the worker picks the job up, which would charge the job for the turn that queued it.
 
 Routing lives in `app.conf.task_routes` (`celery_app.py`). Browser work goes to
 `permits` / `clearinghouse`; everything else defaults to `celery`. Two rules hold
@@ -352,6 +352,17 @@ ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
 `PERSON_DATE_FILTERS_IN_CORE` leaves the lists with no date parameters and no
 issue-date sort — exactly as before — so the app still boots; the tests carry
 `requires_eng677_core`. Delete both with the pin bump past that release.
+
+`GET /carriers/{client_id}/active-counts?dates=…` answers "how many drivers,
+tractors and trailers were active on these dates" — up to 31, none after today
+UTC. Nothing stores a daily count, so `services/active_counts.py` rebuilds each
+from the rows' dates, and a past date is an estimate the response marks
+`estimated`; that module says which way it can be wrong and which term is
+exact. `usage/counts-mom`'s previous month is the same helper at the month
+boundary. It has its own router rather than living on `usage`, because
+`usage.view` is billing data withheld from fleet managers and from Molly's own
+role; it is gated on `fleet.view` and `drivers.read` and tagged `agent:fleet`
+and `agent:driver_ops`.
 
 VIN decode answers at two paths and both are real. `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment, so the historical spelling is the doubled `/api/v1/vehicles/vehicles/vin-decode`; `/api/v1/vehicles/vin-decode` is registered alongside it as an alias for callers that write the URL by hand. Neither may be removed: the doubled one is what the committed agent tool manifest carries and `fleetmule-agents` consumes that manifest by pin, so it stays the only one in the OpenAPI schema — the alias is `include_in_schema=False` so the manifest sees one route rather than two tools for one call. When `fleetmule-agents` is next re-released off a regenerated manifest, the doubled path can become the alias and the tidy one the documented route.
 

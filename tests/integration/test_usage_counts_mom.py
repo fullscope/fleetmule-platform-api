@@ -8,7 +8,8 @@ Assertions:
   - 403 without carrier membership (usage.view permission)
   - 403 for cross-tenant access
   - 200 with correct structure
-  - Current-cycle driver and unit counts reflect live state
+  - Current-cycle driver and unit counts reflect live state, and the driver
+    count is the Overview card's (candidates excluded)
   - Delta and delta_pct computed correctly
 """
 
@@ -340,6 +341,73 @@ class TestCountsMoMResponse:
         assert data["active_drivers"]["current"] == 1
 
     @pytest.mark.asyncio
+    async def test_current_driver_count_excludes_candidates(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A candidate is ``status == active`` from creation; it is not a driver."""
+        carrier = await _make_carrier(db, usdot="7720018")
+        await _give_access(db, admin_user, carrier)
+        await _make_active_driver(db, carrier, suffix="d1")
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="MoMlead",
+            last_name="Candidate",
+            status=DriverStatus.active,
+            lifecycle_stage=LifecycleStage.lead,
+        )
+        await candidate.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/usage/counts-mom",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["active_drivers"]["current"] == 1
+
+    @pytest.mark.asyncio
+    async def test_current_driver_count_matches_the_overview_card(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The delta is shown under the carrier's ``active_driver_count``."""
+        carrier = await _make_carrier(db, usdot="7720019")
+        await _give_access(db, admin_user, carrier)
+        await _make_active_driver(db, carrier, suffix="m1")
+        await _make_active_driver(db, carrier, suffix="m2")
+        await _make_active_driver(
+            db, carrier, suffix="m3", status=DriverStatus.terminated
+        )
+        await _make_active_driver(
+            db, carrier, suffix="m4", archived_at=datetime.now(UTC)
+        )
+        for stage in (LifecycleStage.lead, LifecycleStage.screening):
+            await Driver(
+                client_id=carrier.id,
+                first_name=f"MoM{stage}",
+                last_name="Candidate",
+                status=DriverStatus.active,
+                lifecycle_stage=stage,
+            ).save(db)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        card = await client.get(f"/api/v1/carriers/{carrier.id}", headers=headers)
+        mom = await client.get(
+            f"/api/v1/carriers/{carrier.id}/usage/counts-mom", headers=headers
+        )
+
+        assert card.status_code == 200
+        assert mom.status_code == 200
+        assert card.json()["active_driver_count"] == 2
+        assert mom.json()["active_drivers"]["current"] == 2
+
+    @pytest.mark.asyncio
     async def test_month_labels_are_consecutive(
         self,
         client: AsyncClient,
@@ -374,3 +442,42 @@ class TestCountsMoMResponse:
         else:
             assert previous_date.year == current_date.year
             assert previous_date.month == current_date.month - 1
+
+
+class TestCountsMoMPreviousExcludesParkedUnits:
+    @pytest.mark.asyncio
+    async def test_unit_parked_before_the_month_is_not_in_previous(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Taken out of service without archiving, before the month ended, and
+        untouched since: it was not active at the month's end."""
+        carrier = await _make_carrier(db, usdot="7720008")
+        await _give_access(db, admin_user, carrier)
+        month_start = datetime.now(UTC).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+        long_ago = month_start - timedelta(days=60)
+        await _make_active_vehicle(
+            db, carrier, suffix="run", moved_to_active_at=long_ago
+        )
+        parked = await _make_active_vehicle(
+            db,
+            carrier,
+            suffix="parked",
+            moved_to_active_at=long_ago,
+            status=VehicleStatus.inactive,
+        )
+        parked.updated_at = month_start - timedelta(days=10)
+        await parked.save(db)
+
+        mom = (
+            await client.get(
+                f"/api/v1/carriers/{carrier.id}/usage/counts-mom",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        ).json()
+        assert mom["active_units"]["previous"] == 1

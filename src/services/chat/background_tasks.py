@@ -140,6 +140,25 @@ async def count_active_jobs(redis: Redis, user_id: int) -> int:
     return active
 
 
+async def _within_credit_limit(client_id: int) -> bool:
+    """Whether the carrier still has monthly Molly credit to start a job."""
+    from fleetmule_core.db.session import async_session_factory  # noqa: PLC0415
+    from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+        CATEGORY_MOLLY_AGENT,
+    )
+    from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+        check_credit_limit,
+    )
+
+    # Its own session: this runs inside a live turn, whose session belongs to
+    # concurrently executing tools and is not safe to share.
+    async with async_session_factory() as db:
+        allowed, _used, _limit = await check_credit_limit(
+            db, client_id, CATEGORY_MOLLY_AGENT
+        )
+    return allowed
+
+
 async def submit_background_task(
     *,
     user_id: int,
@@ -153,13 +172,30 @@ async def submit_background_task(
     The ack is returned only after the job state is written AND the Celery
     task is enqueued — the orchestrator relays it to the user as a promise
     that a result will arrive in this conversation. Failures return an
-    ``[ERROR:*]`` sentinel (cap reached) or raise (broker down); the calling
-    tool converts either into an instruction to do the work inline.
+    ``[ERROR:*]`` sentinel (no carrier, credit exhausted, cap reached) or
+    raise (database or broker down); the calling tool relays a sentinel's
+    instruction and turns a raise into one to do the work inline.
     """
     if client_id is None:
         return (
             "[ERROR:BACKGROUND_SUBMIT_FAILED] No carrier is selected for "
             "this conversation — select a carrier first."
+        )
+
+    # Credit is judged once, here, as chat judges a turn once when it starts.
+    # Judging it again when a worker picks the job up would charge the job for
+    # the turn that queued it: that turn books its cost when it ends, so a
+    # carrier just under its limit would lose a job it had been promised.
+    # The price is that jobs queued before the limit was reached still run —
+    # each within the per-attempt usage limits every background run carries,
+    # with MAX_ACTIVE_PER_USER throttling how many one member has waiting.
+    if not await _within_credit_limit(client_id):
+        return (
+            "[ERROR:CREDIT_LIMIT_REACHED] Nothing was queued: this "
+            "organization has used its monthly AI usage allowance. Tell the "
+            "user so, and that it resets on the 1st of next month; before "
+            "then, they can contact their administrator. Do not do the work "
+            "in this conversation instead."
         )
 
     redis = make_redis()

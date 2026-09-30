@@ -30,6 +30,7 @@ from src.schemas.usage import (
     TeamMembersUsage,
     UsageSummaryResponse,
 )
+from src.services import active_counts
 
 logger = structlog.get_logger(__name__)
 
@@ -597,13 +598,14 @@ async def get_counts_mom(
 ) -> Any:
     """Return active driver and active tractor-unit counts with MoM delta.
 
-    **Current cycle** — live snapshot: drivers/vehicles that are currently
-    active and not archived.
+    **Current cycle** — live snapshot: drivers whose status and lifecycle stage
+    are both active, so candidates are not counted, and active tractors; none
+    archived. The driver figure is the Overview card's own count, which this
+    delta is shown under.
 
-    **Previous cycle** — point-in-time snapshot at the end of the previous
-    calendar month: entities that had moved to active status before the start
-    of the current month AND were either not yet archived OR were archived on
-    or after the start of the current month.
+    **Previous cycle** — an estimate of what was active at the end of the
+    previous calendar month: a driver or unit taken out of service since may
+    still be counted, and one that left and came back since may be missed.
 
     Response shape::
 
@@ -628,6 +630,7 @@ async def get_counts_mom(
     from fleetmule_core.models.driver import (  # noqa: PLC0415
         Driver,
         DriverStatus,
+        LifecycleStage,
         Vehicle,
         VehicleStatus,
         VehicleType,
@@ -642,8 +645,12 @@ async def get_counts_mom(
     )
 
     # ── Current cycle: live snapshot ─────────────────────────────────────────
+    # The predicate ``carriers._build_carrier_read`` counts for the card. A
+    # candidate is ``status == active`` from creation, so without the lifecycle
+    # term every open application counted as a driver.
     cur_driver_stmt = select(func.count(Driver.id)).where(
         Driver.client_id == client.id,
+        Driver.lifecycle_stage == LifecycleStage.active,
         Driver.status == DriverStatus.active,
         Driver.archived_at.is_(None),  # type: ignore[union-attr]
     )
@@ -660,35 +667,13 @@ async def get_counts_mom(
     current_units = int(cur_unit_result.one() or 0)
 
     # ── Previous cycle: active at end of previous month ──────────────────────
-    # "Active at end of prev month" = moved_to_active_at before current month
-    # AND (not yet archived OR archived on/after current month start).
-    prev_driver_stmt = select(func.count(Driver.id)).where(
-        Driver.client_id == client.id,
-        Driver.status.in_(
-            [DriverStatus.active, DriverStatus.inactive, DriverStatus.terminated]
-        ),  # type: ignore[union-attr]
-        Driver.moved_to_active_at.is_not(None),  # type: ignore[union-attr]
-        Driver.moved_to_active_at < current_month_start_dt,  # type: ignore[union-attr]
-        (
-            Driver.archived_at.is_(None)  # type: ignore[union-attr]
-            | (Driver.archived_at >= current_month_start_dt)  # type: ignore[union-attr]
-        ),
+    # Reconstructed — nothing stores a past count. The same helper serves the
+    # active-counts route, so this equals its figure for the month's last day.
+    (previous,) = await active_counts.count_active_at(
+        db, client_id=client.id, instants=[current_month_start_dt]
     )
-    prev_driver_result = await db.exec(prev_driver_stmt)
-    previous_drivers = int(prev_driver_result.one() or 0)
-
-    prev_unit_stmt = select(func.count(Vehicle.id)).where(
-        Vehicle.client_id == client.id,
-        Vehicle.type == VehicleType.tractor,
-        Vehicle.moved_to_active_at.is_not(None),  # type: ignore[union-attr]
-        Vehicle.moved_to_active_at < current_month_start_dt,  # type: ignore[union-attr]
-        (
-            Vehicle.archived_at.is_(None)  # type: ignore[union-attr]
-            | (Vehicle.archived_at >= current_month_start_dt)  # type: ignore[union-attr]
-        ),
-    )
-    prev_unit_result = await db.exec(prev_unit_stmt)
-    previous_units = int(prev_unit_result.one() or 0)
+    previous_drivers = previous.drivers
+    previous_units = previous.tractors
 
     logger.info(
         "usage_counts_mom_fetched",

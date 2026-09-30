@@ -8,6 +8,7 @@ Integration tests for compliance endpoints:
 - POST /sync
 """
 
+import importlib.util
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -3716,3 +3717,230 @@ class TestBasicsMeasureHistoryFallback:
 
         assert response.status_code == 200
         assert response.json()["available"] is False
+
+
+_HAS_SMS_PROFILE = (
+    importlib.util.find_spec("fleetmule_core.integrations.searchmule.sms_profile")
+    is not None
+)
+
+
+@pytest.mark.skipif(
+    not _HAS_SMS_PROFILE,
+    reason="pinned fleetmule-core predates the SearchMule SMS profile client",
+)
+class TestBasicsTrajectoryEndpoint:
+    """GET /compliance/basics/trajectory — SearchMule projected SMS measures."""
+
+    FETCH = "fleetmule_core.integrations.searchmule.sms_profile.fetch_basics_trajectory"
+
+    @staticmethod
+    def _result(available: bool = True):
+        from fleetmule_core.integrations.searchmule import (
+            BasicsTrajectoryPoint,
+            BasicsTrajectoryResult,
+        )
+
+        if not available:
+            return BasicsTrajectoryResult(dot="9920001")
+        return BasicsTrajectoryResult(
+            dot="9920001",
+            available=True,
+            snapshot_date=date(2026, 8, 28),
+            assumption="no new inspections or crashes",
+            points=[
+                BasicsTrajectoryPoint(
+                    snapshot_date=date(2026, 8, 28),
+                    measures={"unsafe_driving": 6.81, "hos_compliance": 0.87},
+                ),
+                BasicsTrajectoryPoint(
+                    snapshot_date=date(2026, 9, 25),
+                    measures={"unsafe_driving": 6.25, "hos_compliance": 0.88},
+                ),
+            ],
+        )
+
+    @pytest.mark.asyncio
+    async def test_returns_current_then_projected_releases(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="9920001")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        with patch(
+            self.FETCH, new_callable=AsyncMock, return_value=self._result()
+        ) as fetch:
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/trajectory",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        fetch.assert_awaited_once_with("9920001")
+        body = response.json()
+        assert body["available"] is True
+        assert body["source"] == "searchmule"
+        assert body["snapshot_date"] == "2026-08-28"
+        assert body["assumption"] == "no new inspections or crashes"
+        assert [p["snapshot_date"] for p in body["points"]] == [
+            "2026-08-28",
+            "2026-09-25",
+        ]
+        assert [p["projected"] for p in body["points"]] == [False, True]
+        assert body["points"][1]["measures"] == {
+            "unsafe_driving": 6.25,
+            "hos_compliance": 0.88,
+        }
+
+    @pytest.mark.asyncio
+    async def test_no_profile_is_unavailable_not_an_error(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="9920002")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        with patch(
+            self.FETCH,
+            new_callable=AsyncMock,
+            return_value=self._result(available=False),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/trajectory",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["available"] is False
+        assert body["points"] == []
+
+    @pytest.mark.asyncio
+    async def test_upstream_failure_is_503(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Distinct from "no trajectory", so the tab can offer a retry."""
+        carrier = await _make_client_with_dot(db, usdot="9920003")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        with patch(self.FETCH, new_callable=AsyncMock, return_value=None):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/trajectory",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_another_carriers_trajectory_is_not_reachable(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="9920005")
+
+        with patch(self.FETCH, new_callable=AsyncMock) as fetch:
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/trajectory",
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+
+        assert response.status_code == 403
+        fetch.assert_not_awaited()
+
+
+class TestBasicsTrajectoryPinWindow:
+    """Runs at any core pin — the window before the pin bump included."""
+
+    @pytest.mark.asyncio
+    async def test_core_without_the_client_is_503_not_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The tab's Retry state, rather than an unhandled ModuleNotFoundError."""
+        carrier = await _make_client_with_dot(db, usdot="9920007")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        with patch(
+            "src.api.v1.endpoints.compliance._sms_profile_available",
+            return_value=False,
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/trajectory",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 503
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("usdot", ["", "   "])
+    async def test_carrier_without_dot_is_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        usdot: str,
+    ):
+        """A whitespace-only DOT is "no DOT" (400), not an upstream failure (503)."""
+        carrier = await _make_client_with_dot(db, usdot=f"99200{len(usdot) + 40}")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        # The column is NOT NULL; a blank DOT is what reaches the guard.
+        carrier.usdot_number = usdot
+        await carrier.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.compliance._sms_profile_available"
+        ) as available:
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics/trajectory",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 400
+        available.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_predict_is_still_served_and_marked_deprecated(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Web main and the agents manifest still call it, so it stays for one
+        release — marked deprecated so the next caller does not start."""
+        from src.main import app
+
+        operation = app.openapi()["paths"][
+            "/api/v1/carriers/{client_id}/compliance/basics/predict"
+        ]["post"]
+        assert operation["deprecated"] is True
+        assert operation["operationId"] == "predict_basic_scores"
+
+        carrier = await _make_client_with_dot(db, usdot="9920006")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/basics/predict",
+            params={"months_ahead": 0},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
