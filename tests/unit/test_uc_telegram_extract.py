@@ -38,6 +38,36 @@ class TestTelegramExtractContent:
         assert ct == ContentType.text
         assert attrs is None
 
+    async def test_rich_message_is_stored_as_its_text(self):
+        """Molly's answers arrive as Bot API rich messages with no ``text``;
+        reading only ``text`` stored every one of them empty."""
+        svc = _service()
+        content, ct, attrs = await svc._extract_content(
+            {
+                "rich_message": {
+                    "blocks": [
+                        {"type": "paragraph", "text": ["Got the Google Doc!"]},
+                        {
+                            "type": "paragraph",
+                            "text": [{"type": "bold", "text": "Want me to check?"}],
+                        },
+                    ]
+                }
+            }
+        )
+        assert content == "Got the Google Doc!\n\nWant me to check?"
+        assert ct == ContentType.text
+        assert attrs is None
+
+    async def test_empty_rich_message_falls_through_to_empty_text(self):
+        svc = _service()
+        content, ct, attrs = await svc._extract_content(
+            {"rich_message": {"blocks": []}}
+        )
+        assert content is None
+        assert ct == ContentType.text
+        assert attrs is None
+
     async def test_photo_with_caption_and_media_attrs(self):
         svc = _service()
         with patch.object(

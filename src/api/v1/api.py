@@ -144,6 +144,14 @@ _SCREENING_ACCOUNTS_IN_CORE = (
 if _SCREENING_ACCOUNTS_IN_CORE:
     from src.api.v1.endpoints import screening_accounts  # noqa: E402
 
+#: Same three-merge window, same reasoning, for merging a person's second
+#: record into the first (the duplicate banner's merge button).
+_DRIVER_MERGE_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.driver_merge_service") is not None
+)
+if _DRIVER_MERGE_IN_CORE:
+    from src.api.v1.endpoints import driver_merges  # noqa: E402
+
 api_router = APIRouter()
 
 # ``agent:*`` tags classify routes for the Telegram bot's per-domain
@@ -302,6 +310,21 @@ api_router.include_router(
     prefix="/carriers/{client_id}/drivers",
     tags=["drivers", "agent:hiring", "agent:driver_ops"],
 )
+# Merging a second record into a driver or candidate: same prefixes,
+# deliberately NO ``agent:*`` tag. It archives a record and moves its whole
+# history for good, on a judgement that two records are one person — the
+# carrier's call from the duplicate banner, not something a model decides.
+if _DRIVER_MERGE_IN_CORE:
+    api_router.include_router(
+        driver_merges.drivers_router,
+        prefix="/carriers/{client_id}/drivers",
+        tags=["drivers"],
+    )
+    api_router.include_router(
+        driver_merges.candidates_router,
+        prefix="/carriers/{client_id}/candidates",
+        tags=["candidates"],
+    )
 # candidates: pre-driver, owned by hiring
 api_router.include_router(
     candidates.router,

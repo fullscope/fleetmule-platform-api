@@ -116,6 +116,12 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         "start_document_export",
         "get_document_export",
         "get_latest_document_export",
+        # record merge — archives a driver or candidate for good and moves
+        # their whole history onto another record, on a judgement that the
+        # two are one person. That is the carrier's call from the duplicate
+        # banner; nothing about it is a step a model should take unasked.
+        "merge_driver_records",
+        "merge_candidate_records",
     }
 )
 
@@ -143,6 +149,8 @@ _PIN_WINDOW_OPERATION_IDS: dict[str, str] = {
     "test_screening_account_login": (
         "fleetmule_core.services.screening_account_service"
     ),
+    "merge_driver_records": "fleetmule_core.services.driver_merge_service",
+    "merge_candidate_records": "fleetmule_core.services.driver_merge_service",
 }
 
 
