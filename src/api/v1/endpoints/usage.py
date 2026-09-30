@@ -598,8 +598,10 @@ async def get_counts_mom(
 ) -> Any:
     """Return active driver and active tractor-unit counts with MoM delta.
 
-    **Current cycle** — live snapshot: drivers/vehicles that are currently
-    active and not archived.
+    **Current cycle** — live snapshot: drivers whose status and lifecycle stage
+    are both active, so candidates are not counted, and active tractors; none
+    archived. The driver figure is the Overview card's own count, which this
+    delta is shown under.
 
     **Previous cycle** — an estimate of what was active at the end of the
     previous calendar month: a driver or unit taken out of service since may
@@ -628,6 +630,7 @@ async def get_counts_mom(
     from fleetmule_core.models.driver import (  # noqa: PLC0415
         Driver,
         DriverStatus,
+        LifecycleStage,
         Vehicle,
         VehicleStatus,
         VehicleType,
@@ -642,8 +645,12 @@ async def get_counts_mom(
     )
 
     # ── Current cycle: live snapshot ─────────────────────────────────────────
+    # The predicate ``carriers._build_carrier_read`` counts for the card. A
+    # candidate is ``status == active`` from creation, so without the lifecycle
+    # term every open application counted as a driver.
     cur_driver_stmt = select(func.count(Driver.id)).where(
         Driver.client_id == client.id,
+        Driver.lifecycle_stage == LifecycleStage.active,
         Driver.status == DriverStatus.active,
         Driver.archived_at.is_(None),  # type: ignore[union-attr]
     )
