@@ -225,6 +225,18 @@ requires_screening_accounts_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the screening-account vault",
 )
 
+#: Whether the installed ``fleetmule-core`` carries the driver record merge
+#: (``driver_merge_service`` — the duplicate banner's merge button).
+#: ``src/api/v1/api.py`` mounts the merge routes on the identical check.
+#: Delete it with the pin bump past that release.
+DRIVER_MERGE_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.driver_merge_service") is not None
+)
+requires_driver_merge_core = pytest.mark.skipif(
+    not DRIVER_MERGE_IN_CORE,
+    reason="fleetmule-core pin predates the driver record merge",
+)
+
 
 def telegram_send_outcome(
     *, delivered: bool = True, status_code: int | None = None, kind=None, reason=None

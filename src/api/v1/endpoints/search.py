@@ -8,6 +8,7 @@ carriers the user belongs to), returning typed results suitable for a command
 palette UI.
 """
 
+import re
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
@@ -129,6 +130,13 @@ def _driver_search_conditions(term: str) -> list[ColumnElement[bool]]:
         Driver.phone.ilike(pattern),
         Driver.license_number.ilike(pattern),
     ]
+    # Licence numbers are stored as bare letters and digits (``Z333525223``),
+    # while people type them as the card prints them (``Z-333-52-5223``).
+    # Searching the typed form's letters and digits too finds the record
+    # whichever way round the two were written.
+    license_term = re.sub(r"[^A-Za-z0-9]", "", term)
+    if len(license_term) >= 3 and license_term != term:
+        conditions.append(Driver.license_number.ilike(_ilike_pattern(license_term)))
     # A date term can never match a text column, so without this the palette
     # answers "nobody" to a question it simply never asked.
     dob = parse_date_search_term(term)

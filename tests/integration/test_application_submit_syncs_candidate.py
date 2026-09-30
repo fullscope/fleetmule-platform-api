@@ -86,7 +86,7 @@ class TestApplicationSubmitSyncsCandidate:
             db,
             usdot="B7680002",
             license_state="TX",
-            license_number="RECRUITER-1",
+            license_number="RECRUITER1",
         )
         app_obj = await driver.get_application(db)
         app_obj.license_state = "AR"
@@ -103,7 +103,7 @@ class TestApplicationSubmitSyncsCandidate:
 
         await db.refresh(driver)
         assert driver.license_state == "TX"
-        assert driver.license_number == "RECRUITER-1"
+        assert driver.license_number == "RECRUITER1"
 
     async def test_submit_still_succeeds_when_the_application_has_no_license(
         self, client: AsyncClient, db: AsyncSession
