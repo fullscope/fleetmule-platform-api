@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -233,6 +234,27 @@ async def _upload(raw: bytes, key: str, content_type: str, disposition: str) -> 
     )
 
 
+#: The ``file_id`` value wherever it sits in a reference the model hands back.
+#: A reference is ``web-`` and hex, so nothing it contains ends the match early.
+_REFERENCE_FILE_ID = re.compile(r"file_id=(?P<file_id>[^,\]\s]+)")
+
+
+def _reference_file_id(reference: str) -> str:
+    """Reduce a reference the model passed back to the bare ``file_id``.
+
+    The tools ask for the reference "copied exactly from the attachment note",
+    and the model copies the note: production has sent the whole
+    ``[File attached: file_id=…, filename=…, mime_type=…]`` block where the
+    reference alone was wanted. That names exactly one reference, so it is
+    read out here rather than refused; what follows still resolves only a
+    reference this conversation offered, however it was spelled.
+    """
+    match = _REFERENCE_FILE_ID.search(reference)
+    if match:
+        return match.group("file_id")
+    return reference.strip()
+
+
 def build_attached_file_resolver(
     offers: list[ChatFileOffer | None],
     *,
@@ -254,6 +276,7 @@ def build_attached_file_resolver(
     in_turn = {o.reference: o for o in offers if o is not None}
 
     async def _resolve(reference: str) -> tuple[bytes, str, str] | None:
+        reference = _reference_file_id(reference)
         offer = in_turn.get(reference)
         if offer is not None:
             return offer.content, offer.filename, offer.mime
