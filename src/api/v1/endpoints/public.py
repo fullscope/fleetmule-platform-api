@@ -2135,6 +2135,54 @@ def _build_overlay_roles(overlay_config: dict | None) -> dict[str, str]:
     return overlay_roles
 
 
+def _initials_value_keys(
+    fields_definition: dict | None,
+    overlay_config: dict | None,
+    signer_role: str,
+    *,
+    include_unscoped: bool,
+) -> list[str]:
+    """Return the field_values keys that hold *signer_role*'s initials images.
+
+    A field is in scope when its def is ``type: "initials"`` and its role
+    (def first, overlay placement as fallback) is this signer's role. A field
+    with no role at all is in scope only when *include_unscoped* — the render
+    fallback stamps those with the first signer's signature, so only the first
+    signer may claim them. For pdf_overlay templates the key is the
+    placement's ``value_key`` when present, matching what
+    ``_inject_overlay_signature_values`` reads.
+    """
+    if not fields_definition:
+        return []
+    overlay_roles = _build_overlay_roles(overlay_config)
+    initials_ids: list[str] = []
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            if field.get("type") != "initials":
+                continue
+            fid = field.get("id")
+            if not fid:
+                continue
+            role = field.get("signer_role") or overlay_roles.get(fid)
+            if role != signer_role and (role or not include_unscoped):
+                continue
+            initials_ids.append(fid)
+
+    placements = (overlay_config or {}).get("signatures") or {}
+    if not placements:
+        return initials_ids
+
+    keys: list[str] = []
+    for pid, cfg in placements.items():
+        value_key = cfg.get("value_key") if isinstance(cfg, dict) else None
+        if pid not in initials_ids and value_key not in initials_ids:
+            continue
+        key = value_key or pid
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
 def _filter_sections_for_signer(
     fields_definition: dict | None,
     signer_role: str,
@@ -2273,6 +2321,32 @@ def _compile_esign_html_public(
     return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
 
 
+def _signature_img_html(data_url: str) -> str:
+    safe = html_module.escape(data_url, quote=True)
+    return f'<img src="{safe}" style="max-height: 50px; max-width: 200px;" />'
+
+
+def _wrap_signature_image_values(
+    field_values: dict, fields_definition: dict | None
+) -> None:
+    """Turn stored signature/initials data-URL values into inline <img> HTML.
+
+    Signer-submitted images (e.g. adopted initials) are stored in field_values
+    as raw ``data:image/...`` strings; WeasyPrint needs them as ``<img>`` tags
+    or the compiled HTML would show the base64 text.
+    """
+    if not fields_definition:
+        return
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            if field.get("type") not in ("signature", "initials"):
+                continue
+            fid = field.get("id", "")
+            value = field_values.get(fid)
+            if isinstance(value, str) and value.startswith("data:image/"):
+                field_values[fid] = _signature_img_html(value)
+
+
 def _inject_signature_field_values(
     field_values: dict,
     signers: list["EsignSigner"],
@@ -2289,7 +2363,12 @@ def _inject_signature_field_values(
     When *fallback_dates* maps a signature field id to ``MM/DD/YYYY`` (no Date
     Signed field on the template), the date is appended under the image.
     """
-    if not signers or not fields_definition:
+    if not fields_definition:
+        return
+
+    _wrap_signature_image_values(field_values, fields_definition)
+
+    if not signers:
         return
 
     # Build role -> signature_data map
@@ -2322,11 +2401,7 @@ def _inject_signature_field_values(
             if sig_data:
                 if not sig_data.startswith("data:image/"):
                     continue
-                safe_sig_data = html_module.escape(sig_data, quote=True)
-                img_html = (
-                    f'<img src="{safe_sig_data}" '
-                    f'style="max-height: 50px; max-width: 200px;" />'
-                )
+                img_html = _signature_img_html(sig_data)
                 date_str = dates.get(fid)
                 if date_str and field.get("type") != "initials":
                     img_html += (
@@ -3017,6 +3092,8 @@ async def preview_esign_pdf(
                 detail="Unable to generate document preview. Please contact support.",
             ) from None
     elif template.renderer_type == RendererType.weasyprint:
+        # Earlier signers' stored initials images render as <img>, not base64 text
+        _wrap_signature_image_values(merged, template.fields_definition)
         # 5. Compile HTML — never substitute labels for empty answers (matches final PDF)
         compiled_html = _compile_esign_html_public(
             template.content_html,
@@ -3273,6 +3350,42 @@ async def sign_esign_document(
             k: v for k, v in merged.items() if k not in own and k not in existing
         }
         signature_in.field_values = {**own, **stamped}
+
+        # Stamp the adopted initials into this signer's initials fields. Keys
+        # already holding a value (a per-field inline capture, or another
+        # signer's initials) are left alone. html templates render fields as
+        # text, so they keep the appended signatures section only.
+        if signature_in.initials_data and form_template.renderer_type in (
+            RendererType.pdf_overlay,
+            RendererType.weasyprint,
+        ):
+            from sqlalchemy import func
+
+            first_order = (
+                await db.exec(
+                    select(func.min(EsignSigner.order)).where(
+                        EsignSigner.agreement_id == agreement.id
+                    )
+                )
+            ).one()
+            initials_keys = [
+                k
+                for k in _initials_value_keys(
+                    form_template.fields_definition,
+                    form_template.overlay_config,
+                    _get_signer_role(signer, form_template.fields_definition),
+                    include_unscoped=signer.order == first_order,
+                )
+                if not signature_in.field_values.get(k) and not existing.get(k)
+            ]
+            if initials_keys:
+                initials_image = await asyncio.get_running_loop().run_in_executor(
+                    None, normalize_signature_image, signature_in.initials_data
+                )
+                signature_in.field_values = {
+                    **signature_in.field_values,
+                    **dict.fromkeys(initials_keys, initials_image),
+                }
 
     if signature_in.field_values:
         # Validate required fields for this signer's role
