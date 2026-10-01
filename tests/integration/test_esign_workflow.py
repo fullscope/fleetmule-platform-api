@@ -2431,6 +2431,118 @@ class TestCreateAgreementWithFieldValues:
         # Should succeed (no sender-required fields defined)
         assert response.status_code == 201
 
+    @pytest.mark.asyncio
+    async def test_create_agreement_with_sender_signature_succeeds(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """A sender-filled required signature is accepted and stored as a PNG data URI."""
+        test_client = Client(
+            name="Sender Sig Co",
+            usdot_number="8810081",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Sender Sig Template",
+            category="contract",
+            s3_key="docs/sender-sig.pdf",
+            fields_definition=_sender_signature_fields_definition(),
+        )
+        await template.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
+            json={
+                "template_id": template.id,
+                "entity_type": "driver",
+                "entity_id": 0,
+                "signers": [
+                    {"name": "Driver", "email": "driver@example.com", "order": 1}
+                ],
+                "field_values": {"sig_1": _SENDER_SIG_DATA_URI},
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["field_values"]["sig_1"].startswith(
+            "data:image/png;base64,"
+        )
+
+    @pytest.mark.asyncio
+    async def test_create_agreement_with_non_image_sender_signature_returns_422(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """A sender signature that is not an image data URI is rejected."""
+        test_client = Client(
+            name="Bad Sender Sig Co",
+            usdot_number="8810082",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Bad Sender Sig Template",
+            category="contract",
+            s3_key="docs/bad-sender-sig.pdf",
+            fields_definition=_sender_signature_fields_definition(),
+        )
+        await template.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
+            json={
+                "template_id": template.id,
+                "entity_type": "driver",
+                "entity_id": 0,
+                "signers": [
+                    {"name": "Driver", "email": "driver@example.com", "order": 1}
+                ],
+                "field_values": {"sig_1": "<img src=x>"},
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail["message"] == "Sender signature is not a valid image"
+        assert [f["field_id"] for f in detail["invalid_fields"]] == ["sig_1"]
+
+
+# 1x1 PNG — a real image so normalize_signature_image re-encodes it.
+_SENDER_SIG_DATA_URI = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+
+
+def _sender_signature_fields_definition() -> dict:
+    return {
+        "sections": [
+            {
+                "id": "s1",
+                "title": "S1",
+                "fields": [
+                    {
+                        "id": "sig_1",
+                        "label": "Company Representative Signature",
+                        "type": "signature",
+                        "required": True,
+                        "filled_by": "sender",
+                        "signer_role": "Company Representative",
+                    }
+                ],
+            }
+        ]
+    }
+
 
 class TestCreatePackageWithFieldValues:
     """Tests for sender-provided field_values on POST /packages."""
@@ -2543,6 +2655,45 @@ class TestCreatePackageWithFieldValues:
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/packages",
             json=package_data,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+
+    @pytest.mark.asyncio
+    async def test_create_package_with_sender_signature_succeeds(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """A sender-filled required signature satisfies package validation."""
+        test_client = Client(
+            name="Pkg Sender Sig Co",
+            usdot_number="8820081",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Pkg Sender Sig Template",
+            category="contract",
+            s3_key="docs/pkg-sender-sig.pdf",
+            fields_definition=_sender_signature_fields_definition(),
+        )
+        await template.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/packages",
+            json={
+                "template_ids": [template.id],
+                "entity_type": "driver",
+                "entity_id": 0,
+                "signers": [
+                    {"name": "Driver", "email": "driver@example.com", "order": 1}
+                ],
+                "field_values": {str(template.id): {"sig_1": _SENDER_SIG_DATA_URI}},
+            },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 

@@ -2199,6 +2199,12 @@ def _filter_sections_for_signer(
     return filtered
 
 
+def _signature_img_html(sig_data: str) -> str:
+    """Inline ``<img>`` for a ``data:image/`` signature (caller checks prefix)."""
+    safe_sig_data = html_module.escape(sig_data, quote=True)
+    return f'<img src="{safe_sig_data}" style="max-height: 50px; max-width: 200px;" />'
+
+
 def _compile_esign_html_public(
     content_html: str,
     values: dict,
@@ -2220,6 +2226,10 @@ def _compile_esign_html_public(
     # Phase 2: Build field_id -> label lookup and field_id -> type lookup
     label_lookup: dict[str, str] = {}
     type_lookup: dict[str, str] = {}
+    # Sender-filled signature/initials store a data-URI image captured at send
+    # time. Only these are drawn as images — a data URI in any other field
+    # (e.g. one a signer posted for someone else's signature) stays text.
+    sender_signature_ids: set[str] = set()
     if fields_definition:
         for section in fields_definition.get("sections", []):
             for field in section.get("fields", []):
@@ -2227,6 +2237,11 @@ def _compile_esign_html_public(
                 if fid:
                     label_lookup[fid] = field.get("label", "")
                     type_lookup[fid] = field.get("type", "text")
+                    if (
+                        field.get("type") in ("signature", "initials")
+                        and field.get("filled_by") == "sender"
+                    ):
+                        sender_signature_ids.add(fid)
                 # Index nested sub-fields from repeatable groups too
                 if field.get("type") == "repeatable_group":
                     for sub in field.get("fields", []) or []:
@@ -2266,6 +2281,8 @@ def _compile_esign_html_public(
                 y, mo, d = iso_m.groups()
                 return html_module.escape(f"{mo}/{d}/{y}")
         val_str = str(value)
+        if key in sender_signature_ids and val_str.startswith("data:image/"):
+            return _signature_img_html(val_str)
         if val_str.startswith("<img"):
             return val_str
         return html_module.escape(val_str)
@@ -2322,11 +2339,7 @@ def _inject_signature_field_values(
             if sig_data:
                 if not sig_data.startswith("data:image/"):
                     continue
-                safe_sig_data = html_module.escape(sig_data, quote=True)
-                img_html = (
-                    f'<img src="{safe_sig_data}" '
-                    f'style="max-height: 50px; max-width: 200px;" />'
-                )
+                img_html = _signature_img_html(sig_data)
                 date_str = dates.get(fid)
                 if date_str and field.get("type") != "initials":
                     img_html += (

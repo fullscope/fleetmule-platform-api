@@ -657,3 +657,56 @@ class TestCompileEsignHtmlPublicEmptyFields:
             html, {}, _EMPTY_FIELD_TYPES_DEF, use_label_fallback=True
         )
         assert "No safety performance history to report" in result
+
+
+_SIGNATURE_FIELDS_DEF = {
+    "sections": [
+        {
+            "id": "s1",
+            "fields": [
+                {"id": "rep_sig", "type": "signature", "filled_by": "sender"},
+                {"id": "rep_init", "type": "initials", "filled_by": "sender"},
+                {"id": "driver_sig", "type": "signature", "filled_by": "signer"},
+                {"id": "note", "type": "text", "filled_by": "sender"},
+            ],
+        }
+    ]
+}
+_SIG_URI = "data:image/png;base64,iVBORw0KGgo="
+
+
+class TestCompileEsignHtmlPublicSenderSignature:
+    """Sender-captured signature images render as <img>; nothing else does."""
+
+    def test_sender_signature_renders_as_image(self):
+        result = _compile_esign_html_public(
+            "<p>{{rep_sig}}</p>", {"rep_sig": _SIG_URI}, _SIGNATURE_FIELDS_DEF
+        )
+        assert f'<img src="{_SIG_URI}"' in result
+
+    def test_sender_initials_render_as_image(self):
+        result = _compile_esign_html_public(
+            "<p>{{rep_init}}</p>", {"rep_init": _SIG_URI}, _SIGNATURE_FIELDS_DEF
+        )
+        assert f'<img src="{_SIG_URI}"' in result
+
+    def test_signer_signature_data_uri_stays_text(self):
+        """A data URI posted for a signer-filled signature is not drawn."""
+        result = _compile_esign_html_public(
+            "<p>{{driver_sig}}</p>", {"driver_sig": _SIG_URI}, _SIGNATURE_FIELDS_DEF
+        )
+        assert "<img" not in result
+
+    def test_text_field_data_uri_stays_text(self):
+        result = _compile_esign_html_public(
+            "<p>{{note}}</p>", {"note": _SIG_URI}, _SIGNATURE_FIELDS_DEF
+        )
+        assert "<img" not in result
+
+    def test_sender_signature_attribute_breakout_is_escaped(self):
+        value = 'data:image/png;base64,x" onerror="alert(1)'
+        result = _compile_esign_html_public(
+            "<p>{{rep_sig}}</p>", {"rep_sig": value}, _SIGNATURE_FIELDS_DEF
+        )
+        assert 'onerror="' not in result
+        assert "&quot; onerror=&quot;" in result

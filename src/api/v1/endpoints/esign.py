@@ -47,6 +47,7 @@ from fleetmule_core.services.docs.esign import (
     resolve_auto_fill_values,
     validate_sender_required_fields,
 )
+from fleetmule_core.services.docs.pdf import normalize_signature_image
 from fleetmule_core.services.docs.pdf.utils import format_field_label
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func
@@ -129,6 +130,54 @@ pages_router = APIRouter()
 NOTIFY_RATE_LIMIT = timedelta(minutes=15)
 _PDF_PAGE_MUTATE_TIMEOUT_SECONDS = 45.0
 _MAX_MUTATE_PDF_BYTES = 50 * 1024 * 1024
+
+
+# Same bounds the signer-side signature capture is held to.
+_SENDER_SIGNATURE_MAX_LENGTH = 500_000
+_SENDER_SIGNATURE_PREFIX = "data:image/"
+
+
+async def _normalize_sender_signature_values(
+    fields_definition: dict | None,
+    field_values: dict[str, str],
+) -> list[dict]:
+    """Validate and normalize sender-captured signature/initials images in place.
+
+    A sender-filled signature field carries the image drawn on the send
+    screen as a data URI. Returns the fields whose value is not a usable
+    image (empty list = valid); blank values are left to the required check.
+    """
+    invalid: list[dict] = []
+    if not fields_definition:
+        return invalid
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            if (
+                field.get("type") not in ("signature", "initials")
+                or field.get("filled_by") != "sender"
+            ):
+                continue
+            fid = field.get("id")
+            value = field_values.get(fid) if fid else None
+            if not value:
+                continue
+            if (
+                not isinstance(value, str)
+                or not value.startswith(_SENDER_SIGNATURE_PREFIX)
+                or len(value) > _SENDER_SIGNATURE_MAX_LENGTH
+            ):
+                invalid.append(
+                    {
+                        "field_id": fid,
+                        "label": field.get("label", fid),
+                        "type": field.get("type"),
+                    }
+                )
+                continue
+            field_values[fid] = await asyncio.get_running_loop().run_in_executor(
+                None, normalize_signature_image, value
+            )
+    return invalid
 
 
 def _pdf_page_count(pdf_bytes: bytes) -> int:
@@ -2407,6 +2456,18 @@ async def create_agreement(
         if agreement_in.field_values:
             pre_filled_values.update(agreement_in.field_values)
 
+        invalid_signatures = await _normalize_sender_signature_values(
+            template_for_autofill.fields_definition, pre_filled_values
+        )
+        if invalid_signatures:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "message": "Sender signature is not a valid image",
+                    "invalid_fields": invalid_signatures,
+                },
+            )
+
         # Validate that all required sender fields have been supplied
         missing = validate_sender_required_fields(
             template_for_autofill.fields_definition if template_for_autofill else None,
@@ -3657,6 +3718,19 @@ async def create_package(
                 template_field_vals = package_in.field_values.get(str(template_id), {})
                 if template_field_vals:
                     pre_filled_values.update(template_field_vals)
+
+            invalid_signatures = await _normalize_sender_signature_values(
+                template_for_autofill.fields_definition, pre_filled_values
+            )
+            if invalid_signatures:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail={
+                        "message": "Sender signature is not a valid image",
+                        "invalid_fields": invalid_signatures,
+                        "template_id": template_id,
+                    },
+                )
 
             # Validate that all required sender fields have been supplied
             missing = validate_sender_required_fields(
