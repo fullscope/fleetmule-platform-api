@@ -1791,7 +1791,6 @@ class TestDocumentComplianceRescanDispatch:
             client_id=c.id,
             first_name="Jane",
             last_name="Doe",
-            status="active",
             driver_type="company",
             lifecycle_stage=LifecycleStage.active,
         )

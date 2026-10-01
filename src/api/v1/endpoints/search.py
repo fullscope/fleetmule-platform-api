@@ -198,7 +198,6 @@ def _build_driver_result(
         id=driver.id,
         title=title,
         subtitle=subtitle,
-        status=driver.status.value if driver.status else None,
         lifecycle_stage=(
             driver.lifecycle_stage.value if driver.lifecycle_stage else None
         ),

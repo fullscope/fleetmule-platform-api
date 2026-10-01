@@ -7,7 +7,6 @@ from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import DocumentStatus, EntityDocument
 from fleetmule_core.models.driver import (
     Driver,
-    DriverStatus,
     LifecycleStage,
     Vehicle,
     VehicleStatus,
@@ -85,7 +84,6 @@ class TestDocumentStatusSummaryEndpoint:
             client_id=carrier.id,
             first_name="Ana",
             last_name="Reyes",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)

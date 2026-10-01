@@ -83,7 +83,6 @@ async def _make_driver(
         first_name=first_name,
         last_name="Driver",
         email=email,
-        status="active",
         driver_type="company",
         lifecycle_stage=LifecycleStage.active,
     )

@@ -335,8 +335,8 @@ async def _dispatch_motive_notification(db, client_id: int, event) -> bool:
     if driver is not None:
         name = " ".join(f"{driver.first_name} {driver.last_name}".split())
         status = (
-            driver.status.value.replace("_", " ").title()
-            if driver.status
+            driver.lifecycle_stage.value.replace("_", " ").title()
+            if driver.lifecycle_stage
             else "Unknown"
         )
         lines.append(f"👤 {name} | _{status}_")

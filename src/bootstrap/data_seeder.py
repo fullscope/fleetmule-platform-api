@@ -31,7 +31,6 @@ from fleetmule_core.models.driver import (
     AssignmentRole,
     AssignmentStatus,
     Driver,
-    DriverStatus,
     DriverType,
     HiringSource,
     LifecycleStage,
@@ -614,7 +613,6 @@ async def seed_dev_data(db: AsyncSession) -> None:
             first_name=d["first"],
             last_name=d["last"],
             client_id=client.id,
-            status=DriverStatus.active,
             driver_type=DriverType.company
             if count_drivers % 10 < 7
             else DriverType.owner_operator,
@@ -665,7 +663,6 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 first_name=first,
                 last_name=last,
                 client_id=client.id,
-                status=DriverStatus.inactive,
                 driver_type=DriverType.company,
                 email=email,
                 phone=f"555-{2000 + (count_candidates * 100) % 8000}",
@@ -804,7 +801,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
     # 7. Create Vehicle Assignments (link active drivers to tractors)
     count_assignments = 0
     for _email, driver in created_drivers.items():
-        if driver.status != DriverStatus.active:
+        if driver.lifecycle_stage != LifecycleStage.active:
             continue
 
         # Get vehicles for this client
@@ -889,18 +886,14 @@ async def seed_dev_data(db: AsyncSession) -> None:
         if existing_app_res.one_or_none():
             continue
 
-        is_active = driver.status == DriverStatus.active
+        is_active = driver.lifecycle_stage == LifecycleStage.active
         # Pipeline candidates need submitted consents + SSN for AccuSource / screening.
-        is_hiring_candidate = (
-            driver.status == DriverStatus.inactive
-            and driver.lifecycle_stage
-            in (
-                LifecycleStage.lead,
-                LifecycleStage.screening,
-                LifecycleStage.background_check,
-                LifecycleStage.offer,
-                LifecycleStage.onboarding,
-            )
+        is_hiring_candidate = driver.lifecycle_stage in (
+            LifecycleStage.lead,
+            LifecycleStage.screening,
+            LifecycleStage.background_check,
+            LifecycleStage.offer,
+            LifecycleStage.onboarding,
         )
         app_submitted = is_active or is_hiring_candidate
         dob = date(1975 + (driver.id % 25), 1 + (driver.id % 12), 1 + (driver.id % 28))
@@ -1270,7 +1263,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             select(Driver)
             .where(
                 Driver.client_id == client.id,
-                Driver.status == DriverStatus.active,
+                Driver.lifecycle_stage == LifecycleStage.active,
             )
             .limit(10)
         )

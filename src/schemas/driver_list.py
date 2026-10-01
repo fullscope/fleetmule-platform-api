@@ -28,10 +28,10 @@ from typing import Literal
 
 from fleetmule_core.models.driver import (
     ClearinghouseStatus,
-    DriverStatus,
     DriverType,
     DrugTestStatus,
     HiringSource,
+    LifecycleStage,
 )
 from sqlmodel import SQLModel
 
@@ -73,7 +73,7 @@ class DriverListItemExtended(SQLModel):
     first_name: str
     last_name: str
     email: str | None = None
-    status: DriverStatus
+    lifecycle_stage: LifecycleStage
     driver_type: DriverType
     source: HiringSource | None = None
     license_number: str | None = None

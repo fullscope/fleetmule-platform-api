@@ -34,7 +34,6 @@ from datetime import datetime
 
 from fleetmule_core.models.driver import (
     Driver,
-    DriverStatus,
     LifecycleStage,
     Vehicle,
     VehicleStatus,
@@ -81,12 +80,8 @@ def _active_at(
 
 
 def _driver_active_now() -> ColumnElement[bool]:
-    # The Overview card's predicate: a candidate is ``status == active`` from
-    # creation, so status alone would call every open application a driver.
-    return and_(
-        Driver.status == DriverStatus.active,
-        Driver.lifecycle_stage == LifecycleStage.active,
-    )
+    # The Overview card's predicate.
+    return Driver.lifecycle_stage == LifecycleStage.active
 
 
 def _vehicle_active_now() -> ColumnElement[bool]:

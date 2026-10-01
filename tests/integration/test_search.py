@@ -51,7 +51,6 @@ async def _make_driver(
     phone: str | None = None,
     license_number: str | None = None,
     date_of_birth: date | None = None,
-    status: str = "active",
     lifecycle_stage: str = "active",
     archived: bool = False,
 ) -> Driver:
@@ -66,7 +65,6 @@ async def _make_driver(
         phone=phone,
         license_number=license_number,
         date_of_birth=date_of_birth,
-        status=status,
         lifecycle_stage=lifecycle_stage,
         archived_at=datetime.now(UTC) if archived else None,
     )
@@ -866,7 +864,6 @@ class TestSearchResultShape:
             last_name="Test",
             license_number="LIC9999",
             email="shape@test.com",
-            status="active",
             lifecycle_stage="active",
         )
 
@@ -884,7 +881,8 @@ class TestSearchResultShape:
         result = driver_results[0]
         assert result["entity_type"] == "driver"
         assert "Shape" in result["title"] and "Test" in result["title"]
-        assert result["status"] == "active"
+        # A driver's status is its stage; ``status`` is a vehicle's field.
+        assert result["status"] is None
         assert result["lifecycle_stage"] == "active"
         assert f"/carriers/{carrier.id}/drivers/" in result["url"]
         assert "archived" in result

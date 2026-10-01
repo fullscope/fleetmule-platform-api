@@ -16,7 +16,6 @@ from fleetmule_core.models.carrier import (
 from fleetmule_core.models.driver import (
     AssignmentStatus,
     Driver,
-    DriverStatus,
     LifecycleStage,
     Vehicle,
     VehicleAssignment,
@@ -59,7 +58,6 @@ async def _make_driver(
     *,
     first_name: str = "John",
     last_name: str = "Doe",
-    status: DriverStatus = DriverStatus.active,
     lifecycle_stage: LifecycleStage = LifecycleStage.active,
     license_number: str | None = "CDL123456",
     license_state: str | None = "TX",
@@ -68,7 +66,6 @@ async def _make_driver(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        status=status,
         lifecycle_stage=lifecycle_stage,
         driver_type="company",
         license_number=license_number,
@@ -135,7 +132,6 @@ class TestDriverTerminateSuccess:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["status"] == "terminated"
         assert data["lifecycle_stage"] == "terminated"
         assert data["id"] == driver.id
 
@@ -187,7 +183,6 @@ class TestDriverTerminateAlreadyTerminated:
         driver = await _make_driver(
             db,
             carrier.id,
-            status=DriverStatus.terminated,
             lifecycle_stage=LifecycleStage.terminated,
         )
 
@@ -302,7 +297,7 @@ class TestDriverTerminateVehicleAssignments:
         )
 
         assert response.status_code == 200
-        assert response.json()["status"] == "terminated"
+        assert response.json()["lifecycle_stage"] == "terminated"
 
 
 # ===========================================================================
@@ -393,7 +388,7 @@ class TestDriverTerminateInsuranceEmail:
         )
 
         assert response.status_code == 200
-        assert response.json()["status"] == "terminated"
+        assert response.json()["lifecycle_stage"] == "terminated"
 
     @pytest.mark.asyncio
     async def test_terminate_with_no_contacts_send_email_true_succeeds(
@@ -417,7 +412,7 @@ class TestDriverTerminateInsuranceEmail:
         )
 
         assert response.status_code == 200
-        assert response.json()["status"] == "terminated"
+        assert response.json()["lifecycle_stage"] == "terminated"
 
 
 # ===========================================================================
@@ -668,7 +663,7 @@ class TestDriverTerminateFollowupIdempotency:
         then terminate again; the second termination should not create new tasks
         because the dedup keys already exist.
         """
-        from fleetmule_core.models.driver import DriverStatus, LifecycleStage
+        from fleetmule_core.models.driver import LifecycleStage
         from fleetmule_core.models.task import Task
         from sqlmodel import select
 
@@ -684,7 +679,6 @@ class TestDriverTerminateFollowupIdempotency:
         assert response1.status_code == 200
 
         # Re-open driver (bypass service layer to simulate edge case)
-        driver.status = DriverStatus.active
         driver.lifecycle_stage = LifecycleStage.active
         await driver.save(db)
 
@@ -750,7 +744,7 @@ class TestDriverTerminateFollowupNonFatal:
         )
 
         assert response.status_code == 200
-        assert response.json()["status"] == "terminated"
+        assert response.json()["lifecycle_stage"] == "terminated"
 
 
 # ===========================================================================
@@ -910,7 +904,7 @@ class TestDriverTerminateDriverEmail:
         )
 
         assert response.status_code == 200
-        assert response.json()["status"] == "terminated"
+        assert response.json()["lifecycle_stage"] == "terminated"
         mock_send.assert_called_once()
         call_kwargs = mock_send.call_args.kwargs
         assert call_kwargs["to_email"] == "nina.reyes@example.com"
@@ -953,7 +947,7 @@ class TestDriverTerminateDriverEmail:
         )
 
         assert response.status_code == 200
-        assert response.json()["status"] == "terminated"
+        assert response.json()["lifecycle_stage"] == "terminated"
         mock_send.assert_not_called()
 
     @pytest.mark.asyncio

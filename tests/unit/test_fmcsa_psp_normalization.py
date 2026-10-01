@@ -15,7 +15,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.driver import (
     Driver,
-    DriverStatus,
     DriverType,
     LifecycleStage,
 )
@@ -45,7 +44,6 @@ def _make_driver(
         date_of_birth=date(1985, 6, 15),
         license_number=license_number,
         license_state=license_state,
-        status=DriverStatus.active,
         driver_type=DriverType.company,
         lifecycle_stage=LifecycleStage.active,
         contact_attempts=0,

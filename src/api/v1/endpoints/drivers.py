@@ -91,7 +91,6 @@ _DRIVER_SORT_COLUMNS: dict[str, Any] = {
         else {}
     ),
     "date_of_birth": Driver.date_of_birth,
-    "status": Driver.status,
     "driver_type": Driver.driver_type,
     "source": Driver.source,
     "date_of_hire": Driver.date_of_hire,
@@ -118,7 +117,6 @@ async def list_drivers(
         None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
     ),
     lifecycle_stage: str | None = None,
-    driver_status: str | None = None,
     include_archived: bool = False,
     archived_only: bool = False,
     driver_type: str | None = None,
@@ -139,18 +137,16 @@ async def list_drivers(
     - ``clearinghouse_status`` — FMCSA Clearinghouse query status
     - ``mvr_status`` — provider-agnostic MVR screening status
     """
-    from fleetmule_core.models.driver import DriverStatus, LifecycleStage
+    from fleetmule_core.models.driver import LifecycleStage
 
     date_filters = dates.service_kwargs()
     stage_enum = LifecycleStage(lifecycle_stage) if lifecycle_stage else None
-    status_enum = DriverStatus(driver_status) if driver_status else None
 
     stmt = await driver_service.list_for_client(
         db,
         client_id=client.id,
         search=search,
         lifecycle_stage=stage_enum,
-        driver_status=status_enum,
         include_archived=include_archived,
         archived_only=archived_only,
         driver_type=driver_type,
@@ -723,9 +719,9 @@ async def terminate_driver(
     driver: DriverDep,
     terminate_in: DriverTerminateRequest,
 ) -> Any:
-    """Terminate a driver: update status/lifecycle, end active vehicle assignments,
-    optionally send insurance emails and/or a driver-facing termination email, and
-    log activity.
+    """Terminate a driver: set lifecycle_stage to terminated, end active vehicle
+    assignments, optionally send insurance emails and/or a driver-facing
+    termination email, and log activity.
 
     Also opens the two closeout tasks a termination always needs — AP/final pay
     and insurance removal. Both are idempotent, so terminating twice does not

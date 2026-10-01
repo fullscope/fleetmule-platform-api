@@ -860,7 +860,6 @@ class ConversationAnalysisService:
             bits.append(f"email={d.email}")
         if d.phone:
             bits.append(f"phone={d.phone}")
-        bits.append(f"status={d.status}")
         bits.append(f"stage={d.lifecycle_stage}")
         return "- " + ", ".join(bits)
 

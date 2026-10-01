@@ -10,7 +10,7 @@ Both endpoints are super_admin-only.
 import pytest
 from fleetmule_core.models.billing import UserBillingAccount
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage, Vehicle
+from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
 from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,7 +59,6 @@ async def _make_driver(db: AsyncSession, client_id: int, **kwargs) -> Driver:
         "first_name": "John",
         "last_name": "Doe",
         "lifecycle_stage": LifecycleStage.active,
-        "status": DriverStatus.active,
     }
     defaults.update(kwargs)
     d = Driver(**defaults)

@@ -177,7 +177,6 @@ class TestDriverManagementFlow:
             "first_name": "John",
             "last_name": "Driver",
             "email": "john.driver@example.com",
-            "status": "active",
             "driver_type": "company",
             "lifecycle_stage": "active",  # Must be active/inactive/terminated to be returned by list endpoint
         }
@@ -223,7 +222,7 @@ class TestDriverManagementFlow:
                 "first_name": "Updated",
                 "last_name": "Driver",
                 "email": "updated.driver@example.com",
-                "status": "inactive",
+                "lifecycle_stage": "inactive",
                 "driver_type": "lease",
             },
         )
@@ -231,7 +230,7 @@ class TestDriverManagementFlow:
         assert update_response.status_code == 200
         updated_driver = update_response.json()
         assert updated_driver["first_name"] == "Updated"
-        assert updated_driver["status"] == "inactive"
+        assert updated_driver["lifecycle_stage"] == "inactive"
 
 
 class TestPermissionEnforcementFlow:

@@ -21,7 +21,7 @@ from __future__ import annotations
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
+from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -110,7 +110,6 @@ class TestDriverAddressWriteThrough:
             client_id=carrier.id,
             first_name="Sam",
             last_name="Rivera",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)
@@ -137,7 +136,6 @@ class TestDriverAddressWriteThrough:
             client_id=carrier.id,
             first_name="Dana",
             last_name="Okafor",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.lead,
         )
         await candidate.save(db)
@@ -190,7 +188,6 @@ class TestDriverAddressWriteThrough:
             client_id=carrier.id,
             first_name="Original",
             last_name="Name",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)
@@ -219,7 +216,6 @@ class TestDriverAddressWriteThrough:
             client_id=carrier.id,
             first_name="No",
             last_name="Address",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)
@@ -282,7 +278,6 @@ class TestWhoMayWriteTheAddress:
             client_id=carrier.id,
             first_name="Sam",
             last_name="Rivera",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)
@@ -335,7 +330,6 @@ class TestWhoMayWriteTheAddress:
             client_id=carrier.id,
             first_name="Sam",
             last_name="Rivera",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)

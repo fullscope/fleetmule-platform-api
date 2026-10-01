@@ -52,7 +52,6 @@ async def _person(
         client_id=carrier.id,
         first_name=name,
         last_name="Test",
-        status="active",
         driver_type="company",
         lifecycle_stage=stage,
         **dates,

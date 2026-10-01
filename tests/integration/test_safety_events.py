@@ -16,7 +16,7 @@ from fleetmule_core.models.carrier_integration import (
     IntegrationStatus,
     TelematicsProvider,
 )
-from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
+from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.safety_event import SafetyEvent, SafetyEventState
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -73,7 +73,6 @@ async def _make_driver(
         first_name="Test",
         last_name="Driver",
         email=email,
-        status="active",
         driver_type="company",
         lifecycle_stage=LifecycleStage.active,
     )

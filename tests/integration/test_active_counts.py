@@ -14,7 +14,6 @@ from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.carrier_role_permission import CarrierRolePermission
 from fleetmule_core.models.driver import (
     Driver,
-    DriverStatus,
     LifecycleStage,
     Vehicle,
     VehicleStatus,
@@ -119,7 +118,6 @@ async def _driver(
     carrier: Client,
     name: str,
     *,
-    status: DriverStatus = DriverStatus.active,
     lifecycle_stage: LifecycleStage = LifecycleStage.active,
     moved_to_active_at: datetime | None = BEFORE,
     created_at: datetime = BEFORE - timedelta(days=30),
@@ -130,7 +128,6 @@ async def _driver(
         first_name=name,
         last_name="Count",
         email=f"{name.lower()}@counts.example.com",
-        status=status,
         lifecycle_stage=lifecycle_stage,
         moved_to_active_at=moved_to_active_at,
         created_at=created_at,
@@ -435,7 +432,6 @@ class TestReconstruction:
             db,
             carrier,
             "Left",
-            status=DriverStatus.terminated,
             lifecycle_stage=LifecycleStage.terminated,
             moved_to_active_at=BEFORE - timedelta(days=5),
             updated_at=BEFORE,
@@ -444,7 +440,6 @@ class TestReconstruction:
             db,
             carrier,
             "LeftLater",
-            status=DriverStatus.terminated,
             lifecycle_stage=LifecycleStage.terminated,
             updated_at=AFTER,
         )
@@ -459,7 +454,11 @@ class TestReconstruction:
         )
         await _driver(db, carrier, "Live")
         await _driver(
-            db, carrier, "Off", status=DriverStatus.inactive, updated_at=AFTER
+            db,
+            carrier,
+            "Off",
+            lifecycle_stage=LifecycleStage.inactive,
+            updated_at=AFTER,
         )
         counts = await _count_on(db, carrier, at=datetime.now(UTC))
         assert (counts.drivers, counts.tractors) == (1, 1)

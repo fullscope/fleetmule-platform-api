@@ -20,7 +20,7 @@ from fleetmule_core.models.carrier_memory import (
     CarrierMemoryCategory,
     CarrierMemorySource,
 )
-from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
+from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.task import Task, TaskCreatedSource, TaskStatus
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
@@ -64,7 +64,6 @@ async def _make_driver(db: AsyncSession, *, client_id: int = CARRIER_ID) -> Driv
         client_id=client_id,
         first_name="Jane",
         last_name="Doe",
-        status=DriverStatus.active,
         lifecycle_stage=LifecycleStage.active,
     ).save(db)
 
@@ -797,7 +796,6 @@ class TestEntityContext:
             client_id=CARRIER_ID,
             first_name="Andrew",
             last_name="Smith",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.screening,
         ).save(db)
         service, _ = _make_service(db)
@@ -830,7 +828,6 @@ class TestRosterTools:
             client_id=CARRIER_ID,
             first_name="Bob",
             last_name="Other",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.active,
         ).save(db)
         # A person in a different carrier must never leak in.
@@ -838,7 +835,6 @@ class TestRosterTools:
             client_id=999,
             first_name="Zoe",
             last_name="Foreign",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.active,
         ).save(db)
         service, _ = _make_service(db)
@@ -854,7 +850,6 @@ class TestRosterTools:
             client_id=CARRIER_ID,
             first_name="Carla",
             last_name="Pending",
-            status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.offer,
         ).save(db)
         service, _ = _make_service(db)

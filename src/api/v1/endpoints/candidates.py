@@ -626,7 +626,6 @@ async def list_candidates(
     sort: CandidateSortParams = Depends(),
     dates: PersonDateRangeParams = Depends(),
     stage: str | None = None,
-    status_filter: str | None = None,
     search: str | None = Query(
         None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
     ),
@@ -643,7 +642,6 @@ async def list_candidates(
         db,
         client_id=client.id,
         stage=stage,
-        status_filter=status_filter,
         search=search,
         archived_only=archived_only,
         recruiter_user_id=recruiter_user_id,
