@@ -16,7 +16,7 @@ from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, DriverType, DrivingMode
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
 from fleetmule_core.services import driver_archive, driver_service, fleet_service
 from sqlalchemy import func
@@ -122,7 +122,8 @@ async def list_drivers(
     driver_status: str | None = Query(None, alias="status"),
     include_archived: bool = False,
     archived_only: bool = False,
-    driver_type: str | None = None,
+    driver_type: DriverType | None = None,
+    driving_mode: DrivingMode | None = None,
     recruiter_user_id: int | None = None,
 ) -> Any:
     """List drivers for this client with pagination and sorting.
@@ -131,6 +132,8 @@ async def list_drivers(
     Pass ``archived_only=true`` to return only archived drivers, or
     ``include_archived=true`` to return all drivers regardless of archive status.
     Pass ``recruiter_user_id`` to filter to drivers assigned to that recruiter.
+    ``driving_mode`` matches only drivers with solo or team on file; one with
+    none recorded is left out of either.
 
     Response items include:
     - ``dot_medical_expiration`` — DOT medical card expiry, from the driver's
@@ -153,6 +156,7 @@ async def list_drivers(
         include_archived=include_archived,
         archived_only=archived_only,
         driver_type=driver_type,
+        driving_mode=driving_mode,
         recruiter_user_id=recruiter_user_id,
         **date_filters,
     )

@@ -2493,10 +2493,27 @@
             "enum": [
               "company",
               "owner_operator",
-              "lease"
+              "lease",
+              "lease_to_own"
             ],
             "title": "DriverType",
             "type": "string"
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "drug_test_status": {
             "anyOf": [
@@ -3586,10 +3603,27 @@
             "enum": [
               "company",
               "owner_operator",
-              "lease"
+              "lease",
+              "lease_to_own"
             ],
             "title": "DriverType",
             "type": "string"
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "drug_test_status": {
             "anyOf": [
@@ -17436,6 +17470,43 @@
             "title": "Date Of Hire To",
             "x-param-in": "query"
           },
+          "driver_type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "company",
+                  "owner_operator",
+                  "lease",
+                  "lease_to_own"
+                ],
+                "title": "DriverType",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Type",
+            "x-param-in": "query"
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driving Mode",
+            "x-param-in": "query"
+          },
           "env": {
             "anyOf": [
               {
@@ -19162,6 +19233,13 @@
           "driver_type": {
             "anyOf": [
               {
+                "enum": [
+                  "company",
+                  "owner_operator",
+                  "lease",
+                  "lease_to_own"
+                ],
+                "title": "DriverType",
                 "type": "string"
               },
               {
@@ -19169,6 +19247,24 @@
               }
             ],
             "title": "Driver Type",
+            "x-param-in": "query"
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driving Mode",
             "x-param-in": "query"
           },
           "env": {
@@ -31359,9 +31455,26 @@
                 "enum": [
                   "company",
                   "owner_operator",
-                  "lease"
+                  "lease",
+                  "lease_to_own"
                 ],
                 "title": "DriverType",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
                 "type": "string"
               },
               {
@@ -35399,9 +35512,26 @@
                 "enum": [
                   "company",
                   "owner_operator",
-                  "lease"
+                  "lease",
+                  "lease_to_own"
                 ],
                 "title": "DriverType",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
                 "type": "string"
               },
               {

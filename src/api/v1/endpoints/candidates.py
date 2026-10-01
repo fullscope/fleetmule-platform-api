@@ -50,6 +50,8 @@ from fleetmule_core.models.driver import (
     ClearinghouseSubmissionStatus,
     Driver,
     DriverStatus,
+    DriverType,
+    DrivingMode,
 )
 from fleetmule_core.models.driver_application import (
     Accident,
@@ -696,12 +698,16 @@ async def list_candidates(
     ),
     archived_only: bool = False,
     recruiter_user_id: int | None = None,
+    driver_type: DriverType | None = None,
+    driving_mode: DrivingMode | None = None,
 ) -> Any:
     """List candidates for a client with pagination and sorting.
 
     By default only non-archived candidates in hiring statuses are returned.
     Pass ``archived_only=true`` to return only archived candidates (all stages).
     Pass ``recruiter_user_id`` to filter to candidates assigned to that recruiter.
+    ``driving_mode`` matches only candidates with solo or team on file; one
+    with none recorded is left out of either.
     """
     stmt = await hiring_service.list_for_client(
         db,
@@ -710,6 +716,8 @@ async def list_candidates(
         search=search,
         archived_only=archived_only,
         recruiter_user_id=recruiter_user_id,
+        driver_type=driver_type,
+        driving_mode=driving_mode,
         **dates.service_kwargs(),
     )
     stmt = apply_sorting(

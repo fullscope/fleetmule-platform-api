@@ -30,6 +30,7 @@ from fleetmule_core.models.driver import (
     ClearinghouseStatus,
     DriverStatus,
     DriverType,
+    DrivingMode,
     DrugTestStatus,
     HiringSource,
 )
@@ -75,6 +76,7 @@ class DriverListItemExtended(SQLModel):
     email: str | None = None
     status: DriverStatus
     driver_type: DriverType
+    driving_mode: DrivingMode | None = None
     source: HiringSource | None = None
     license_number: str | None = None
     license_state: str | None = None
