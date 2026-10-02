@@ -2474,10 +2474,20 @@ class TestCreateAgreementWithFieldValues:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_value",
+        [
+            "<img src=x>",
+            # Passes the prefix check, but normalize_signature_image would hand
+            # it back unchanged rather than raise.
+            "data:image/png;base64,Z2FyYmFnZQ==",
+            "data:image/svg+xml;base64,PHN2Zy8+",
+        ],
+    )
     async def test_create_agreement_with_non_image_sender_signature_returns_422(
-        self, client: AsyncClient, db, admin_user, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str, bad_value: str
     ):
-        """A sender signature that is not an image data URI is rejected."""
+        """A sender signature that does not decode as a PNG/JPEG is rejected."""
         test_client = Client(
             name="Bad Sender Sig Co",
             usdot_number="8810082",
@@ -2505,7 +2515,7 @@ class TestCreateAgreementWithFieldValues:
                 "signers": [
                     {"name": "Driver", "email": "driver@example.com", "order": 1}
                 ],
-                "field_values": {"sig_1": "<img src=x>"},
+                "field_values": {"sig_1": bad_value},
             },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -2514,6 +2524,61 @@ class TestCreateAgreementWithFieldValues:
         detail = response.json()["detail"]
         assert detail["message"] == "Sender signature is not a valid image"
         assert [f["field_id"] for f in detail["invalid_fields"]] == ["sig_1"]
+
+    @pytest.mark.asyncio
+    async def test_create_agreement_drops_sender_value_for_signer_signature(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """The sender cannot pre-fill a signature that belongs to a signer."""
+        test_client = Client(
+            name="Signer Sig Prefill Co",
+            usdot_number="8810083",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Driver Sig Template",
+            category="contract",
+            s3_key="docs/driver-sig.pdf",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "s1",
+                        "title": "S1",
+                        "fields": [
+                            {
+                                "id": "driver_sig",
+                                "label": "Signature",
+                                "type": "signature",
+                                "filled_by": "signer",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        await template.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
+            json={
+                "template_id": template.id,
+                "entity_type": "driver",
+                "entity_id": 0,
+                "signers": [
+                    {"name": "Driver", "email": "driver@example.com", "order": 1}
+                ],
+                "field_values": {"driver_sig": _SENDER_SIG_DATA_URI},
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        assert "driver_sig" not in (response.json()["field_values"] or {})
 
 
 # 1x1 PNG — a real image so normalize_signature_image re-encodes it.
@@ -2698,6 +2763,106 @@ class TestCreatePackageWithFieldValues:
         )
 
         assert response.status_code == 201
+
+    @pytest.mark.asyncio
+    async def test_create_package_sender_signature_not_written_to_signer_slot(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """A shared field id must not carry the sender's image into a driver's slot.
+
+        Field ids are numbered per template, so ``sig_1`` can be the sender's
+        signature in one template and the driver's in another.
+        """
+        test_client = Client(
+            name="Pkg Shared Sig Id Co",
+            usdot_number="8820082",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        sender_tpl = EsignTemplate(
+            client_id=test_client.id,
+            name="Rep Signs",
+            category="contract",
+            s3_key="docs/rep-signs.pdf",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "s1",
+                        "title": "S1",
+                        "fields": [
+                            {
+                                "id": "sig_1",
+                                "label": "Signature",
+                                "type": "signature",
+                                "filled_by": "sender",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        await sender_tpl.save(db)
+        driver_tpl = EsignTemplate(
+            client_id=test_client.id,
+            name="Driver Signs",
+            category="contract",
+            s3_key="docs/driver-signs.pdf",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "s1",
+                        "title": "S1",
+                        "fields": [
+                            {
+                                "id": "sig_1",
+                                "label": "Signature",
+                                "type": "signature",
+                                "filled_by": "signer",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        await driver_tpl.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/packages",
+            json={
+                "template_ids": [sender_tpl.id, driver_tpl.id],
+                "entity_type": "driver",
+                "entity_id": 0,
+                "signers": [
+                    {"name": "Driver", "email": "driver@example.com", "order": 1}
+                ],
+                # What a client mapping one value to every template sharing
+                # the id would send.
+                "field_values": {
+                    str(sender_tpl.id): {"sig_1": _SENDER_SIG_DATA_URI},
+                    str(driver_tpl.id): {"sig_1": _SENDER_SIG_DATA_URI},
+                },
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        agreements = (
+            (
+                await db.execute(
+                    select(EsignAgreement).where(
+                        EsignAgreement.template_id.in_([sender_tpl.id, driver_tpl.id])
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_template = {a.template_id: a.field_values or {} for a in agreements}
+        assert by_template[sender_tpl.id]["sig_1"].startswith("data:image/png")
+        assert "sig_1" not in by_template[driver_tpl.id]
 
 
 class TestEsignTemplateLockAndCopy:

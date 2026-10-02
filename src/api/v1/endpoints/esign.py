@@ -1,7 +1,9 @@
 import asyncio
+import base64
 import copy
 import threading
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from typing import Any
 from uuid import uuid4
 
@@ -49,6 +51,7 @@ from fleetmule_core.services.docs.esign import (
 )
 from fleetmule_core.services.docs.pdf import normalize_signature_image
 from fleetmule_core.services.docs.pdf.utils import format_field_label
+from PIL import Image
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func
 from sqlalchemy.orm import lazyload, selectinload
@@ -135,6 +138,60 @@ _MAX_MUTATE_PDF_BYTES = 50 * 1024 * 1024
 # Same bounds the signer-side signature capture is held to.
 _SENDER_SIGNATURE_MAX_LENGTH = 500_000
 _SENDER_SIGNATURE_PREFIX = "data:image/"
+# normalize_signature_image's own source bound; larger images come back raw.
+_SENDER_SIGNATURE_MAX_DIMENSION = 8000
+_SENDER_SIGNATURE_FORMATS = ("PNG", "JPEG")
+
+
+def _prepare_sender_signature(value: str) -> str | None:
+    """Return *value* normalized to a PNG data URI, or None if it isn't an image.
+
+    normalize_signature_image never raises — on failure it returns its input
+    unchanged — so it cannot be the validator. Decode the image here first.
+    """
+    header, sep, payload = value.partition(",")
+    if (
+        not sep
+        or not header.startswith(_SENDER_SIGNATURE_PREFIX)
+        or not header.endswith(";base64")
+    ):
+        return None
+    try:
+        with Image.open(BytesIO(base64.b64decode(payload, validate=True))) as img:
+            if (
+                img.format not in _SENDER_SIGNATURE_FORMATS
+                or img.width > _SENDER_SIGNATURE_MAX_DIMENSION
+                or img.height > _SENDER_SIGNATURE_MAX_DIMENSION
+            ):
+                return None
+            img.verify()
+    except (ValueError, OSError, Image.DecompressionBombError):
+        return None
+    return normalize_signature_image(value)
+
+
+def _drop_non_sender_signature_values(
+    fields_definition: dict | None,
+    field_values: dict[str, str],
+) -> dict[str, str]:
+    """Return *field_values* without signature/initials owned by a signer.
+
+    A signer's signature slot is filled only when that signer signs. A value
+    the sender supplies under its id — e.g. a package-wide ``sig_1`` that is
+    the sender's signature in one template and the driver's in another —
+    would be stamped as the signer's signature, so it is dropped (not
+    rejected: the rest of the request is still valid).
+    """
+    if not fields_definition or not field_values:
+        return field_values
+    signer_owned = {
+        field.get("id")
+        for section in fields_definition.get("sections", [])
+        for field in section.get("fields", [])
+        if field.get("type") in ("signature", "initials")
+        and field.get("filled_by") != "sender"
+    }
+    return {k: v for k, v in field_values.items() if k not in signer_owned}
 
 
 async def _normalize_sender_signature_values(
@@ -161,11 +218,12 @@ async def _normalize_sender_signature_values(
             value = field_values.get(fid) if fid else None
             if not value:
                 continue
-            if (
-                not isinstance(value, str)
-                or not value.startswith(_SENDER_SIGNATURE_PREFIX)
-                or len(value) > _SENDER_SIGNATURE_MAX_LENGTH
-            ):
+            normalized = None
+            if isinstance(value, str) and len(value) <= _SENDER_SIGNATURE_MAX_LENGTH:
+                normalized = await asyncio.get_running_loop().run_in_executor(
+                    None, _prepare_sender_signature, value
+                )
+            if normalized is None:
                 invalid.append(
                     {
                         "field_id": fid,
@@ -174,9 +232,7 @@ async def _normalize_sender_signature_values(
                     }
                 )
                 continue
-            field_values[fid] = await asyncio.get_running_loop().run_in_executor(
-                None, normalize_signature_image, value
-            )
+            field_values[fid] = normalized
     return invalid
 
 
@@ -2454,7 +2510,11 @@ async def create_agreement(
 
         # Merge sender-provided field values (override auto-fill where present)
         if agreement_in.field_values:
-            pre_filled_values.update(agreement_in.field_values)
+            pre_filled_values.update(
+                _drop_non_sender_signature_values(
+                    template_for_autofill.fields_definition, agreement_in.field_values
+                )
+            )
 
         invalid_signatures = await _normalize_sender_signature_values(
             template_for_autofill.fields_definition, pre_filled_values
@@ -3717,7 +3777,12 @@ async def create_package(
             if package_in.field_values:
                 template_field_vals = package_in.field_values.get(str(template_id), {})
                 if template_field_vals:
-                    pre_filled_values.update(template_field_vals)
+                    pre_filled_values.update(
+                        _drop_non_sender_signature_values(
+                            template_for_autofill.fields_definition,
+                            template_field_vals,
+                        )
+                    )
 
             invalid_signatures = await _normalize_sender_signature_values(
                 template_for_autofill.fields_definition, pre_filled_values

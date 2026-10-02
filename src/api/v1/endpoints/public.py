@@ -2467,6 +2467,34 @@ def _inject_overlay_signature_values(
             field_values[target] = sig_data
 
 
+def _strip_sender_filled_values(
+    field_values: dict,
+    fields_definition: dict | None,
+) -> None:
+    """Drop keys owned by sender-filled fields from a signer's payload.
+
+    Sender values are fixed when the agreement is created. The signing page
+    echoes them back with the signer's own answers, so they are dropped
+    rather than rejected — but a signer must never replace one, least of all
+    a sender-captured signature, which renders as an image.
+    """
+    if not fields_definition:
+        return
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            if field.get("filled_by") != "sender":
+                continue
+            fid = field.get("id")
+            if not fid:
+                continue
+            field_values.pop(fid, None)
+            if field.get("type") == "repeatable_group":
+                # Rows are stored flat as <group>__<index>__<sub> (+ __count)
+                prefix = f"{fid}__"
+                for key in [k for k in field_values if k.startswith(prefix)]:
+                    field_values.pop(key, None)
+
+
 def _strip_client_signature_dates(
     field_values: dict,
     fields_definition: dict | None,
@@ -3269,6 +3297,7 @@ async def sign_esign_document(
     if form_template is not None:
         from types import SimpleNamespace
 
+        _strip_sender_filled_values(own, form_template.fields_definition)
         _strip_client_signature_dates(
             own,
             form_template.fields_definition,
