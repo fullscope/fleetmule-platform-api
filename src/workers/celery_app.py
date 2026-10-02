@@ -227,6 +227,16 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.chains_chase.scan_chains_chase",
         "schedule": crontab(hour=15, minute=0),
     },
+    "appointment-confirmations-sweep": {
+        # Orientation and road-test reminders, a day and two hours ahead, and
+        # the no-reply check once an appointment has passed. Every five
+        # minutes so a two-hour reminder lands close to two hours out; a float
+        # is fine at that interval (a deploy costs one cycle). Sends nothing
+        # and moves nobody unless a carrier switched confirmations on; for the
+        # rest it only closes out bookings whose time has passed.
+        "task": "src.workers.tasks.appointment_confirmations.sweep",
+        "schedule": 300.0,
+    },
     "prompt-evolution-daily-pass": {
         # Analyses Molly turn telemetry, files bug candidates, and drafts
         # prompt-improvement PRs. No-ops unless the GitHub App credentials
@@ -388,6 +398,8 @@ app.conf.include = [
     "src.workers.tasks.chains_chase",
     # Fleet — read a driver's reply to an on-demand winter-chain question
     "src.workers.tasks.chains_outreach",
+    # Hiring — orientation / road-test reminders and the driver's reply
+    "src.workers.tasks.appointment_confirmations",
     # Prompt evolution — daily telemetry analysis + proposal drafting
     "src.workers.tasks.prompt_evolution_pass",
     # StarPoint MVR polling — pure httpx, no browser, so it stays on the

@@ -54,6 +54,7 @@ NOTIFICATION_CATEGORY_MAP: dict[str, list[NotificationType]] = {
         NotificationType.candidate_consents_completed,
         NotificationType.candidate_agreement_signed,
         NotificationType.candidate_stage_changed,
+        NotificationType.candidate_appointment_update,
         NotificationType.application_completed,
         NotificationType.screening_complete,
         NotificationType.candidate_flagged,

@@ -57,6 +57,9 @@ from fleetmule_core.rbac.errors import (
     RoleInUse,
     RoleNotFound,
 )
+from fleetmule_core.schemas.appointment_confirmations import (
+    AppointmentConfirmationSettings,
+)
 from fleetmule_core.services import carrier_lifecycle_service
 from fleetmule_core.services.client_service import list_clients_for_user
 from fleetmule_core.services.compliance_service import (
@@ -166,6 +169,9 @@ def _resolve_telegram_bot_settings(raw: dict) -> dict:
 
 def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     """Parse carrier.settings JSON into the API response model."""
+    from fleetmule_core.services.appointment_confirmation_service import (
+        resolve_settings as resolve_appointment_settings,
+    )
     from fleetmule_core.services.assistant_settings import resolve_assistant_settings
     from fleetmule_core.services.chains_season import resolve_chains_settings
     from fleetmule_core.services.permit_auto_enroll import (
@@ -220,6 +226,8 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
         assistant=asst,
         winter_chains=chains,
         permit_auto_enroll=auto_enroll,
+        # Resolved like winter chains: the form renders a complete config.
+        appointment_confirmations=resolve_appointment_settings(raw),
     )
 
 
@@ -1131,6 +1139,74 @@ async def update_carrier_settings(
     await carrier.save(db)
 
     return _to_client_settings_read(carrier.settings or {})
+
+
+# Not tagged ``agent:*``, so not a tool: switching this on starts texts to
+# every booked applicant from the carrier's number and moves the silent ones
+# back to Lead, which is a decision a person makes — the same reason the daily
+# brief's switch has a router of its own. The tagged settings PATCH refuses the
+# key, so this is the only door, and the GET still reports the block so Molly
+# can say whether it is on. CRITICAL_OPERATION_IDS holds the missing tag.
+@router.put(
+    "/{carrier_id}/settings/appointment-confirmations",
+    response_model=AppointmentConfirmationSettings,
+    dependencies=[Depends(require_carrier_permission("settings.manage"))],
+    operation_id="update_appointment_confirmation_settings",
+)
+async def update_appointment_confirmation_settings(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier: CarrierDep,
+    body: AppointmentConfirmationSettings,
+) -> Any:
+    """Switch orientation and road-test confirmations on or off, and set the
+    contact who runs them.
+
+    The contact must be an active member of the carrier. A contact already
+    saved is not checked again, so a contact who has since left never stops
+    the switch being turned off; the service falls back to whoever booked the
+    appointment for them.
+    """
+    from fleetmule_core.services import audit_service
+    from fleetmule_core.services.appointment_confirmation_service import (
+        SETTINGS_KEY,
+        contact_is_member,
+        resolve_settings,
+    )
+
+    stored = resolve_settings(carrier.settings)
+    contact = body.contact_user_id
+    if (
+        contact is not None
+        and contact != stored.contact_user_id
+        and not await contact_is_member(db, client_id=carrier.id, user_id=contact)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "The orientation and road test contact must be an active "
+                "member of this carrier."
+            ),
+        )
+    settings = dict(carrier.settings or {})
+    settings[SETTINGS_KEY] = body.model_dump()
+    carrier.settings = settings
+    flag_modified(carrier, "settings")
+    await carrier.save(db)
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="carrier.appointment_confirmations_updated",
+        target_type="carrier",
+        target_id=carrier.id,
+        metadata={
+            "enabled": body.enabled,
+            "was_enabled": stored.enabled,
+            "contact_user_id": contact,
+        },
+        client_id=carrier.id,
+    )
+    return resolve_settings(carrier.settings)
 
 
 @router.delete(

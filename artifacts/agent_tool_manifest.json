@@ -2739,7 +2739,8 @@
                   "pending",
                   "scheduled",
                   "passed",
-                  "failed"
+                  "failed",
+                  "no_show"
                 ],
                 "title": "RoadTestStatus",
                 "type": "string"
@@ -3832,7 +3833,8 @@
                   "pending",
                   "scheduled",
                   "passed",
-                  "failed"
+                  "failed",
+                  "no_show"
                 ],
                 "title": "RoadTestStatus",
                 "type": "string"
@@ -26304,7 +26306,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/orientation/result",
       "risk_tier": "a",
-      "summary": "Record orientation result (completed or no_show)."
+      "summary": "Record orientation result (completed or no_show). Where the carrier has confirmations on, a no-show moves the candidate back to Lead."
     },
     {
       "action_type": "update_driver",
@@ -26563,7 +26565,8 @@
           "result": {
             "enum": [
               "passed",
-              "failed"
+              "failed",
+              "no_show"
             ],
             "title": "Result",
             "type": "string"
@@ -26612,7 +26615,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/road-test/result",
       "risk_tier": "a",
-      "summary": "Record road test result (passed or failed)."
+      "summary": "Record road test result (passed, failed or no_show). Where the carrier has confirmations on, a no-show moves the candidate back to Lead."
     },
     {
       "action_type": "file_document",
@@ -28923,22 +28926,55 @@
             ],
             "title": "Notes"
           },
+          "scheduled_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The start time, ISO 8601: the clock time where it takes place with timezone beside it (2026-10-05T14:00:00), or with its own UTC offset.",
+            "title": "Scheduled At"
+          },
           "scheduled_date": {
-            "title": "Scheduled Date",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The day, YYYY-MM-DD, when no time is known. With scheduled_at the day is read off the time and this is not used.",
+            "title": "Scheduled Date"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "IANA zone where the appointment takes place (America/Chicago); the time is read and shown to the driver in it. Defaults to scheduled_at's own offset.",
+            "title": "Timezone"
           }
         },
         "required": [
           "candidate_id",
-          "client_id",
-          "scheduled_date"
+          "client_id"
         ],
         "type": "object",
         "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/orientation/schedule",
       "risk_tier": "a",
-      "summary": "Schedule orientation for a candidate."
+      "summary": "Schedule orientation for a candidate. Pass scheduled_at and timezone whenever the time is known: where the carrier has confirmations on, only a booking with a time gets the driver's reminders and confirmation follow-up."
     },
     {
       "action_type": "update_driver",
@@ -28988,22 +29024,55 @@
             ],
             "title": "Notes"
           },
+          "scheduled_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The start time, ISO 8601: the clock time where it takes place with timezone beside it (2026-10-05T14:00:00), or with its own UTC offset.",
+            "title": "Scheduled At"
+          },
           "scheduled_date": {
-            "title": "Scheduled Date",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The day, YYYY-MM-DD, when no time is known. With scheduled_at the day is read off the time and this is not used.",
+            "title": "Scheduled Date"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "IANA zone where the appointment takes place (America/Chicago); the time is read and shown to the driver in it. Defaults to scheduled_at's own offset.",
+            "title": "Timezone"
           }
         },
         "required": [
           "candidate_id",
-          "client_id",
-          "scheduled_date"
+          "client_id"
         ],
         "type": "object",
         "x-body-required": true
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/road-test/schedule",
       "risk_tier": "a",
-      "summary": "Schedule road test for a candidate."
+      "summary": "Schedule road test for a candidate. Pass scheduled_at and timezone whenever the time is known: where the carrier has confirmations on, only a booking with a time gets the driver's reminders and confirmation follow-up."
     },
     {
       "agent_domains": [
@@ -31690,7 +31759,8 @@
                   "pending",
                   "scheduled",
                   "passed",
-                  "failed"
+                  "failed",
+                  "no_show"
                 ],
                 "title": "RoadTestStatus",
                 "type": "string"
@@ -35730,7 +35800,8 @@
                   "pending",
                   "scheduled",
                   "passed",
-                  "failed"
+                  "failed",
+                  "no_show"
                 ],
                 "title": "RoadTestStatus",
                 "type": "string"

@@ -2,6 +2,9 @@ from datetime import datetime
 from typing import Literal
 
 from fleetmule_core.models.carrier import AuthorityStatus
+from fleetmule_core.schemas.appointment_confirmations import (
+    AppointmentConfirmationSettings,
+)
 from fleetmule_core.schemas.permit_auto_enroll import (  # noqa: F401
     PermitAutoEnrollSettings,
 )
@@ -332,6 +335,11 @@ class ClientSettingsRead(SQLModel):
     assistant: AssistantSettings | None = None
     winter_chains: WinterChainsSettings | None = None
     permit_auto_enroll: PermitAutoEnrollSettings | None = None
+    appointment_confirmations: AppointmentConfirmationSettings | None = None
+
+
+#: The block ``update_appointment_confirmation_settings`` owns.
+_CONFIRMATIONS_KEY = "appointment_confirmations"
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -367,13 +375,25 @@ class ClientSettingsUpdate(SQLModel):
 
     @model_validator(mode="before")
     @classmethod
-    def reject_agent_block(cls, data):
-        """Refuse an ``agent`` key outright rather than ignoring it.
+    def reject_blocks_kept_off_this_route(cls, data):
+        """Refuse an ``agent`` or ``appointment_confirmations`` key outright.
+
+        Both are kept off this agent-tagged route on purpose — the autonomy
+        policy, and a switch that starts texting drivers — so a body naming one
+        is refused rather than ignored, which would read as success.
 
         Checked in ``before`` mode because ``extra="ignore"`` has already
         discarded the key by the time an ``after`` validator runs — the value
         under test is gone, and the validator would pass on every request.
         """
+        if isinstance(data, dict) and _CONFIRMATIONS_KEY in data:
+            # Molly reads this message and may repeat it, so it says who can
+            # make the change and names no route.
+            raise ValueError(
+                "Orientation and road test confirmations text drivers, so they "
+                "are switched on or off in Settings by someone who manages the "
+                "carrier's settings; Molly cannot change them."
+            )
         if isinstance(data, dict) and "agent" in data:
             # Molly reads this message and may repeat it, so it says who can
             # make the change and names no route.

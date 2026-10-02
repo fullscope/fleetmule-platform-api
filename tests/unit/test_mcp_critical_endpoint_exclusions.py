@@ -77,6 +77,11 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         # for the same reason — see test_compliance_reminders.py. Only the
         # write: reading which reminders are on is not a blast radius.
         "update_compliance_reminder",
+        # orientation and road-test confirmations — switching them on texts
+        # every booked applicant from the carrier's number and moves the
+        # silent ones back to Lead. The tagged settings PATCH refuses the
+        # block for the same reason — see test_appointment_confirmations.py.
+        "update_appointment_confirmation_settings",
         # agent policy — the controls over the agent itself. Molly acts as the
         # signed-in user, so the missing tag is the only thing separating her
         # from raising her own autonomy level, clearing her own cap, or

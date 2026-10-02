@@ -2138,3 +2138,41 @@ class TestAutoCloseAndDeadline:
 
         _evt, payload = dispatcher.dispatch.await_args.args
         assert payload["tasks_closed"] == 1
+
+    async def test_an_appointment_task_is_shown_but_never_closed(
+        self, db: AsyncSession
+    ):
+        """A driver confirming a road test settles the reminder, not the test.
+
+        The appointment's task is listed to the model, so a reply to a reminder
+        is not filed again as new work; only the result closes it.
+        """
+        conv, msg = await _make_conversation_with_message(db)
+        appointment = Task(
+            client_id=CARRIER_ID,
+            title="Road test: Andrew Driver — Fri, Oct 16 at 2:00 PM CDT",
+            status=TaskStatus.todo,
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            ai_dedup_key="appointment:road_test:41",
+        )
+        await appointment.save(db)
+
+        service, _ = _make_service(db)
+        agent = AsyncMock(
+            return_value=(
+                _output(None, resolved_dedup_keys=["appointment:road_test:41"]),
+                _usage(),
+            )
+        )
+        with patch.object(svc_mod, "analyse_conversation", new=agent):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        assert (
+            "Road test: Andrew Driver"
+            in (agent.await_args.kwargs["existing_tasks_summary"])
+        )
+        await db.refresh(appointment)
+        assert appointment.status == TaskStatus.todo

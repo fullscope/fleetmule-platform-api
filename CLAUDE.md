@@ -404,6 +404,29 @@ open question costs no task and no model call. The routes are tagged
 taught to use them, as `start_chains_outreach` and
 `get_chains_outreach_results`.
 
+Orientation and road-test confirmations (ENG-811) use the same sender and the
+same ear. The schedule routes take `scheduled_at` and `timezone`; only a
+booking with a time is armed. `tasks/appointment_confirmations.sweep` runs
+every five minutes on beat and hands everything to fleetmule-core's
+`appointment_confirmation_service.run_sweep` with a time budget inside the
+task's soft limit, so the limit never lands mid-send; what is left waits for
+the next beat. `events/listeners/appointment_reply` enqueues
+`process_driver_reply` for an incoming message from a driver with a reminder
+out — on creation, or on an update that brings text such as a call-back's
+transcript; summary writes and receipts are dropped before any query. It
+resolves the driver with the chains listener's `resolve_driver_reply`, so the
+two cannot disagree about who wrote, and an incoming message now costs that
+lookup twice, once per listener. The switch is
+`PUT /carriers/{id}/settings/appointment-confirmations`, untagged and in
+`CRITICAL_OPERATION_IDS`: turning it on texts every booked applicant, so the
+tagged settings PATCH refuses the block (422) the way it refuses `agent`. Its
+contact must be an active carrier member, checked only when it changes, so a
+contact who left never blocks switching it off. Conversation analysis never
+auto-closes an appointment's task (`is_appointment_task_key`): a driver
+confirming settles the reminder, not the appointment. **None of it imports at
+a fleetmule-core pin without the confirmations service** — the routes, the
+schemas and the listener all need it, so this lands only after the pin bump.
+
 VIN decode answers at two paths and both are real. `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment, so the historical spelling is the doubled `/api/v1/vehicles/vehicles/vin-decode`; `/api/v1/vehicles/vin-decode` is registered alongside it as an alias for callers that write the URL by hand. Neither may be removed: the doubled one is what the committed agent tool manifest carries and `fleetmule-agents` consumes that manifest by pin, so it stays the only one in the OpenAPI schema — the alias is `include_in_schema=False` so the manifest sees one route rather than two tools for one call. When `fleetmule-agents` is next re-released off a regenerated manifest, the doubled path can become the alias and the tidy one the documented route.
 
 Until ENG-643 only the doubled path existed and the tidy one 404'd, which is what stopped the add-vehicle form filling Model. It ran that way unnoticed because the caller treats a failed decode as "the card's own fields stand" — `fleetmule-platform-web` now says so in the scan banner, but a 404 here is still easy to miss from this side. There is no server span for it: the `http_request` structlog record is the only place in Logfire it appears, carrying `attributes->>'path'`, `status_code` and `user_agent`.

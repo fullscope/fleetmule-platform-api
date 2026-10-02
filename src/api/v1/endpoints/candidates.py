@@ -6253,7 +6253,10 @@ async def schedule_orientation(
     candidate: CandidateDep,
     body: OrientationScheduleRequest,
 ) -> Any:
-    """Schedule orientation for a candidate."""
+    """Schedule orientation for a candidate. Pass scheduled_at and timezone
+    whenever the time is known: where the carrier has confirmations on, only a
+    booking with a time gets the driver's reminders and confirmation follow-up.
+    """
     return await hiring_service.schedule_orientation(
         db,
         actor=current_user,
@@ -6261,6 +6264,8 @@ async def schedule_orientation(
         candidate=candidate,
         scheduled_date=body.scheduled_date,
         notes=body.notes,
+        scheduled_at=body.scheduled_at,
+        timezone=body.timezone,
     )
 
 
@@ -6278,7 +6283,8 @@ async def record_orientation_result(
     candidate: CandidateDep,
     body: OrientationResultRequest,
 ) -> Any:
-    """Record orientation result (completed or no_show).
+    """Record orientation result (completed or no_show). Where the carrier has
+    confirmations on, a no-show moves the candidate back to Lead.
 
     When the structured orientation form carries any data, generates a
     Post-Orientation Summary PDF and attaches it to the candidate's document
@@ -6374,7 +6380,10 @@ async def schedule_road_test(
     candidate: CandidateDep,
     body: RoadTestScheduleRequest,
 ) -> Any:
-    """Schedule road test for a candidate."""
+    """Schedule road test for a candidate. Pass scheduled_at and timezone
+    whenever the time is known: where the carrier has confirmations on, only a
+    booking with a time gets the driver's reminders and confirmation follow-up.
+    """
     return await hiring_service.schedule_road_test(
         db,
         actor=current_user,
@@ -6382,6 +6391,8 @@ async def schedule_road_test(
         candidate=candidate,
         scheduled_date=body.scheduled_date,
         notes=body.notes,
+        scheduled_at=body.scheduled_at,
+        timezone=body.timezone,
     )
 
 
@@ -6399,11 +6410,13 @@ async def record_road_test_result(
     candidate: CandidateDep,
     body: RoadTestResultRequest,
 ) -> Any:
-    """Record road test result (passed or failed).
+    """Record road test result (passed, failed or no_show). Where the carrier
+    has confirmations on, a no-show moves the candidate back to Lead.
 
-    When the structured road test form carries any data, generates a Driver's
-    Road Test Examination PDF (49 CFR 391.31) and attaches it to the
-    candidate's document profile before recording the result.
+    When the structured road test form carries any data and the result is not
+    a no-show, generates a Driver's Road Test Examination PDF (49 CFR 391.31)
+    and attaches it to the candidate's document profile before recording the
+    result.
     """
     from fleetmule_core.services.docs.pdf import pdf_service
     from fleetmule_core.services.screening_report_service import (
@@ -6413,7 +6426,10 @@ async def record_road_test_result(
     form_fields = body.model_dump(exclude={"result", "notes"})
     has_form_data = any(v not in (None, [], "", False) for v in form_fields.values())
 
-    if has_form_data:
+    # A no-show gets no Road Test Certificate: the certificate attests to a
+    # test that was given, and the form a no-show carries is the examiner's
+    # record of who did not turn up, kept on the step's notes below.
+    if has_form_data and body.result != "no_show":
         # PDF generation/attachment must never block recording the result
         # itself: on any failure, log loudly and continue — the road test PDF
         # can be regenerated later, a lost pass/fail result cannot.

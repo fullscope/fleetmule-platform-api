@@ -86,6 +86,9 @@ from fleetmule_core.services import (
     hiring_service,
     notification_service,
 )
+from fleetmule_core.services.appointment_confirmation_service import (
+    is_appointment_task_key,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -1097,6 +1100,16 @@ class ConversationAnalysisService:
             if voice_transcription.is_review_task_key(task.ai_dedup_key):
                 logger.info(
                     "conversation_analysis_voice_review_not_autoclosed",
+                    conversation_id=conversation_id,
+                    task_id=task.id,
+                )
+                continue
+            # An orientation or road test is over when its result is recorded;
+            # the driver confirming it is not that. The task is listed to the
+            # model so that it is not filed twice, never so it can be closed.
+            if is_appointment_task_key(task.ai_dedup_key):
+                logger.info(
+                    "conversation_analysis_appointment_task_not_autoclosed",
                     conversation_id=conversation_id,
                     task_id=task.id,
                 )

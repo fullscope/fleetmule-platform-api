@@ -1,6 +1,7 @@
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 
+from .appointment_reply import on_message_event_for_appointment_reply
 from .autopilot_triage import on_message_event_for_triage
 from .chains_outreach_reply import on_message_event_for_chains_reply
 from .conversation_analysis import on_message_event_for_analysis
@@ -39,3 +40,13 @@ def register_listeners(dispatcher: UcEventDispatcher):
     # call's transcript lands on a MESSAGE_UPDATED, as for triage above.
     dispatcher.register(UcEventType.MESSAGE_CREATED, on_message_event_for_chains_reply)
     dispatcher.register(UcEventType.MESSAGE_UPDATED, on_message_event_for_chains_reply)
+
+    # Orientation and road-test confirmations: a driver reminded of one has
+    # their next inbound message read as the answer. Updates too, for a call
+    # back, as above.
+    dispatcher.register(
+        UcEventType.MESSAGE_CREATED, on_message_event_for_appointment_reply
+    )
+    dispatcher.register(
+        UcEventType.MESSAGE_UPDATED, on_message_event_for_appointment_reply
+    )
