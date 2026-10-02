@@ -24150,6 +24150,13 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "confirm_license_number": {
+            "default": false,
+            "description": "Order even though the license number ordered on differs from the CDL on file. Set only after a person has confirmed that number is the right one.",
+            "title": "Confirm License Number",
+            "type": "boolean",
+            "x-param-in": "query"
+          },
           "env": {
             "anyOf": [
               {
@@ -24177,7 +24184,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/accusource/order",
       "risk_tier": "b",
-      "summary": "Order an MVR through AccuSource SourceDirect V2."
+      "summary": "Order an MVR through AccuSource SourceDirect V2. Refused with 409 ``license_mismatch`` when the license number ordered on differs from the CDL on file: show the user both numbers, and pass ``confirm_license_number=true`` only once they confirm that number is right."
     },
     {
       "action_type": "order_drug_test",
@@ -24873,6 +24880,13 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "confirm_license_number": {
+            "default": false,
+            "description": "Order even though the license number ordered on differs from the CDL on file. Set only after a person has confirmed that number is the right one.",
+            "title": "Confirm License Number",
+            "type": "boolean",
+            "x-param-in": "query"
+          },
           "env": {
             "anyOf": [
               {
@@ -24900,7 +24914,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/starpoint/order",
       "risk_tier": "b",
-      "summary": "Order an MVR through StarPoint Screening."
+      "summary": "Order an MVR through StarPoint Screening. Refused with 409 ``license_mismatch`` when the license number ordered on differs from the CDL on file: show the user both numbers, and pass ``confirm_license_number=true`` only once they confirm that number is right."
     },
     {
       "action_type": "order_mvr",
@@ -24920,6 +24934,13 @@
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "confirm_license_number": {
+            "default": false,
+            "description": "Order even though the license number ordered on differs from the CDL on file. Set only after a person has confirmed that number is the right one.",
+            "title": "Confirm License Number",
+            "type": "boolean",
+            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -24948,7 +24969,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/tazworks/order",
       "risk_tier": "b",
-      "summary": "Order an MVR through TazWorks."
+      "summary": "Order an MVR through TazWorks. Refused with 409 ``license_mismatch`` when the license number ordered on differs from the CDL on file: show the user both numbers, and pass ``confirm_license_number=true`` only once they confirm that number is right."
     },
     {
       "action_type": "commit_payment",
@@ -27892,6 +27913,13 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "confirm_license_number": {
+            "default": false,
+            "description": "Order even though the license number ordered on differs from the CDL on file. Set only after a person has confirmed that number is the right one.",
+            "title": "Confirm License Number",
+            "type": "boolean",
+            "x-param-in": "query"
+          },
           "env": {
             "anyOf": [
               {
@@ -27919,7 +27947,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/run-mvr",
       "risk_tier": "b",
-      "summary": "Initiate an MVR check using the carrier's configured default provider."
+      "summary": "Initiate an MVR check using the carrier's configured default provider. Refused with 409 ``license_mismatch`` when the license number ordered on differs from the CDL on file: show the user both numbers, and pass ``confirm_license_number=true`` only once they confirm that number is right."
     },
     {
       "action_type": "order_psp",
@@ -27939,6 +27967,13 @@
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "confirm_license_number": {
+            "default": false,
+            "description": "Order even though the license number ordered on differs from the CDL on file. Set only after a person has confirmed that number is the right one.",
+            "title": "Confirm License Number",
+            "type": "boolean",
+            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -27967,7 +28002,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/run-psp",
       "risk_tier": "b",
-      "summary": "Initiate a PSP (Pre-Employment Screening Program) check."
+      "summary": "Initiate a PSP (Pre-Employment Screening Program) check. Refused with 409 ``license_mismatch`` when the license number ordered on differs from the CDL on file: show the user both numbers, and pass ``confirm_license_number=true`` only once they confirm that number is right."
     },
     {
       "action_type": "none",
