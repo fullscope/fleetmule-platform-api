@@ -250,8 +250,11 @@ class TestAdoptedInitials:
         assert response.status_code == 200, response.text
         await db.refresh(agreement)
         values = agreement.field_values or {}
-        assert values["initials_1"] == drawn
-        assert values["initials_2"] not in (None, drawn)
+        # The drawn box keeps its own (normalized) image; the other gets the
+        # adopted initials.
+        assert values["initials_1"].startswith("data:image/png;base64,")
+        assert values["initials_2"].startswith("data:image/png;base64,")
+        assert values["initials_1"] != values["initials_2"]
 
     async def test_html_renderer_does_not_store_initials_images(
         self, client: AsyncClient, db: AsyncSession
@@ -366,3 +369,171 @@ class TestUnscopedInitials:
             .get("initials_1", "")
             .startswith("data:image/png;base64,")
         )
+
+
+_TWO_ROLE_FIELDS = {
+    "signer_roles": [
+        {"role": "driver", "label": "Driver", "order": 1},
+        {"role": "carrier", "label": "Carrier", "order": 2},
+    ],
+    "sections": [
+        {
+            "id": "s",
+            "fields": [
+                {"id": "driver_sig", "type": "signature", "signer_role": "driver"},
+                {"id": "driver_ini", "type": "initials", "signer_role": "driver"},
+                {"id": "carrier_sig", "type": "signature", "signer_role": "carrier"},
+                {"id": "carrier_ini", "type": "initials", "signer_role": "carrier"},
+                {"id": "note", "type": "text", "signer_role": "driver"},
+            ],
+        }
+    ],
+}
+
+
+class TestSignatureKeysAreScopedToTheSigner:
+    """A signer cannot write another signer's signature or initials."""
+
+    async def _two_role_agreement(
+        self, db: AsyncSession, usdot: str, renderer_type: RendererType
+    ) -> tuple[EsignAgreement, EsignSigner, EsignSigner]:
+        carrier = Client(
+            name=f"Initials Carrier {usdot}",
+            usdot_number=usdot,
+            driver_count=1,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        overlay = renderer_type == RendererType.pdf_overlay
+        template = EsignTemplate(
+            client_id=carrier.id,
+            name="Two Role",
+            content_html=None
+            if overlay
+            else "<p>{{driver_sig}} {{driver_ini}} {{carrier_sig}} {{carrier_ini}}</p>",
+            s3_key="templates/two.pdf" if overlay else None,
+            fields_definition=_TWO_ROLE_FIELDS,
+            overlay_config={
+                "fields": {},
+                "checkboxes": {},
+                "signatures": {
+                    "driver_sig": {**_PLACEMENT, "signer_role": "driver"},
+                    "driver_ini": {**_PLACEMENT, "signer_role": "driver"},
+                    "carrier_sig": {**_PLACEMENT, "signer_role": "carrier"},
+                    "carrier_ini": {**_PLACEMENT, "signer_role": "carrier"},
+                },
+            }
+            if overlay
+            else None,
+            renderer_type=renderer_type,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+        agreement = EsignAgreement(
+            client_id=carrier.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+        driver = EsignSigner(
+            agreement_id=agreement.id,
+            name="Driver Signer",
+            email="driver@example.com",
+            status="pending",
+            order=1,
+        )
+        await driver.save(db)
+        carrier_signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Carrier Signer",
+            email="carrier@example.com",
+            status="pending",
+            order=2,
+        )
+        await carrier_signer.save(db)
+        return agreement, driver, carrier_signer
+
+    async def test_weasyprint_driver_cannot_forge_carrier_fields(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        agreement, driver, carrier_signer = await self._two_role_agreement(
+            db, "IN100007", RendererType.weasyprint
+        )
+        forged = _image_data_uri(30, 30)
+
+        response = await _sign(
+            client,
+            agreement,
+            driver,
+            initials_data=_INITIALS,
+            field_values={
+                "note": "hello",
+                "carrier_sig": forged,
+                "carrier_ini": forged,
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        await db.refresh(agreement)
+        await db.refresh(driver)
+        values = agreement.field_values or {}
+        assert "carrier_sig" not in values
+        assert "carrier_ini" not in values
+        assert values["note"] == "hello"
+        assert values["driver_ini"].startswith("data:image/png;base64,")
+        assert "carrier_sig" not in (driver.filled_fields or {})
+
+        # The carrier's own adopted initials still land in their field.
+        response = await _sign(
+            client, agreement, carrier_signer, initials_data=_INITIALS
+        )
+        assert response.status_code == 200, response.text
+        await db.refresh(agreement)
+        assert agreement.field_values["carrier_ini"].startswith(
+            "data:image/png;base64,"
+        )
+
+    async def test_overlay_later_signer_cannot_overwrite_earlier_signature(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        agreement, driver, carrier_signer = await self._two_role_agreement(
+            db, "IN100008", RendererType.pdf_overlay
+        )
+        drawn = _image_data_uri(120, 40)
+        response = await _sign(
+            client, agreement, driver, field_values={"driver_sig": drawn}
+        )
+        assert response.status_code == 200, response.text
+        await db.refresh(agreement)
+        driver_sig = agreement.field_values["driver_sig"]
+
+        # Clients echo existing_values back; a changed value must not stick.
+        response = await _sign(
+            client,
+            agreement,
+            carrier_signer,
+            field_values={
+                **agreement.field_values,
+                "driver_sig": _image_data_uri(30, 30),
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        await db.refresh(agreement)
+        assert agreement.field_values["driver_sig"] == driver_sig
+
+    async def test_oversized_inline_capture_is_rejected(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        agreement, driver, _ = await self._two_role_agreement(
+            db, "IN100009", RendererType.pdf_overlay
+        )
+        huge = "data:image/png;base64," + "A" * 500_001
+
+        response = await _sign(
+            client, agreement, driver, field_values={"driver_sig": huge}
+        )
+
+        assert response.status_code == 400

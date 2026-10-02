@@ -3,10 +3,16 @@
 from types import SimpleNamespace
 
 from src.api.v1.endpoints.public import (
-    _initials_value_keys,
+    _all_signature_value_keys,
     _inject_overlay_signature_values,
     _inject_signature_field_values,
+    _signature_value_keys,
 )
+
+
+def _initials_value_keys(*args, **kwargs):
+    return _signature_value_keys(*args, field_types=("initials",), **kwargs)
+
 
 _SIG = "data:image/png;base64,U0lH"
 _INI = "data:image/png;base64,SU5J"
@@ -72,6 +78,57 @@ class TestInitialsValueKeys:
         assert _initials_value_keys(
             fields, overlay, "driver", include_unscoped=True
         ) == ["initials"]
+
+
+class TestSignatureKeyScope:
+    def test_signature_keys_are_scoped_by_role(self):
+        fields = _fields(
+            {"id": "driver_sig", "type": "signature", "signer_role": "driver"},
+            {"id": "carrier_sig", "type": "signature", "signer_role": "carrier"},
+            {"id": "carrier_ini", "type": "initials", "signer_role": "carrier"},
+        )
+
+        assert _signature_value_keys(fields, None, "driver", include_unscoped=True) == [
+            "driver_sig"
+        ]
+        assert _all_signature_value_keys(fields, None) == {
+            "driver_sig",
+            "carrier_sig",
+            "carrier_ini",
+        }
+
+    def test_unknown_role_is_treated_as_unscoped(self):
+        """No signer_roles entry for the role: the renderer uses the first signer."""
+        fields = {
+            "sections": [
+                {"fields": [{"id": "sig", "type": "signature", "signer_role": "x"}]}
+            ]
+        }
+
+        assert _signature_value_keys(fields, None, "signer", include_unscoped=True) == [
+            "sig"
+        ]
+        assert (
+            _signature_value_keys(fields, None, "signer", include_unscoped=False) == []
+        )
+
+    def test_overlay_placement_without_def_is_a_signature_slot(self):
+        overlay = {
+            "signatures": {
+                "carrier_box": {"signer_role": "carrier", "value_key": "carrier_v"},
+                "driver_box": {"signer_role": "driver"},
+            }
+        }
+        fields = _fields()
+
+        assert _signature_value_keys(
+            fields, overlay, "driver", include_unscoped=True
+        ) == ["driver_box"]
+        assert _all_signature_value_keys(fields, overlay) == {
+            "carrier_box",
+            "carrier_v",
+            "driver_box",
+        }
 
 
 class TestOverlayInjection:
