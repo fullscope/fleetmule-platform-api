@@ -175,8 +175,7 @@ _HIRING: tuple[CallSummaryAction, ...] = (
         domain="hiring",
         required_context=("candidate_id",),
         parameters_schema=(
-            "{ candidate_name?: string; "
-            "result?: 'passed'|'failed'|'cancelled'; notes?: string }"
+            "{ candidate_name?: string; result?: 'passed'|'failed'; notes?: string }"
         ),
     ),
     CallSummaryAction(
