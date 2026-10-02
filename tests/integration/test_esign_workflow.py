@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignArtifact,
@@ -60,7 +60,7 @@ class TestEsignAgreementCreation:
             email="john@example.com",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )
@@ -119,7 +119,7 @@ class TestEsignAgreementCreation:
             email="jane@example.com",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )
@@ -174,7 +174,7 @@ class TestEsignAgreementCreation:
             email="bob@example.com",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )
@@ -1463,7 +1463,7 @@ class TestAgreementNameField:
             email="named@example.com",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )
@@ -1519,7 +1519,7 @@ class TestAgreementNameField:
             email="default@example.com",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )
@@ -2153,7 +2153,7 @@ class TestSendPreviewEndpoint:
             email="alice@example.com",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )

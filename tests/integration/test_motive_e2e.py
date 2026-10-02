@@ -430,7 +430,7 @@ class TestMotivePayloadMapping:
             client_id=carrier.id,
             first_name="John",
             last_name="Doe",
-            lifecycle_stage="active",
+            status="active",
         )
         await driver.save(db)
 
@@ -454,7 +454,7 @@ class TestMotivePayloadMapping:
                 client_id=carrier.id,
                 first_name="John",
                 last_name="Doe",
-                lifecycle_stage="active",
+                status="active",
             )
             await d.save(db)
 

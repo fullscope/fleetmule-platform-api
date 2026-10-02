@@ -13,7 +13,7 @@ from fleetmule_core.models.driver import (
     AssignmentRole,
     AssignmentStatus,
     Driver,
-    LifecycleStage,
+    DriverStatus,
     Vehicle,
     VehicleAssignment,
     VehicleStatus,
@@ -96,7 +96,7 @@ class TestDriversListEndpoint:
             last_name="Doe",
             email="john@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         driver2 = Driver(
             client_id=test_client.id,
@@ -104,7 +104,7 @@ class TestDriversListEndpoint:
             last_name="Smith",
             email="jane@example.com",
             driver_type="lease",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver1.save(db)
         await driver2.save(db)
@@ -124,7 +124,7 @@ class TestDriversListEndpoint:
     async def test_list_drivers_filters(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
-        """``lifecycle_stage=active`` is the Drivers tab's Active filter."""
+        """``status=active`` is the Drivers tab's Active filter."""
         # Create client
         test_client = Client(
             name="Filter Drivers Test",
@@ -144,10 +144,10 @@ class TestDriversListEndpoint:
         await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         stages = [
-            LifecycleStage.active,
-            LifecycleStage.inactive,
-            LifecycleStage.active,
-            LifecycleStage.screening,
+            DriverStatus.active,
+            DriverStatus.inactive,
+            DriverStatus.active,
+            DriverStatus.screening,
         ]
         for i, stage in enumerate(stages):
             driver = Driver(
@@ -156,21 +156,20 @@ class TestDriversListEndpoint:
                 last_name="Test",
                 email=f"driver{i}@example.com",
                 driver_type="company",
-                lifecycle_stage=stage,
+                status=stage,
             )
             await driver.save(db)
 
         response = await client.get(
             f"/api/v1/carriers/{test_client.id}/drivers/",
-            params={"lifecycle_stage": "active"},
+            params={"status": "active"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
         data = response.json()
         assert sorted(d["first_name"] for d in data["items"]) == ["Driver0", "Driver2"]
-        assert {d["lifecycle_stage"] for d in data["items"]} == {"active"}
-        assert all("status" not in d for d in data["items"])
+        assert {d["status"] for d in data["items"]} == {"active"}
 
         # Unfiltered: the employed stages, never the candidate.
         response = await client.get(
@@ -217,7 +216,7 @@ class TestDriversListEndpoint:
                 email=f"{first_name.lower()}@example.com",
                 license_number=license_number,
                 driver_type="company",
-                lifecycle_stage=LifecycleStage.active,
+                status=DriverStatus.active,
             )
             await driver.save(db)
 
@@ -275,7 +274,7 @@ class TestDriversListEndpoint:
                 last_name="Sort",
                 license_expiry=expiry,
                 driver_type="company",
-                lifecycle_stage=LifecycleStage.active,
+                status=DriverStatus.active,
             ).save(db)
 
         orders = {}
@@ -323,7 +322,7 @@ class TestDriversListEndpoint:
                 last_name=last_name,
                 email=f"name-sort-{i}@example.com",
                 driver_type="company",
-                lifecycle_stage=LifecycleStage.active,
+                status=DriverStatus.active,
             )
             await driver.save(db)
 
@@ -378,7 +377,7 @@ class TestDriversListEndpoint:
                 last_name="Lee",
                 email=f"same-name-{i}@example.com",
                 driver_type="company",
-                lifecycle_stage=LifecycleStage.active,
+                status=DriverStatus.active,
             )
             await driver.save(db)
             driver_ids.append(driver.id)
@@ -432,7 +431,7 @@ class TestDriversListEndpoint:
             last_name="Driver",
             email="listco@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
         vehicle = Vehicle(
@@ -496,7 +495,7 @@ class TestDriversListEndpoint:
             last_name="Nkezabera",
             date_of_birth=date(1994, 2, 1),
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         other = Driver(
             client_id=test_client.id,
@@ -504,7 +503,7 @@ class TestDriversListEndpoint:
             last_name="Harris",
             date_of_birth=date(1988, 7, 19),
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await wanted.save(db)
         await other.save(db)
@@ -545,7 +544,7 @@ class TestDriversListEndpoint:
             last_name="Nkezabera",
             date_of_birth=date(1994, 2, 1),
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -726,7 +725,7 @@ class TestDriversGetEndpoint:
             last_name="Brown",
             email="michael@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -806,7 +805,7 @@ class TestDriversUpdateEndpoint:
             last_name="Name",
             email="original@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -818,7 +817,7 @@ class TestDriversUpdateEndpoint:
                 "first_name": "Updated",
                 "last_name": "Name",
                 "email": "updated@example.com",
-                "lifecycle_stage": "inactive",
+                "status": "inactive",
                 "driver_type": "lease",
             },
         )
@@ -827,8 +826,7 @@ class TestDriversUpdateEndpoint:
         data = response.json()
         assert data["first_name"] == "Updated"
         assert data["email"] == "updated@example.com"
-        assert data["lifecycle_stage"] == "inactive"
-        assert "status" not in data
+        assert data["status"] == "inactive"
 
     @pytest.mark.asyncio
     async def test_update_compliance_field_dispatches_compliance_scan(
@@ -857,7 +855,7 @@ class TestDriversUpdateEndpoint:
             last_name="Doe",
             email="jane@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -906,7 +904,7 @@ class TestDriversUpdateEndpoint:
             last_name="Smith",
             email="john@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -955,7 +953,7 @@ class TestDriversUpdateEndpoint:
             last_name="Brown",
             email="alice@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1016,7 +1014,7 @@ class TestDriversDeleteEndpoint:
             last_name="Me",
             email="delete@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
         driver_id = driver.id
@@ -1035,7 +1033,7 @@ class TestDriversDeleteEndpoint:
             f"/api/v1/carriers/{test_client.id}/drivers/{driver_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
-        # After soft delete, get should either return 404 or 200 with archived_at set
+        # After archiving, get should either return 404 or 200 with status archived
         assert verify_response.status_code in [200, 404]
 
 
@@ -1075,14 +1073,10 @@ class TestDriversArchiveFilterEndpoint:
             last_name="Test",
             email=email,
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         if archived:
-            driver.archived_at = datetime.now(UTC)
-            driver.archived_reason = "test archive"
-            driver.lifecycle_stage = (
-                LifecycleStage.inactive
-            )  # realistic: archive sets lifecycle_stage to inactive
+            driver.status = DriverStatus.archived
         await driver.save(db)
         return driver
 
@@ -1201,9 +1195,7 @@ class TestDriversRestoreEndpoint:
             last_name="Me",
             email="restore@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.inactive,  # realistic: archive sets lifecycle_stage to inactive
-            archived_at=datetime.now(UTC),
-            archived_reason="old reason",
+            status=DriverStatus.archived,
         )
         await driver.save(db)
 
@@ -1217,7 +1209,7 @@ class TestDriversRestoreEndpoint:
         assert data["id"] == driver.id
         assert data["archived_at"] is None
         assert data["archived_reason"] is None
-        assert data["lifecycle_stage"] == "inactive"
+        assert data["status"] == "inactive"
 
     @pytest.mark.asyncio
     async def test_restore_driver_not_archived_returns_400(
@@ -1233,7 +1225,7 @@ class TestDriversRestoreEndpoint:
             last_name="Driver",
             email="notarchived@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1262,10 +1254,10 @@ class TestDriversRestoreEndpoint:
         assert response.status_code == 404
 
     @pytest.mark.asyncio
-    async def test_archive_driver_sets_lifecycle_stage_inactive(
+    async def test_archive_driver_sets_status_archived(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
-        """Archiving a driver sets lifecycle_stage to inactive."""
+        """Archiving a driver sets status to archived, with the time on the record."""
         test_client = await self._setup_client_with_membership(
             db, admin_user, "AS111111", "Archive Status Test"
         )
@@ -1275,7 +1267,7 @@ class TestDriversRestoreEndpoint:
             last_name="StatusTest",
             email="archive-status@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1286,7 +1278,24 @@ class TestDriversRestoreEndpoint:
         assert response.status_code == 204
 
         await db.refresh(driver)
-        assert driver.lifecycle_stage == LifecycleStage.inactive
+        assert driver.status == DriverStatus.archived
+
+        detail = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert detail.status_code == 200
+        assert detail.json()["status"] == "archived"
+        assert detail.json()["archived_at"] is not None
+
+        listed = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            params={"archived_only": "true"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        (row,) = listed.json()["items"]
+        assert row["id"] == driver.id
+        assert row["archived_at"] is not None
 
 
 class TestDriverVehicleAssignments:
@@ -1320,7 +1329,7 @@ class TestDriverVehicleAssignments:
             last_name="Driver",
             email=email,
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
         return driver
@@ -1534,7 +1543,7 @@ class TestDriverGetEnrichment:
             last_name="Driver",
             email="enrich_driver@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1587,7 +1596,7 @@ class TestDriverGetEnrichment:
             last_name="Driver",
             email="co_enrich_driver@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1640,7 +1649,7 @@ class TestDriverGetEnrichment:
             last_name="Driver",
             email="no_vehicle_driver@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1688,7 +1697,7 @@ class TestDriverIsReviewedToggle:
             last_name="Driver",
             email=email,
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
         return driver
@@ -1948,7 +1957,7 @@ class TestDriversRecruiterFilter:
                 first_name=name,
                 last_name="Drv",
                 driver_type="company",
-                lifecycle_stage=LifecycleStage.active,
+                status=DriverStatus.active,
                 recruiter_user_id=rid,
             )
             await d.save(db)
@@ -2124,7 +2133,7 @@ class TestUpdateDriverErrorHardening:
             last_name="Target",
             email=f"target_{usdot}@example.com",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
         return carrier, driver
@@ -2241,7 +2250,7 @@ class TestDriverPossibleDuplicates:
             "first_name": "Amir",
             "last_name": "Acosta",
             "driver_type": "company",
-            "lifecycle_stage": LifecycleStage.active,
+            "status": DriverStatus.active,
         }
         fields.update(overrides)
         driver = Driver(client_id=client_id, email=email, **fields)
@@ -2261,7 +2270,7 @@ class TestDriverPossibleDuplicates:
             db,
             test_client.id,
             "Amir@example.com",
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
         )
 
         response = await client.get(
@@ -2273,7 +2282,7 @@ class TestDriverPossibleDuplicates:
         data = response.json()
         assert [d["id"] for d in data] == [twin.id]
         assert data[0]["match_reasons"] == ["email"]
-        assert data[0]["lifecycle_stage"] == "onboarding"
+        assert data[0]["status"] == "onboarding"
 
     @pytest.mark.asyncio
     async def test_returns_empty_for_a_driver_with_no_twin(
@@ -2332,7 +2341,7 @@ class TestDriverPossibleDuplicates:
             db,
             test_client.id,
             "arch@example.com",
-            archived_at=datetime.now(UTC),
+            status=DriverStatus.archived,
         )
 
         response = await client.get(

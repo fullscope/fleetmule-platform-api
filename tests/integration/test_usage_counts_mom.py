@@ -19,13 +19,14 @@ import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import (
     Driver,
-    LifecycleStage,
+    DriverStatus,
     Vehicle,
     VehicleStatus,
     VehicleType,
 )
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.services import driver_archive
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,7 +54,7 @@ async def _make_active_driver(
     suffix: str = "",
     moved_to_active_at: datetime | None = None,
     archived_at: datetime | None = None,
-    lifecycle_stage: LifecycleStage = LifecycleStage.active,
+    status: DriverStatus = DriverStatus.active,
 ) -> Driver:
     driver = Driver(
         client_id=carrier.id,
@@ -61,11 +62,13 @@ async def _make_active_driver(
         last_name="Driver",
         email=f"mom{suffix}@example.com",
         driver_type="company",
-        lifecycle_stage=lifecycle_stage,
         moved_to_active_at=moved_to_active_at,
-        archived_at=archived_at,
+        status=status,
     )
     await driver.save(db)
+    if archived_at is not None:
+        await driver_archive.archive(db, driver=driver, actor=None, now=archived_at)
+        await driver.save(db)
     return driver
 
 
@@ -230,7 +233,7 @@ class TestCountsMoMResponse:
         await _make_active_driver(db, carrier, suffix="c2")
         # 1 inactive driver (should not be counted)
         await _make_active_driver(
-            db, carrier, suffix="c3", lifecycle_stage=LifecycleStage.inactive
+            db, carrier, suffix="c3", status=DriverStatus.inactive
         )
 
         response = await client.get(
@@ -352,7 +355,7 @@ class TestCountsMoMResponse:
             client_id=carrier.id,
             first_name="MoMlead",
             last_name="Candidate",
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
         )
         await candidate.save(db)
 
@@ -377,17 +380,17 @@ class TestCountsMoMResponse:
         await _make_active_driver(db, carrier, suffix="m1")
         await _make_active_driver(db, carrier, suffix="m2")
         await _make_active_driver(
-            db, carrier, suffix="m3", lifecycle_stage=LifecycleStage.terminated
+            db, carrier, suffix="m3", status=DriverStatus.terminated
         )
         await _make_active_driver(
             db, carrier, suffix="m4", archived_at=datetime.now(UTC)
         )
-        for stage in (LifecycleStage.lead, LifecycleStage.screening):
+        for stage in (DriverStatus.lead, DriverStatus.screening):
             await Driver(
                 client_id=carrier.id,
                 first_name=f"MoM{stage}",
                 last_name="Candidate",
-                lifecycle_stage=stage,
+                status=stage,
             ).save(db)
         headers = {"Authorization": f"Bearer {admin_token}"}
 

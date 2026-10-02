@@ -9,7 +9,7 @@ here (same reasoning as ``duplicate_read``). The merge itself is
 from fastapi import HTTPException, status
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services import driver_merge_service
@@ -23,18 +23,18 @@ from src.schemas.driver import DriverMergeRead
 #: decides which of the two profiles a record opens on.
 _HIRING_STAGES = frozenset(
     {
-        LifecycleStage.lead,
-        LifecycleStage.screening,
-        LifecycleStage.background_check,
-        LifecycleStage.offer,
-        LifecycleStage.onboarding,
+        DriverStatus.lead,
+        DriverStatus.screening,
+        DriverStatus.background_check,
+        DriverStatus.offer,
+        DriverStatus.onboarding,
     }
 )
 
 
 def archive_permission(driver: Driver) -> str:
     """The permission that archives ``driver`` directly, by what it is now."""
-    if driver.lifecycle_stage is None or driver.lifecycle_stage in _HIRING_STAGES:
+    if driver.status is None or driver.status in _HIRING_STAGES:
         return "hiring.manage"
     return "drivers.delete"
 

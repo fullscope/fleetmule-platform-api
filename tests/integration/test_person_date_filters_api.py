@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.services.docs.documents import (
     DocumentValidation,
@@ -45,7 +45,7 @@ async def _person(
     db: AsyncSession,
     carrier: Client,
     name: str,
-    stage: LifecycleStage = LifecycleStage.active,
+    stage: DriverStatus = DriverStatus.active,
     **dates,
 ) -> Driver:
     person = Driver(
@@ -53,7 +53,7 @@ async def _person(
         first_name=name,
         last_name="Test",
         driver_type="company",
-        lifecycle_stage=stage,
+        status=stage,
         **dates,
     )
     await person.save(db)
@@ -170,7 +170,7 @@ class TestCandidateListDateRanges:
             ("Noughties", date(2000, 4, 8)),
         ]:
             await _person(
-                db, carrier, name, stage=LifecycleStage.screening, date_of_birth=born
+                db, carrier, name, stage=DriverStatus.screening, date_of_birth=born
             )
 
         names = await _names(
@@ -192,15 +192,15 @@ class TestCandidateListDateRanges:
             db,
             carrier,
             "Later",
-            stage=LifecycleStage.lead,
+            stage=DriverStatus.lead,
             license_expiry=_utc(date(2029, 1, 23)),
         )
-        await _person(db, carrier, "Unknown", stage=LifecycleStage.lead)
+        await _person(db, carrier, "Unknown", stage=DriverStatus.lead)
         await _person(
             db,
             carrier,
             "Sooner",
-            stage=LifecycleStage.lead,
+            stage=DriverStatus.lead,
             license_expiry=_utc(date(2026, 10, 1)),
         )
 

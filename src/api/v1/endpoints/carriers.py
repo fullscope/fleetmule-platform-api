@@ -31,7 +31,7 @@ from fleetmule_core.models.carrier import (
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import (
     Driver,
-    LifecycleStage,
+    DriverStatus,
     Vehicle,
     VehicleStatus,
 )
@@ -230,8 +230,7 @@ async def _build_carrier_read(db: AsyncSessionDep, carrier: Client) -> CarrierRe
         .select_from(Driver)
         .where(
             Driver.client_id == carrier.id,
-            Driver.lifecycle_stage == LifecycleStage.active,
-            Driver.archived_at.is_(None),
+            Driver.status == DriverStatus.active,
         )
     )
     vehicle_count_stmt = (
@@ -285,8 +284,7 @@ async def _build_carrier_read_bulk(
         select(col(Driver.client_id), func.count().label("cnt"))
         .where(
             col(Driver.client_id).in_(carrier_ids),
-            Driver.lifecycle_stage == LifecycleStage.active,
-            Driver.archived_at.is_(None),
+            Driver.status == DriverStatus.active,
         )
         .group_by(col(Driver.client_id))
     )

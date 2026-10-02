@@ -14,7 +14,7 @@ from fleetmule_core.models.document import (
     EntityDocumentFile,
     EntityType,
 )
-from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -142,7 +142,7 @@ class TestListUnlinkedDocuments:
             client_id=c.id,
             first_name="A",
             last_name="B",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -208,7 +208,7 @@ class TestListUnlinkedDocuments:
             client_id=c.id,
             first_name="X",
             last_name="Y",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
         await _make_linked_doc(db, c.id, driver.id)
@@ -265,7 +265,7 @@ class TestLinkDocument:
             client_id=c.id,
             first_name="Link",
             last_name="Target",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -384,7 +384,7 @@ class TestLinkDocument:
             client_id=client_a.id,
             first_name="A",
             last_name="B",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -422,7 +422,7 @@ class TestLinkDocument:
             client_id=client_b.id,
             first_name="Other",
             last_name="Driver",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -453,13 +453,13 @@ class TestLinkDocument:
             client_id=c.id,
             first_name="First",
             last_name="Driver",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         driver2 = Driver(
             client_id=c.id,
             first_name="Second",
             last_name="Driver",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver1.save(db)
         await driver2.save(db)
@@ -676,7 +676,7 @@ class TestUploadDocumentSecurity:
             client_id=c.id,
             first_name="Big",
             last_name="File",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -719,7 +719,7 @@ class TestUploadDocumentSecurity:
             client_id=c.id,
             first_name="Traversal",
             last_name="Test",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -789,7 +789,7 @@ class TestUploadDocumentScreeningReviewDispatch:
             client_id=c.id,
             first_name="Mvr",
             last_name="Upload",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -850,7 +850,7 @@ class TestUploadDocumentScreeningReviewDispatch:
             client_id=c.id,
             first_name="Other",
             last_name="Upload",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -910,7 +910,7 @@ class TestExtractEndpointForcesRedispatch:
             client_id=c.id,
             first_name="Extract",
             last_name="Force",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -987,7 +987,7 @@ class TestGlobalDocumentUploadBlocked:
             client_id=c.id,
             first_name="Global",
             last_name="Blocked",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1019,7 +1019,7 @@ class TestGlobalDocumentUploadBlocked:
             client_id=c.id,
             first_name="Global",
             last_name="Candidate",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await candidate.save(db)
 
@@ -1129,7 +1129,7 @@ class TestGlobalDocumentUploadBlocked:
             client_id=c.id,
             first_name="Presign",
             last_name="Blocked",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1164,7 +1164,7 @@ class TestGlobalDocumentUploadBlocked:
             client_id=c.id,
             first_name="Regular",
             last_name="Doc",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1205,7 +1205,7 @@ class TestDocumentTypeLengthValidation:
             client_id=c.id,
             first_name="Too",
             last_name="Long",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1236,7 +1236,7 @@ class TestDocumentTypeLengthValidation:
             client_id=c.id,
             first_name="Too",
             last_name="Long",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1269,7 +1269,7 @@ class TestDocumentTypeLengthValidation:
             client_id=c.id,
             first_name="Too",
             last_name="Long",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1306,7 +1306,7 @@ class TestListDocumentsSurfacesGlobalDocuments:
             client_id=c.id,
             first_name="Surface",
             last_name="Test",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1447,7 +1447,7 @@ class TestListDocumentsSurfacesGlobalDocuments:
             client_id=c.id,
             first_name="Paged",
             last_name="Test",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1792,7 +1792,7 @@ class TestDocumentComplianceRescanDispatch:
             first_name="Jane",
             last_name="Doe",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1882,7 +1882,7 @@ class TestDocumentComplianceRescanDispatch:
             client_id=c.id,
             first_name="Upload",
             last_name="Rescan",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1930,7 +1930,7 @@ class TestDocumentComplianceRescanDispatch:
             client_id=c.id,
             first_name="Link",
             last_name="Rescan",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1980,7 +1980,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Html",
             last_name="Upload",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2042,7 +2042,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Sniff",
             last_name="Upload",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2094,7 +2094,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Html",
             last_name="Download",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2152,7 +2152,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Pdf",
             last_name="Download",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2210,7 +2210,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Presign",
             last_name="Html",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2263,7 +2263,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Pdf",
             last_name="Upload",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2309,7 +2309,7 @@ class TestDocumentCounts:
             client_id=client_id,
             first_name=name,
             last_name="Tester",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await d.save(db)
         return d
@@ -2664,7 +2664,7 @@ class TestDocumentCounts:
             client_id=c.id,
             first_name="Nova",
             last_name="Applicant",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await cand.save(db)
         doc = EntityDocument(
@@ -2849,7 +2849,7 @@ class TestDocumentCounts:
             client_id=c.id,
             first_name="",
             last_name="",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await blank.save(db)
         await _make_linked_doc(db, c.id, blank.id)

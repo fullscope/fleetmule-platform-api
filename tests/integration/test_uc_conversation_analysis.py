@@ -20,7 +20,7 @@ from fleetmule_core.models.carrier_memory import (
     CarrierMemoryCategory,
     CarrierMemorySource,
 )
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.task import Task, TaskCreatedSource, TaskStatus
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
@@ -64,7 +64,7 @@ async def _make_driver(db: AsyncSession, *, client_id: int = CARRIER_ID) -> Driv
         client_id=client_id,
         first_name="Jane",
         last_name="Doe",
-        lifecycle_stage=LifecycleStage.active,
+        status=DriverStatus.active,
     ).save(db)
 
 
@@ -778,7 +778,7 @@ class TestEntityContext:
         carrier = await Client(
             id=CARRIER_ID, name="Acme Trucking", usdot_number="123456"
         ).save(db)
-        driver = await _make_driver(db)  # Jane Doe, lifecycle_stage = active
+        driver = await _make_driver(db)  # Jane Doe, status = active
         service, _ = _make_service(db)
 
         ctx = await service._build_entity_context(carrier.id, driver)
@@ -796,7 +796,7 @@ class TestEntityContext:
             client_id=CARRIER_ID,
             first_name="Andrew",
             last_name="Smith",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         ).save(db)
         service, _ = _make_service(db)
 
@@ -828,14 +828,14 @@ class TestRosterTools:
             client_id=CARRIER_ID,
             first_name="Bob",
             last_name="Other",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         ).save(db)
         # A person in a different carrier must never leak in.
         await Driver(
             client_id=999,
             first_name="Zoe",
             last_name="Foreign",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         ).save(db)
         service, _ = _make_service(db)
 
@@ -850,7 +850,7 @@ class TestRosterTools:
             client_id=CARRIER_ID,
             first_name="Carla",
             last_name="Pending",
-            lifecycle_stage=LifecycleStage.offer,
+            status=DriverStatus.offer,
         ).save(db)
         service, _ = _make_service(db)
 

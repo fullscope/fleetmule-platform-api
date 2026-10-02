@@ -15,8 +15,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.driver import (
     Driver,
+    DriverStatus,
     DriverType,
-    LifecycleStage,
 )
 from fleetmule_core.services.psp_service.fmcsa_provider import (
     FmcsaPSPService,
@@ -45,7 +45,7 @@ def _make_driver(
         license_number=license_number,
         license_state=license_state,
         driver_type=DriverType.company,
-        lifecycle_stage=LifecycleStage.active,
+        status=DriverStatus.active,
         contact_attempts=0,
         application_progress=0,
     )

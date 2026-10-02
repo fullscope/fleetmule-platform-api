@@ -10,9 +10,7 @@ class SearchResultItem(BaseModel):
     id: int
     title: str
     subtitle: str | None = None
-    #: A vehicle's status. A driver has none: ``lifecycle_stage`` is theirs.
     status: str | None = None
-    lifecycle_stage: str | None = None
     url: str
     archived: bool
     carrier_id: int | None = None

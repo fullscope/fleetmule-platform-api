@@ -20,7 +20,7 @@ from fleetmule_core.db.utils import (
     parse_date_search_term,
 )
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -198,11 +198,9 @@ def _build_driver_result(
         id=driver.id,
         title=title,
         subtitle=subtitle,
-        lifecycle_stage=(
-            driver.lifecycle_stage.value if driver.lifecycle_stage else None
-        ),
+        status=driver.status.value if driver.status else None,
         url=f"/carriers/{client_id}/drivers/{driver.id}",
-        archived=driver.archived_at is not None,
+        archived=driver.status == DriverStatus.archived,
         carrier_id=client_id,
         carrier_name=carrier_name,
         email=driver.email,
@@ -240,7 +238,6 @@ def _build_vehicle_result(
         title=title,
         subtitle=subtitle,
         status=vehicle.status.value if vehicle.status else None,
-        lifecycle_stage=None,
         url=f"/carriers/{client_id}/vehicles/{vehicle.id}",
         archived=vehicle.archived_at is not None,
         carrier_id=client_id,

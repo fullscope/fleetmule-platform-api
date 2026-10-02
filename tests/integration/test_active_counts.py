@@ -14,13 +14,14 @@ from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.carrier_role_permission import CarrierRolePermission
 from fleetmule_core.models.driver import (
     Driver,
-    LifecycleStage,
+    DriverStatus,
     Vehicle,
     VehicleStatus,
     VehicleType,
 )
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
+from fleetmule_core.services import driver_archive
 from httpx import AsyncClient
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -118,22 +119,28 @@ async def _driver(
     carrier: Client,
     name: str,
     *,
-    lifecycle_stage: LifecycleStage = LifecycleStage.active,
+    status: DriverStatus = DriverStatus.active,
     moved_to_active_at: datetime | None = BEFORE,
     created_at: datetime = BEFORE - timedelta(days=30),
     updated_at: datetime | None = None,
+    archived_at: datetime | None = None,
 ) -> Driver:
     driver = Driver(
         client_id=carrier.id,
         first_name=name,
         last_name="Count",
         email=f"{name.lower()}@counts.example.com",
-        lifecycle_stage=lifecycle_stage,
+        status=status,
         moved_to_active_at=moved_to_active_at,
         created_at=created_at,
         updated_at=updated_at,
     )
     await driver.save(db)
+    if archived_at is not None:
+        # When a driver was archived is on its archive activity.
+        await driver_archive.archive(db, driver=driver, actor=None, now=archived_at)
+        driver.updated_at = updated_at
+        await driver.save(db)
     return driver
 
 
@@ -361,6 +368,14 @@ class TestReconstruction:
         )
         assert (await _count_on(db, carrier)).tractors == 1
 
+    async def test_a_driver_archived_before_is_not_counted_and_after_is(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "8350031")
+        await _driver(db, carrier, "Gone", archived_at=BEFORE, updated_at=AFTER)
+        await _driver(db, carrier, "Later", archived_at=AFTER, updated_at=AFTER)
+        assert (await _count_on(db, carrier)).drivers == 1
+
     async def test_inactive_since_before_the_date_is_not_counted(
         self, db: AsyncSession
     ):
@@ -420,7 +435,7 @@ class TestReconstruction:
             db,
             carrier,
             "Applicant",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
             moved_to_active_at=None,
             updated_at=AFTER,
         )
@@ -432,7 +447,7 @@ class TestReconstruction:
             db,
             carrier,
             "Left",
-            lifecycle_stage=LifecycleStage.terminated,
+            status=DriverStatus.terminated,
             moved_to_active_at=BEFORE - timedelta(days=5),
             updated_at=BEFORE,
         )
@@ -440,7 +455,7 @@ class TestReconstruction:
             db,
             carrier,
             "LeftLater",
-            lifecycle_stage=LifecycleStage.terminated,
+            status=DriverStatus.terminated,
             updated_at=AFTER,
         )
         assert (await _count_on(db, carrier)).drivers == 1
@@ -457,7 +472,7 @@ class TestReconstruction:
             db,
             carrier,
             "Off",
-            lifecycle_stage=LifecycleStage.inactive,
+            status=DriverStatus.inactive,
             updated_at=AFTER,
         )
         counts = await _count_on(db, carrier, at=datetime.now(UTC))

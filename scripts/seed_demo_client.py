@@ -42,9 +42,9 @@ from fleetmule_core.models.driver import (  # noqa: E402
     AssignmentRole,
     AssignmentStatus,
     Driver,
+    DriverStatus,
     DriverType,
     HiringSource,
-    LifecycleStage,
     Vehicle,
     VehicleAssignment,
     VehicleStatus,
@@ -67,11 +67,11 @@ logger = structlog.get_logger()
 # ---------------------------------------------------------------------------
 
 _CANDIDATE_STAGES = [
-    LifecycleStage.lead,
-    LifecycleStage.screening,
-    LifecycleStage.background_check,
-    LifecycleStage.offer,
-    LifecycleStage.onboarding,
+    DriverStatus.lead,
+    DriverStatus.screening,
+    DriverStatus.background_check,
+    DriverStatus.offer,
+    DriverStatus.onboarding,
 ]
 
 _ACTIVITY_ROWS = [
@@ -206,7 +206,7 @@ async def _upsert_active_drivers(db, client_id: int, execute: bool) -> list[Driv
             license_state="TX",
             license_class="A",
             license_expiry=datetime.now(UTC) + timedelta(days=730),
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         if execute:
             db.add(driver)
@@ -251,7 +251,7 @@ async def _upsert_candidate_drivers(db, client_id: int, execute: bool) -> list[D
             driver_type=DriverType.company,
             email=email,
             phone=f"555-{2000 + i}",
-            lifecycle_stage=stage,
+            status=stage,
             source=HiringSource.referral if i % 2 == 0 else HiringSource.job_board,
         )
         if execute:

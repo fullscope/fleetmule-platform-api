@@ -372,8 +372,8 @@ async def _dispatch_safety_notifications(
             # Normalize whitespace in names (some have double spaces)
             name = " ".join(f"{driver.first_name} {driver.last_name}".split())
             status = (
-                driver.lifecycle_stage.value.replace("_", " ").title()
-                if driver.lifecycle_stage
+                driver.status.value.replace("_", " ").title()
+                if driver.status
                 else "Unknown"
             )
             line += f"\n\U0001f464 {name} | _{status}_"

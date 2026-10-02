@@ -260,7 +260,7 @@ class TestEmailService:
 
     def test_send_application_link_mock(self):
         """Test sending application link email"""
-        from fleetmule_core.models.driver import Driver, LifecycleStage
+        from fleetmule_core.models.driver import Driver, DriverStatus
 
         service = EmailService()
         driver = Driver(
@@ -271,7 +271,7 @@ class TestEmailService:
             email="jane@example.com",
             driver_type="company",
             has_password=False,
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
             contact_attempts=0,
             application_progress=0,
             application_token="app-token-123",
@@ -284,7 +284,7 @@ class TestEmailService:
 
     def test_send_application_reminder_mock(self):
         """Test sending application reminder email"""
-        from fleetmule_core.models.driver import Driver, LifecycleStage
+        from fleetmule_core.models.driver import Driver, DriverStatus
 
         service = EmailService()
         driver = Driver(
@@ -295,7 +295,7 @@ class TestEmailService:
             email="bob@example.com",
             driver_type="company",
             has_password=False,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=2,
             application_progress=50,
             application_token="app-token-456",
@@ -308,7 +308,7 @@ class TestEmailService:
 
     def test_send_consent_request_mock(self):
         """Test sending consent request email"""
-        from fleetmule_core.models.driver import Driver, LifecycleStage
+        from fleetmule_core.models.driver import Driver, DriverStatus
 
         service = EmailService()
         driver = Driver(
@@ -319,7 +319,7 @@ class TestEmailService:
             email="charlie@example.com",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=75,
             application_token="app-token-789",

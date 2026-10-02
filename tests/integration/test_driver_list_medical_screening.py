@@ -29,8 +29,8 @@ from fleetmule_core.models.document import DocumentStatus, EntityDocument, Entit
 from fleetmule_core.models.driver import (
     ClearinghouseStatus,
     Driver,
+    DriverStatus,
     DrugTestStatus,
-    LifecycleStage,
 )
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -73,7 +73,7 @@ async def _make_active_driver(
         last_name="Driver",
         email=f"med{suffix}@example.com",
         driver_type="company",
-        lifecycle_stage=LifecycleStage.active,
+        status=DriverStatus.active,
         drug_test_status=drug_test_status,
         clearinghouse_status=clearinghouse_status,
         mvr_status=mvr_status,

@@ -25,7 +25,7 @@ from fleetmule_core.models.carrier import (
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import (
     Driver,
-    LifecycleStage,
+    DriverStatus,
     Vehicle,
     VehicleStatus,
 )
@@ -74,8 +74,7 @@ async def _activity_counts(
         select(col(Driver.client_id), func.count().label("cnt"))
         .where(
             col(Driver.client_id).in_(carrier_ids),
-            Driver.lifecycle_stage == LifecycleStage.active,
-            Driver.archived_at.is_(None),
+            Driver.status == DriverStatus.active,
         )
         .group_by(col(Driver.client_id))
     )

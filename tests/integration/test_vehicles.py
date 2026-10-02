@@ -21,7 +21,7 @@ from fleetmule_core.models.driver import (
     AssignmentRole,
     AssignmentStatus,
     Driver,
-    LifecycleStage,
+    DriverStatus,
     Vehicle,
     VehicleAssignment,
 )
@@ -84,7 +84,7 @@ async def _make_driver(
         last_name="Driver",
         email=email,
         driver_type="company",
-        lifecycle_stage=LifecycleStage.active,
+        status=DriverStatus.active,
     )
     await d.save(db)
     return d
@@ -857,14 +857,14 @@ class TestVehiclesGetEndpoint:
     ):
         """Bug #5 regression: vehicle whose fleet_service returns a driver dict with
         legacy NULL values for contact_attempts, application_progress, and
-        lifecycle_stage must still return 200, not an unhandled exception that
+        status must still return 200, not an unhandled exception that
         strips CORS headers.
 
         Older production rows (e.g. IDs 1173-1176) were created before defaults
         were enforced on those DB columns. In Postgres (unlike SQLite), NOT NULL
         constraints added by a later migration leave pre-existing rows as NULL
         until a backfill migration is run. DriverRead previously declared those
-        fields as bare ``int`` / ``LifecycleStage`` with no Python default, so
+        fields as bare ``int`` / ``DriverStatus`` with no Python default, so
         Pydantic raised a ValidationError during response serialization. That
         exception escaped the handler (which had no try/except) and bypassed
         CORSMiddleware, producing ``net::ERR_FAILED`` in the browser.
@@ -887,13 +887,12 @@ class TestVehiclesGetEndpoint:
             "first_name": "Legacy",
             "last_name": "Driver",
             "email": "legacy@example.com",
-            "status": "active",
             "driver_type": "company",
             # These were non-optional fields with no default in DriverRead — NULL
             # in old Postgres rows caused a Pydantic ValidationError.
             "contact_attempts": None,
             "application_progress": None,
-            "lifecycle_stage": None,
+            "status": None,
             # All other DriverRead fields that need defaults
             "has_password": False,
             "middle_name": None,
@@ -1018,7 +1017,7 @@ class TestVehiclesGetEndpoint:
 
         # Must be 200 with the full vehicle resource — not an unhandled crash.
         # With the fix, DriverRead defaults contact_attempts=0, application_progress=0,
-        # lifecycle_stage=LifecycleStage.lead when the DB value is None/NULL.
+        # status=DriverStatus.lead when the DB value is None/NULL.
         assert response.status_code == 200
         data = response.json()
         assert data["id"] == vehicle.id

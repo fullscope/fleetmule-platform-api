@@ -29,6 +29,8 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.driver import DriverStatus
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1712,9 +1714,7 @@ def _make_early_candidate(
     candidate.first_name = first_name
     candidate.last_name = last_name
     candidate.created_at = created_at
-    candidate.lifecycle_stage = MagicMock()
-    candidate.lifecycle_stage.value = stage
-    candidate.archived_at = None
+    candidate.status = DriverStatus(stage)
     return candidate
 
 
@@ -1836,10 +1836,16 @@ class TestInactiveCandidateFollowup:
         # Should be in archived list
         assert len(result["output_data"]["archived"]) == 1
         assert result["output_data"]["archived"][0]["name"] == "Jane Smith"
-        # auto-archive sets archived_at
-        assert (
-            mock_candidate.archived_at == now or mock_candidate.archived_at is not None
-        )
+        # Auto-archive sets the archived status and records the archive.
+        assert mock_candidate.status == DriverStatus.archived
+        archive_activities = [
+            c.args[0]
+            for c in mock_db.add.call_args_list
+            if isinstance(c.args[0], CandidateActivity)
+            and c.args[0].type == "candidate_archived"
+        ]
+        assert len(archive_activities) == 1
+        assert archive_activities[0].metadata_["reason"].startswith("Auto-archived")
 
     async def test_recent_candidate_activity_prevents_archive(self):
         """ENG-620 regression: a lead who just completed their application has a
@@ -1878,7 +1884,7 @@ class TestInactiveCandidateFollowup:
 
         assert result["output_data"]["archived"] == []
         assert result["output_data"]["inactive"] == []
-        assert mock_candidate.archived_at is None
+        assert mock_candidate.status != DriverStatus.archived
 
     async def test_newest_signal_wins_across_sources(self):
         """With several signals present, the newest one decides — a stale
@@ -1919,7 +1925,7 @@ class TestInactiveCandidateFollowup:
         assert result["output_data"]["archived"] == []
         assert len(result["output_data"]["inactive"]) == 1
         assert result["output_data"]["inactive"][0]["hours_inactive"] == 30
-        assert mock_candidate.archived_at is None
+        assert mock_candidate.status != DriverStatus.archived
 
     async def test_recent_application_submission_prevents_archive(self):
         """A submitted application is proof of life even when the carrier has
@@ -1953,7 +1959,7 @@ class TestInactiveCandidateFollowup:
         result = await _handle_inactive_candidate_followup(mock_db, mock_task, None)
 
         assert result["output_data"]["archived"] == []
-        assert mock_candidate.archived_at is None
+        assert mock_candidate.status != DriverStatus.archived
 
     async def test_naive_candidate_activity_timestamp_is_compared_as_utc(self):
         """Timestamps come back naive from SQLite; they must not be treated as
@@ -1988,7 +1994,7 @@ class TestInactiveCandidateFollowup:
         result = await _handle_inactive_candidate_followup(mock_db, mock_task, None)
 
         assert result["output_data"]["archived"] == []
-        assert mock_candidate.archived_at is None
+        assert mock_candidate.status != DriverStatus.archived
 
     async def test_auto_archive_logs_candidate_activity(self):
         """Auto-archiving must leave a trace on the candidate's own timeline —
@@ -2023,12 +2029,14 @@ class TestInactiveCandidateFollowup:
 
         assert len(result["output_data"]["archived"]) == 1
 
+        # One entry: the archive itself, carrying the automation's details.
         logged = [a for a in added if isinstance(a, CandidateActivity)]
         assert len(logged) == 1
         assert logged[0].driver_id == 6
-        assert logged[0].type == "auto_archived"
+        assert logged[0].type == "candidate_archived"
         assert logged[0].metadata_["auto"] is True
         assert logged[0].metadata_["scheduled_task_id"] == mock_task.id
+        assert logged[0].metadata_["previous_status"] == "lead"
 
 
 # ---------------------------------------------------------------------------

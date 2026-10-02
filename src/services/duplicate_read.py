@@ -29,9 +29,7 @@ async def list_possible_duplicates(
             last_name=other.last_name,
             email=other.email,
             license_number=other.license_number,
-            lifecycle_stage=(
-                other.lifecycle_stage.value if other.lifecycle_stage else None
-            ),
+            status=(other.status.value if other.status else None),
             created_at=other.created_at,
             match_reasons=driver_service.duplicate_match_reasons(driver, other),
         )

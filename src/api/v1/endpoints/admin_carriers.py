@@ -22,7 +22,7 @@ from fleetmule_core.models.carrier import (
 )
 from fleetmule_core.models.driver import (
     Driver,
-    LifecycleStage,
+    DriverStatus,
     Vehicle,
     VehicleStatus,
 )
@@ -77,8 +77,7 @@ async def _build_admin_carrier_read_bulk(
         select(col(Driver.client_id), func.count().label("cnt"))
         .where(
             col(Driver.client_id).in_(carrier_ids),
-            Driver.lifecycle_stage == LifecycleStage.active,
-            Driver.archived_at.is_(None),
+            Driver.status == DriverStatus.active,
         )
         .group_by(col(Driver.client_id))
     )
@@ -245,8 +244,7 @@ async def get_platform_statistics(
         select(func.count())
         .select_from(Driver)
         .where(
-            Driver.lifecycle_stage == LifecycleStage.active,
-            Driver.archived_at.is_(None),
+            Driver.status == DriverStatus.active,
         )
     )
     active_vehicles_stmt = (

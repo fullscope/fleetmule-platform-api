@@ -3,7 +3,7 @@
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import (
     DriverApplication,
     EmploymentHistory,
@@ -78,7 +78,7 @@ async def _make_driver(
         client_id=client_id,
         first_name="Test",
         last_name="Driver",
-        lifecycle_stage=LifecycleStage.onboarding,
+        status=DriverStatus.onboarding,
         psp_status="clear",
         psp_raw_response=psp_raw,
     )

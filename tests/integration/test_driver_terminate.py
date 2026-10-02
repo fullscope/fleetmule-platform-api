@@ -16,7 +16,7 @@ from fleetmule_core.models.carrier import (
 from fleetmule_core.models.driver import (
     AssignmentStatus,
     Driver,
-    LifecycleStage,
+    DriverStatus,
     Vehicle,
     VehicleAssignment,
     VehicleStatus,
@@ -58,7 +58,7 @@ async def _make_driver(
     *,
     first_name: str = "John",
     last_name: str = "Doe",
-    lifecycle_stage: LifecycleStage = LifecycleStage.active,
+    status: DriverStatus = DriverStatus.active,
     license_number: str | None = "CDL123456",
     license_state: str | None = "TX",
 ) -> Driver:
@@ -66,7 +66,7 @@ async def _make_driver(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        lifecycle_stage=lifecycle_stage,
+        status=status,
         driver_type="company",
         license_number=license_number,
         license_state=license_state,
@@ -120,7 +120,7 @@ class TestDriverTerminateSuccess:
         admin_user: User,
         admin_token: str,
     ):
-        """Terminating an active driver updates status and lifecycle_stage."""
+        """Terminating an active driver updates status and status."""
         carrier = await _make_client(db, admin_user, "9900001")
         driver = await _make_driver(db, carrier.id)
 
@@ -132,7 +132,7 @@ class TestDriverTerminateSuccess:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["lifecycle_stage"] == "terminated"
+        assert data["status"] == "terminated"
         assert data["id"] == driver.id
 
     @pytest.mark.asyncio
@@ -183,7 +183,7 @@ class TestDriverTerminateAlreadyTerminated:
         driver = await _make_driver(
             db,
             carrier.id,
-            lifecycle_stage=LifecycleStage.terminated,
+            status=DriverStatus.terminated,
         )
 
         response = await client.post(
@@ -297,7 +297,7 @@ class TestDriverTerminateVehicleAssignments:
         )
 
         assert response.status_code == 200
-        assert response.json()["lifecycle_stage"] == "terminated"
+        assert response.json()["status"] == "terminated"
 
 
 # ===========================================================================
@@ -388,7 +388,7 @@ class TestDriverTerminateInsuranceEmail:
         )
 
         assert response.status_code == 200
-        assert response.json()["lifecycle_stage"] == "terminated"
+        assert response.json()["status"] == "terminated"
 
     @pytest.mark.asyncio
     async def test_terminate_with_no_contacts_send_email_true_succeeds(
@@ -412,7 +412,7 @@ class TestDriverTerminateInsuranceEmail:
         )
 
         assert response.status_code == 200
-        assert response.json()["lifecycle_stage"] == "terminated"
+        assert response.json()["status"] == "terminated"
 
 
 # ===========================================================================
@@ -663,7 +663,7 @@ class TestDriverTerminateFollowupIdempotency:
         then terminate again; the second termination should not create new tasks
         because the dedup keys already exist.
         """
-        from fleetmule_core.models.driver import LifecycleStage
+        from fleetmule_core.models.driver import DriverStatus
         from fleetmule_core.models.task import Task
         from sqlmodel import select
 
@@ -679,7 +679,7 @@ class TestDriverTerminateFollowupIdempotency:
         assert response1.status_code == 200
 
         # Re-open driver (bypass service layer to simulate edge case)
-        driver.lifecycle_stage = LifecycleStage.active
+        driver.status = DriverStatus.active
         await driver.save(db)
 
         # Second termination
@@ -744,7 +744,7 @@ class TestDriverTerminateFollowupNonFatal:
         )
 
         assert response.status_code == 200
-        assert response.json()["lifecycle_stage"] == "terminated"
+        assert response.json()["status"] == "terminated"
 
 
 # ===========================================================================
@@ -904,7 +904,7 @@ class TestDriverTerminateDriverEmail:
         )
 
         assert response.status_code == 200
-        assert response.json()["lifecycle_stage"] == "terminated"
+        assert response.json()["status"] == "terminated"
         mock_send.assert_called_once()
         call_kwargs = mock_send.call_args.kwargs
         assert call_kwargs["to_email"] == "nina.reyes@example.com"
@@ -947,7 +947,7 @@ class TestDriverTerminateDriverEmail:
         )
 
         assert response.status_code == 200
-        assert response.json()["lifecycle_stage"] == "terminated"
+        assert response.json()["status"] == "terminated"
         mock_send.assert_not_called()
 
     @pytest.mark.asyncio

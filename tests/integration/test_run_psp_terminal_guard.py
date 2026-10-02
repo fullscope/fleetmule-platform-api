@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.services.psp_service.base import PspOrderResult
@@ -72,7 +72,7 @@ async def _make_candidate(
         license_number="GDL000001",
         license_state="TX",
         date_of_birth=date(1990, 1, 1),
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
         psp_status=psp_status,
         psp_ordered_at=psp_ordered_at,
     )
