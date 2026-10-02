@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import get_password_hash
+from tests.conftest import requires_eng907_core
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -2017,11 +2018,11 @@ class TestCandidateRecruiterAssignment:
         assert "recruiter_user_id" in resp.json()["detail"]
 
     @pytest.mark.asyncio
-    async def test_create_requires_an_email(
+    async def test_create_without_an_email_or_a_phone_is_refused(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
-        """Same rule as ``POST /drivers``: a candidate without an email is the
-        record the driver portal cannot find when they apply."""
+        """Same rule as ``POST /drivers``: with neither, nobody could send the
+        person an application. Holds at either core pin."""
         carrier = await _make_client_with_membership(db, admin_user, usdot="REC10003")
 
         resp = await client.post(
@@ -2031,7 +2032,31 @@ class TestCandidateRecruiterAssignment:
         )
 
         assert resp.status_code == 422
-        assert any(e["loc"][-1] == "email" for e in resp.json()["detail"])
+        assert any(
+            e["loc"][-1] == "email" or "email address or phone number" in e["msg"]
+            for e in resp.json()["detail"]
+        )
+
+    @requires_eng907_core
+    @pytest.mark.asyncio
+    async def test_create_with_only_a_phone(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """ENG-907: Molly refused a candidate the recruiter had only a number
+        for, and the lead could not be added at all."""
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10004")
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "Jane", "last_name": "Doe", "phone": "3125550188"},
+        )
+
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert body["phone"] == "3125550188"
+        assert body.get("email") is None
+        assert body["lifecycle_stage"] == "lead"
 
     @pytest.mark.asyncio
     async def test_update_clears_recruiter_when_set_to_null(
