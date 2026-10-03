@@ -61,7 +61,7 @@ async def _candidate(
     if with_cdl:
         await EntityDocument(
             client_id=carrier_id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=candidate.id,
             document_type="CDL Front",
             status=DocumentStatus.valid,

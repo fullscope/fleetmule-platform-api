@@ -1161,9 +1161,7 @@ async def generate_pev_report(
 
     # Upload to S3
     report_uuid = str(_uuid_mod.uuid4())
-    s3_key = (
-        f"clients/{client_id_val}/candidate/{driver_id}/PEV Report/{report_uuid}.pdf"
-    )
+    s3_key = f"clients/{client_id_val}/driver/{driver_id}/PEV Report/{report_uuid}.pdf"
     safe_driver_name = re.sub(r"[^\w\-.]", "_", driver_name)
     filename = f"PEV_Report_{safe_driver_name}_{generated_at[:10]}.pdf"
 
@@ -1188,7 +1186,7 @@ async def generate_pev_report(
     # Create EntityDocument + EntityDocumentFile records
     entity_doc = EntityDocument(
         client_id=client_id_val,
-        entity_type=EntityType.candidate,
+        entity_type=EntityType.driver,
         entity_id=driver_id,
         document_type="PEV Report",
         status=DocumentStatus.valid,

@@ -1,6 +1,6 @@
 """Integration tests for the public CDL / Medical Card scan endpoint.
 
-POST /apply/{token}/scan/{doc_kind} stores the uploaded file as a candidate
+POST /apply/{token}/scan/{doc_kind} stores the uploaded file as the driver's
 document and returns extracted fields for the applicant to review. Extraction
 and S3 are patched so no real LLM or network calls happen.
 """
@@ -119,7 +119,7 @@ class TestPublicDocumentScan:
             (
                 await db.execute(
                     select(EntityDocument).where(
-                        EntityDocument.entity_type == EntityType.candidate,
+                        EntityDocument.entity_type == EntityType.driver,
                         EntityDocument.entity_id == driver.id,
                     )
                 )
@@ -196,7 +196,7 @@ class TestPublicDocumentScan:
             (
                 await db.execute(
                     select(EntityDocument).where(
-                        EntityDocument.entity_type == EntityType.candidate,
+                        EntityDocument.entity_type == EntityType.driver,
                         EntityDocument.entity_id == driver.id,
                     )
                 )

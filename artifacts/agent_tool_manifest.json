@@ -3310,7 +3310,6 @@
             "enum": [
               "driver",
               "vehicle",
-              "candidate",
               "carrier",
               "inspection"
             ],
@@ -4313,8 +4312,7 @@
           "entity_type": {
             "enum": [
               "driver",
-              "employer",
-              "candidate"
+              "employer"
             ],
             "title": "EsignAgreementEntityType",
             "type": "string"
@@ -4426,8 +4424,7 @@
           "entity_type": {
             "enum": [
               "driver",
-              "employer",
-              "candidate"
+              "employer"
             ],
             "title": "EsignAgreementEntityType",
             "type": "string"
@@ -10825,7 +10822,6 @@
             "enum": [
               "driver",
               "vehicle",
-              "candidate",
               "carrier",
               "inspection"
             ],
@@ -12463,7 +12459,6 @@
             "enum": [
               "driver",
               "vehicle",
-              "candidate",
               "carrier",
               "inspection"
             ],
@@ -15949,7 +15944,6 @@
             "enum": [
               "driver",
               "vehicle",
-              "candidate",
               "carrier",
               "inspection"
             ],
@@ -15986,7 +15980,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/link",
       "risk_tier": "a",
-      "summary": "Link an unlinked document to a specific entity (driver, vehicle, candidate, carrier)."
+      "summary": "Link an unlinked document to an entity: a driver (candidates included), vehicle or carrier."
     },
     {
       "action_type": "link_record",
@@ -16074,7 +16068,6 @@
             "enum": [
               "driver",
               "vehicle",
-              "candidate",
               "carrier",
               "inspection"
             ],
@@ -16140,7 +16133,6 @@
             "enum": [
               "driver",
               "vehicle",
-              "candidate",
               "carrier",
               "inspection"
             ],
@@ -29066,8 +29058,7 @@
             "default": "driver",
             "enum": [
               "driver",
-              "employer",
-              "candidate"
+              "employer"
             ],
             "title": "EsignAgreementEntityType",
             "type": "string",
@@ -33332,20 +33323,6 @@
               {
                 "description": "Per-entity-type required document type lists.",
                 "properties": {
-                  "candidate": {
-                    "anyOf": [
-                      {
-                        "items": {
-                          "type": "string"
-                        },
-                        "type": "array"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Candidate"
-                  },
                   "carrier": {
                     "anyOf": [
                       {

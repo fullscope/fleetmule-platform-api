@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.dispute import Dispute, Lawyer
+from fleetmule_core.models.document import normalize_entity_type
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import (
@@ -79,9 +80,8 @@ async def _inject_subtask_counts(db: AsyncSessionDep, task: Task) -> None:
 
 
 LINKED_DISPUTE = "dispute"
+# A candidate is linked as a driver — candidates are drivers in a hiring stage.
 LINKED_DRIVER = "driver"
-# A candidate id is a driver id — candidates are drivers in a hiring stage.
-LINKED_CANDIDATE = "candidate"
 
 
 async def _assert_dispute_link_owned(
@@ -167,10 +167,9 @@ async def _inject_linked_entity_labels(
     what they would search for.
 
     Batched by type: one query for every driver across the whole page, one for
-    every dispute, rather than a lookup per task. A candidate id *is* a driver
-    id (candidates are drivers in a hiring stage — see
-    ``/carriers/{client_id}/candidates/{driver_id}/pev``), so both link types
-    resolve against ``drivers``.
+    every dispute, rather than a lookup per task. A candidate is linked as a
+    driver (candidates are drivers in a hiring stage), so driver links
+    resolve against ``drivers`` whatever the status.
 
     Every query is scoped by ``client_id`` for the same reason
     ``_inject_dispute_summaries`` is: a task carrying a foreign id must not be
@@ -179,8 +178,7 @@ async def _inject_linked_entity_labels(
     driver_ids = {
         t.linked_entity_id
         for t in tasks
-        if t.linked_entity_type in (LINKED_DRIVER, LINKED_CANDIDATE)
-        and t.linked_entity_id is not None
+        if t.linked_entity_type == LINKED_DRIVER and t.linked_entity_id is not None
     }
     dispute_ids = {
         t.linked_entity_id
@@ -218,7 +216,7 @@ async def _inject_linked_entity_labels(
     for task in tasks:
         if task.linked_entity_id is None:
             continue
-        if task.linked_entity_type in (LINKED_DRIVER, LINKED_CANDIDATE):
+        if task.linked_entity_type == LINKED_DRIVER:
             label = driver_names.get(task.linked_entity_id)
         elif task.linked_entity_type == LINKED_DISPUTE:
             label = dispute_labels.get(task.linked_entity_id)
@@ -348,7 +346,9 @@ async def list_tasks(
     if module is not None:
         stmt = stmt.where(Task.module == module)
     if linked_entity_type is not None:
-        stmt = stmt.where(Task.linked_entity_type == linked_entity_type)
+        stmt = stmt.where(
+            Task.linked_entity_type == normalize_entity_type(linked_entity_type)
+        )
     if linked_entity_id is not None:
         stmt = stmt.where(Task.linked_entity_id == linked_entity_id)
     if overdue:

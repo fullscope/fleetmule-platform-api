@@ -6553,16 +6553,14 @@ async def get_cdl_documents(
 ) -> Any:
     """Return CDL Front/Back document presigned view URLs for the candidate."""
     from fleetmule_core.integrations.s3.s3_service import get_s3_service
-    from fleetmule_core.models.document import EntityDocument
+    from fleetmule_core.models.document import EntityDocument, EntityType
     from sqlalchemy.orm import selectinload
-
-    entity_type = await driver_archive.filed_as(db, candidate)
 
     stmt = (
         select(EntityDocument)
         .where(
             EntityDocument.client_id == client.id,
-            EntityDocument.entity_type == entity_type,
+            EntityDocument.entity_type == EntityType.driver,
             EntityDocument.entity_id == candidate.id,
             EntityDocument.document_type.in_(["CDL Front", "CDL Back"]),
         )
@@ -6613,7 +6611,7 @@ async def ai_cdl_review(
 ) -> Any:
     """Run AI review of candidate's CDL documents. Returns structured review."""
     from fleetmule_core.integrations.s3.s3_service import get_s3_service
-    from fleetmule_core.models.document import EntityDocument
+    from fleetmule_core.models.document import EntityDocument, EntityType
     from fleetmule_core.services.screening_review import (
         MODEL_NAME as SCREENING_MODEL_NAME,
     )
@@ -6638,13 +6636,11 @@ async def ai_cdl_review(
     if not google_api_key:
         raise HTTPException(status_code=503, detail="AI service not configured")
 
-    entity_type = await driver_archive.filed_as(db, candidate)
-
     stmt = (
         select(EntityDocument)
         .where(
             EntityDocument.client_id == client.id,
-            EntityDocument.entity_type == entity_type,
+            EntityDocument.entity_type == EntityType.driver,
             EntityDocument.entity_id == candidate.id,
             EntityDocument.document_type.in_(["CDL Front", "CDL Back"]),
         )
@@ -6814,14 +6810,13 @@ async def ai_review_step(
     if not document_id:
         doc_types = _STEP_DOC_TYPES.get(step_id, [])
         if doc_types:
-            from fleetmule_core.models.document import EntityDocument
+            from fleetmule_core.models.document import EntityDocument, EntityType
 
-            entity_type = await driver_archive.filed_as(db, candidate)
             stmt = (
                 select(EntityDocument)
                 .where(
                     EntityDocument.client_id == client.id,
-                    EntityDocument.entity_type == entity_type,
+                    EntityDocument.entity_type == EntityType.driver,
                     EntityDocument.entity_id == candidate.id,
                     EntityDocument.document_type.in_(doc_types),
                 )

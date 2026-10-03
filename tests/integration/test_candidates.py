@@ -81,9 +81,10 @@ async def _make_candidate_document(
     *,
     doc_type: str = "CDL",
 ) -> EntityDocument:
+    # A candidate's document is filed as a driver's (ENG-947).
     doc = EntityDocument(
         client_id=client_id,
-        entity_type=EntityType.candidate,
+        entity_type=EntityType.driver,
         entity_id=candidate_id,
         document_type=doc_type,
         status=DocumentStatus.pending_review,
@@ -295,7 +296,7 @@ class TestAdvanceCandidateStage:
     """Test POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/advance"""
 
     @pytest.mark.asyncio
-    async def test_advance_to_active_migrates_candidate_documents_to_driver(
+    async def test_a_candidate_s_documents_stay_put_through_hire(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -303,145 +304,72 @@ class TestAdvanceCandidateStage:
         admin_token: str,
     ):
         """
-        When a candidate is advanced to 'active', all documents stored with
-        entity_type='candidate' must be updated to entity_type='driver' so
-        they remain visible on the driver detail page.
+        A candidate is a driver (ENG-947): what is filed while hiring is the
+        driver's, listed the same way before and after the hire, and the hire
+        moves nothing.
         """
         c = await _make_client_with_membership(db, admin_user, usdot="CA100001")
         candidate = await _make_candidate(db, c.id, first_name="Jane", last_name="Doe")
+        other = await _make_candidate(db, c.id, first_name="Other", last_name="Doe")
         doc = await _make_candidate_document(db, c.id, candidate.id, doc_type="CDL")
+        await _make_candidate_document(db, c.id, other.id, doc_type="CDL")
+
+        async def listed() -> list[int]:
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                params={"entity_type": "driver", "entity_id": candidate.id},
+            )
+            assert resp.status_code == 200
+            return [d["id"] for d in resp.json()["items"]]
+
+        assert await listed() == [doc.id]
 
         resp = await client.post(
             f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"stage": "active"},
         )
-
         assert resp.status_code == 200
         data = resp.json()
         assert data["driver"]["status"] == "active"
         # No Datatruck integration → no push attempted.
         assert data["datatruck"] is None
 
-        # Verify document entity_type was migrated in the DB
+        assert await listed() == [doc.id]
         result = await db.exec(
-            select(EntityDocument).where(EntityDocument.id == doc.id)
+            select(EntityDocument)
+            .where(EntityDocument.id == doc.id)
+            .execution_options(populate_existing=True)
         )
-        updated_doc = result.one()
-        assert updated_doc.entity_type == EntityType.driver
+        row = result.one()
+        assert (row.entity_type, row.entity_id) == (EntityType.driver, candidate.id)
 
     @pytest.mark.asyncio
-    async def test_advance_to_active_document_retrievable_as_driver_entity(
+    async def test_listing_by_the_old_candidate_name_finds_the_same_documents(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """
-        After advancing to 'active', the document must be retrievable via the
-        documents list endpoint when filtering by entity_type='driver'.
-        """
+        """``candidate`` is a deprecated alias for ``driver``, kept for one
+        release so a client built before ENG-947 keeps working."""
         c = await _make_client_with_membership(db, admin_user, usdot="CA100002")
         candidate = await _make_candidate(db, c.id, first_name="Bob", last_name="Smith")
         doc = await _make_candidate_document(
             db, c.id, candidate.id, doc_type="Medical Card"
         )
 
-        # Advance to active
-        resp = await client.post(
-            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"stage": "active"},
-        )
-        assert resp.status_code == 200
-
-        # Query documents with entity_type=driver and entity_id=candidate.id
-        list_resp = await client.get(
+        resp = await client.get(
             f"/api/v1/carriers/{c.id}/documents/",
             headers={"Authorization": f"Bearer {admin_token}"},
-            params={"entity_type": "driver", "entity_id": candidate.id},
+            params={"entity_type": "candidate", "entity_id": candidate.id},
         )
-        assert list_resp.status_code == 200
-        docs = list_resp.json()
-        doc_ids = [d["id"] for d in docs["items"]]
-        assert doc.id in doc_ids
 
-    @pytest.mark.asyncio
-    async def test_advance_to_non_active_stage_does_not_migrate_documents(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """
-        Advancing to a stage other than 'active' (e.g. 'screened') must NOT
-        alter the entity_type of existing candidate documents.
-        """
-        c = await _make_client_with_membership(db, admin_user, usdot="CA100003")
-        candidate = await _make_candidate(
-            db, c.id, first_name="Alice", last_name="Jones"
-        )
-        doc = await _make_candidate_document(db, c.id, candidate.id, doc_type="CDL")
-
-        resp = await client.post(
-            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"stage": "screening"},
-        )
         assert resp.status_code == 200
-
-        # Document entity_type must remain 'candidate'
-        result = await db.exec(
-            select(EntityDocument).where(EntityDocument.id == doc.id)
-        )
-        unchanged_doc = result.one()
-        assert unchanged_doc.entity_type == EntityType.candidate
-
-    @pytest.mark.asyncio
-    async def test_advance_to_active_only_migrates_matching_candidate_documents(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """
-        The migration must be scoped to the specific candidate being advanced.
-        Documents belonging to a different candidate must not be affected.
-        """
-        c = await _make_client_with_membership(db, admin_user, usdot="CA100004")
-
-        candidate_a = await _make_candidate(
-            db, c.id, first_name="Target", last_name="Candidate"
-        )
-        candidate_b = await _make_candidate(
-            db, c.id, first_name="Other", last_name="Candidate"
-        )
-
-        doc_a = await _make_candidate_document(db, c.id, candidate_a.id, doc_type="CDL")
-        doc_b = await _make_candidate_document(db, c.id, candidate_b.id, doc_type="CDL")
-
-        # Advance only candidate_a
-        resp = await client.post(
-            f"/api/v1/carriers/{c.id}/candidates/{candidate_a.id}/advance",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"stage": "active"},
-        )
-        assert resp.status_code == 200
-
-        # doc_a should be migrated to driver
-        result_a = await db.exec(
-            select(EntityDocument).where(EntityDocument.id == doc_a.id)
-        )
-        assert result_a.one().entity_type == EntityType.driver
-
-        # doc_b must remain as candidate
-        result_b = await db.exec(
-            select(EntityDocument).where(EntityDocument.id == doc_b.id)
-        )
-        assert result_b.one().entity_type == EntityType.candidate
+        assert [d["id"] for d in resp.json()["items"]] == [doc.id]
+        assert {d["entity_type"] for d in resp.json()["items"]} == {"driver"}
 
 
 async def _make_datatruck_integration(

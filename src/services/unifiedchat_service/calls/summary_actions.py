@@ -326,7 +326,7 @@ _DOCS_ESIGN: tuple[CallSummaryAction, ...] = (
         domain="docs_esign",
         required_context=("agreement_id",),
         parameters_schema=(
-            "{ recipient_type?: 'driver'|'candidate'; "
+            "{ recipient_type?: 'driver'; "
             "recipient_name?: string; recipient_email?: string; "
             "template_name?: string }"
         ),

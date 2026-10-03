@@ -303,6 +303,43 @@ class TestLinkDocument:
         assert updated_doc.entity_type == EntityType.driver
         assert updated_doc.status == DocumentStatus.pending_review
 
+    @pytest.mark.parametrize("sent_as", ["driver", "candidate"])
+    @pytest.mark.asyncio
+    async def test_a_candidate_s_document_is_linked_to_the_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        sent_as: str,
+    ):
+        """A candidate is a driver (ENG-947): linking one as ``driver`` is no
+        longer refused for being in hiring, and the deprecated ``candidate``
+        spelling links the same way."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="3000009"
+        )
+        candidate = Driver(
+            client_id=c.id,
+            first_name="Link",
+            last_name="Candidate",
+            status=DriverStatus.screening,
+        )
+        await candidate.save(db)
+        doc = await _make_unlinked_doc(db, c.id, with_file=True)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}/link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"entity_type": sent_as, "entity_id": candidate.id},
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert (resp.json()["entity_type"], resp.json()["entity_id"]) == (
+            "driver",
+            candidate.id,
+        )
+
     @pytest.mark.asyncio
     async def test_link_document_to_vehicle(
         self,
@@ -1581,7 +1618,8 @@ class TestRequiredDocumentTypesEndpoint:
         assert data["global_driver"] == []
         assert data["global_vehicle"] == []
         assert data["carrier"] == LEGACY_REQUIRED_DOCUMENTS["carrier"]
-        assert data["candidate"] == LEGACY_REQUIRED_DOCUMENTS["candidate"]
+        # A candidate is a driver (ENG-947): one list for both.
+        assert "candidate" not in data
 
     @pytest.mark.asyncio
     async def test_required_types_global_lists(
@@ -2653,10 +2691,10 @@ class TestDocumentCounts:
         admin_user: User,
         admin_token: str,
     ):
-        """A candidate is a Driver row in an earlier lifecycle stage, but a
-        separate `entity_type` on the document — so it is its own path through
-        both the tally and the name lookup, and "which candidates are missing
-        paperwork" is the same question the rollup exists for."""
+        """A candidate is a Driver row in an earlier lifecycle stage, and its
+        documents are filed as a driver's (ENG-947): the driver rollup counts
+        and names it, and the old ``candidate`` spelling still asks for the
+        same rollup."""
         c = await _make_client_with_carrier_owner_access(
             db, admin_user, usdot="2100014"
         )
@@ -2669,32 +2707,24 @@ class TestDocumentCounts:
         await cand.save(db)
         doc = EntityDocument(
             client_id=c.id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=cand.id,
             document_type="Pre-employment verification",
             status=DocumentStatus.valid,
         )
         await doc.save(db)
 
-        resp = await client.get(
-            f"/api/v1/carriers/{c.id}/documents/counts",
-            params={"entity_type": "candidate"},
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
+        for asked_as in ("driver", "candidate"):
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/counts",
+                params={"entity_type": asked_as},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
 
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["total"] == 1
-        assert data["items"][0]["entity_name"] == "Nova Applicant"
-        # The driver-typed rollup must not pick this row up: the document is
-        # filed against the candidate, and conflating the two would report a
-        # candidate's paperwork as a hired driver's.
-        driver_resp = await client.get(
-            f"/api/v1/carriers/{c.id}/documents/counts",
-            params={"entity_type": "driver"},
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert driver_resp.json()["total"] == 0
+            assert resp.status_code == 200, asked_as
+            data = resp.json()
+            assert data["total"] == 1, asked_as
+            assert data["items"][0]["entity_name"] == "Nova Applicant", asked_as
 
     @pytest.mark.asyncio
     async def test_total_answers_how_many_without_paging_the_rows(

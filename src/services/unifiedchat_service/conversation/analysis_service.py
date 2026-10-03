@@ -681,13 +681,14 @@ class ConversationAnalysisService:
             )
 
         if driver is not None:
-            entity_type = (
-                "candidate" if driver.status in _CANDIDATE_STAGES else "driver"
-            )
+            # A candidate is linked as a driver (ENG-947); the word tells the
+            # model who it is talking about.
+            kind = "candidate" if driver.status in _CANDIDATE_STAGES else "driver"
             name = f"{driver.first_name} {driver.last_name}".strip()
             sections.append(
-                f"This conversation's contact is linked to {entity_type} "
-                f"id={driver.id} ({name}). Prefer this entity when the message "
+                f"This conversation's contact is {kind} {name} (link with "
+                f"linked_entity_type='driver', linked_entity_id={driver.id}). "
+                f"Prefer this entity when the message "
                 f"refers to the contact generically ('the driver', 'you'); look "
                 f"up the roster tools only when a different person is clearly "
                 f"named."
@@ -1278,8 +1279,7 @@ class ConversationAnalysisService:
     def _driver_link(driver: Driver | None) -> tuple[str | None, int | None]:
         if driver is None:
             return None, None
-        if driver.status in _CANDIDATE_STAGES:
-            return "candidate", driver.id
+        # A candidate is linked as a driver (ENG-947).
         return "driver", driver.id
 
     @staticmethod

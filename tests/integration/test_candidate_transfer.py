@@ -64,14 +64,14 @@ async def _make_candidate_with_data(db: AsyncSession, client_id: int) -> Driver:
     ).save(db)
     doc = EntityDocument(
         client_id=client_id,
-        entity_type=EntityType.candidate,
+        entity_type=EntityType.driver,
         entity_id=candidate.id,
         document_type="Medical card",
     )
     await doc.save(db)
     await EntityDocumentFile(
         document_id=doc.id,
-        s3_key=f"clients/{client_id}/candidate/{candidate.id}/Medical_card/card.pdf",
+        s3_key=f"clients/{client_id}/driver/{candidate.id}/Medical_card/card.pdf",
         filename="card.pdf",
         mime_type="application/pdf",
     ).save(db)
@@ -152,7 +152,7 @@ class TestTransferCandidate:
                 )
             )
         ).scalar_one()
-        assert new_file.s3_key.startswith(f"clients/{target.id}/candidate/{new_id}/")
+        assert new_file.s3_key.startswith(f"clients/{target.id}/driver/{new_id}/")
         src_key, dst_key = mock_s3.copy_object.call_args.args
         assert src_key.startswith(f"clients/{source.id}/")
         assert dst_key == new_file.s3_key

@@ -20,7 +20,10 @@ from fastapi import (
     Query,
     status,
 )
-from fleetmule_core.constants.required_documents import new_carrier_settings
+from fleetmule_core.constants.required_documents import (
+    get_configured_required_documents,
+    new_carrier_settings,
+)
 from fleetmule_core.exceptions import Conflict
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import (
@@ -162,6 +165,28 @@ def _resolve_telegram_bot_settings(raw: dict) -> dict:
         block = raw.get("telegram_bot")
         return dict(block) if isinstance(block, dict) else {}
     return dict(resolve_telegram_bot_settings(raw))
+
+
+def _merge_candidate_list(
+    settings: dict, lists: dict, candidate: list[str] | None
+) -> None:
+    """Fold a deprecated ``candidate`` list into ``driver`` in *lists*.
+
+    A candidate is a driver (ENG-947), so there is one list for both. A client
+    built when there were two sends both: an addition to each, a removal from
+    each. Merging what it sent for candidates into the driver list it sent —
+    or, when it sent none, the carrier's current one — keeps either edit. A
+    ``candidate`` key left in storage from before the migration goes too.
+    """
+    lists.pop("candidate", None)
+    if not candidate:
+        return
+    driver = lists.get("driver")
+    if driver is None:
+        driver = get_configured_required_documents(
+            {**settings, "required_documents": lists}
+        )["driver"]
+    lists["driver"] = [*driver, *(d for d in candidate if d not in driver)]
 
 
 def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
@@ -993,6 +1018,13 @@ async def update_carrier_settings(
             for entity_type, doc_list in rd_update.items():
                 if doc_list is not None:
                     existing_rd[entity_type] = doc_list
+            _merge_candidate_list(
+                current_settings,
+                existing_rd,
+                settings_in.required_documents.candidate
+                if settings_in.required_documents is not None
+                else None,
+            )
             current_settings["required_documents"] = existing_rd
 
     if "telegram_bot" in update_data:

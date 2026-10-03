@@ -115,13 +115,23 @@ class TestInferAction:
         from src.middleware.audit_middleware import _infer_action
 
         result = _infer_action("POST", "candidates/99/advance")
-        assert result == ("candidate.advanced", "candidate", "99")
+        # A candidate is filed as a driver (ENG-947); the action keeps its name.
+        assert result == ("candidate.advanced", "driver", "99")
 
     def test_special_action_reject_candidate(self):
         from src.middleware.audit_middleware import _infer_action
 
         result = _infer_action("POST", "candidates/99/reject")
-        assert result == ("candidate.rejected", "candidate", "99")
+        assert result == ("candidate.rejected", "driver", "99")
+
+    def test_a_candidate_route_targets_the_driver(self):
+        from src.middleware.audit_middleware import _infer_action
+
+        assert _infer_action("PATCH", "candidates/7") == (
+            "candidate.updated",
+            "driver",
+            "7",
+        )
 
     def test_special_action_pause_scheduled_task(self):
         from src.middleware.audit_middleware import _infer_action

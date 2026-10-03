@@ -2935,12 +2935,10 @@ async def _validate_link_entity(
     from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.document import EntityType
     from fleetmule_core.models.driver import Vehicle
-    from fleetmule_core.services import driver_archive
 
     entity_model_map: dict[EntityType, type] = {
         EntityType.driver: Driver,
         EntityType.vehicle: Vehicle,
-        EntityType.candidate: Driver,
         EntityType.carrier: Client,
     }
     model_cls = entity_model_map.get(body.entity_type)
@@ -2967,22 +2965,6 @@ async def _validate_link_entity(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"{body.entity_type.value} with id {body.entity_id} not found for this client",
-            )
-
-    # Validate entity_type matches the driver's status to prevent
-    # documents being filed under the wrong type (which breaks migration and
-    # frontend filtering).
-    if body.entity_type in (EntityType.driver, EntityType.candidate):
-        is_candidate = await driver_archive.filed_as(db, entity) == "candidate"
-        if body.entity_type == EntityType.candidate and not is_candidate:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot link as candidate: driver is not in a hiring pipeline stage",
-            )
-        if body.entity_type == EntityType.driver and is_candidate:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot link as driver: driver is still in the hiring pipeline. Use entity_type 'candidate' instead",
             )
 
     return entity
