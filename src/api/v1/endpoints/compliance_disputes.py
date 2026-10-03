@@ -586,6 +586,8 @@ async def list_dispute_documents(
     return list(result.all())
 
 
+# Replaces the prior browser→S3 presigned-POST flow, so the upload does not
+# depend on the bucket's CORS configuration.
 @router.post(
     "/disputes/{dispute_id}/documents/upload",
     response_model=DisputeDocumentRead,
@@ -604,9 +606,7 @@ async def upload_dispute_document(
 ) -> Any:
     """Upload a dispute document file directly through the backend.
 
-    The backend streams the file to S3 server-side and persists the
-    DisputeDocument record. Replaces the prior browser→S3 presigned-POST
-    flow so the upload doesn't depend on S3 bucket CORS.
+    Stores the file server-side and records it against the dispute.
     """
     dispute = await _get_dispute_or_404(db, client.id, dispute_id)
 
