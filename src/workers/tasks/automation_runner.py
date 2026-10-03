@@ -1303,10 +1303,10 @@ async def _handle_document_ai_backfill(db, task, _run):
     stored ``expiry_date`` looks like a bogus far-past extraction.
 
     Primary pass: selects up to ``BACKFILL_BATCH_LIMIT`` ``EntityDocument``
-    rows — oldest first — where ``extracted_data IS NULL``, excluding
-    rejected documents and documents with no attached files. A failed
-    extraction writes an ``{"error": ...}`` blob to ``extracted_data`` (see
-    ``_persist_backfill_extraction_error``), so broken documents are not
+    rows — CDLs first, then oldest first — where ``extracted_data IS NULL``,
+    excluding rejected documents and documents with no attached files. A
+    failed extraction writes an ``{"error": ...}`` blob to ``extracted_data``
+    (see ``_persist_backfill_extraction_error``), so broken documents are not
     re-attempted on every subsequent daily run.
 
     Repair pass: with whatever batch budget the primary pass didn't use,
@@ -1366,7 +1366,17 @@ async def _handle_document_ai_backfill(db, task, _run):
             EntityDocument.status != DocumentStatus.rejected,
             has_file_exists,
         )
-        .order_by(EntityDocument.created_at.asc())
+        # A licence first: a paid MVR or PSP is checked against the number
+        # read off the CDL on file, and with oldest-first alone a carrier with
+        # a backlog never reached a new CDL (ENG-952). A superset of the CDL
+        # slots, which only reorders and so costs nothing when it over-matches.
+        .order_by(
+            sa.case(
+                (sa.func.lower(EntityDocument.document_type).like("%cdl%"), 0),
+                else_=1,
+            ),
+            EntityDocument.created_at.asc(),
+        )
         .limit(BACKFILL_BATCH_LIMIT)
     )
     result = await db.exec(stmt)
