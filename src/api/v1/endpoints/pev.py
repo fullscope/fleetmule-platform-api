@@ -47,6 +47,7 @@ from src.schemas.pev import (
     PevBulkSendResponse,
     PevCallLogCreateRequest,
     PevCreateRequest,
+    PevReportRead,
     PevRequestDetailRead,
     PevRequestRead,
     PevResponseRead,
@@ -56,6 +57,7 @@ from src.schemas.pev import (
     PevTimelineEventRead,
     PevUpdateRequest,
 )
+from src.services.pev_documents import pev_document_entity_type, pev_document_type
 
 logger = structlog.get_logger(__name__)
 
@@ -1049,7 +1051,7 @@ async def download_pev_pdf(
 
 @router.post(
     "/report",
-    response_model=DownloadUrlResponse,
+    response_model=PevReportRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="generate_pev_report",
     openapi_extra=agent_action("file_document"),
@@ -1063,8 +1065,9 @@ async def generate_pev_report(
     """Generate a PDF log report of all PEV attempts for a candidate.
 
     Fetches all PEV requests and their attempts (excluding ``scheduled``
-    method attempts), generates a PDF, uploads it to S3, creates an
-    EntityDocument record, and returns a presigned download URL.
+    method attempts), generates a PDF, uploads it to S3, files it in the
+    record's Pre-employment verification documents, and returns a
+    presigned download URL with the filed document's id and type.
     """
     from fleetmule_core.integrations.s3 import get_s3_service
     from fleetmule_core.models.carrier import Carrier as Client
@@ -1072,8 +1075,8 @@ async def generate_pev_report(
         DocumentStatus,
         EntityDocument,
         EntityDocumentFile,
-        EntityType,
     )
+    from fleetmule_core.services.docs.documents import entity_document_s3_key
     from fleetmule_core.services.docs.pdf import pdf_service
 
     client_id_val: int = client.id  # type: ignore[assignment]
@@ -1159,10 +1162,19 @@ async def generate_pev_report(
         generated_at=generated_at,
     )
 
-    # Upload to S3
-    report_uuid = str(_uuid_mod.uuid4())
-    s3_key = (
-        f"clients/{client_id_val}/candidate/{driver_id}/PEV Report/{report_uuid}.pdf"
+    # File in the PEV slot of the profile the record is on now, beside the
+    # employers' signed forms — a type of its own lands under "Other".
+    entity_type = pev_document_entity_type(driver)
+    document_type = pev_document_type(client.settings, entity_type)
+
+    # Upload to S3. The key's file name is unique per report, so regenerating
+    # never overwrites an earlier report.
+    s3_key = entity_document_s3_key(
+        client_id=client_id_val,
+        entity_type=entity_type,
+        entity_id=driver_id,
+        document_type=document_type,
+        filename=f"{_uuid_mod.uuid4()}.pdf",
     )
     safe_driver_name = re.sub(r"[^\w\-.]", "_", driver_name)
     filename = f"PEV_Report_{safe_driver_name}_{generated_at[:10]}.pdf"
@@ -1188,11 +1200,11 @@ async def generate_pev_report(
     # Create EntityDocument + EntityDocumentFile records
     entity_doc = EntityDocument(
         client_id=client_id_val,
-        entity_type=EntityType.candidate,
+        entity_type=entity_type,
         entity_id=driver_id,
-        document_type="PEV Report",
+        document_type=document_type,
         status=DocumentStatus.valid,
-        notes=f"Generated: {generated_at}",
+        notes=f"PEV report generated: {generated_at}",
     )
     await entity_doc.save(db)
 
@@ -1212,6 +1224,7 @@ async def generate_pev_report(
         driver_id=driver_id,
         client_id=client_id_val,
         document_id=entity_doc.id,
+        document_type=document_type,
         s3_key=s3_key,
         generated_by=current_user.id,
     )
@@ -1229,4 +1242,4 @@ async def generate_pev_report(
             detail="Could not generate download URL for PEV report",
         )
 
-    return {"url": url}
+    return {"url": url, "document_id": entity_doc.id, "document_type": document_type}

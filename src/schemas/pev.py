@@ -3,6 +3,8 @@ from datetime import date, datetime
 from pydantic import ConfigDict, EmailStr, Field
 from sqlmodel import SQLModel
 
+from src.schemas.common import DownloadUrlResponse
+
 
 class PevCreateRequest(SQLModel):
     """Create a standalone PEV request not linked to an employment history entry."""
@@ -115,6 +117,13 @@ class PevBulkSendResponse(SQLModel):
     sent: int
     skipped: int
     errors: list[str] = []
+
+
+class PevReportRead(DownloadUrlResponse):
+    """A generated PEV report: where to download it and where it was filed."""
+
+    document_id: int
+    document_type: str
 
 
 class PevSendRequest(SQLModel):

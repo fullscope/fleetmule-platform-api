@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementStatus,
@@ -2284,6 +2284,122 @@ class TestLinkDocumentOnSigning:
         assert call_kwargs.kwargs["document_type"] == "Pre-employment verification"
         assert call_kwargs.kwargs["filename"] == "PEV_ACME_Trucking.pdf"
         assert "entity_type" in call_kwargs.kwargs
+
+    @pytest.mark.asyncio
+    async def test_pev_document_uses_the_carriers_spelling_of_the_slot(
+        self, client: AsyncClient, db
+    ):
+        """The signed form lands in the same slot the generated PEV report
+        does, so a carrier that named it "Previous Employment Verification"
+        gets both there."""
+        (
+            test_client,
+            driver,
+            template,
+            agreement,
+            signer,
+        ) = await self._create_signing_fixtures(db)
+        test_client.settings = {
+            "required_documents": {"candidate": ["Previous Employment Verification"]}
+        }
+        await test_client.save(db)
+
+        pev_request = PevRequest(
+            driver_id=driver.id,
+            client_id=test_client.id,
+            esign_agreement_id=agreement.id,
+            employer_name="ACME Trucking",
+            status="sent",
+        )
+        await pev_request.save(db)
+
+        mock_upload = MagicMock(return_value=None)
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "fleetmule_core.services.docs.documents.upload_system_document",
+                new=mock_upload,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json={
+                    "signer_name": "Jane Doe",
+                    "signature_data": _SIGNATURE_B64,
+                    "user_agent": "Mozilla/5.0",
+                },
+            )
+
+        assert response.status_code == 200
+        mock_upload.assert_called_once()
+        assert (
+            mock_upload.call_args.kwargs["document_type"]
+            == "Previous Employment Verification"
+        )
+
+    @pytest.mark.asyncio
+    async def test_pev_document_for_a_hired_driver_is_filed_as_the_drivers(
+        self, client: AsyncClient, db
+    ):
+        """An employer can answer after the start date; by then the record is
+        on the driver profile, which lists only driver documents."""
+        from fleetmule_core.models.document import EntityType as DocEntityType
+
+        (
+            test_client,
+            driver,
+            template,
+            agreement,
+            signer,
+        ) = await self._create_signing_fixtures(db)
+        driver.lifecycle_stage = LifecycleStage.active
+        await driver.save(db)
+
+        pev_request = PevRequest(
+            driver_id=driver.id,
+            client_id=test_client.id,
+            esign_agreement_id=agreement.id,
+            employer_name="Late Reply Co",
+            status="sent",
+        )
+        await pev_request.save(db)
+
+        mock_upload = MagicMock(return_value=None)
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "fleetmule_core.services.docs.documents.upload_system_document",
+                new=mock_upload,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json={
+                    "signer_name": "Jane Doe",
+                    "signature_data": _SIGNATURE_B64,
+                    "user_agent": "Mozilla/5.0",
+                },
+            )
+
+        assert response.status_code == 200
+        mock_upload.assert_called_once()
+        kwargs = mock_upload.call_args.kwargs
+        assert kwargs["entity_type"] == DocEntityType.driver
+        assert kwargs["document_type"] == "Pre-employment verification"
 
     @pytest.mark.asyncio
     async def test_no_pev_request_skips_document_upload(self, client: AsyncClient, db):

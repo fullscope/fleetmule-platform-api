@@ -101,6 +101,7 @@ from src.schemas.driver_application import (
 )
 from src.schemas.esign import EsignSignatureCreate, PublicPreviewPdfRequest
 from src.schemas.research import CarrierSuggestion
+from src.services.pev_documents import pev_document_entity_type, pev_document_type
 from src.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import sanitize_filename
@@ -3717,7 +3718,6 @@ async def sign_esign_document(
         # Use a savepoint so that an upload failure rolls back only its own
         # changes without invalidating the outer transaction.
         try:
-            from fleetmule_core.models.document import EntityType as DocEntityType
             from fleetmule_core.models.pev import PevRequest
             from fleetmule_core.services.docs.documents import upload_system_document
 
@@ -3727,13 +3727,17 @@ async def sign_esign_document(
             pev_req = pev_result.first()
             if pev_req and signed_pdf_bytes:
                 employer_name = pev_req.employer_name or "employer"
+                pev_driver = await Driver.find(db, pev_req.driver_id)
+                pev_entity_type = pev_document_entity_type(pev_driver)
                 async with db.begin_nested():
                     await upload_system_document(
                         db,
                         client_id=agreement.client_id,
-                        entity_type=DocEntityType.candidate,
+                        entity_type=pev_entity_type,
                         entity_id=pev_req.driver_id,
-                        document_type="Pre-employment verification",
+                        document_type=pev_document_type(
+                            client.settings if client else None, pev_entity_type
+                        ),
                         pdf_bytes=signed_pdf_bytes,
                         filename=f"PEV_{employer_name.replace(' ', '_')}.pdf",
                         notes=f"Auto-generated PEV from {employer_name}",

@@ -17,6 +17,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.document import (
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.driver_application import (
     DriverApplication,
@@ -332,20 +337,10 @@ class TestPevCreateEndpoint:
 class TestPevReportEndpoint:
     """POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/report"""
 
-    @pytest.mark.asyncio
-    async def test_generate_report_returns_url(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
+    @staticmethod
+    async def _generate(
+        client: AsyncClient, carrier: Client, driver: Driver, token: str
     ):
-        """POST with existing PEV requests returns 200 with {url: ...}."""
-        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
-        driver, app = await _make_driver_with_application(db, carrier.id)
-        entry = await _make_employment_history(db, app.id)
-        await _make_pev_request(db, driver.id, carrier.id, entry.id)
-
         mock_s3 = MagicMock()
         mock_s3.upload_file.return_value = True
         mock_s3.get_presigned_download_url.return_value = (
@@ -363,13 +358,165 @@ class TestPevReportEndpoint:
 
             resp = await client.post(
                 f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/report",
-                headers={"Authorization": f"Bearer {admin_token}"},
+                headers={"Authorization": f"Bearer {token}"},
             )
+        return resp, mock_s3
+
+    @pytest.mark.asyncio
+    async def test_generate_report_returns_url(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST with existing PEV requests returns 200 with {url: ...}."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        resp, _ = await self._generate(client, carrier, driver, admin_token)
 
         assert resp.status_code == 200
         data = resp.json()
         assert "url" in data
         assert "s3.example.com" in data["url"]
+
+    @pytest.mark.asyncio
+    async def test_generate_report_files_it_in_the_pev_folder(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The report is filed in the candidate's Pre-employment verification
+        documents — the slot the employers' signed forms fill — not under a
+        type of its own, which the Documents tab shows under "Other"."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        resp, mock_s3 = await self._generate(client, carrier, driver, admin_token)
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["document_type"] == "Pre-employment verification"
+
+        doc = await EntityDocument.find(db, data["document_id"])
+        assert doc.client_id == carrier.id
+        assert doc.entity_type == EntityType.candidate
+        assert doc.entity_id == driver.id
+        assert doc.document_type == "Pre-employment verification"
+
+        files = (
+            await db.exec(
+                select(EntityDocumentFile).where(
+                    EntityDocumentFile.document_id == doc.id
+                )
+            )
+        ).all()
+        assert len(files) == 1
+        prefix = (
+            f"clients/{carrier.id}/candidate/{driver.id}/Pre-employment_verification/"
+        )
+        assert files[0].s3_key.startswith(prefix)
+        assert files[0].filename.startswith("PEV_Report_John_Driver_")
+        assert files[0].uploaded_by_id == str(admin_user.id)
+        assert mock_s3.upload_file.call_args.kwargs["object_name"] == files[0].s3_key
+
+    @pytest.mark.asyncio
+    async def test_generate_report_for_a_hired_driver_files_it_as_the_drivers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The PEV tab is on the driver profile too. Past hire, a report filed
+        as the candidate's would show on neither profile's Documents tab —
+        hiring re-files candidate documents only at the moment of hire."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        driver.lifecycle_stage = LifecycleStage.active
+        await driver.save(db)
+        entry = await _make_employment_history(db, app.id)
+        await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        resp, _ = await self._generate(client, carrier, driver, admin_token)
+
+        assert resp.status_code == 200
+        doc = await EntityDocument.find(db, resp.json()["document_id"])
+        assert doc.entity_type == EntityType.driver
+        assert doc.document_type == "Pre-employment verification"
+        doc_file = (
+            await db.exec(
+                select(EntityDocumentFile).where(
+                    EntityDocumentFile.document_id == doc.id
+                )
+            )
+        ).one()
+        assert doc_file.s3_key.startswith(f"clients/{carrier.id}/driver/{driver.id}/")
+
+    @pytest.mark.asyncio
+    async def test_generate_report_uses_the_carriers_spelling_of_the_slot(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A carrier whose list names the slot "Previous Employment
+        Verification" gets the report filed there, in its own spelling."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        carrier.settings = {
+            "required_documents": {
+                "candidate": ["CDL Front", "Previous Employment Verification"]
+            }
+        }
+        await carrier.save(db)
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        resp, _ = await self._generate(client, carrier, driver, admin_token)
+
+        assert resp.status_code == 200
+        assert resp.json()["document_type"] == "Previous Employment Verification"
+        doc = await EntityDocument.find(db, resp.json()["document_id"])
+        assert doc.document_type == "Previous Employment Verification"
+
+    @pytest.mark.asyncio
+    async def test_regenerating_a_report_keeps_the_earlier_one(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Each report is a snapshot of the attempt log, so a second one is
+        filed beside the first under its own key rather than overwriting it."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        first, _ = await self._generate(client, carrier, driver, admin_token)
+        second, _ = await self._generate(client, carrier, driver, admin_token)
+
+        assert first.status_code == second.status_code == 200
+        doc_ids = [first.json()["document_id"], second.json()["document_id"]]
+        assert doc_ids[0] != doc_ids[1]
+        keys = (
+            await db.exec(
+                select(EntityDocumentFile.s3_key).where(
+                    EntityDocumentFile.document_id.in_(doc_ids)
+                )
+            )
+        ).all()
+        assert len(set(keys)) == 2
 
     @pytest.mark.asyncio
     async def test_generate_report_no_pevs_returns_404(
