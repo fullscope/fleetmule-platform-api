@@ -503,6 +503,8 @@ if settings.MCP_BASE_URL:
         ],
     )
 
+from src.mcp import file_bridge  # noqa: E402
+
 # Build the MCP ASGI app and store in the module global that lifespan references.
 # Must be done AFTER all routes are registered (from_fastapi discovers routes at
 # call time) and BEFORE the server starts (lifespan reads this global on startup).
@@ -516,24 +518,42 @@ if settings.MCP_BASE_URL:
 # Path 2 shared-secret headers so _resolve_user_by_surface can resolve the user.
 from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call  # noqa: E402
 
+# The file-bridge hooks turn a JSON tool call into the multipart form an
+# upload route expects, and release the staged upload once it succeeded —
+# see src/mcp/file_bridge.py. They act only on requests to multipart routes.
+_file_bridge = file_bridge.FileBridge()
 _mcp_server = FastMCP.from_fastapi(
     app,
     name="Fleetmule MCP",
     auth=_mcp_auth,
     httpx_client_kwargs={
-        "event_hooks": {"request": [forward_bot_auth_to_internal_call]},
+        "event_hooks": {
+            "request": [
+                forward_bot_auth_to_internal_call,
+                _file_bridge.rewrite_multipart_request,
+            ],
+            "response": [file_bridge.release_consumed_uploads],
+        },
     },
 )
+
+from fastmcp.server.transforms import Visibility  # noqa: E402
 
 from src.mcp.logging_middleware import ToolCallLoggingMiddleware  # noqa: E402
 from src.mcp.tag_filter import TagFilter  # noqa: E402
 
 _mcp_server.add_middleware(ToolCallLoggingMiddleware(mode=settings.MCP_USAGE_TRACKING))
+# Before TagFilter: create_upload_link carries an agent: tag, so it is exposed
+# exactly when the rest of the agent surface is.
+_file_bridge.install(_mcp_server)
 # A route is exposed as an MCP tool iff at least one of its tags matches a
 # configured prefix (production: {"agent:"}). Everything else is hidden.
 TagFilter(allow_tag_prefixes=settings.MCP_ALLOW_TAG_PREFIXES).apply_to_server(
     _mcp_server
 )
+# After TagFilter, so it overrides the tag reveal: the presign flow hands an MCP
+# client a storage form it cannot post to. create_upload_link replaces it.
+_mcp_server.add_transform(Visibility(False, names=set(file_bridge.PRESIGN_FLOW_TOOLS)))
 # path="/" places the Streamable HTTP endpoint at the root of the mounted sub-app.
 # Default is "/mcp" (full URL: {MCP_PATH}/mcp), but we want {MCP_PATH}/ so that
 # MCPServerStreamableHTTP clients can connect to just settings.MCP_SERVER_URL.

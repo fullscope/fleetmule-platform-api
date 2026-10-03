@@ -65,6 +65,7 @@ from src.api.v1.endpoints import (
     pev,
     public,
     public_binder,
+    public_uploads,
     research,
     safety_events,
     scheduled_tasks,
@@ -891,6 +892,12 @@ api_router.include_router(public.router, prefix="/public", tags=["public"])
 # that the carrier-scoped binder router does not already expose.
 api_router.include_router(
     public_binder.router, prefix="/public/binder", tags=["public"]
+)
+# Where an MCP client PUTs a file for an upload tool. Unauthenticated by
+# design — the single-use link IS the credential, minted by the MCP
+# ``create_upload_link`` tool. No `agent:*` tag: a model cannot send bytes.
+api_router.include_router(
+    public_uploads.router, prefix="/public/uploads", tags=["public"]
 )
 # The single-use page a state permit portal sign-in is typed into.
 # Unauthenticated by design — the setup token IS the credential, it works once
