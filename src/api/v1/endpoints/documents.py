@@ -7,6 +7,7 @@ import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fleetmule_core.constants.required_documents import (
     global_applies_to,
+    is_cdl_slot,
     is_global_doc_type,
 )
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -188,6 +189,26 @@ async def _fetch_global_documents_for_entity(
         read_doc.global_source_entity_type = EntityType.carrier.value
         matches.append(read_doc)
     return matches
+
+
+def _dispatch_cdl_extraction(document_id: int, client_id: int) -> None:
+    """Queue the read of a CDL just filed (``tasks/cdl_extraction``).
+
+    Best-effort: a broker outage must not fail an upload that already
+    succeeded, and the CDL is then read by the daily backfill instead — an
+    order placed before that goes unchecked, as every order did before.
+    """
+    try:
+        from src.workers.tasks.cdl_extraction import extract_cdl_document
+
+        extract_cdl_document.delay(document_id, client_id)
+    except Exception:
+        logger.warning(
+            "cdl_extraction_dispatch_failed",
+            document_id=document_id,
+            client_id=client_id,
+            exc_info=True,
+        )
 
 
 async def _resolve_entity_display_name(
@@ -601,9 +622,9 @@ async def upload_document(
     upload completes. Extraction is best-effort — if it fails the upload still
     succeeds and the error is logged as a warning. The returned document will
     include ``labels``, ``summary``, and ``extracted_data`` when extraction
-    succeeds. Defaults to ``False``: documents uploaded without immediate
-    extraction are picked up by the daily "Document Analysis" system
-    automation (``document_ai_backfill``) within 24 hours.
+    succeeds. Defaults to ``False``: a CDL Front/Back is then read in the
+    background straight away, and other documents are picked up by the daily
+    "Document Analysis" system automation (``document_ai_backfill``).
 
     Independently of ``use_ai``, an MVR/PSP screening review is always
     dispatched (best-effort, in its own try/except) via
@@ -746,6 +767,11 @@ async def upload_document(
             structlog.get_logger(__name__).warning(
                 "auto_extraction_failed", document_id=document.id, error=str(exc)
             )
+    elif is_cdl_slot(document_type):
+        # An MVR or PSP order is checked against the number read off the CDL
+        # on file, so a CDL is read now rather than whenever the backfill
+        # reaches it — off the request, since a read takes tens of seconds.
+        _dispatch_cdl_extraction(document.id, client.id)
 
     # Always link + dispatch the MVR/PSP screening review, independently of
     # ``use_ai`` — the review task downloads the PDF itself, so a typed

@@ -1160,9 +1160,13 @@ async def _persist_backfill_extraction_error(
         await db.rollback()
 
 
-async def _process_backfill_document(db, document_id: int, client_id: int) -> dict:
+async def _process_backfill_document(
+    db, document_id: int, client_id: int, *, trigger: str
+) -> dict:
     """Run AI extraction on one document; shared by the primary (never-
-    extracted) batch and the repair pass in :func:`_handle_document_ai_backfill`.
+    extracted) batch and the repair pass in :func:`_handle_document_ai_backfill`,
+    and by ``cdl_extraction`` for a CDL read when it is filed. ``trigger`` is
+    recorded on the usage row, so a read is attributed to what caused it.
 
     Records Document AI usage regardless of success/failure (partial usage
     still counts toward the carrier's credit limit) and, on failure, persists
@@ -1251,7 +1255,7 @@ async def _process_backfill_document(db, document_id: int, client_id: int) -> di
                     output_tokens=total_output,
                     metadata={
                         "document_id": document_id,
-                        "trigger": "document_ai_backfill",
+                        "trigger": trigger,
                     },
                 )
             except SoftTimeLimitExceeded:
@@ -1420,7 +1424,9 @@ async def _handle_document_ai_backfill(db, task, _run):
             )
             break
 
-        doc_result = await _process_backfill_document(db, doc_id, client_id)
+        doc_result = await _process_backfill_document(
+            db, doc_id, client_id, trigger="document_ai_backfill"
+        )
         if doc_result["status"] == "missing":
             continue
         if doc_result["status"] == "failed":
@@ -1539,7 +1545,9 @@ async def _handle_document_ai_backfill(db, task, _run):
                 )
                 break
 
-            doc_result = await _process_backfill_document(db, doc_id, client_id)
+            doc_result = await _process_backfill_document(
+                db, doc_id, client_id, trigger="document_ai_backfill"
+            )
             if doc_result["status"] == "missing":
                 continue
             if doc_result["status"] == "failed":

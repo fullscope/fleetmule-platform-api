@@ -326,6 +326,7 @@ app.conf.include = [
     "src.workers.tasks.clearinghouse_browser",
     "src.workers.tasks.permit_automation",
     "src.workers.tasks.irp_extraction",
+    "src.workers.tasks.cdl_extraction",
     "src.workers.tasks.permit_renewal",
     "src.workers.tasks.permit_sync",
     "src.workers.tasks.permit_poll",
