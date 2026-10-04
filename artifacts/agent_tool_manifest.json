@@ -2517,10 +2517,17 @@
             ]
           },
           "email": {
-            "description": "Driver's email address. Required — the driver signs in to the driver portal with it, and it is how their application is matched to this record. Ask for it if you do not have it.",
-            "format": "email",
-            "title": "Email",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "email",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Driver's email address. Give it whenever you have it: the driver signs in to the driver portal with it. Either email or phone is required.",
+            "title": "Email"
           },
           "emergency_contact": {
             "anyOf": [
@@ -2700,6 +2707,7 @@
                 "type": "null"
               }
             ],
+            "description": "Driver's phone number. Either email or phone is required; send both when you have both.",
             "title": "Phone"
           },
           "recruiter_assigned": {
@@ -2817,7 +2825,6 @@
         },
         "required": [
           "client_id",
-          "email",
           "first_name",
           "last_name"
         ],
@@ -3603,10 +3610,17 @@
             ]
           },
           "email": {
-            "description": "Driver's email address. Required — the driver signs in to the driver portal with it, and it is how their application is matched to this record. Ask for it if you do not have it.",
-            "format": "email",
-            "title": "Email",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "email",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Driver's email address. Give it whenever you have it: the driver signs in to the driver portal with it. Either email or phone is required.",
+            "title": "Email"
           },
           "emergency_contact": {
             "anyOf": [
@@ -3786,6 +3800,7 @@
                 "type": "null"
               }
             ],
+            "description": "Driver's phone number. Either email or phone is required; send both when you have both.",
             "title": "Phone"
           },
           "recruiter_assigned": {
@@ -3903,7 +3918,6 @@
         },
         "required": [
           "client_id",
-          "email",
           "first_name",
           "last_name"
         ],
