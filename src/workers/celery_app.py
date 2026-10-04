@@ -552,6 +552,12 @@ app.conf.task_routes = {
 }
 
 
+# Warn at worker start when AGENT_QUEUE_NAME names a queue nobody consumes (P4R-14).
+from src.workers import agent_queue_guard  # noqa: E402
+
+agent_queue_guard.register(app)
+
+
 @setup_logging.connect
 def configure_celery_logging(**_kwargs):
     """Own logging config in the worker, taking it away from Celery.
