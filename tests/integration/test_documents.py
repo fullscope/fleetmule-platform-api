@@ -1287,6 +1287,74 @@ class TestDocumentTypeLengthValidation:
         assert resp.status_code == 422
 
 
+class TestListDocumentsByType:
+    """ENG-928: finding one slot's copies meant paging a truck's whole history
+    — 32 rows, mostly superseded permits — and the old cab card sat on page 2,
+    where two agents reported it "does not exist"."""
+
+    @pytest.mark.asyncio
+    async def test_every_copy_of_one_type_and_nothing_else(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7100009"
+        )
+        tractor = Vehicle(client_id=c.id, unit_number="0070", type="tractor")
+        await tractor.save(db)
+
+        def _doc(document_type: str, status: DocumentStatus) -> EntityDocument:
+            return EntityDocument(
+                client_id=c.id,
+                entity_type=EntityType.vehicle,
+                entity_id=tractor.id,
+                document_type=document_type,
+                status=status,
+            )
+
+        old = _doc("IRP apportioned registration cab card", DocumentStatus.expired)
+        await old.save(db)
+        for _ in range(3):
+            await _doc("Oregon weight-mile tax permit", DocumentStatus.expired).save(db)
+        new = _doc("IRP apportioned registration cab card", DocumentStatus.valid)
+        await new.save(db)
+        ifta = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            document_type="Global Trucks Document::IFTA license and decals",
+            status=DocumentStatus.valid,
+        )
+        await ifta.save(db)
+
+        async def _listed(document_type: str) -> tuple[set[int], int]:
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                params={
+                    "entity_type": "vehicle",
+                    "entity_id": tractor.id,
+                    "document_type": document_type,
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            return {item["id"] for item in body["items"]}, body["total"]
+
+        assert await _listed(" irp  Apportioned registration cab card ") == (
+            {old.id, new.id},
+            2,
+        )
+        # A global row answers to its display name, and only to its own type.
+        assert await _listed("IFTA license and decals") == ({ifta.id}, 1)
+        # Blank is no filter: everything, the global row included.
+        ids, total = await _listed("  ")
+        assert {old.id, new.id, ifta.id} <= ids and total == 6
+
+
 class TestListDocumentsSurfacesGlobalDocuments:
     """The carrier's global-typed documents must be surfaced (read-only) on
     matching driver/candidate/vehicle listings, flagged via is_global."""
@@ -1947,6 +2015,44 @@ class TestDocumentComplianceRescanDispatch:
 
         assert resp.status_code == 200
         mock_scan.delay.assert_called_once_with(c.id)
+
+    @pytest.mark.asyncio
+    async def test_extract_rescans_after_the_document_is_dated(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """ENG-928: an upload without ``use_ai`` is scanned while the new copy
+        has no expiry, so the old copy keeps its alert. Extraction is what
+        dates it, so the rescan has to follow extraction, not precede it."""
+        from unittest.mock import AsyncMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6100006"
+        )
+        doc = await _make_unlinked_doc(db, c.id, with_file=True)
+        order: list[str] = []
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=lambda *a, **k: order.append("extract")),
+            ),
+            patch(
+                "src.workers.tasks.driver_post_save.run_compliance_scan"
+            ) as mock_scan,
+        ):
+            mock_scan.delay.side_effect = lambda *a: order.append("scan")
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/extract",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        mock_scan.delay.assert_called_once_with(c.id)
+        assert order == ["extract", "scan"]
 
 
 class TestHtmlDocumentUpload:

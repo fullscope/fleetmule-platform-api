@@ -332,7 +332,14 @@ class TestOrderStarpointMvrFailureModes:
         import src.api.v1.endpoints.candidates as candidates_module
 
         async def _fake_order_starpoint_mvr(
-            db, *, actor, client_id, candidate, redis=None, capsolver_api_key=""
+            db,
+            *,
+            actor,
+            client_id,
+            candidate,
+            redis=None,
+            capsolver_api_key="",
+            license_confirmed=False,
         ):
             raise StarpointOperationError(
                 already_in_flight_failure(

@@ -9,7 +9,7 @@ from fleetmule_core.schemas.vehicle import (  # noqa: F401
     VehicleCreate,
     VehicleUpdate,
 )
-from sqlmodel import SQLModel
+from sqlmodel import Field, SQLModel
 
 from src.schemas.driver import DriverRead
 
@@ -56,6 +56,9 @@ class VehicleListItem(SQLModel):
     # has no permit portals configured, so the UI renders nothing.
     permits_ready: int | None = None
     permits_total: int | None = None
+    # Kinds of device on the unit (``tablet``, ``prepass``, ``ezpass``, …),
+    # sorted and distinct. Empty for a unit with none.
+    equipment_types: list[str] = Field(default_factory=list)
 
 
 class VehicleRead(SQLModel):
@@ -101,5 +104,11 @@ class VehicleRead(SQLModel):
     chains_note: str | None = None
     chains_last_chased_at: datetime | None = None
     chains_chase_count: int = 0
+
+    # Kinds of device on the unit, as on the list. Filled by ``get_vehicle``
+    # only: every write route answers with this shape too, and ``[]`` there
+    # would say "no devices" about a truck nobody looked at — so ``None`` is
+    # "not reported here" and ``[]`` is "none".
+    equipment_types: list[str] | None = None
 
     current_driver: DriverRead | None = None

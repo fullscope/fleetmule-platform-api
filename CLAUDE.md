@@ -345,6 +345,15 @@ make every call fail. The guard, `VehicleNotesParams` and
 `requires_eng809_core` all go with the pin bump — the comment on the guard
 lists them.
 
+A truck's ELD tablets and toll transponders are `/carriers/{client_id}/equipment`
+(`endpoints/vehicle_equipment.py`, ENG-807), tagged `agent:fleet`, gated on
+`fleet.view` / `fleet.manage`. Each vehicle-list row and `get_vehicle` carry
+`equipment_types`; every other route answering with `VehicleRead` leaves it
+`null`, because `[]` there would say "no devices" about a truck nobody looked
+up. Every id a handler takes — the body's `vehicle_id`, a move's target, the
+path's `equipment_id` — is checked against the carrier, and the create and move
+targets against the unit being archived.
+
 The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
 ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
 `license_expiry` (`src/api/v1/person_date_params.py`, fm-core's
@@ -364,6 +373,37 @@ boundary. It has its own router rather than living on `usage`, because
 role; it is gated on `fleet.view` and `drivers.read` and tagged `agent:fleet`
 and `agent:driver_ops`.
 
+Pre-qualification questions (`/carriers/{client_id}/lead-prequal`) are
+untagged: the wording every applicant is asked is a recruiter's call, and Molly
+reads the answers on the candidate reads. `POST /public/apply/start` announces
+each new lead (`candidate_lead_created`) to the hiring roles after the lead
+commits, in a savepoint, so a failed notice never fails the lead.
+
+Winter-chain driver outreach (`endpoints/chains_outreach.py`, ENG-805) asks each
+unit's driver by SMS or email whether chains are on board and reads their reply.
+fleetmule-core owns who is asked and what an answer means; this repo owns the
+send and the ear. `driver_outreach_channel.send_to_driver` sends from the
+carrier's default inbox as a normal conversation, linking the contact to the
+driver — the reply is matched by that link — and it is registered with core at
+app startup and in each worker, since Molly's scheduled runs can start an
+outreach. The start route refuses (400/403) before anything is queued when the
+Inbox cannot send on a requested channel or the caller's role may not, rather
+than letting every driver come back `not_sent`. It sends nothing itself: it
+records the batch and hands it to `tasks/chains_outreach.send_outreach`, because
+one provider call per driver outlasts the agent surface's 30-second request
+timeout long before the cap, and a timed-out call reads to Molly as a failure
+while the messages go out anyway. If the hand-off fails, the route closes the
+queued rows and answers 503 saying nothing was sent.
+`events/listeners/chains_outreach_reply` enqueues `tasks/chains_outreach` only
+for an incoming message with text from a driver with an open question — on
+creation, or on the update that brings a call-back's transcript. Every incoming
+message event still costs a session and up to four indexed lookups (message,
+contact, sometimes conversation, then the open-question check); a sender with no
+open question costs no task and no model call. The routes are tagged
+`agent:fleet` alone, unlike the vehicles router: the fleet agent is the one
+taught to use them, as `start_chains_outreach` and
+`get_chains_outreach_results`.
+
 VIN decode answers at two paths and both are real. `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment, so the historical spelling is the doubled `/api/v1/vehicles/vehicles/vin-decode`; `/api/v1/vehicles/vin-decode` is registered alongside it as an alias for callers that write the URL by hand. Neither may be removed: the doubled one is what the committed agent tool manifest carries and `fleetmule-agents` consumes that manifest by pin, so it stays the only one in the OpenAPI schema — the alias is `include_in_schema=False` so the manifest sees one route rather than two tools for one call. When `fleetmule-agents` is next re-released off a regenerated manifest, the doubled path can become the alias and the tidy one the documented route.
 
 Until ENG-643 only the doubled path existed and the tidy one 404'd, which is what stopped the add-vehicle form filling Model. It ran that way unnoticed because the caller treats a failed decode as "the card's own fields stand" — `fleetmule-platform-web` now says so in the scan banner, but a 404 here is still easy to miss from this side. There is no server span for it: the `http_request` structlog record is the only place in Logfire it appears, carrying `attributes->>'path'`, `status_code` and `user_agent`.
@@ -380,6 +420,11 @@ committing a regenerated manifest: doing so drops the new values, and the next
 push to `main` after the pin bump regenerates them straight back, so the only
 thing achieved is a manifest that was briefly wrong in the other direction. Fix
 it by merging the pin bump, which is what the merge order in the PR says.
+That holds for a value inside a route the pin already mounts, not for a route
+mounted behind an `*_IN_CORE` flag: its entry must stay out of the committed
+manifest until the pin carries it, because
+`test_the_committed_marker_matches_the_live_schema_both_ways` looks every
+committed tool up in the live schema and fails on one that is not mounted.
 
 Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
 
@@ -679,6 +724,22 @@ not governed by it — it has its own switches, described above — and neither 
 the deterministic event handlers, which `assistant.event_agents_enabled`
 switches, nor any scheduled automation but `cron_agent`: the daily brief and
 proactive follow-ups keep their own settings.
+**A paid MVR or PSP is refused when its licence number contradicts the CDL on
+file** (ENG-952). fm-core's `verify_license_against_cdl` makes the call — every
+MVR inside `hiring_service`, the PSP from `run-psp` itself, since that route
+orders straight from the provider — and the five order routes answer it with
+409 `license_mismatch` naming both numbers. `confirm_license_number=true` is
+how a person orders anyway; the routes' lead paragraphs tell the agent to ask
+first, and `test_license_confirmation_manifest.py` reads that back out of the
+committed manifest for every entry declaring `order_mvr` or `order_psp`. The
+check reads only what extraction already stored, so a CDL is read when it is
+filed: `documents/upload` queues `tasks/cdl_extraction` for a CDL Front/Back it
+files without `use_ai`, and the agents layer queues the same task by name
+through fm-core's `enqueue_cdl_read` (the contract is pinned in
+`test_cdl_extraction_on_upload.py`). The daily backfill reads CDLs before
+anything else, as the backstop for a door that queues nothing. The check is
+behind `_LICENSE_CHECK_IN_CORE` until the pin carries it; the reads are live.
+
 ### Portal logins — the one value that must never reach a model
 
 A carrier's state-permit-portal password is the one piece of its data Molly may

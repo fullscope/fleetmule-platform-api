@@ -34,6 +34,7 @@ from src.api.v1.endpoints import (
     carrier_billing,
     carrier_memories,
     carriers,
+    chains_outreach,
     claim_pipeline,
     client_users,
     compliance,
@@ -50,6 +51,7 @@ from src.api.v1.endpoints import (
     insurance_contacts,
     integrations,
     integrations_hub,
+    lead_prequal,
     mcp_connectors,
     molly_memories,
     motive_oauth,
@@ -90,6 +92,7 @@ from src.api.v1.endpoints import (
     user_connections,
     user_onboarding,
     users,
+    vehicle_equipment,
     vehicles,
     webhook_motive,
     webhooks,
@@ -366,6 +369,16 @@ api_router.include_router(
     prefix="/carriers/{client_id}/application-questions",
     tags=["candidates"],
 )
+# lead pre-qualification: a carrier's yes/no questions for drivers applying,
+# each with the answer it wants. Untagged for the same reason as the
+# application questions above: the wording every applicant is asked is a
+# recruiter's editorial decision, and the delete is destructive. What an agent
+# needs — how a candidate answered — is on the candidate and driver reads.
+api_router.include_router(
+    lead_prequal.router,
+    prefix="/carriers/{client_id}/lead-prequal",
+    tags=["candidates"],
+)
 # pev: candidate-scoped concern, owned by hiring
 api_router.include_router(
     pev.router,
@@ -423,6 +436,16 @@ api_router.include_router(
     prefix="/carriers/{client_id}/esign",
     tags=["esign", "agent:docs_esign"],
 )
+# chains outreach: ahead of vehicles.router, whose ``/{vehicle_id}`` would
+# otherwise take ``/chains-outreach`` and answer 422. Fleet only, unlike the
+# vehicles router: the fleet agent is the one whose prompt teaches these tools,
+# and a sub-agent holding a messaging tool it was never taught is how drivers
+# get texted without anyone meaning to.
+api_router.include_router(
+    chains_outreach.router,
+    prefix="/carriers/{client_id}/vehicles/chains-outreach",
+    tags=["vehicles", "agent:fleet"],
+)
 # vehicles scan: untagged on purpose (see vehicles.scan_router), and mounted
 # ahead of vehicles.router so a POST /{vehicle_id} added there later cannot
 # swallow /scan-registration as a vehicle id.
@@ -436,6 +459,14 @@ api_router.include_router(
     vehicles.router,
     prefix="/carriers/{client_id}/vehicles",
     tags=["vehicles", "agent:fleet", "agent:driver_ops"],
+)
+# vehicle equipment: a truck's tablets and toll transponders. ``agent:fleet``
+# only, like the binder: fleet already owns the vehicle, and driver_ops reaches
+# vehicles for assignments, which devices have nothing to do with.
+api_router.include_router(
+    vehicle_equipment.router,
+    prefix="/carriers/{client_id}/equipment",
+    tags=["vehicle-equipment", "agent:fleet"],
 )
 # truck binder: the per-truck digital permit book.
 #
