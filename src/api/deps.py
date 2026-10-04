@@ -687,7 +687,7 @@ async def _carrier_driver(
 # (ENG-684).
 #
 # The split is of parameter names only. Neither dependency reads
-# ``lifecycle_stage``, so ``CandidateDep`` resolves a hired driver's id and
+# ``status``, so ``CandidateDep`` resolves a hired driver's id and
 # ``DriverDep`` a lead's, exactly as the single dependency did.
 async def get_driver(
     client: ClientDep,

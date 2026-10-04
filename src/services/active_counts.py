@@ -2,7 +2,8 @@
 
 Nothing stores that number. A driver or vehicle row keeps its current status,
 the *latest* ``moved_to_active_at`` (overwritten on every return to active) and
-``archived_at``; going inactive without being archived stamps no date, and the
+when it was archived (a vehicle's ``archived_at``, a driver's archive activity);
+going inactive without being archived stamps no date, and the
 audit log records which fields an update changed, not their values. So a past
 count is rebuilt from those columns, and is an estimate in both directions:
 
@@ -35,11 +36,11 @@ from datetime import datetime
 from fleetmule_core.models.driver import (
     Driver,
     DriverStatus,
-    LifecycleStage,
     Vehicle,
     VehicleStatus,
     VehicleType,
 )
+from fleetmule_core.services import driver_archive
 from sqlalchemy import ColumnElement, and_, func, not_, or_
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -57,6 +58,7 @@ def _active_at(
     at: datetime,
     *,
     active_now: ColumnElement[bool],
+    not_archived_before: ColumnElement[bool],
 ) -> ColumnElement[bool]:
     """Rows reconstructed as active immediately before ``at``."""
     last_write = func.coalesce(model.updated_at, model.created_at)
@@ -75,18 +77,14 @@ def _active_at(
     )
     return and_(
         activated_before,
-        or_(model.archived_at.is_(None), model.archived_at >= at),  # type: ignore[union-attr]
+        not_archived_before,
         not_(and_(not_(active_now), last_write < at)),
     )
 
 
 def _driver_active_now() -> ColumnElement[bool]:
-    # The Overview card's predicate: a candidate is ``status == active`` from
-    # creation, so status alone would call every open application a driver.
-    return and_(
-        Driver.status == DriverStatus.active,
-        Driver.lifecycle_stage == LifecycleStage.active,
-    )
+    # The Overview card's predicate.
+    return Driver.status == DriverStatus.active
 
 
 def _vehicle_active_now() -> ColumnElement[bool]:
@@ -105,8 +103,18 @@ async def count_active_at(
         return []
 
     driver_now = _driver_active_now()
+    archived_at = driver_archive.latest_archive_at()
     driver_cols = [
-        func.count(Driver.id).filter(_active_at(Driver, at, active_now=driver_now))
+        func.count(Driver.id).filter(
+            _active_at(
+                Driver,
+                at,
+                active_now=driver_now,
+                not_archived_before=or_(
+                    Driver.status != DriverStatus.archived, archived_at >= at
+                ),
+            )
+        )
         for at in instants
     ]
     driver_row = (
@@ -116,7 +124,15 @@ async def count_active_at(
     vehicle_now = _vehicle_active_now()
     vehicle_cols = []
     for at in instants:
-        active = _active_at(Vehicle, at, active_now=vehicle_now)
+        active = _active_at(
+            Vehicle,
+            at,
+            active_now=vehicle_now,
+            not_archived_before=or_(
+                Vehicle.archived_at.is_(None),  # type: ignore[union-attr]
+                Vehicle.archived_at >= at,  # type: ignore[operator]
+            ),
+        )
         vehicle_cols.append(
             func.count(Vehicle.id).filter(active, Vehicle.type == VehicleType.tractor)
         )

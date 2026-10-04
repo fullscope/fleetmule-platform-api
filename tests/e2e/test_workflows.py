@@ -5,7 +5,7 @@ End-to-end tests for complete workflows.
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import User, UserRole
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
@@ -177,9 +177,8 @@ class TestDriverManagementFlow:
             "first_name": "John",
             "last_name": "Driver",
             "email": "john.driver@example.com",
-            "status": "active",
             "driver_type": "company",
-            "lifecycle_stage": "active",  # Must be active/inactive/terminated to be returned by list endpoint
+            "status": "active",  # Must be active/inactive/terminated to be returned by list endpoint
         }
 
         driver_response = await client.post(

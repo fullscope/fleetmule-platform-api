@@ -49,7 +49,7 @@ from fleetmule_core.models.driver import (
     ClearinghouseQueryType,
     ClearinghouseSubmissionStatus,
     Driver,
-    LifecycleStage,
+    DriverStatus,
 )
 from fleetmule_core.models.driver_application import (
     Accident,
@@ -71,6 +71,7 @@ from fleetmule_core.services import (
     candidate_readiness_service,
     client_service,
     datatruck_sync_service,
+    driver_archive,
     hiring_service,
 )
 from pydantic import ValidationError
@@ -198,6 +199,7 @@ from src.schemas.driver_application import (
     ViolationCreate,
 )
 from src.services import attribution_read, duplicate_read
+from src.services.archive_fields import fill_archive_fields, fill_archive_fields_on
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
@@ -652,9 +654,9 @@ _CANDIDATE_SORT_COLUMNS: dict[str, Any] = {
     "created_at": Driver.created_at,
     "first_name": Driver.first_name,
     "last_name": Driver.last_name,
-    "lifecycle_stage": Driver.lifecycle_stage,
+    "status": Driver.status,
     "source": Driver.source,
-    "archived_at": Driver.archived_at,
+    "archived_at": driver_archive.latest_archive_at(),
     "date_of_birth": Driver.date_of_birth,
     "date_of_hire": Driver.date_of_hire,
     "license_expiry": Driver.license_expiry,
@@ -681,7 +683,6 @@ async def list_candidates(
     sort: CandidateSortParams = Depends(),
     dates: PersonDateRangeParams = Depends(),
     stage: str | None = None,
-    status_filter: str | None = None,
     search: str | None = Query(
         None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
     ),
@@ -690,7 +691,7 @@ async def list_candidates(
 ) -> Any:
     """List candidates for a client with pagination and sorting.
 
-    By default only non-archived candidates in hiring lifecycle stages are returned.
+    By default only non-archived candidates in hiring statuses are returned.
     Pass ``archived_only=true`` to return only archived candidates (all stages).
     Pass ``recruiter_user_id`` to filter to candidates assigned to that recruiter.
     """
@@ -698,7 +699,6 @@ async def list_candidates(
         db,
         client_id=client.id,
         stage=stage,
-        status_filter=status_filter,
         search=search,
         archived_only=archived_only,
         recruiter_user_id=recruiter_user_id,
@@ -711,7 +711,13 @@ async def list_candidates(
         default_column=Driver.created_at,
         nulls_last=_CANDIDATE_DATE_SORTS,
     )
-    return await paginate(db, stmt)
+
+    async def transform(items: list) -> list:
+        rows = [d.model_dump() for d in items]
+        await fill_archive_fields(db, rows)
+        return [CandidateListItem.model_validate(r) for r in rows]
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.post(
@@ -1114,6 +1120,7 @@ async def get_candidate(
     """Get candidate detail."""
     activities = await hiring_service.get_candidate_activities(db, candidate.id)
     detail = CandidateDetailRead.model_validate(candidate)
+    await fill_archive_fields_on(db, detail)
     detail.activities = activities
     detail.insurance_notifications = await _load_insurance_notifications(
         db, candidate.id
@@ -1164,6 +1171,8 @@ async def update_candidate(
             candidate=candidate,
             data=data,
         )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
     except DomainPermissionDenied:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
@@ -1195,7 +1204,7 @@ async def archive_candidate(
     current_user: CurrentUser,
     candidate: CandidateDep,
 ) -> None:
-    """Soft-delete: sets ``archived_at = utcnow()``."""
+    """Archive: status ``archived``, recorded as an activity."""
     try:
         await hiring_service.archive_candidate(
             db, actor=current_user, client_id=candidate.client_id, candidate=candidate
@@ -1232,7 +1241,7 @@ async def restore_candidate(
     client: ClientDep,
     candidate: CandidateDep,
 ) -> Any:
-    """Restore an archived candidate by clearing ``archived_at`` and ``archived_reason``."""
+    """Restore an archived candidate to the stage it was archived from."""
     try:
         return await hiring_service.restore_candidate(
             db, actor=current_user, client_id=client.id, candidate=candidate
@@ -1339,7 +1348,7 @@ async def advance_stage(
     #     hire entirely) ---
     datatruck_integration: CarrierIntegration | None = None
     mc_number: int | None = None
-    if stage_in.create_in_datatruck and stage_in.stage == LifecycleStage.active:
+    if stage_in.create_in_datatruck and stage_in.stage == DriverStatus.active:
         datatruck_integration = await _get_active_datatruck_integration(db, client.id)
         if datatruck_integration is not None:
             mc_number = _parse_mc_number(client.mc_number)
@@ -1352,15 +1361,18 @@ async def advance_stage(
                     ),
                 )
 
-    old_stage = candidate.lifecycle_stage
-    result = await hiring_service.advance_stage(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        new_stage=stage_in.stage,
-        notes=stage_in.notes,
-    )
+    old_stage = candidate.status
+    try:
+        result = await hiring_service.advance_stage(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            new_stage=stage_in.stage,
+            notes=stage_in.notes,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
 
     # --- Notification: Candidate Stage Changed ---
     try:
@@ -6630,8 +6642,6 @@ async def scan_cdl(
 # AI Screening Review endpoints
 # ---------------------------------------------------------------------------
 
-_CANDIDATE_STAGES = {"lead", "screening", "background_check", "offer", "onboarding"}
-
 
 @router.get(
     "/{candidate_id}/cdl-documents",
@@ -6650,9 +6660,7 @@ async def get_cdl_documents(
     from fleetmule_core.models.document import EntityDocument
     from sqlalchemy.orm import selectinload
 
-    entity_type = (
-        "candidate" if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES else "driver"
-    )
+    entity_type = await driver_archive.filed_as(db, candidate)
 
     stmt = (
         select(EntityDocument)
@@ -6734,9 +6742,7 @@ async def ai_cdl_review(
     if not google_api_key:
         raise HTTPException(status_code=503, detail="AI service not configured")
 
-    entity_type = (
-        "candidate" if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES else "driver"
-    )
+    entity_type = await driver_archive.filed_as(db, candidate)
 
     stmt = (
         select(EntityDocument)
@@ -6914,11 +6920,7 @@ async def ai_review_step(
         if doc_types:
             from fleetmule_core.models.document import EntityDocument
 
-            entity_type = (
-                "candidate"
-                if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
-                else "driver"
-            )
+            entity_type = await driver_archive.filed_as(db, candidate)
             stmt = (
                 select(EntityDocument)
                 .where(

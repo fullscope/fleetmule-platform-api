@@ -8,7 +8,6 @@ from fleetmule_core.models.driver import (
     Driver,
     DriverStatus,
     DriverType,
-    LifecycleStage,
 )
 from fleetmule_core.services.psp_service.fmcsa_provider import FmcsaPSPService
 
@@ -25,9 +24,8 @@ def _make_driver(middle_name: str | None = None) -> Driver:
         date_of_birth=date(1985, 6, 15),
         license_number="DL123456",
         license_state="TX",
-        status=DriverStatus.active,
         driver_type=DriverType.company,
-        lifecycle_stage=LifecycleStage.active,
+        status=DriverStatus.active,
         contact_attempts=0,
         application_progress=0,
     )

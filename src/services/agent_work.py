@@ -406,7 +406,7 @@ async def pipeline_candidate(
     The same statement :func:`_all_pipeline_candidates` builds, narrowed to a
     single id, rather than a second copy of "is this candidate live". The
     predicate lives in ``hiring_service.list_for_client`` and is not simple
-    (archived, plus five lifecycle stages); re-stating it here would give the
+    (archived, plus five hiring statuses); re-stating it here would give the
     single-candidate path and the sweep two answers to the same question, and
     they would disagree the first time a stage is added.
 
