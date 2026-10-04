@@ -92,6 +92,7 @@ from src.api.v1.endpoints import (
     user_connections,
     user_onboarding,
     users,
+    vehicle_equipment,
     vehicles,
     webhook_motive,
     webhooks,
@@ -458,6 +459,14 @@ api_router.include_router(
     vehicles.router,
     prefix="/carriers/{client_id}/vehicles",
     tags=["vehicles", "agent:fleet", "agent:driver_ops"],
+)
+# vehicle equipment: a truck's tablets and toll transponders. ``agent:fleet``
+# only, like the binder: fleet already owns the vehicle, and driver_ops reaches
+# vehicles for assignments, which devices have nothing to do with.
+api_router.include_router(
+    vehicle_equipment.router,
+    prefix="/carriers/{client_id}/equipment",
+    tags=["vehicle-equipment", "agent:fleet"],
 )
 # truck binder: the per-truck digital permit book.
 #
