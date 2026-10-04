@@ -130,6 +130,7 @@ from src.schemas.binder import (
     ShareLinkRead,
 )
 from src.services import binder_service
+from src.services.compliance_rescan import dispatch_compliance_rescan
 from src.utils.filenames import (
     resolve_content_type,
     sanitize_filename,
@@ -980,7 +981,9 @@ async def list_vehicle_binder_documents(
     client: ClientDep,
     vehicle: VehicleDep,
 ) -> Any:
-    """Every slot in this truck's binder — filled, empty, on, and off.
+    """Every slot in this truck's binder — filled, empty, on, and off — with
+    the newest expired copies of each type still on file listed apart, under
+    ``expired_documents``: an old document's id is there, not in ``documents``.
 
     Deliberately not ``get_vehicle_binder``.  That route answers what an
     inspector sees, and a type switched off is simply absent from its answer,
@@ -1016,6 +1019,14 @@ def _slot_payload(slot) -> dict:
         "enabled": slot.enabled,
         "is_overridden": slot.is_overridden,
         "documents": [_slot_document_payload(d) for d in slot.documents],
+        # Both arrive with a fleetmule-core release after the pinned one. Until
+        # then they are null, not empty: an empty list says "no old copy on
+        # file", which is the misreading these fields exist to prevent. Drop
+        # the getattr fallbacks, and the skipif on test_binder.py's
+        # expired-copy test, with the pin bump: while they stand, a rename in
+        # core reads as "not shipped yet".
+        "expired_documents": _expired_payload(getattr(slot, "expired_documents", None)),
+        "expired_document_count": getattr(slot, "expired_document_count", None),
         # The newest document, flattened onto the row. Kept beside the list so
         # the row's own status line — and any client that never learned about
         # multiplicity — reads one document without picking through it.
@@ -1037,6 +1048,10 @@ def _slot_payload(slot) -> dict:
         "files": [_binder_file_payload(f) for f in (newest.files if newest else ())],
         "gap_reason": slot.gap.reason.value if slot.gap else None,
     }
+
+
+def _expired_payload(documents) -> list[dict] | None:
+    return None if documents is None else [_slot_document_payload(d) for d in documents]
 
 
 def _slot_document_payload(document) -> dict:
@@ -1216,6 +1231,9 @@ async def upload_vehicle_binder_document(
         notes=notes,
         uploaded_by_id=current_user.id,
     )
+    # A filed document can close the slot's "missing" alert, like any other
+    # document write.
+    dispatch_compliance_rescan(client.id)
     return {
         "document_id": document.id,
         "document_type": document.document_type,
@@ -1390,6 +1408,10 @@ async def upload_binder_document_bulk(
                 "detail": None,
             }
         )
+
+    if uploaded:
+        # One scan covers the carrier, however many trucks were filed.
+        dispatch_compliance_rescan(client.id)
 
     failed = sum(1 for r in results if r["status"] in ("failed", "skipped"))
     logger.info(
