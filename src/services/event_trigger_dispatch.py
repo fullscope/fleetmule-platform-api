@@ -92,6 +92,60 @@ class Dispatch:
     mode: str
     handler: str | None
     countdown: int
+    #: The Redis cooldown key this run acquired, if any. Carried so the relay
+    #: can release it when the event's savepoint rolls the run back.
+    cooldown_key: str | None = None
+
+
+async def release_cooldowns(
+    redis: Any | None, dispatches: list[Dispatch] | list[tuple[str, int]]
+) -> None:
+    """Release the cooldown keys held by runs that were rolled back.
+
+    A key is deleted only while its value is still the id of *our* run, so a
+    later run that legitimately took the window is never released. Best effort.
+    """
+    if redis is None:
+        return
+    for item in dispatches:
+        key, run_id = (
+            (item.cooldown_key, item.run_id) if isinstance(item, Dispatch) else item
+        )
+        if not key:
+            continue
+        try:
+            raw = await redis.get(key)
+            if isinstance(raw, bytes):
+                raw = raw.decode()
+            if raw is not None and str(raw) == str(run_id):
+                await redis.delete(key)
+        except Exception:
+            logger.warning("event_trigger_cooldown_release_failed", key=key)
+
+
+async def _run_exists(db: AsyncSession, run_id: int) -> bool:
+    return (
+        await db.exec(
+            select(ScheduledTaskRun.id).where(col(ScheduledTaskRun.id) == run_id)
+        )
+    ).first() is not None
+
+
+async def _capped_today(db: AsyncSession, task_id: int, now: datetime) -> int:
+    midnight = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    return (
+        await db.exec(
+            select(func.count())
+            .select_from(ScheduledTaskRun)
+            .where(
+                col(ScheduledTaskRun.scheduled_task_id) == task_id,
+                col(ScheduledTaskRun.created_at) >= midnight,
+                col(ScheduledTaskRun.error_message).startswith(
+                    f"{SKIPPED_PREFIX} daily cap"
+                ),
+            )
+        )
+    ).one()
 
 
 async def _dispatched_today(db: AsyncSession, task_id: int, now: datetime) -> int:
@@ -159,6 +213,33 @@ async def dispatch_event(
     so losing Redis costs coalescing and not correctness. Failing closed would
     make a cache outage look like the platform quietly stopping.
     """
+    acquired: list[tuple[str, int]] = []
+    try:
+        return await _dispatch_event(
+            db,
+            event,
+            redis=redis,
+            carrier_settings=carrier_settings,
+            now=now,
+            acquired=acquired,
+        )
+    except BaseException:
+        # The caller's savepoint rolls this event's run rows back; the cooldown
+        # keys taken for them would otherwise outlive the runs and swallow the
+        # retry into a run that no longer exists.
+        await release_cooldowns(redis, acquired)
+        raise
+
+
+async def _dispatch_event(
+    db: AsyncSession,
+    event: DomainEvent,
+    *,
+    redis: Any | None,
+    carrier_settings: dict | None,
+    now: datetime | None,
+    acquired: list[tuple[str, int]],
+) -> list[Dispatch]:
     at = now or datetime.now(UTC)
 
     triggers = (
@@ -225,11 +306,16 @@ async def dispatch_event(
         if config.mode == "llm":
             attempted = await _dispatched_today(db, task.id, at)
             if attempted >= config.max_runs_per_day:
-                logger.info(
+                first_today = await _capped_today(db, task.id, at) == 0
+                (logger.warning if first_today else logger.debug)(
                     "event_trigger_daily_cap_reached",
                     scheduled_task_id=task.id,
                     client_id=task.client_id,
+                    carrier_id=task.client_id,
+                    trigger_key=config.catalog_key,
                     cap=config.max_runs_per_day,
+                    count=attempted,
+                    day=at.astimezone(UTC).date().isoformat(),
                     event_id=event.id,
                 )
                 # Recorded, not dropped: a closed run holds this event's claim
@@ -265,12 +351,31 @@ async def dispatch_event(
             )
             continue
 
+        key: str | None = None
         if _cooldown_applies(config) and redis is not None:
             key = _cooldown_key(task, event, config)
-            acquired, holder = await _acquire(
+            got, holder = await _acquire(
                 redis, key, config.cooldown_seconds, holder=run.id
             )
-            if not acquired:
+            if not got and holder is not None and not await _run_exists(db, holder):
+                # The holder is a run that was rolled back (or pruned): nothing
+                # is running for this window. Take it over rather than swallow
+                # a real event into a run that does not exist.
+                logger.info(
+                    "event_trigger_cooldown_stale_holder",
+                    key=key,
+                    holder_run_id=holder,
+                )
+                try:
+                    await redis.delete(key)
+                except Exception:
+                    logger.warning("event_trigger_cooldown_release_failed", key=key)
+                got, holder = await _acquire(
+                    redis, key, config.cooldown_seconds, holder=run.id
+                )
+            if got:
+                acquired.append((key, run.id))
+            if not got:
                 logger.debug(
                     "event_trigger_cooling_down",
                     scheduled_task_id=task.id,
@@ -306,6 +411,7 @@ async def dispatch_event(
                 mode=config.mode,
                 handler=config.handler,
                 countdown=config.coalesce_seconds if config.mode == "llm" else 0,
+                cooldown_key=key,
             )
         )
 

@@ -170,8 +170,17 @@ async def dispatch_domain_event(
     )
 
     enqueued: list[str] = []
-    for dispatch in dispatches:
-        enqueued.append(_send(dispatch))
+    try:
+        for dispatch in dispatches:
+            enqueued.append(_send(dispatch))
+    except BaseException:
+        # The caller's savepoint rolls the runs back. A message already
+        # published points at a run that will not exist (the runner logs it as
+        # not visible and closes out); the keys must not outlive the runs.
+        from src.services.event_trigger_dispatch import release_cooldowns
+
+        await release_cooldowns(redis, dispatches)
+        raise
     return enqueued
 
 

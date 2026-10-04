@@ -6,6 +6,7 @@ asyncio_mode = "auto" - bare ``async def test_*`` needs no decorator.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -16,6 +17,7 @@ pytest.importorskip(
 )
 
 from fleetmule_core.models.scheduled_task import (
+    RunStatus,
     ScheduledTask,
     ScheduledTaskRun,
     ScheduledTaskStatus,
@@ -53,6 +55,12 @@ class FakeRedis:
     async def get(self, key):
         value = self.data.get(key)
         return value.encode() if value is not None else None
+
+    async def delete(self, key):
+        self.data.pop(key, None)
+
+    async def aclose(self):
+        pass
 
 
 async def _runs(db: AsyncSession, task: ScheduledTask) -> list[ScheduledTaskRun]:
@@ -461,3 +469,176 @@ class TestRetention:
         assert s.DOMAIN_EVENT_RETENTION_DAYS == 90
         assert s.DOMAIN_EVENT_DEAD_LETTER_RETENTION_DAYS == 180
         assert s.EVENT_RUN_RETENTION_DAYS == 90
+
+
+class TestRolledBackEventDoesNotLeakItsCooldown:
+    """A savepoint rollback must not leave the cooldown key behind."""
+
+    async def _two_llm(self, db, carrier):
+        a = await _trigger(db, carrier, mode="llm", handler=None, cooldown_seconds=600)
+        b = await _trigger(db, carrier, mode="llm", handler=None, cooldown_seconds=600)
+        return a, b
+
+    async def _fail_once_then_ok(self, db, redis):
+        calls = {"n": 0}
+
+        def flaky_send(dispatch):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("broker down")
+            return "execute_event_agent"
+
+        with (
+            patch.object(domain_event_relay, "_send", side_effect=flaky_send),
+            patch.object(domain_event_relay, "_dispatch_redis", return_value=redis),
+        ):
+            await domain_event_relay.relay_once(db)
+        return calls
+
+    async def test_send_failure_releases_keys_and_retry_creates_runs(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        a, b = await self._two_llm(db, carrier)
+        event = await _event(db, carrier)
+        redis = FakeRedis()
+
+        await self._fail_once_then_ok(db, redis)
+        assert redis.data == {}, "rolled-back runs left their cooldown held"
+        assert await _runs(db, a) == [] and await _runs(db, b) == []
+
+        # The retry, a pass later: runs are created, not coalesced.
+        await db.refresh(event)
+        event.last_attempt_at = datetime.now(UTC) - timedelta(minutes=10)
+        db.add(event)
+        await db.flush()
+        with (
+            patch.object(
+                domain_event_relay, "_send", return_value="execute_event_agent"
+            ),
+            patch.object(domain_event_relay, "_dispatch_redis", return_value=redis),
+        ):
+            await domain_event_relay.relay_once(db)
+        runs = await _runs(db, a)
+        assert len(runs) == 1
+        assert runs[0].status is RunStatus.pending
+        assert not (runs[0].output_data or {}).get("coalesced_into_run_id")
+        await db.refresh(event)
+        assert event.published_at is not None
+
+    async def test_dispatch_raising_midway_releases_keys(self, db: AsyncSession):
+        carrier = await _carrier(db)
+        a, _b = await self._two_llm(db, carrier)
+        event = await _event(db, carrier)
+        redis = FakeRedis()
+
+        real = dispatch_event.__globals__["_create_run"]
+        calls = {"n": 0}
+
+        async def boom(db_, *, task, event):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("db hiccup")
+            return await real(db_, task=task, event=event)
+
+        with patch("src.services.event_trigger_dispatch._create_run", boom):
+            with pytest.raises(RuntimeError):
+                await dispatch_event(
+                    db, event, redis=redis, carrier_settings=carrier.settings
+                )
+        assert redis.data == {}
+
+    async def test_a_stale_holder_for_a_missing_run_is_not_held(self, db: AsyncSession):
+        carrier = await _carrier(db)
+        task = await _trigger(
+            db, carrier, mode="llm", handler=None, cooldown_seconds=600
+        )
+        event = await _event(db, carrier)
+        redis = FakeRedis()
+        # A key left by a run that no longer exists.
+        redis.data[f"event_agent:{task.id}:driver:42"] = "987654"
+
+        out = await dispatch_event(
+            db, event, redis=redis, carrier_settings=carrier.settings
+        )
+        assert len(out) == 1
+        runs = await _runs(db, task)
+        assert len(runs) == 1 and runs[0].status is RunStatus.pending
+        assert redis.data[f"event_agent:{task.id}:driver:42"] == str(runs[0].id)
+
+    async def test_a_live_holder_still_coalesces(self, db: AsyncSession):
+        carrier = await _carrier(db)
+        task = await _trigger(
+            db, carrier, mode="llm", handler=None, cooldown_seconds=600
+        )
+        redis = FakeRedis()
+        first = await dispatch_event(
+            db,
+            await _event(db, carrier),
+            redis=redis,
+            carrier_settings=carrier.settings,
+        )
+        second = await dispatch_event(
+            db,
+            await _event(db, carrier),
+            redis=redis,
+            carrier_settings=carrier.settings,
+        )
+        assert len(first) == 1 and second == []
+        runs = await _runs(db, task)
+        assert runs[1].output_data["coalesced_into_run_id"] == runs[0].id
+
+    async def test_release_never_deletes_another_runs_key(self):
+        from src.services.event_trigger_dispatch import release_cooldowns
+
+        redis = FakeRedis()
+        redis.data["k"] = "7"
+        await release_cooldowns(redis, [("k", 5)])
+        assert redis.data == {"k": "7"}
+        await release_cooldowns(redis, [("k", 7)])
+        assert redis.data == {}
+
+    async def test_agent_runner_tolerates_a_rolled_back_run(self, db: AsyncSession):
+        """A message published before the rollback finds no run: not visible."""
+        from src.workers.tasks import event_agent_runner
+        from tests.workers.test_event_runners import _db_ctx
+
+        carrier = await _carrier(db)
+        task = await _trigger(db, carrier, mode="llm", handler=None)
+        event = await _event(db, carrier)
+        with patch.object(event_agent_runner, "get_async_db", _db_ctx(db)):
+            assert (
+                await event_agent_runner._execute(task.id, 9_999_999, event.id) is False
+            )
+
+
+class TestDailyCapLoggedOncePerTriggerDay:
+    async def test_warning_emitted_once_not_per_event(self, db: AsyncSession):
+        carrier = await _carrier(db)
+        await _trigger(
+            db,
+            carrier,
+            mode="llm",
+            handler=None,
+            cooldown_seconds=0,
+            max_runs_per_day=1,
+            catalog_key="cap_probe",
+        )
+        with patch("src.services.event_trigger_dispatch.logger") as log:
+            for i in range(4):
+                await dispatch_event(
+                    db,
+                    await _event(db, carrier, entity_id=i),
+                    redis=None,
+                    carrier_settings=carrier.settings,
+                )
+        warns = [
+            c
+            for c in log.warning.call_args_list
+            if c.args and c.args[0] == "event_trigger_daily_cap_reached"
+        ]
+        assert len(warns) == 1
+        kw = warns[0].kwargs
+        assert kw["carrier_id"] == carrier.id
+        assert kw["trigger_key"] == "cap_probe"
+        assert kw["count"] == 1 and kw["cap"] == 1
