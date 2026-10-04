@@ -17711,6 +17711,18 @@
       "operation_id": "list_chats",
       "parameters_json_schema": {
         "properties": {
+          "archived": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived",
+            "x-param-in": "query"
+          },
           "assignee_id": {
             "anyOf": [
               {
@@ -17853,6 +17865,12 @@
           "unassigned": {
             "default": false,
             "title": "Unassigned",
+            "type": "boolean",
+            "x-param-in": "query"
+          },
+          "unread_only": {
+            "default": false,
+            "title": "Unread Only",
             "type": "boolean",
             "x-param-in": "query"
           }

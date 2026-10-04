@@ -1,7 +1,9 @@
 import asyncio
 import copy
 import threading
+import zipfile
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from typing import Any
 from uuid import uuid4
 
@@ -52,6 +54,7 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy import func
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
+from starlette.responses import StreamingResponse
 
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
@@ -102,7 +105,11 @@ from src.schemas.esign import (
     TemplatePdfPagesResponse,
 )
 from src.settings import settings
-from src.utils.filenames import detect_content_type, sanitize_filename
+from src.utils.filenames import (
+    detect_content_type,
+    sanitize_filename,
+    sanitize_s3_segment,
+)
 
 # Content types an e-sign attachment may actually be, checked against the
 # bytes rather than the client-supplied header.
@@ -119,9 +126,10 @@ _ESIGN_ATTACHMENT_CONTENT_TYPES: frozenset[str] = frozenset(
 logger = structlog.get_logger()
 
 global_router = APIRouter()
-# Designer page insert/delete stays off the agent:* surface: overlay page
-# remapping lives in the browser, and a model that called this then saved
-# the new s3_key would silently shift every later placement.
+# Routes kept off the agent:* surface. Designer page insert/delete: overlay
+# page remapping lives in the browser, and a model that called this then saved
+# the new s3_key would silently shift every later placement. Package download:
+# it returns a zip, which the agent REST transport would read as text.
 pages_router = APIRouter()
 
 # "Notify Again" reminder emails are rate-limited to once per this window,
@@ -2923,6 +2931,167 @@ async def download_agreement(
         )
 
     return {"url": url}
+
+
+#: A package is a handful of signed forms; this only stops a pathological one
+#: from being assembled in the API's memory.
+_PACKAGE_ZIP_MAX_BYTES = 100 * 1024**2
+_PACKAGE_ZIP_MISSING_NOTE = "Missing documents.txt"
+
+
+def _agreement_label(agreement: EsignAgreement) -> str:
+    """The name the MuleSign list shows for an agreement."""
+    if agreement.name:
+        return agreement.name
+    if agreement.template and agreement.template.name:
+        return agreement.template.name
+    return f"Agreement {agreement.id}"
+
+
+def _package_zip_entry_name(label: str, taken: set[str]) -> str:
+    """A unique, traversal-safe ``<label>.pdf`` for one agreement in the zip."""
+    # A slash in a document name ("W-4/W-9") is part of the name, not a path.
+    stem = sanitize_s3_segment(
+        label.replace("/", "-").replace("\\", "-"), fallback="Signed document"
+    )
+    stem = stem[:100].rstrip(". ") or "Signed document"
+    name = f"{stem}.pdf"
+    n = 2
+    # Compared case-insensitively: Windows and macOS extract "W-9.pdf" and
+    # "w-9.pdf" onto one file, the second overwriting the first.
+    while name.lower() in taken:
+        name = f"{stem} ({n}).pdf"
+        n += 1
+    taken.add(name.lower())
+    return name
+
+
+def _package_zip_filename(package: EsignPackage) -> str:
+    # ASCII only, and no quotes: it goes into the Content-Disposition header.
+    base = sanitize_s3_segment(package.name, fallback="")
+    base = base.encode("ascii", "ignore").decode().strip()
+    return f"{base or f'signing-package-{package.id}'}.zip"
+
+
+# Bytes, so off the agent:* router for the reason binder PDFs are: the agent
+# REST transport returns ``response.text``, and a tool built from this route
+# would pour the zip into the model's context.
+@pages_router.get(
+    "/packages/{package_id}/download",
+    operation_id="download_esign_package",
+    response_class=StreamingResponse,
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def download_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+) -> Any:
+    """Zip the signed PDF of every completed agreement in a package.
+
+    Agreements that are not completed are left out, as "Link All to Entity"
+    leaves them out. A completed one whose PDF cannot be fetched is named in a
+    note inside the zip rather than dropped silently.
+    """
+    from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.models.esign import EsignArtifact
+
+    result = await db.exec(
+        select(EsignPackage)
+        .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+        .options(
+            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+        )
+    )
+    package = result.one_or_none()
+    if package is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+        )
+
+    completed = [
+        agreement
+        for agreement in sorted(
+            package.agreements or [], key=lambda a: a.package_order or 0
+        )
+        if agreement.status == EsignAgreementStatus.completed
+    ]
+    if not completed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No documents in this package have been signed yet",
+        )
+
+    artifact_result = await db.exec(
+        select(EsignArtifact).where(
+            EsignArtifact.agreement_id.in_([a.id for a in completed]),
+            EsignArtifact.type == EsignArtifactType.final_pdf,
+        )
+    )
+    s3_keys = {a.agreement_id: a.s3_key for a in artifact_result.all()}
+
+    s3_service = get_s3_service()
+    buffer = BytesIO()
+    taken: set[str] = set()
+    missing: list[EsignAgreement] = []
+    total_bytes = 0
+    # Stored, not deflated: signed PDFs are compressed already.
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as zf:
+        for agreement in completed:
+            s3_key = s3_keys.get(agreement.id)
+            payload = (
+                await asyncio.to_thread(s3_service.download_file, s3_key)
+                if s3_key
+                else None
+            )
+            if payload is None:
+                missing.append(agreement)
+                continue
+            total_bytes += len(payload)
+            if total_bytes > _PACKAGE_ZIP_MAX_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=(
+                        "This package is too large to download at once. "
+                        "Download its documents one at a time."
+                    ),
+                )
+            zf.writestr(
+                _package_zip_entry_name(_agreement_label(agreement), taken), payload
+            )
+
+        if missing:
+            logger.warning(
+                "esign_package_download_missing_pdfs",
+                package_id=package.id,
+                client_id=client.id,
+                agreement_ids=[a.id for a in missing],
+            )
+            if len(missing) == len(completed):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Signed documents not found in storage",
+                )
+            zf.writestr(
+                _PACKAGE_ZIP_MISSING_NOTE,
+                "These documents are marked signed, but their signed PDFs could "
+                "not be retrieved, so they are not in this download:\n\n"
+                + "".join(f"- {_agreement_label(a)}\n" for a in missing)
+                + f'\nContact support and mention the package "{package.name}".\n',
+            )
+
+    buffer.seek(0)
+    return StreamingResponse(
+        buffer,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{_package_zip_filename(package)}"'
+            ),
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 async def _validate_link_entity(
