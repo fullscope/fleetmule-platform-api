@@ -17,7 +17,6 @@ from fleetmule_core.models.driver import (
     AssignmentStatus,
     Driver,
     DriverStatus,
-    LifecycleStage,
     Vehicle,
     VehicleAssignment,
     VehicleStatus,
@@ -60,7 +59,6 @@ async def _make_driver(
     first_name: str = "John",
     last_name: str = "Doe",
     status: DriverStatus = DriverStatus.active,
-    lifecycle_stage: LifecycleStage = LifecycleStage.active,
     license_number: str | None = "CDL123456",
     license_state: str | None = "TX",
 ) -> Driver:
@@ -69,7 +67,6 @@ async def _make_driver(
         first_name=first_name,
         last_name=last_name,
         status=status,
-        lifecycle_stage=lifecycle_stage,
         driver_type="company",
         license_number=license_number,
         license_state=license_state,
@@ -123,7 +120,7 @@ class TestDriverTerminateSuccess:
         admin_user: User,
         admin_token: str,
     ):
-        """Terminating an active driver updates status and lifecycle_stage."""
+        """Terminating an active driver updates status and status."""
         carrier = await _make_client(db, admin_user, "9900001")
         driver = await _make_driver(db, carrier.id)
 
@@ -136,7 +133,6 @@ class TestDriverTerminateSuccess:
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "terminated"
-        assert data["lifecycle_stage"] == "terminated"
         assert data["id"] == driver.id
 
     @pytest.mark.asyncio
@@ -188,7 +184,6 @@ class TestDriverTerminateAlreadyTerminated:
             db,
             carrier.id,
             status=DriverStatus.terminated,
-            lifecycle_stage=LifecycleStage.terminated,
         )
 
         response = await client.post(
@@ -668,7 +663,7 @@ class TestDriverTerminateFollowupIdempotency:
         then terminate again; the second termination should not create new tasks
         because the dedup keys already exist.
         """
-        from fleetmule_core.models.driver import DriverStatus, LifecycleStage
+        from fleetmule_core.models.driver import DriverStatus
         from fleetmule_core.models.task import Task
         from sqlmodel import select
 
@@ -685,7 +680,6 @@ class TestDriverTerminateFollowupIdempotency:
 
         # Re-open driver (bypass service layer to simulate edge case)
         driver.status = DriverStatus.active
-        driver.lifecycle_stage = LifecycleStage.active
         await driver.save(db)
 
         # Second termination

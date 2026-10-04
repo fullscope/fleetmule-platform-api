@@ -12,7 +12,7 @@ from datetime import date
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
@@ -62,7 +62,7 @@ async def _make_candidate(
         license_number="DL999000",
         license_state="TX",
         date_of_birth=date(1980, 3, 10),
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
         psp_status=psp_status,
         psp_order_id=psp_order_id,
         psp_result=psp_result,

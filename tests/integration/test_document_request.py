@@ -7,7 +7,7 @@ from fleetmule_core.models.document_request import (
     DocumentRequest,
     DocumentRequestStatus,
 )
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
@@ -45,7 +45,7 @@ async def _make_driver(
         last_name="Doe",
         email=email,
         phone=phone,
-        lifecycle_stage=LifecycleStage.active,
+        status=DriverStatus.active,
     )
     await driver.save(db)
     return driver
@@ -290,7 +290,7 @@ class TestRequestDocumentsEndpoint:
             first_name="Jane",
             last_name="Smith",
             email="jane@example.com",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
             # Deliberately clear the auto-generated token
             application_token=None,
         )

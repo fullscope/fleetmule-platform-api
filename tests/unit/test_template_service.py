@@ -2,7 +2,7 @@
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleType
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle, VehicleType
 from fleetmule_core.services.docs.templates import TemplateService
 
 
@@ -41,10 +41,9 @@ def sample_driver() -> Driver:
         license_class="A",
         license_expiry=datetime(2026, 6, 30, tzinfo=UTC),
         date_of_birth=datetime(1985, 3, 15, tzinfo=UTC),
-        status="active",
         driver_type="company",
         has_password=False,
-        lifecycle_stage=LifecycleStage.active,
+        status=DriverStatus.active,
         contact_attempts=0,
         application_progress=100,
     )
@@ -230,10 +229,9 @@ class TestBuildContext:
             client_id=1,
             first_name="Alice",
             last_name="Smith",
-            status="active",
             driver_type="company",
             has_password=False,
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
             contact_attempts=0,
             application_progress=0,
         )

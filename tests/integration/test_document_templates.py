@@ -18,7 +18,7 @@ from fleetmule_core.models.document_template import (
     DocumentTemplateCategory,
     DocumentTemplateStatus,
 )
-from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
@@ -643,7 +643,7 @@ class TestGenerateDocument:
             client_id=carrier.id,
             first_name="John",
             last_name="Doe",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -808,7 +808,7 @@ class TestGenerateDocument:
             client_id=carrier_b.id,
             first_name="Other",
             last_name="Driver",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 

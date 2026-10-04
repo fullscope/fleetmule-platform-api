@@ -9,10 +9,10 @@ here (same reasoning as ``duplicate_read``). The merge itself is
 from fastapi import HTTPException, status
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
-from fleetmule_core.services import driver_merge_service
+from fleetmule_core.services import driver_archive, driver_merge_service
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.schemas.driver import DriverMergeRead
@@ -23,19 +23,27 @@ from src.schemas.driver import DriverMergeRead
 #: decides which of the two profiles a record opens on.
 _HIRING_STAGES = frozenset(
     {
-        LifecycleStage.lead,
-        LifecycleStage.screening,
-        LifecycleStage.background_check,
-        LifecycleStage.offer,
-        LifecycleStage.onboarding,
+        DriverStatus.lead,
+        DriverStatus.screening,
+        DriverStatus.background_check,
+        DriverStatus.offer,
+        DriverStatus.onboarding,
     }
 )
 
 
-def archive_permission(driver: Driver) -> str:
-    """The permission that archives ``driver`` directly, by what it is now."""
-    if driver.lifecycle_stage is None or driver.lifecycle_stage in _HIRING_STAGES:
+async def archive_permission(db: AsyncSession, driver: Driver) -> str:
+    """The permission that archives ``driver`` directly, by what it is now.
+
+    An archived record is what it was archived as: an archived candidate (a
+    re-applicant's old record, which possible-duplicates offers on purpose)
+    is hiring's; an archived driver, or one with no archive entry, is not.
+    """
+    if driver.status is None or driver.status in _HIRING_STAGES:
         return "hiring.manage"
+    if driver.status == DriverStatus.archived:
+        if await driver_archive.filed_as(db, driver) == "candidate":
+            return "hiring.manage"
     return "drivers.delete"
 
 
@@ -51,7 +59,11 @@ async def _require_archive_permission(
     ``drivers.delete``) archive a hired driver by naming it as the duplicate,
     and the driver route let ``driver_ops`` do the same to a candidate.
     """
-    for key in sorted({archive_permission(survivor), archive_permission(duplicate)}):
+    keys = {
+        await archive_permission(db, survivor),
+        await archive_permission(db, duplicate),
+    }
+    for key in sorted(keys):
         if not await has_carrier_permission(db, actor, survivor.client_id, key):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied"

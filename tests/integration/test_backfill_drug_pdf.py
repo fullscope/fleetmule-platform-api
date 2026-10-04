@@ -17,7 +17,7 @@ from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import EntityDocument
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
@@ -71,7 +71,7 @@ async def _make_candidate(
         license_number="DL888888",
         license_state="TX",
         date_of_birth=date(1990, 1, 1),
-        lifecycle_stage=LifecycleStage.background_check,
+        status=DriverStatus.background_check,
         drug_test_status=status,
         drug_test_notes=notes
         if notes is not None

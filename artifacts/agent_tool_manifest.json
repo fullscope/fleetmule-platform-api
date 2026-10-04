@@ -658,9 +658,10 @@
               "onboarding",
               "active",
               "inactive",
-              "terminated"
+              "terminated",
+              "archived"
             ],
-            "title": "LifecycleStage",
+            "title": "DriverStatus",
             "type": "string"
           }
         },
@@ -1042,7 +1043,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}",
       "risk_tier": "a",
-      "summary": "Soft-delete: sets ``archived_at = utcnow()``."
+      "summary": "Archive: status ``archived``, recorded as an activity."
     },
     {
       "action_type": "update_driver",
@@ -1091,7 +1092,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}",
       "risk_tier": "a",
-      "summary": "Soft-delete via DELETE: sets ``archived_at = utcnow()``."
+      "summary": "Archive via DELETE: status ``archived``, recorded as an activity."
     },
     {
       "action_type": "update_driver",
@@ -1140,7 +1141,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/archive",
       "risk_tier": "a",
-      "summary": "Soft-delete via POST: sets ``archived_at = utcnow()``."
+      "summary": "Archive via POST: status ``archived``, recorded as an activity."
     },
     {
       "action_type": "other",
@@ -2651,21 +2652,6 @@
             ],
             "title": "License State"
           },
-          "lifecycle_stage": {
-            "default": "lead",
-            "enum": [
-              "lead",
-              "screening",
-              "background_check",
-              "offer",
-              "onboarding",
-              "active",
-              "inactive",
-              "terminated"
-            ],
-            "title": "LifecycleStage",
-            "type": "string"
-          },
           "middle_name": {
             "anyOf": [
               {
@@ -2787,11 +2773,17 @@
             "title": "State Province"
           },
           "status": {
-            "default": "active",
+            "default": "lead",
             "enum": [
+              "lead",
+              "screening",
+              "background_check",
+              "offer",
+              "onboarding",
               "active",
               "inactive",
-              "terminated"
+              "terminated",
+              "archived"
             ],
             "title": "DriverStatus",
             "type": "string"
@@ -3746,21 +3738,6 @@
             ],
             "title": "License State"
           },
-          "lifecycle_stage": {
-            "default": "lead",
-            "enum": [
-              "lead",
-              "screening",
-              "background_check",
-              "offer",
-              "onboarding",
-              "active",
-              "inactive",
-              "terminated"
-            ],
-            "title": "LifecycleStage",
-            "type": "string"
-          },
           "middle_name": {
             "anyOf": [
               {
@@ -3882,11 +3859,17 @@
             "title": "State Province"
           },
           "status": {
-            "default": "active",
+            "default": "lead",
             "enum": [
+              "lead",
+              "screening",
+              "background_check",
+              "offer",
+              "onboarding",
               "active",
               "inactive",
-              "terminated"
+              "terminated",
+              "archived"
             ],
             "title": "DriverStatus",
             "type": "string"
@@ -17510,7 +17493,7 @@
                 "type": "null"
               }
             ],
-            "description": "Column to sort by: created_at, first_name, last_name, lifecycle_stage, source, archived_at, date_of_birth, date_of_hire, license_expiry, license_issue_date. Any other value sorts by created_at.",
+            "description": "Column to sort by: created_at, first_name, last_name, status, source, archived_at, date_of_birth, date_of_hire, license_expiry, license_issue_date. Any other value sorts by created_at.",
             "title": "Sort By",
             "x-param-in": "query"
           },
@@ -17535,18 +17518,6 @@
               }
             ],
             "title": "Stage",
-            "x-param-in": "query"
-          },
-          "status_filter": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Status Filter",
             "x-param-in": "query"
           }
         },
@@ -17899,6 +17870,18 @@
       "operation_id": "list_chats",
       "parameters_json_schema": {
         "properties": {
+          "archived": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived",
+            "x-param-in": "query"
+          },
           "assignee_id": {
             "anyOf": [
               {
@@ -18041,6 +18024,12 @@
           "unassigned": {
             "default": false,
             "title": "Unassigned",
+            "type": "boolean",
+            "x-param-in": "query"
+          },
+          "unread_only": {
+            "default": false,
+            "title": "Unread Only",
             "type": "boolean",
             "x-param-in": "query"
           }
@@ -19089,18 +19078,6 @@
             "title": "Date Of Hire To",
             "x-param-in": "query"
           },
-          "driver_status": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Status",
-            "x-param-in": "query"
-          },
           "driver_type": {
             "anyOf": [
               {
@@ -19193,18 +19170,6 @@
             "title": "License Issue Date To",
             "x-param-in": "query"
           },
-          "lifecycle_stage": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Lifecycle Stage",
-            "x-param-in": "query"
-          },
           "page": {
             "default": 1,
             "description": "Page number",
@@ -19256,7 +19221,7 @@
                 "type": "null"
               }
             ],
-            "description": "Column to sort by: created_at, name, first_name, last_name, lifecycle_stage, license_number, license_state, license_expiry, license_issue_date, date_of_birth, status, driver_type, source, date_of_hire, archived_at. Any other value sorts by created_at.",
+            "description": "Column to sort by: created_at, name, first_name, last_name, status, license_number, license_state, license_expiry, license_issue_date, date_of_birth, driver_type, source, date_of_hire, archived_at. Any other value sorts by created_at.",
             "title": "Sort By",
             "x-param-in": "query"
           },
@@ -19269,6 +19234,18 @@
             ],
             "title": "Sort Order",
             "type": "string",
+            "x-param-in": "query"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status",
             "x-param-in": "query"
           }
         },
@@ -27758,7 +27735,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/restore",
       "risk_tier": "a",
-      "summary": "Restore an archived candidate by clearing ``archived_at`` and ``archived_reason``."
+      "summary": "Restore an archived candidate to the stage it was archived from."
     },
     {
       "action_type": "update_driver",
@@ -27807,7 +27784,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/restore",
       "risk_tier": "a",
-      "summary": "Restore an archived driver by clearing ``archived_at`` and ``archived_reason``."
+      "summary": "Restore an archived driver: back to inactive, or terminated if they were."
     },
     {
       "action_type": "other",
@@ -30230,7 +30207,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/terminate",
       "risk_tier": "b",
-      "summary": "Terminate a driver: update status/lifecycle, end active vehicle assignments, optionally send insurance emails and/or a driver-facing termination email, and log activity."
+      "summary": "Terminate a driver: set status to terminated, end active vehicle assignments, optionally send insurance emails and/or a driver-facing termination email, and log activity."
     },
     {
       "action_type": "none",
@@ -31387,27 +31364,6 @@
             ],
             "title": "License State"
           },
-          "lifecycle_stage": {
-            "anyOf": [
-              {
-                "enum": [
-                  "lead",
-                  "screening",
-                  "background_check",
-                  "offer",
-                  "onboarding",
-                  "active",
-                  "inactive",
-                  "terminated"
-                ],
-                "title": "LifecycleStage",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "middle_name": {
             "anyOf": [
               {
@@ -31578,9 +31534,15 @@
             "anyOf": [
               {
                 "enum": [
+                  "lead",
+                  "screening",
+                  "background_check",
+                  "offer",
+                  "onboarding",
                   "active",
                   "inactive",
-                  "terminated"
+                  "terminated",
+                  "archived"
                 ],
                 "title": "DriverStatus",
                 "type": "string"
@@ -33456,7 +33418,7 @@
                   "auto_advance": {
                     "anyOf": [
                       {
-                        "description": "Auto-advance configuration block within HiringPipelineConfig.\n\nenabled: When True (the default), completing a step triggers an automatic\n    stage transition based on the rule map.\nrules: Optional override of the default rule map. Keys are step IDs,\n    values are target LifecycleStage values. When None, the module-level\n    DEFAULT_AUTO_ADVANCE_RULES map is used.",
+                        "description": "Auto-advance configuration block within HiringPipelineConfig.\n\nenabled: When True (the default), completing a step triggers an automatic\n    stage transition based on the rule map.\nrules: Optional override of the default rule map. Keys are step IDs,\n    values are target DriverStatus values. When None, the module-level\n    DEFAULT_AUTO_ADVANCE_RULES map is used.",
                         "properties": {
                           "enabled": {
                             "default": true,
@@ -35442,27 +35404,6 @@
             ],
             "title": "License State"
           },
-          "lifecycle_stage": {
-            "anyOf": [
-              {
-                "enum": [
-                  "lead",
-                  "screening",
-                  "background_check",
-                  "offer",
-                  "onboarding",
-                  "active",
-                  "inactive",
-                  "terminated"
-                ],
-                "title": "LifecycleStage",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "middle_name": {
             "anyOf": [
               {
@@ -35633,9 +35574,15 @@
             "anyOf": [
               {
                 "enum": [
+                  "lead",
+                  "screening",
+                  "background_check",
+                  "offer",
+                  "onboarding",
                   "active",
                   "inactive",
-                  "terminated"
+                  "terminated",
+                  "archived"
                 ],
                 "title": "DriverStatus",
                 "type": "string"

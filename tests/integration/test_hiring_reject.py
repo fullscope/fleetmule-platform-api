@@ -17,7 +17,7 @@ from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
     Driver,
-    LifecycleStage,
+    DriverStatus,
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -68,7 +68,7 @@ async def _make_candidate(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        lifecycle_stage=LifecycleStage.lead,
+        status=DriverStatus.lead,
         email=f"{first_name.lower()}.{last_name.lower()}@example.com",
         application_status=application_status,
         application_consent_status=consent_status,
