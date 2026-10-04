@@ -685,6 +685,22 @@ not governed by it — it has its own switches, described above — and neither 
 the deterministic event handlers, which `assistant.event_agents_enabled`
 switches, nor any scheduled automation but `cron_agent`: the daily brief and
 proactive follow-ups keep their own settings.
+**A paid MVR or PSP is refused when its licence number contradicts the CDL on
+file** (ENG-952). fm-core's `verify_license_against_cdl` makes the call — every
+MVR inside `hiring_service`, the PSP from `run-psp` itself, since that route
+orders straight from the provider — and the five order routes answer it with
+409 `license_mismatch` naming both numbers. `confirm_license_number=true` is
+how a person orders anyway; the routes' lead paragraphs tell the agent to ask
+first, and `test_license_confirmation_manifest.py` reads that back out of the
+committed manifest for every entry declaring `order_mvr` or `order_psp`. The
+check reads only what extraction already stored, so a CDL is read when it is
+filed: `documents/upload` queues `tasks/cdl_extraction` for a CDL Front/Back it
+files without `use_ai`, and the agents layer queues the same task by name
+through fm-core's `enqueue_cdl_read` (the contract is pinned in
+`test_cdl_extraction_on_upload.py`). The daily backfill reads CDLs before
+anything else, as the backstop for a door that queues nothing. The check is
+behind `_LICENSE_CHECK_IN_CORE` until the pin carries it; the reads are live.
+
 ### Portal logins — the one value that must never reach a model
 
 A carrier's state-permit-portal password is the one piece of its data Molly may
