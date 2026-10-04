@@ -18,6 +18,7 @@ from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
 )
+from fleetmule_core.services import driver_archive
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -320,6 +321,39 @@ class TestMergeNeedsTheArchivePermissionOfBothRecords:
         )
 
         assert response.status_code == 200, response.text
+
+    @pytest.mark.parametrize(
+        ("archived_from", "expected"),
+        [(DriverStatus.screening, 200), (DriverStatus.active, 403)],
+    )
+    async def test_a_recruiter_merges_an_archived_record_by_what_it_was(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        archived_from: DriverStatus,
+        expected: int,
+    ):
+        # A re-applicant's old archived candidate is hiring's to merge; an
+        # archived hired driver still takes drivers.delete.
+        carrier = await _carrier(db, admin_user, f"MG3001{expected}")
+        token = await _member_token(
+            db, carrier, admin_user, "recruiter", f"recruiter{expected}@example.com"
+        )
+        kept = await _person(db, carrier)
+        old = await _person(
+            db, carrier, email="richard.p@gmail.com", status=archived_from
+        )
+        await driver_archive.archive(db, driver=old, actor=admin_user)
+        await db.commit()
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{kept.id}/merge",
+            json={"duplicate_id": old.id},
+            headers=_auth(token),
+        )
+
+        assert response.status_code == expected, response.text
 
     async def test_someone_holding_both_can_merge_a_driver_into_a_candidate(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
