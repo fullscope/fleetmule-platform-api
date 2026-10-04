@@ -829,7 +829,13 @@ async def _handle_inactive_candidate_followup(db, task, _run):
             # Auto-archive. The archive entry on the candidate's own timeline
             # says why — without one the driver page showed an archived
             # candidate with no explanation, which read as an unattributed
-            # recruiter action.
+            # recruiter action. The report names the stage the candidate
+            # was archived from, so read it before archive() overwrites it.
+            stage = (
+                driver.status.value
+                if hasattr(driver.status, "value")
+                else str(driver.status)
+            )
             await driver_archive.archive(
                 db,
                 driver=driver,
@@ -850,9 +856,7 @@ async def _handle_inactive_candidate_followup(db, task, _run):
                 {
                     "driver_id": driver.id,
                     "name": f"{driver.first_name} {driver.last_name}",
-                    "stage": driver.status.value
-                    if hasattr(driver.status, "value")
-                    else str(driver.status),
+                    "stage": stage,
                     "hours_inactive": hours_inactive,
                 }
             )
