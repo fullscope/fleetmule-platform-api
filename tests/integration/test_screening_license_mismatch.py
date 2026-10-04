@@ -299,9 +299,11 @@ class TestRefusalIsRecordedAsItsOwnEvent:
         assert event.actor_user_id == admin_user.id
         assert event.payload["screening_type"] == "psp"
         assert event.payload["reason"] == "license_mismatch"
-        assert event.payload["ordered_license_last4"] == RECORD[-4:]
-        assert RECORD not in str(event.payload)
-        assert ON_CDL not in str(event.payload)
+        # No licence digits at all, not even a masked tail.
+        assert not any("last4" in key for key in event.payload)
+        for number in (RECORD, ON_CDL):
+            assert number not in str(event.payload)
+            assert number[-4:] not in str(event.payload)
 
     @requires_p4r13_core
     @pytest.mark.asyncio
@@ -344,3 +346,105 @@ class TestRefusalIsRecordedAsItsOwnEvent:
             for e in await _refusal_events(db, carrier.id)
             if e.event_type == "screening_order_refused"
         ] == []
+
+
+def _mismatch_error():
+    from fleetmule_core.services.screening_license_check import LicenseMismatchError
+
+    return LicenseMismatchError(
+        ordered_license_number=RECORD,
+        from_record=True,
+        cdl_license_number=ON_CDL,
+        cdl_document_id=1,
+        purpose="MVR",
+    )
+
+
+class TestVendorRoutesRecordTheRefusal:
+    """The tazworks and accusource routes refuse inside core's order function."""
+
+    @requires_p4r13_core
+    @pytest.mark.parametrize(
+        ("route", "target", "provider", "usdot"),
+        [
+            (
+                "mvr/tazworks/order",
+                "fleetmule_core.services.hiring_service.order_tazworks_mvr",
+                "tazworks",
+                "LIC952410",
+            ),
+            (
+                "mvr/accusource/order",
+                "fleetmule_core.services.hiring_service.order_accusource_mvr",
+                "accusource",
+                "LIC952411",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_refusal_is_409_and_recorded_with_provider(
+        self, client, db, admin_user, admin_token, route, target, provider, usdot
+    ):
+        carrier, driver = await _setup(db, admin_user, usdot=usdot, cdl_number=ON_CDL)
+
+        with patch(target, new=AsyncMock(side_effect=_mismatch_error())):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/{route}",
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["detail"]["code"] == "license_mismatch"
+        (event,) = await _refusal_events(db, carrier.id)
+        assert event.event_type == "screening_order_refused"
+        assert event.payload["provider"] == provider
+        assert event.payload["screening_type"] == "mvr"
+        assert not any("last4" in key for key in event.payload)
+
+
+class TestRefusalEventIsIndependentOfTheRequestSession:
+    @requires_p4r13_core
+    @pytest.mark.asyncio
+    async def test_event_survives_the_request_session_rolling_back(self, tmp_path):
+        """Only the event is committed, in a session of its own: a rollback of
+        the request session (as on a 409) neither removes it nor is it what
+        committed it, so an earlier flushed write is still rolled back."""
+        from fastapi import HTTPException
+        from fleetmule_core.models.domain_event import DomainEvent
+        from sqlalchemy.ext.asyncio import create_async_engine
+        from sqlmodel import SQLModel, select
+        from sqlmodel.ext.asyncio.session import AsyncSession as SqlModelSession
+
+        from src.api.v1.endpoints.candidates import _raise_license_mismatch
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'ev.db'}")
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(
+                    lambda c: SQLModel.metadata.create_all(
+                        c, tables=[DomainEvent.__table__]
+                    )
+                )
+            candidate = SimpleNamespace(
+                id=7, client_id=3, first_name="Kevin", last_name="Erhart"
+            )
+            request_db = SqlModelSession(bind=engine, expire_on_commit=False)
+            with pytest.raises(HTTPException) as caught:
+                await _raise_license_mismatch(
+                    _mismatch_error(),
+                    db=request_db,
+                    candidate=candidate,
+                    actor=SimpleNamespace(id=None),
+                    screening_type="mvr",
+                    provider="tazworks",
+                )
+            assert caught.value.status_code == 409
+            await request_db.rollback()
+            await request_db.close()
+
+            async with SqlModelSession(bind=engine) as check:
+                rows = (await check.exec(select(DomainEvent))).all()
+            assert [r.event_type for r in rows] == ["screening_order_refused"]
+            assert rows[0].entity_id == 7
+        finally:
+            await engine.dispose()

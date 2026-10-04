@@ -82,6 +82,7 @@ from pydantic import ValidationError
 from sqlalchemy import and_, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession as SQLModelAsyncSession
 from starlette.responses import JSONResponse, StreamingResponse
 
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
@@ -300,8 +301,11 @@ async def _raise_license_mismatch(
     The refusal is first recorded as a ``screening_order_refused`` domain event
     (event catalog H-062) - its own outcome, not an order failure. This route
     answers 409 and the request's session is closed without a commit, which
-    would roll the event back with the refused order, so it is committed here.
-    Best-effort: a failure to record never changes the answer.
+    would roll the event back with the refused order, so it is committed here -
+    in a dedicated short-lived session on the request session's bind, never by
+    committing the request session itself. Committing that one would also commit
+    anything else the request had flushed before the check ran, and answer 409
+    over it. Best-effort: a failure to record never changes the answer.
     """
     if _record_license_refusal is not None:
         try:
@@ -309,10 +313,12 @@ async def _raise_license_mismatch(
             driver_id = candidate.id
             name = f"{candidate.first_name} {candidate.last_name or ''}".strip()
             actor_id = getattr(actor, "id", None)
-            # A savepoint, so an event the emitter refuses is discarded alone.
-            async with db.begin_nested():
+            # Own session and transaction: only the event is committed.
+            async with SQLModelAsyncSession(
+                bind=db.bind, expire_on_commit=False
+            ) as event_db:
                 await _record_license_refusal(
-                    db,
+                    event_db,
                     error=exc,
                     client_id=client_id,
                     driver_id=driver_id,
@@ -321,7 +327,7 @@ async def _raise_license_mismatch(
                     actor_user_id=actor_id,
                     entity_name=name or None,
                 )
-            await db.commit()
+                await event_db.commit()
         except Exception:
             logger.exception(
                 "license_refusal_event_failed",
