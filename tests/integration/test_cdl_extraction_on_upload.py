@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.document import EntityDocument, EntityType
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,7 +36,7 @@ async def _carrier_and_candidate(
         client_id=carrier.id,
         first_name="Kevin",
         last_name="Erhart",
-        lifecycle_stage=LifecycleStage.lead,
+        status=DriverStatus.lead,
     )
     await candidate.save(db)
     return carrier, candidate

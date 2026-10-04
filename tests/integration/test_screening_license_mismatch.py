@@ -22,7 +22,7 @@ pytest.importorskip("fleetmule_core.services.screening_license_check")
 
 from fleetmule_core.models.carrier import Carrier as Client  # noqa: E402
 from fleetmule_core.models.document import EntityDocument, EntityType  # noqa: E402
-from fleetmule_core.models.driver import Driver, LifecycleStage  # noqa: E402
+from fleetmule_core.models.driver import Driver, DriverStatus  # noqa: E402
 from fleetmule_core.models.driver_application import DriverApplication  # noqa: E402
 from fleetmule_core.models.user import User  # noqa: E402
 from fleetmule_core.services.psp_service.base import PspOrderResult  # noqa: E402
@@ -54,7 +54,7 @@ async def _setup(
         license_number=RECORD,
         license_state="CA",
         date_of_birth=date(1963, 7, 7),
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
     )
     await driver.save(db)
     await DriverApplication(
