@@ -5,10 +5,20 @@ with ``passed=False`` — which is a *flagged* result, not a failed order. Seedi
 never rewrites existing trigger rows, so the handler was fixed instead and this
 routine removes the tasks it already opened.
 
-A task is kept only when the driver's matching screening really is in an error
-state. Anything we cannot judge (unknown screening type, key not in the expected
-shape, driver gone) is left open: closing a task we do not understand is worse
-than leaving one.
+**Scoped to the legacy shape, so it is safe to run on every startup** (P4R-12).
+That handler fired on events that carried no ``reason_code``, so every task it
+opened has the key ``orderfail:{driver}:{screening}:unspecified``. The real
+``screening_order_failed`` events P4R-12 emits always carry a reason code
+(``cancelled``, ``provider_error``, ``ttl_expiry`` ...), so their tasks have a
+different key and are never candidates here - without that scope this routine
+would close legitimate tasks on every deploy.
+
+Of the legacy-shaped tasks, one is kept when the driver's matching screening
+really is in a failed state: the same statuses ``screening_order_failed`` is
+emitted for (MVR ``error`` / ``cancelled``, PSP ``error``, Clearinghouse
+``error``). Anything we cannot judge (unknown screening type, key not in the
+expected shape, driver gone) is left open: closing a task we do not understand
+is worse than leaving one.
 
 Idempotent: it only ever closes open agent tasks, so a second run finds nothing.
 """
@@ -26,6 +36,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 logger = structlog.get_logger()
 
 PREFIX = "orderfail:"
+#: The reason segment of a key written when the event carried no reason code -
+#: i.e. by the old ``passed=False`` trigger. See the module docstring.
+LEGACY_REASON = "unspecified"
+#: MVR statuses that mean the order failed (the ones P4R-12 emits for).
+MVR_FAILED_STATUSES = frozenset({"error", "cancelled"})
 CLOSE_REASON = "Closed: result was flagged, not a failed order"
 
 
@@ -33,7 +48,7 @@ def _in_error_state(driver: Driver, screening_type: str) -> bool | None:
     """True/False when we can tell, None when we cannot."""
     kind = screening_type.strip().lower()
     if kind == "mvr":
-        return (driver.mvr_status or "").lower() == "error"
+        return (driver.mvr_status or "").lower() in MVR_FAILED_STATUSES
     if kind == "psp":
         return (driver.psp_status or "").lower() == "error"
     if kind in {"clearinghouse", "clearinghouse_limited"}:
@@ -63,6 +78,9 @@ async def close_misfired_order_failed_tasks(db: AsyncSession) -> int:
         # orderfail:{driver_id}:{screening_type}:{reason}
         parts = (key or "").split(":", 3)
         if len(parts) != 4 or not parts[1].isdigit():
+            continue
+        if parts[3] != LEGACY_REASON:
+            # A real failure's task (it names why). Never ours to close.
             continue
         driver = await db.get(Driver, int(parts[1]))
         if driver is None or driver.client_id != client_id:

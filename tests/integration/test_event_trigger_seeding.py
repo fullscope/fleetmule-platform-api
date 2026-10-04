@@ -213,3 +213,77 @@ class TestTheOperatorScript:
         }
         assert keys == _expected_keys()
         assert await backfill(db, client_id=carrier.id, execute=False) == {}
+
+
+class TestTriggerSeedingIsIsolated:
+    """P4R-04 review: a failure seeding triggers must not cost the rest."""
+
+    @pytest.mark.asyncio
+    async def test_a_trigger_failure_keeps_the_other_system_automations(
+        self, db: AsyncSession
+    ):
+        from unittest.mock import patch
+
+        carrier = await _carrier(db, "7773001")
+
+        async def boom(*args, **kwargs):
+            # Writes something first, so a missing savepoint would leave it.
+            db.add(
+                ScheduledTask(
+                    client_id=carrier.id,
+                    name="half-written",
+                    task_type=ScheduledTaskType.event_agent,
+                    delivery_channels=[],
+                    config={"catalog_key": "half"},
+                    is_system=True,
+                )
+            )
+            await db.flush()
+            raise RuntimeError("catalog exploded")
+
+        with patch(
+            "fleetmule_core.services.agent_trigger_catalog.ensure_default_agent_triggers",
+            new=boom,
+        ):
+            await seed_system_automations(db, carrier.id)  # does not raise
+
+        others = (
+            await db.exec(
+                select(ScheduledTask).where(
+                    ScheduledTask.client_id == carrier.id,
+                    ScheduledTask.task_type != ScheduledTaskType.event_agent,
+                )
+            )
+        ).all()
+        assert others, "the carrier's other system automations were lost"
+        assert await _triggers(db, carrier.id) == [], "the half-write survived"
+
+    @pytest.mark.asyncio
+    async def test_a_soft_deleted_carrier_gets_no_triggers(self, db: AsyncSession):
+        from datetime import UTC, datetime
+
+        carrier = await _carrier(db, "7773002")
+        carrier.deleted_at = datetime.now(UTC)
+        await carrier.save(db)
+
+        await seed_system_automations(db, carrier.id)
+
+        assert await _triggers(db, carrier.id) == []
+
+    @pytest.mark.asyncio
+    async def test_an_archived_carrier_gets_no_triggers_from_the_backfill(
+        self, db: AsyncSession
+    ):
+        from datetime import UTC, datetime
+
+        archived = await _carrier(db, "7773003")
+        archived.deleted_at = archived.archived_at = datetime.now(UTC)
+        await archived.save(db)
+        live = await _carrier(db, "7773004")
+
+        await ensure_system_automations_for_existing_carriers(db)
+
+        assert await _triggers(db, archived.id) == []
+        assert {
+            (r.config or {}).get("catalog_key") for r in await _triggers(db, live.id)
+        } == _expected_keys()

@@ -116,7 +116,25 @@ async def seed_default_event_triggers(db: AsyncSession, client_id: int) -> None:
         )
         return
 
-    await _lock_event_trigger_seeding(db, client_id)
-    await ensure_default_agent_triggers(
-        db, client_id, available_handlers=frozenset(EVENT_HANDLERS)
-    )
+    # A deleted or archived carrier gets no triggers (archived implies deleted
+    # in the schema). Its rows survive the soft delete, but nothing it owns
+    # should start waking handlers.
+    from fleetmule_core.models.carrier import Carrier
+
+    carrier = await db.get(Carrier, client_id)
+    if carrier is not None and carrier.deleted_at is not None:
+        log.info("event_trigger_seeding_skipped_deleted_carrier", client_id=client_id)
+        return
+
+    # In a savepoint, and failures are logged, not raised (P4R-04 review): this
+    # runs inside ``seed_system_automations``, so an exception here would roll
+    # back the carrier's *other* system automations (and a carrier create or
+    # update) over a seeding step that is retried on the next startup anyway.
+    try:
+        async with db.begin_nested():
+            await _lock_event_trigger_seeding(db, client_id)
+            await ensure_default_agent_triggers(
+                db, client_id, available_handlers=frozenset(EVENT_HANDLERS)
+            )
+    except Exception:
+        log.warning("event_trigger_seeding_failed", client_id=client_id, exc_info=True)

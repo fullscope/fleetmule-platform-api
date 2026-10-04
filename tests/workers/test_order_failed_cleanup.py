@@ -183,3 +183,38 @@ class TestCloseMisfiredOrderFailedTasks:
 
         await db.refresh(other)
         assert other.status == TaskStatus.todo
+
+
+class TestCleanupLeavesRealFailuresAlone:
+    """P4R-12: it runs on every startup, and real failures now exist."""
+
+    async def test_a_task_naming_a_reason_is_never_closed(self, db: AsyncSession):
+        # Status says "consider" (flagged), but the task came from a real
+        # ``screening_order_failed`` event, which always names why.
+        carrier, driver = await _setup(db, mvr_status="consider")
+        task = await _open_task(db, carrier, driver, "mvr", reason="cancelled")
+
+        assert await close_misfired_order_failed_tasks(db) == 0
+
+        await db.refresh(task)
+        assert task.status == TaskStatus.todo
+
+    async def test_a_cancelled_mvr_is_a_real_failure_not_a_misfire(
+        self, db: AsyncSession
+    ):
+        # TazWorks ``cancelled`` sets mvr_status="cancelled", not "error".
+        carrier, driver = await _setup(db, mvr_status="cancelled")
+        task = await _open_task(db, carrier, driver, "mvr")
+
+        assert await close_misfired_order_failed_tasks(db) == 0
+
+        await db.refresh(task)
+        assert task.status == TaskStatus.todo
+
+    async def test_repeated_startups_keep_a_real_task_open(self, db: AsyncSession):
+        carrier, driver = await _setup(db, mvr_status="consider")
+        real = await _open_task(db, carrier, driver, "mvr", reason="ttl_expiry")
+        for _ in range(3):
+            await close_misfired_order_failed_tasks(db)
+        await db.refresh(real)
+        assert real.status == TaskStatus.todo
