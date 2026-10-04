@@ -11,7 +11,7 @@ import pytest
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.task import Task, TaskCreatedSource, TaskStatus
 from fleetmule_core.models.user import User
@@ -53,7 +53,7 @@ async def _candidate(
         "client_id": carrier_id,
         "first_name": "Dana",
         "last_name": "Reyes",
-        "lifecycle_stage": LifecycleStage.lead,
+        "status": DriverStatus.lead,
     }
     fields.update(overrides)
     candidate = Driver(**fields)

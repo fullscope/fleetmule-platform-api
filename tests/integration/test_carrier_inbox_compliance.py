@@ -16,7 +16,7 @@ import pytest_asyncio
 from fleetmule_core.db.session import get_db
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.insurance_notification import InsuranceNotification
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
@@ -65,7 +65,7 @@ async def _make_driver(db: AsyncSession, client_id: int) -> Driver:
         client_id=client_id,
         first_name="Jane",
         last_name="Hire",
-        lifecycle_stage=LifecycleStage.onboarding,
+        status=DriverStatus.onboarding,
     )
     await driver.save(db)
     return driver

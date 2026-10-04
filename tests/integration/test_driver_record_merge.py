@@ -12,12 +12,13 @@ import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import EntityDocument, EntityType
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
 )
+from fleetmule_core.services import driver_archive
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -45,7 +46,7 @@ async def _person(db: AsyncSession, carrier: Client, **overrides) -> Driver:
         "last_name": "Petersen",
         "email": "rpetersen@wolfonellc.com",
         "license_number": "Z-333-52-5223",
-        "lifecycle_stage": LifecycleStage.screening,
+        "status": DriverStatus.screening,
         **overrides,
     }
     return await Driver(client_id=carrier.id, **fields).save(db)
@@ -120,7 +121,7 @@ class TestMergeCandidate:
         }
         assert rows[kept.id].phone == "6054848807"
         assert rows[kept.id].email == "rpetersen@wolfonellc.com"
-        assert rows[twin.id].archived_at is not None
+        assert rows[twin.id].status == DriverStatus.archived
         assert rows[twin.id].merged_into_driver_id == kept.id
 
         banner = await client.get(
@@ -145,7 +146,7 @@ class TestMergeCandidate:
 
         assert response.status_code == 404
         await db.refresh(stranger)
-        assert stranger.archived_at is None
+        assert stranger.status != DriverStatus.archived
 
     async def test_merging_a_record_into_itself_is_refused(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
@@ -185,7 +186,7 @@ class TestMergeCandidate:
 
         assert response.status_code == 403
         await db.refresh(twin)
-        assert twin.archived_at is None
+        assert twin.status != DriverStatus.archived
 
 
 class TestMergeDriver:
@@ -193,7 +194,7 @@ class TestMergeDriver:
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         carrier = await _carrier(db, admin_user, "MG200001")
-        kept = await _person(db, carrier, lifecycle_stage=LifecycleStage.active)
+        kept = await _person(db, carrier, status=DriverStatus.active)
         twin = await _person(db, carrier, email="richard.p@gmail.com")
 
         response = await client.post(
@@ -218,7 +219,7 @@ class TestMergeDriver:
         await UserClientMembership(
             user_id=test_user.id, client_id=carrier.id, access_scope="full"
         ).save(db)
-        kept = await _person(db, carrier, lifecycle_stage=LifecycleStage.active)
+        kept = await _person(db, carrier, status=DriverStatus.active)
         twin = await _person(db, carrier, email="richard.p@gmail.com")
 
         response = await client.post(
@@ -250,7 +251,7 @@ class TestMergeNeedsTheArchivePermissionOfBothRecords:
             db,
             carrier,
             email="richard.p@gmail.com",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
 
         response = await client.post(
@@ -261,7 +262,7 @@ class TestMergeNeedsTheArchivePermissionOfBothRecords:
 
         assert response.status_code == 403
         await db.refresh(hired)
-        assert hired.archived_at is None
+        assert hired.status != DriverStatus.archived
 
     async def test_a_recruiter_cannot_fold_records_into_a_driver_through_candidates(
         self, client: AsyncClient, db: AsyncSession, admin_user: User
@@ -270,7 +271,7 @@ class TestMergeNeedsTheArchivePermissionOfBothRecords:
         token = await _member_token(
             db, carrier, admin_user, "recruiter", "recruiter2@example.com"
         )
-        hired = await _person(db, carrier, lifecycle_stage=LifecycleStage.active)
+        hired = await _person(db, carrier, status=DriverStatus.active)
         candidate = await _person(db, carrier, email="richard.p@gmail.com")
 
         response = await client.post(
@@ -281,7 +282,7 @@ class TestMergeNeedsTheArchivePermissionOfBothRecords:
 
         assert response.status_code == 403
         await db.refresh(candidate)
-        assert candidate.archived_at is None
+        assert candidate.status != DriverStatus.archived
 
     async def test_driver_ops_cannot_archive_a_candidate_through_drivers(
         self, client: AsyncClient, db: AsyncSession, admin_user: User
@@ -290,7 +291,7 @@ class TestMergeNeedsTheArchivePermissionOfBothRecords:
         token = await _member_token(
             db, carrier, admin_user, "driver_ops", "ops@example.com"
         )
-        hired = await _person(db, carrier, lifecycle_stage=LifecycleStage.active)
+        hired = await _person(db, carrier, status=DriverStatus.active)
         candidate = await _person(db, carrier, email="richard.p@gmail.com")
 
         response = await client.post(
@@ -301,7 +302,7 @@ class TestMergeNeedsTheArchivePermissionOfBothRecords:
 
         assert response.status_code == 403
         await db.refresh(candidate)
-        assert candidate.archived_at is None
+        assert candidate.status != DriverStatus.archived
 
     async def test_a_recruiter_can_merge_two_candidates(
         self, client: AsyncClient, db: AsyncSession, admin_user: User
@@ -321,6 +322,39 @@ class TestMergeNeedsTheArchivePermissionOfBothRecords:
 
         assert response.status_code == 200, response.text
 
+    @pytest.mark.parametrize(
+        ("archived_from", "expected"),
+        [(DriverStatus.screening, 200), (DriverStatus.active, 403)],
+    )
+    async def test_a_recruiter_merges_an_archived_record_by_what_it_was(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        archived_from: DriverStatus,
+        expected: int,
+    ):
+        # A re-applicant's old archived candidate is hiring's to merge; an
+        # archived hired driver still takes drivers.delete.
+        carrier = await _carrier(db, admin_user, f"MG3001{expected}")
+        token = await _member_token(
+            db, carrier, admin_user, "recruiter", f"recruiter{expected}@example.com"
+        )
+        kept = await _person(db, carrier)
+        old = await _person(
+            db, carrier, email="richard.p@gmail.com", status=archived_from
+        )
+        await driver_archive.archive(db, driver=old, actor=admin_user)
+        await db.commit()
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{kept.id}/merge",
+            json={"duplicate_id": old.id},
+            headers=_auth(token),
+        )
+
+        assert response.status_code == expected, response.text
+
     async def test_someone_holding_both_can_merge_a_driver_into_a_candidate(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
@@ -330,7 +364,7 @@ class TestMergeNeedsTheArchivePermissionOfBothRecords:
             db,
             carrier,
             email="richard.p@gmail.com",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
 
         response = await client.post(

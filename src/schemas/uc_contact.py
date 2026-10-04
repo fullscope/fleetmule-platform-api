@@ -61,7 +61,7 @@ class ContactRead(BaseModel):
     is_blocked: bool
     is_guest: bool
     # Populated by conversation endpoints when the linked driver is in a
-    # hiring-pipeline lifecycle stage (lead/screening/background_check/
+    # hiring-pipeline status (lead/screening/background_check/
     # offer/onboarding). Frontend uses it to show a "Candidate" badge.
     is_candidate: bool = False
     additional_attributes: dict

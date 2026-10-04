@@ -5,7 +5,7 @@ from typing import Any
 import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task, TaskStatus
 from fleetmule_core.models.uc_contact import UcContact
@@ -81,14 +81,14 @@ _CONVERSATION_RELATIONSHIP_FIELDS = {
     "members",
 }
 
-# Driver lifecycle stages that represent a candidate (in the hiring pipeline)
+# Driver statuses that represent a candidate (in the hiring pipeline)
 # vs. an onboarded driver. Mirrors the set used in documents/esign endpoints.
-_CANDIDATE_LIFECYCLE_STAGES = (
-    LifecycleStage.lead,
-    LifecycleStage.screening,
-    LifecycleStage.background_check,
-    LifecycleStage.offer,
-    LifecycleStage.onboarding,
+_CANDIDATE_STATUSES = (
+    DriverStatus.lead,
+    DriverStatus.screening,
+    DriverStatus.background_check,
+    DriverStatus.offer,
+    DriverStatus.onboarding,
 )
 
 # Maps the inbox-level channel categories the sidebar filters by onto the
@@ -104,13 +104,13 @@ _CHANNEL_FILTER_MAP: dict[str, tuple[str, ...]] = {
 async def _load_candidate_driver_ids(
     db: AsyncSession, driver_ids: list[int]
 ) -> set[int]:
-    """Return the subset of ``driver_ids`` whose lifecycle stage marks them
+    """Return the subset of ``driver_ids`` whose status marks them
     as a candidate (still in the hiring pipeline)."""
     if not driver_ids:
         return set()
     stmt = select(Driver.id).where(
         Driver.id.in_(driver_ids),
-        Driver.lifecycle_stage.in_(_CANDIDATE_LIFECYCLE_STAGES),
+        Driver.status.in_(_CANDIDATE_STATUSES),
     )
     result = await db.exec(stmt)
     return set(result.all())
@@ -129,7 +129,7 @@ async def _build_contact_read_single(
     db: AsyncSession, contact: UcContact
 ) -> ContactRead:
     """Build ContactRead for a single contact, looking up the linked driver's
-    lifecycle stage when present to populate ``is_candidate``."""
+    status when present to populate ``is_candidate``."""
     candidate_ids: set[int] = set()
     if contact.driver_id is not None:
         candidate_ids = await _load_candidate_driver_ids(db, [contact.driver_id])
@@ -536,14 +536,14 @@ def _filtered_conversation_stmt(
                     UcContact.is_guest.is_(False),
                     UcContact.driver_id.isnot(None),
                     UcContact.is_blocked.is_(False),
-                    Driver.lifecycle_stage.notin_(_CANDIDATE_LIFECYCLE_STAGES),
+                    Driver.status.notin_(_CANDIDATE_STATUSES),
                 )
             elif contact_type == "candidate":
                 stmt = stmt.join(Driver, UcContact.driver_id == Driver.id).where(
                     UcContact.is_guest.is_(False),
                     UcContact.driver_id.isnot(None),
                     UcContact.is_blocked.is_(False),
-                    Driver.lifecycle_stage.in_(_CANDIDATE_LIFECYCLE_STAGES),
+                    Driver.status.in_(_CANDIDATE_STATUSES),
                 )
             elif contact_type == "guest":
                 stmt = stmt.where(
@@ -611,9 +611,9 @@ async def list_conversations(
     contact_type filters by the associated contact:
       - "client": is_guest=False, carrier_id IS NOT NULL, driver_id IS NULL
       - "driver": is_guest=False, driver_id IS NOT NULL,
-                  driver.lifecycle_stage NOT IN (hiring stages)
+                  driver.status NOT IN (hiring stages)
       - "candidate": is_guest=False, driver_id IS NOT NULL,
-                     driver.lifecycle_stage IN (lead, screening,
+                     driver.status IN (lead, screening,
                      background_check, offer, onboarding)
       - "guest": is_guest=True
 

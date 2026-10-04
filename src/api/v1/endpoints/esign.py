@@ -2934,7 +2934,8 @@ async def _validate_link_entity(
     """
     from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.document import EntityType
-    from fleetmule_core.models.driver import LifecycleStage, Vehicle
+    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.services import driver_archive
 
     entity_model_map: dict[EntityType, type] = {
         EntityType.driver: Driver,
@@ -2968,18 +2969,11 @@ async def _validate_link_entity(
                 detail=f"{body.entity_type.value} with id {body.entity_id} not found for this client",
             )
 
-    # Validate entity_type matches the driver's lifecycle stage to prevent
+    # Validate entity_type matches the driver's status to prevent
     # documents being filed under the wrong type (which breaks migration and
     # frontend filtering).
     if body.entity_type in (EntityType.driver, EntityType.candidate):
-        candidate_stages = {
-            LifecycleStage.lead,
-            LifecycleStage.screening,
-            LifecycleStage.background_check,
-            LifecycleStage.offer,
-            LifecycleStage.onboarding,
-        }
-        is_candidate = getattr(entity, "lifecycle_stage", None) in candidate_stages
+        is_candidate = await driver_archive.filed_as(db, entity) == "candidate"
         if body.entity_type == EntityType.candidate and not is_candidate:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

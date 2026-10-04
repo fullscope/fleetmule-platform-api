@@ -87,7 +87,6 @@ async def _make_driver(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        status="active",
     )
     await d.save(db)
     return d
