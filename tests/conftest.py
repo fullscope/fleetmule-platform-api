@@ -33,6 +33,7 @@ from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.schemas.driver import CDLScanResult, DriverCreate
+from fleetmule_core.services.notification_service import notify_document_uploaded
 from httpx import ASGITransport, AsyncClient
 from moto import mock_aws
 from sqlalchemy import JSON, event
@@ -169,6 +170,17 @@ ENG907_IN_CORE = not DriverCreate.model_fields["email"].is_required()
 requires_eng907_core = pytest.mark.skipif(
     not ENG907_IN_CORE,
     reason="fleetmule-core pin predates ENG-907's release",
+)
+
+#: Whether the pinned ``fleetmule-core`` puts ``document_type`` / ``document_id``
+#: and the stage codes on the ``document_uploaded`` / ``candidate_stage_changed``
+#: events, and records a licence-mismatch refusal as ``screening_order_refused``
+#: (P4R-13). Keyed on the ``notify_document_uploaded`` signature. Delete it in
+#: the commit that moves the pin past that release.
+P4R13_IN_CORE = "document_id" in inspect.signature(notify_document_uploaded).parameters
+requires_p4r13_core = pytest.mark.skipif(
+    not P4R13_IN_CORE,
+    reason="fleetmule-core pin predates P4R-13's event payload enrichment",
 )
 
 #: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which

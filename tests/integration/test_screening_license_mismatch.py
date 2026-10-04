@@ -29,7 +29,7 @@ from fleetmule_core.services.psp_service.base import PspOrderResult  # noqa: E40
 from httpx import AsyncClient  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
-from tests.conftest import give_carrier_access  # noqa: E402
+from tests.conftest import give_carrier_access, requires_p4r13_core  # noqa: E402
 
 RECORD = "C2615706"  # typed on the record
 ON_CDL = "C2515706"  # read off the CDL image
@@ -259,3 +259,88 @@ class TestMvrLicenseCheck:
 
         assert resp.status_code == 200, resp.text
         assert fake_mvr.order_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# H-062 — the refusal is recorded as its own event, not as an order failure
+# ---------------------------------------------------------------------------
+
+
+async def _refusal_events(db: AsyncSession, carrier_id: int):
+    from fleetmule_core.models.domain_event import DomainEvent
+    from sqlmodel import select
+
+    rows = await db.exec(select(DomainEvent).where(DomainEvent.client_id == carrier_id))
+    return list(rows.all())
+
+
+class TestRefusalIsRecordedAsItsOwnEvent:
+    @requires_p4r13_core
+    @pytest.mark.asyncio
+    async def test_psp_refusal_records_screening_order_refused(
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token
+    ):
+        carrier, driver = await _setup(
+            db, admin_user, usdot="LIC952301", cdl_number=ON_CDL
+        )
+        mock_psp = MagicMock(order_psp=AsyncMock(return_value=_PSP_ORDER))
+        p1, p2, p3 = _psp_patches(mock_psp)
+        with p1, p2, p3:
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/run-psp",
+                headers=_auth(admin_token),
+            )
+
+        _assert_mismatch(resp, "PSP report")
+        events = await _refusal_events(db, carrier.id)
+        assert [e.event_type for e in events] == ["screening_order_refused"]
+        event = events[0]
+        assert event.entity_id == driver.id
+        assert event.actor_user_id == admin_user.id
+        assert event.payload["screening_type"] == "psp"
+        assert event.payload["reason"] == "license_mismatch"
+        assert event.payload["ordered_license_last4"] == RECORD[-4:]
+        assert RECORD not in str(event.payload)
+        assert ON_CDL not in str(event.payload)
+
+    @requires_p4r13_core
+    @pytest.mark.asyncio
+    async def test_mvr_refusal_names_the_provider(
+        self, client, db, admin_user, admin_token, fake_mvr
+    ):
+        carrier, driver = await _setup(
+            db, admin_user, usdot="LIC952302", cdl_number=ON_CDL
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/mvr/starpoint/order",
+            headers=_auth(admin_token),
+        )
+
+        _assert_mismatch(resp, "MVR")
+        (event,) = await _refusal_events(db, carrier.id)
+        assert event.event_type == "screening_order_refused"
+        assert event.payload["screening_type"] == "mvr"
+        assert event.payload["provider"] == "starpoint"
+
+    @requires_p4r13_core
+    @pytest.mark.asyncio
+    async def test_a_confirmed_order_records_no_refusal(
+        self, client, db, admin_user, admin_token, fake_mvr
+    ):
+        carrier, driver = await _setup(
+            db, admin_user, usdot="LIC952303", cdl_number=ON_CDL
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/run-mvr",
+            params={"confirm_license_number": "true"},
+            headers=_auth(admin_token),
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert [
+            e
+            for e in await _refusal_events(db, carrier.id)
+            if e.event_type == "screening_order_refused"
+        ] == []
