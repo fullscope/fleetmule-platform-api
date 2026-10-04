@@ -21,7 +21,6 @@ from fleetmule_core.models.document import DocumentStatus, EntityDocument
 from fleetmule_core.models.driver import (
     Driver,
     DriverStatus,
-    LifecycleStage,
     Vehicle,
     VehicleStatus,
 )
@@ -104,19 +103,17 @@ async def _make_driver(
     db: AsyncSession,
     client_id: int,
     *,
-    status: DriverStatus = DriverStatus.active,
     license_expiry: datetime | None = None,
     first_name: str = "Test",
     last_name: str = "Driver",
-    lifecycle_stage: LifecycleStage = LifecycleStage.lead,
+    status: DriverStatus = DriverStatus.lead,
 ) -> Driver:
     driver = Driver(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        status=status,
         license_expiry=license_expiry,
-        lifecycle_stage=lifecycle_stage,
+        status=status,
     )
     await driver.save(db)
     return driver
@@ -347,9 +344,8 @@ class TestCheckCdlExpiry:
         driver = await _make_driver(
             db,
             carrier.id,
-            status=DriverStatus.active,
             license_expiry=expiry,
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
 
         new_count, _ = await _check_cdl_expiry(db, carrier.id, driver)
@@ -372,9 +368,8 @@ class TestCheckCdlExpiry:
         driver = await _make_driver(
             db,
             carrier.id,
-            status=DriverStatus.active,
             license_expiry=expiry,
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
 
         new_count, _ = await _check_cdl_expiry(db, carrier.id, driver)
@@ -413,9 +408,8 @@ class TestCheckCdlExpiry:
         driver = await _make_driver(
             db,
             carrier.id,
-            status=DriverStatus.active,
             license_expiry=expiry,
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
 
         new_count, _ = await _check_cdl_expiry(db, carrier.id, driver)
@@ -858,7 +852,7 @@ class TestCheckDocumentExpiry:
         """Missing alert stays active when only a rejected doc exists."""
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880032")
-        driver = await _make_driver(db, carrier.id)
+        driver = await _make_driver(db, carrier.id, status=DriverStatus.active)
         category = doc_category("Medical card")
 
         missing_alert = await _make_alert(
@@ -1013,7 +1007,6 @@ class TestGenerateClientAlerts:
             db,
             carrier.id,
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         )
 
         await generate_client_alerts(carrier.id, db)
@@ -1063,7 +1056,6 @@ class TestGenerateClientAlerts:
             db,
             carrier.id,
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         )
 
         await generate_client_alerts(carrier.id, db)
@@ -1117,7 +1109,6 @@ class TestGenerateClientAlerts:
             db,
             carrier.id,
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         )
 
         # Display list (used by the frontend) includes the matching global.
@@ -1338,7 +1329,6 @@ class TestComplianceAlertDeduplication:
             db,
             carrier.id,
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
             license_expiry=datetime.now(UTC) + timedelta(days=10),
         )
 
@@ -1377,7 +1367,6 @@ class TestInactiveDriverSkipped:
             db,
             carrier.id,
             status=DriverStatus.inactive,
-            lifecycle_stage=LifecycleStage.active,  # explicitly active lifecycle to test status guard
             license_expiry=datetime.now(UTC) + timedelta(days=5),
         )
 
@@ -1404,7 +1393,6 @@ class TestInactiveDriverSkipped:
             db,
             carrier.id,
             status=DriverStatus.terminated,
-            lifecycle_stage=LifecycleStage.active,  # explicitly active lifecycle to test status guard
             license_expiry=datetime.now(UTC) - timedelta(days=30),  # already expired
         )
 

@@ -229,14 +229,14 @@ class AnalyticsOverview(SQLModel):
 
 
 class DriverPipelineStage(SQLModel):
-    """Driver count for a single lifecycle stage."""
+    """Driver count for a single status."""
 
     stage: str
     count: int
 
 
 class DriverPipelineResponse(SQLModel):
-    """Driver counts broken down by lifecycle stage."""
+    """Driver counts broken down by status."""
 
     stages: list[DriverPipelineStage]
     total: int

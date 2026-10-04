@@ -33,7 +33,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.esign import EsignStatus, EsignTemplate
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
@@ -123,7 +123,7 @@ async def _make_candidate(
         client_id=client_id,
         first_name="Hardening",
         last_name="Candidate",
-        lifecycle_stage=LifecycleStage.lead,
+        status=DriverStatus.lead,
     )
     await driver.save(db)
     return driver

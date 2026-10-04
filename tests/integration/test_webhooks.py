@@ -32,7 +32,7 @@ import pytest
 import pytest_asyncio
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -210,7 +210,7 @@ async def test_driver(db: AsyncSession, test_carrier: Client) -> Driver:
         email="john.doe@webhooktest.com",
         checkr_report_id="rpt_test123",
         mvr_order_id=_TW_ORDER_GUID,
-        lifecycle_stage=LifecycleStage.background_check,
+        status=DriverStatus.background_check,
     )
     await driver.save(db)
     return driver
@@ -916,7 +916,7 @@ class TestTazworksWebhook:
     ):
         """First completion of an in-flight MVR still auto-advances Screening."""
         await _enable_mvr_auto_advance(db, test_carrier)
-        test_driver.lifecycle_stage = LifecycleStage.screening
+        test_driver.status = DriverStatus.screening
         test_driver.mvr_status = "pending"
         test_driver.mvr_ordered_at = datetime.now(UTC) - timedelta(hours=2)
         test_driver.mvr_completed_at = None
@@ -926,7 +926,7 @@ class TestTazworksWebhook:
 
         await db.refresh(test_driver)
         assert test_driver.mvr_status == "clear"
-        assert test_driver.lifecycle_stage == LifecycleStage.background_check
+        assert test_driver.status == DriverStatus.background_check
         assert await _mvr_auto_advance_activities(db, test_driver.id)
 
     @pytest.mark.asyncio
@@ -942,7 +942,7 @@ class TestTazworksWebhook:
         The report must still be ingested; only the stage move is suppressed.
         """
         await _enable_mvr_auto_advance(db, test_carrier)
-        test_driver.lifecycle_stage = LifecycleStage.screening
+        test_driver.status = DriverStatus.screening
         test_driver.mvr_status = "pending"
         test_driver.mvr_ordered_at = datetime(2026, 6, 11, 18, 37, tzinfo=UTC)
         test_driver.mvr_completed_at = None
@@ -965,7 +965,7 @@ class TestTazworksWebhook:
         assert test_driver.mvr_completed_at is not None
         assert test_driver.mvr_report_document_id is not None
         # …but the candidate is not moved.
-        assert test_driver.lifecycle_stage == LifecycleStage.screening
+        assert test_driver.status == DriverStatus.screening
         assert await _mvr_auto_advance_activities(db, test_driver.id) == []
 
     @pytest.mark.asyncio
@@ -979,7 +979,7 @@ class TestTazworksWebhook:
         """Recruiter already moved the candidate after this order was placed."""
         await _enable_mvr_auto_advance(db, test_carrier)
         ordered_at = datetime.now(UTC) - timedelta(hours=2)
-        test_driver.lifecycle_stage = LifecycleStage.screening
+        test_driver.status = DriverStatus.screening
         test_driver.mvr_status = "pending"
         test_driver.mvr_ordered_at = ordered_at
         test_driver.mvr_completed_at = None
@@ -1003,7 +1003,7 @@ class TestTazworksWebhook:
         assert test_driver.mvr_status == "clear"
         assert test_driver.mvr_completed_at is not None
         assert test_driver.mvr_report_document_id is not None
-        assert test_driver.lifecycle_stage == LifecycleStage.screening
+        assert test_driver.status == DriverStatus.screening
         assert await _mvr_auto_advance_activities(db, test_driver.id) == []
 
 
@@ -1896,7 +1896,7 @@ class TestAccusourceWebhook:
             mvr_order_id=_AS_PROFILE_ID,
             mvr_provider="accusource",
             mvr_status="pending",
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver.save(db)
 
@@ -1959,7 +1959,7 @@ class TestAccusourceWebhook:
             email="grace@accusource.test",
             drug_test_status="scheduled",
             drug_test_notes={"provider": "accusource", "profile_id": _AS_PROFILE_ID},
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver.save(db)
 
@@ -2049,7 +2049,7 @@ class TestAccusourceWebhook:
             mvr_order_id=_AS_PROFILE_ID,
             mvr_provider="accusource",
             mvr_status="pending",
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver.save(db)
 
@@ -2102,7 +2102,7 @@ class TestAccusourceWebhook:
             mvr_order_id=_AS_PROFILE_ID,
             mvr_provider="accusource",
             mvr_status="pending",
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver.save(db)
 
@@ -2179,7 +2179,7 @@ class TestAccusourceWebhook:
             email="nourl@accusource.test",
             drug_test_status="scheduled",
             drug_test_notes={"provider": "accusource", "profile_id": _AS_PROFILE_ID},
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver.save(db)
 
@@ -2265,7 +2265,7 @@ class TestAccusourceWebhook:
             mvr_order_id=_AS_PROFILE_ID,
             mvr_provider="accusource",
             mvr_status="pending",
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver_a.save(db)
 
@@ -2277,7 +2277,7 @@ class TestAccusourceWebhook:
             mvr_order_id=_AS_PROFILE_ID,
             mvr_provider="accusource",
             mvr_status="pending",
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver_b.save(db)
 
@@ -2354,7 +2354,7 @@ class TestAccusourceWebhook:
             mvr_order_id=_AS_PROFILE_ID,
             mvr_provider="accusource",
             mvr_status="pending",
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver_a.save(db)
 
@@ -2368,7 +2368,7 @@ class TestAccusourceWebhook:
                 "provider": "accusource",
                 "profile_id": _AS_PROFILE_ID,
             },
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver_b.save(db)
 
@@ -2442,7 +2442,7 @@ class TestAccusourceWebhook:
             mvr_order_id=_AS_PROFILE_ID,
             mvr_provider="accusource",
             mvr_status="pending",
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver_a.save(db)
 
@@ -2454,7 +2454,7 @@ class TestAccusourceWebhook:
             mvr_order_id=_AS_PROFILE_ID,
             mvr_provider="accusource",
             mvr_status="pending",
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver_b.save(db)
 
@@ -2601,7 +2601,7 @@ class TestI3ScreenWebhook:
                 "provider": "i3screen",
                 "order_reference_number": f"{test_carrier.id}-ref",
             },
-            lifecycle_stage=LifecycleStage.background_check,
+            status=DriverStatus.background_check,
         )
         await driver.save(db)
         assert driver.id is not None

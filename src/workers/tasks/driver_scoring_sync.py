@@ -211,7 +211,7 @@ async def _recompute_batch() -> dict:
         counted as failed and the run continues with the next chunk instead
         of aborting.
     """
-    from fleetmule_core.models.driver import Driver
+    from fleetmule_core.models.driver import Driver, DriverStatus
     from fleetmule_core.services.driver_scoring_service import update_driver_all_scores
     from sqlmodel import select
 
@@ -219,9 +219,11 @@ async def _recompute_batch() -> dict:
 
     async with get_async_db() as db:
         # Load all non-archived drivers with their client_id for weight lookup.
-        # We purposely do NOT filter by lifecycle stage so that candidates in
+        # We purposely do NOT filter by status so that candidates in
         # the pipeline also get scores where data exists.
-        stmt = select(Driver.id, Driver.client_id).where(Driver.archived_at.is_(None))
+        stmt = select(Driver.id, Driver.client_id).where(
+            Driver.status != DriverStatus.archived
+        )
         result = await db.exec(stmt)
         driver_rows: list[tuple[int, int | None]] = list(result.all())
 

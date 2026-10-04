@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.pev import (
     PevAttempt,
@@ -59,7 +59,7 @@ async def _make_driver(
         client_id=client_id,
         first_name="Jane",
         last_name="Applicant",
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
         recruiter_user_id=recruiter_user_id,
     )
     await driver.save(db)

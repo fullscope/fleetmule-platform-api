@@ -20,7 +20,7 @@ from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import EntityDocument, EntityDocumentFile
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
@@ -63,7 +63,7 @@ async def _make_candidate_with_mvr_order(
     *,
     order_id: str = _ORDER_ID,
     last_name: str = "RefreshDriver",
-    lifecycle_stage: LifecycleStage = LifecycleStage.background_check,
+    status: DriverStatus = DriverStatus.background_check,
 ) -> Driver:
     driver = Driver(
         client_id=client_id,
@@ -71,7 +71,7 @@ async def _make_candidate_with_mvr_order(
         last_name=last_name,
         mvr_order_id=order_id,
         mvr_status="pending",
-        lifecycle_stage=lifecycle_stage,
+        status=status,
     )
     await driver.save(db)
     return driver
@@ -234,7 +234,7 @@ class TestRefreshMvrAttachesPdf:
             client_id=carrier.id,
             first_name="No",
             last_name="Order",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await driver.save(db)
 
@@ -422,7 +422,7 @@ class TestRefreshThenWebhookOrdering:
             carrier.id,
             order_id=_UUID_ORDER_ID,
             last_name="RaceWinner",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
 
         mock_mvr = MagicMock()
@@ -449,7 +449,7 @@ class TestRefreshThenWebhookOrdering:
 
         await db.refresh(candidate)
         assert candidate.mvr_completed_at is not None
-        assert candidate.lifecycle_stage == LifecycleStage.screening
+        assert candidate.status == DriverStatus.screening
 
         # 2. The provider callback for that same fresh order arrives afterwards.
         with (
@@ -487,7 +487,7 @@ class TestRefreshThenWebhookOrdering:
         assert resp.status_code == 200
 
         await db.refresh(candidate)
-        assert candidate.lifecycle_stage == LifecycleStage.background_check
+        assert candidate.status == DriverStatus.background_check
 
         result = await db.execute(
             select(CandidateActivity).where(
