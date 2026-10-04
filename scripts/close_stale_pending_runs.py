@@ -31,9 +31,9 @@ from src.services.stale_pending_runs import (  # noqa: E402
     close_stale_pending_runs,
     find_stale_pending_run_ids,
 )
-
-# Must stay above the 1 h coalesce countdown plus queueing delay.
-MIN_OLDER_THAN_HOURS = 1.5
+from src.settings.infra import (  # noqa: E402
+    MIN_STALE_PENDING_RUN_HOURS as MIN_OLDER_THAN_HOURS,
+)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

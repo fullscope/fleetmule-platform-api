@@ -3,6 +3,12 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings
 
+#: Floor, in hours, for how old a pending scheduled run must be before it may be
+#: closed as stale. Above the 1 h LLM coalesce countdown plus queueing delay.
+#: Shared by the ``STALE_PENDING_RUN_HOURS`` setting and
+#: ``scripts/close_stale_pending_runs.py`` so the two cannot drift.
+MIN_STALE_PENDING_RUN_HOURS = 1.5
+
 
 class FmcsaClearinghouseServiceSettings(BaseModel):
     headless: bool = True
@@ -98,7 +104,7 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     # queueing delay. See sweep_stale_pending_runs (P4R-08).
     STALE_PENDING_RUN_HOURS: float = Field(
         default=6.0,
-        gt=1.0,
+        ge=MIN_STALE_PENDING_RUN_HOURS,
         description=(
             "Age in hours after which a still-pending scheduled run is closed "
             "as failed by the pending sweeper."
