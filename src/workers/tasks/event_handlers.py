@@ -63,6 +63,10 @@ class HandlerContext:
         self.carrier = carrier
 
 
+#: The only event that means "the order itself did not go through" (P4R-12 emits it).
+ORDER_FAILED_EVENT_TYPE = "screening_order_failed"
+
+
 async def _candidate(db: AsyncSession, event: DomainEvent) -> Driver | None:
     """The driver an event is about, if it is about one and they still exist."""
     if event.entity_type != "driver" or event.entity_id is None:
@@ -247,7 +251,22 @@ async def order_failed_task(db: AsyncSession, ctx: HandlerContext) -> HandlerRes
     Carries the provider's own reason where the event has one: "the MVR order
     failed" sends somebody looking, and "the MVR order failed: invalid license
     number" tells them what to fix.
+
+    Acts **only** on ``screening_order_failed``. The ``*_completed`` events this
+    trigger was first subscribed to carry ``passed=False`` for a *flagged*
+    result (MVR "consider", Clearinghouse "prohibited") — the order succeeded
+    and ``screening_ai_review`` owns the review task — so treating them as a
+    failed order told recruiters to re-run an order that had worked (P4R-02).
+    Until P4R-12 emits the honest event, real order failures (MVR webhook
+    cancelled/error, Starpoint TTL expiry) open no task here: they still get
+    the "flagged" bell, and that gap is accepted. The ENG-952 licence-mismatch
+    refusal is a separate case (H-062) and is not handled here.
     """
+    if ctx.event.event_type != ORDER_FAILED_EVENT_TYPE:
+        return HandlerResult(
+            created=0, skipped="screening result event, not an order failure"
+        )
+
     driver = await _candidate(db, ctx.event)
     if driver is None:
         return HandlerResult(created=0, skipped="no candidate")
