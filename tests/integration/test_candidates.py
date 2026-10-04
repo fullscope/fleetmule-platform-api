@@ -2056,7 +2056,7 @@ class TestCandidateRecruiterAssignment:
         body = resp.json()
         assert body["phone"] == "3125550188"
         assert body.get("email") is None
-        assert body["lifecycle_stage"] == "lead"
+        assert body["status"] == "lead"
 
     @pytest.mark.asyncio
     async def test_update_clears_recruiter_when_set_to_null(
