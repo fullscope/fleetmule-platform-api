@@ -29,6 +29,7 @@ import structlog
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.task import Task, TaskPriority
 from fleetmule_core.services import agent_task_service
+from fleetmule_core.services.assignee_resolver import Capability, resolve_assignee
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -137,12 +138,19 @@ async def _create_task_if_not_exists(
             )
             return
 
-        assignee_ids = await agent_task_service.interim_assignee_ids(
-            db, client_id=client_id, preferred_user_id=actor_id
+        # The terminating user is the explicit owner while still eligible on
+        # the carrier; otherwise the resolver (driver's last actor, carrier
+        # admin, owner). ``create_or_touch`` creates the task in its own
+        # savepoint and tells each assignee once, so a failing task or
+        # notification leaves the termination in the caller's transaction intact.
+        assignment = await resolve_assignee(
+            db,
+            carrier_id=client_id,
+            entity_type="driver",
+            entity_id=driver_id,
+            capability=Capability.general,
+            explicit_owner_ids=[actor_id] if actor_id is not None else None,
         )
-        # ``create_or_touch`` and ``notify_assignees`` each run their writes in
-        # their own savepoint, so one task or one notification failing leaves
-        # the other, and the termination in the caller's transaction, intact.
         task, created = await agent_task_service.create_or_touch(
             db,
             client_id=client_id,
@@ -152,12 +160,11 @@ async def _create_task_if_not_exists(
             module=_TERMINATION_TASK_MODULE,
             linked_entity_type="driver",
             linked_entity_id=driver_id,
-            assignee_ids=assignee_ids,
+            assignment=assignment,
             priority=priority,
             source_row=f"driver:{driver_id}:terminated",
         )
-        if created:
-            await agent_task_service.notify_assignees(db, task=task)
+        assignee_ids = task.assignee_ids
 
         if not assignee_ids:
             logger.warning(

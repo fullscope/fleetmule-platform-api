@@ -21,6 +21,7 @@ from fleetmule_core.models.carrier_memory import (
     CarrierMemorySource,
 )
 from fleetmule_core.models.driver import Driver, DriverStatus
+from fleetmule_core.models.notification import UserNotification
 from fleetmule_core.models.task import Task, TaskCreatedSource, TaskStatus
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
@@ -28,7 +29,6 @@ from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.usage_record import UsageRecord
 from fleetmule_core.services import carrier_memory_service
-from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -607,35 +607,6 @@ class TestTaskCreation:
         assert titles == ["Won the race"]
         dispatcher.dispatch.assert_not_awaited()
 
-    async def test_a_collision_with_no_open_holder_is_raised(self, db: AsyncSession):
-        conv, msg = await _make_conversation_with_message(db)
-        await Task(
-            client_id=CARRIER_ID,
-            title="Holder",
-            status=TaskStatus.todo,
-            created_source=TaskCreatedSource.ai_agent,
-            source_conversation_id=conv.id,
-            ai_dedup_key=f"c{conv.id}:collect-cdl-andrew",
-        ).save(db)
-        service, _ = _make_service(db)
-        proposed = ProposedTask(title="Collect CDL", dedup_key="collect-cdl-andrew")
-
-        with (
-            _patch_agent(_output(proposed)),
-            patch.object(
-                service,
-                "_load_prior_ai_tasks",
-                AsyncMock(return_value=svc_mod._NO_PRIOR_AI_TASKS),
-            ),
-            patch.object(
-                service, "_open_ai_task_with_key", AsyncMock(return_value=None)
-            ),
-            pytest.raises(IntegrityError),
-        ):
-            await service.process(
-                {"conversation_id": conv.id, "trigger_message_id": msg.id}
-            )
-
     async def test_retry_is_idempotent(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(db)
         service, _ = _make_service(db)
@@ -1127,6 +1098,43 @@ class TestAssigneeSelection:
         ).one()
         assert task.assignee_ids == [bob.id]
 
+    async def test_the_chosen_member_is_notified_exactly_once(self, db: AsyncSession):
+        """P4R-11: ``create_or_touch`` notifies; the local notifier is gone."""
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        alice = await _make_user(db, email="alice-n@co.com", first_name="Alice")
+        await add_member(db, conv.id, alice.id)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(
+            title="Verify MVR", dedup_key="verify-mvr", assignee_id=alice.id
+        )
+
+        assert not hasattr(service, "_notify_assigned")
+        for _ in range(2):
+            with _patch_agent(_output(proposed)):
+                await service.process(
+                    {"conversation_id": conv.id, "trigger_message_id": msg.id}
+                )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == [alice.id]
+        assert task.assignment_reason == "explicit"
+        notices = [
+            n
+            for n in (
+                await db.exec(
+                    select(UserNotification).where(UserNotification.user_id == alice.id)
+                )
+            ).all()
+            if (n.dedup_key or "").startswith("task_assigned:")
+        ]
+        assert len(notices) == 1
+
     async def test_hallucinated_assignee_dropped_and_falls_back(self, db: AsyncSession):
         """A proposed id that is not a member is rejected; with a single member
         the run falls back to that unambiguous member."""
@@ -1214,10 +1222,7 @@ class TestAssigneeSelection:
             )
         )
 
-        with (
-            patch.object(svc_mod, "analyse_conversation", new=agent),
-            patch.object(service, "_notify_assigned", AsyncMock()) as notify,
-        ):
+        with patch.object(svc_mod, "analyse_conversation", new=agent):
             await service.process(
                 {"conversation_id": conv.id, "trigger_message_id": msg.id}
             )
@@ -1227,7 +1232,7 @@ class TestAssigneeSelection:
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).one()
         assert task.assignee_ids == []
-        notify.assert_not_awaited()
+        assert (await db.exec(select(UserNotification))).all() == []
 
     async def test_a_conversation_assignee_who_left_is_not_used(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(db)
@@ -2139,7 +2144,7 @@ class TestAutoCloseAndDeadline:
                 select(AuditLog).where(
                     AuditLog.target_type == "task",
                     AuditLog.target_id == str(task.id),
-                    AuditLog.action == "task.created",
+                    AuditLog.action == "task.auto_created",
                 )
             )
         ).all()

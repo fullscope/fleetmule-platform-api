@@ -35,8 +35,11 @@ from fleetmule_core.models.scheduled_task import ScheduledTask
 from fleetmule_core.schemas.candidate_readiness import next_action_for
 from fleetmule_core.schemas.pipeline import STEP_LABELS
 from fleetmule_core.services import agent_task_service, notification_service
+from fleetmule_core.services.assignee_resolver import Capability, resolve_assignee
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
+
+from src.services import agent_work
 
 logger = structlog.get_logger()
 
@@ -159,6 +162,7 @@ async def hiring_step_blocked_post(
         db=db,
     )
 
+    assignment = await agent_work.candidate_assignment(db, driver=driver)
     _task, created = await agent_task_service.create_or_touch(
         db,
         client_id=ctx.event.client_id,
@@ -168,6 +172,7 @@ async def hiring_step_blocked_post(
         module="hiring",
         linked_entity_type="driver",
         linked_entity_id=driver.id,
+        assignment=assignment,
         source_row=f"domain_event:{ctx.event.id}",
     )
 
@@ -195,6 +200,13 @@ async def document_renewal_task(db: AsyncSession, ctx: HandlerContext) -> Handle
         return HandlerResult(created=0, skipped="not a document event")
 
     label = ctx.event.entity_name or f"Document #{document_id}"
+    assignment = await resolve_assignee(
+        db,
+        carrier_id=ctx.event.client_id,
+        entity_type="document",
+        entity_id=document_id,
+        capability=Capability.documents,
+    )
     _task, created = await agent_task_service.create_or_touch(
         db,
         client_id=ctx.event.client_id,
@@ -207,6 +219,7 @@ async def document_renewal_task(db: AsyncSession, ctx: HandlerContext) -> Handle
         module="documents",
         linked_entity_type="document",
         linked_entity_id=document_id,
+        assignment=assignment,
         source_row=f"domain_event:{ctx.event.id}",
     )
     return HandlerResult(created=int(created))
@@ -231,6 +244,7 @@ async def candidate_stall_task(db: AsyncSession, ctx: HandlerContext) -> Handler
     step_label = STEP_LABELS.get(step_id, step_id.replace("_", " ").title())
 
     year, week, _ = _occurred(ctx.event).isocalendar()
+    assignment = await agent_work.candidate_assignment(db, driver=driver)
     _task, created = await agent_task_service.create_or_touch(
         db,
         client_id=ctx.event.client_id,
@@ -244,6 +258,7 @@ async def candidate_stall_task(db: AsyncSession, ctx: HandlerContext) -> Handler
         module="hiring",
         linked_entity_type="driver",
         linked_entity_id=driver.id,
+        assignment=assignment,
         source_row=f"domain_event:{ctx.event.id}",
     )
     return HandlerResult(created=int(created))
@@ -288,6 +303,7 @@ async def order_failed_task(db: AsyncSession, ctx: HandlerContext) -> HandlerRes
     # is how the screen and the task start disagreeing.
     detail = next_action_for(reason) if reason else ""
 
+    assignment = await agent_work.candidate_assignment(db, driver=driver)
     _task, created = await agent_task_service.create_or_touch(
         db,
         client_id=ctx.event.client_id,
@@ -306,6 +322,7 @@ async def order_failed_task(db: AsyncSession, ctx: HandlerContext) -> HandlerRes
         module="hiring",
         linked_entity_type="driver",
         linked_entity_id=driver.id,
+        assignment=assignment,
         source_row=f"domain_event:{ctx.event.id}",
     )
     return HandlerResult(created=int(created))
