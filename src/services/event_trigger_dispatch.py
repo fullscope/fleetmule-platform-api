@@ -97,6 +97,36 @@ class Dispatch:
     cooldown_key: str | None = None
 
 
+#: Compare-and-delete: remove the key only while it still holds *ARGV[1]*.
+#: One round trip, atomic on the server, so a holder that changed between our
+#: read and our delete is never removed.
+_CAS_DELETE_LUA = (
+    "if redis.call('get',KEYS[1])==ARGV[1] then "
+    "return redis.call('del',KEYS[1]) else return 0 end"
+)
+
+
+async def _delete_if_holder(redis: Any, key: str, holder: int | str) -> bool:
+    """Delete *key* only if its value is still *holder*. Atomic where it can be.
+
+    Uses the Lua script above. Only when the client has no ``eval`` at all (a
+    minimal stand-in) does it fall back to GET-then-DEL, which has a race
+    window; real Redis clients always take the atomic path. Connection errors
+    propagate to the caller, which treats the release as best effort.
+    """
+    try:
+        deleted = await redis.eval(_CAS_DELETE_LUA, 1, key, str(holder))
+    except (AttributeError, NotImplementedError):
+        raw = await redis.get(key)
+        if isinstance(raw, bytes):
+            raw = raw.decode()
+        if raw is not None and str(raw) == str(holder):
+            await redis.delete(key)
+            return True
+        return False
+    return deleted == 1
+
+
 async def release_cooldowns(
     redis: Any | None, dispatches: list[Dispatch] | list[tuple[str, int]]
 ) -> None:
@@ -114,11 +144,7 @@ async def release_cooldowns(
         if not key:
             continue
         try:
-            raw = await redis.get(key)
-            if isinstance(raw, bytes):
-                raw = raw.decode()
-            if raw is not None and str(raw) == str(run_id):
-                await redis.delete(key)
+            await _delete_if_holder(redis, key, run_id)
         except Exception:
             logger.warning("event_trigger_cooldown_release_failed", key=key)
 
@@ -367,7 +393,9 @@ async def _dispatch_event(
                     holder_run_id=holder,
                 )
                 try:
-                    await redis.delete(key)
+                    # Only the stale holder read above: if another run took
+                    # the window since, its key is not ours to remove.
+                    await _delete_if_holder(redis, key, holder)
                 except Exception:
                     logger.warning("event_trigger_cooldown_release_failed", key=key)
                 got, holder = await _acquire(

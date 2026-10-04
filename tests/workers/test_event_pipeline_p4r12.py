@@ -59,8 +59,33 @@ class FakeRedis:
     async def delete(self, key):
         self.data.pop(key, None)
 
+    async def eval(self, script, numkeys, *keys_and_args):
+        """The compare-and-delete script, evaluated natively (no Lua here)."""
+        assert "redis.call('del'" in script and numkeys == 1
+        key, expected = keys_and_args
+        if self.data.get(key) == expected:
+            del self.data[key]
+            return 1
+        return 0
+
     async def aclose(self):
         pass
+
+
+class NoEvalRedis(FakeRedis):
+    """A client without ``eval``: exercises the non-atomic fallback."""
+
+    def __getattribute__(self, name):
+        if name == "eval":
+            raise AttributeError(name)
+        return super().__getattribute__(name)
+
+
+class EvalOnlyRedis(FakeRedis):
+    """GET/DELETE are forbidden: release must go through the one script."""
+
+    async def delete(self, key):
+        raise AssertionError("release used a plain DELETE")
 
 
 async def _runs(db: AsyncSession, task: ScheduledTask) -> list[ScheduledTaskRun]:
@@ -642,3 +667,80 @@ class TestDailyCapLoggedOncePerTriggerDay:
         assert kw["carrier_id"] == carrier.id
         assert kw["trigger_key"] == "cap_probe"
         assert kw["count"] == 1 and kw["cap"] == 1
+
+
+class TestCooldownReleaseIsAtomic:
+    async def test_release_goes_through_the_compare_and_delete_script(self):
+        from src.services.event_trigger_dispatch import release_cooldowns
+
+        redis = EvalOnlyRedis()
+        redis.data["k"] = "5"
+        await release_cooldowns(redis, [("k", 5)])
+        assert redis.data == {}
+
+    async def test_release_leaves_a_changed_holder_alone(self):
+        from src.services.event_trigger_dispatch import release_cooldowns
+
+        redis = EvalOnlyRedis()
+        redis.data["k"] = "9"
+        await release_cooldowns(redis, [("k", 5)])
+        assert redis.data == {"k": "9"}
+
+    async def test_fallback_without_eval_still_compares_the_holder(self):
+        from src.services.event_trigger_dispatch import release_cooldowns
+
+        redis = NoEvalRedis()
+        redis.data["k"] = "7"
+        await release_cooldowns(redis, [("k", 5)])
+        assert redis.data == {"k": "7"}
+        await release_cooldowns(redis, [("k", 7)])
+        assert redis.data == {}
+
+    async def test_a_redis_error_during_release_is_swallowed(self):
+        from unittest.mock import AsyncMock
+
+        from src.services.event_trigger_dispatch import release_cooldowns
+
+        redis = AsyncMock()
+        redis.eval.side_effect = ConnectionError("down")
+        await release_cooldowns(redis, [("k", 5)])  # must not raise
+
+    async def test_takeover_deletes_only_the_stale_holder_it_read(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        task = await _trigger(
+            db, carrier, mode="llm", handler=None, cooldown_seconds=600
+        )
+        event = await _event(db, carrier)
+        key = f"event_agent:{task.id}:driver:42"
+        redis = EvalOnlyRedis()
+        redis.data[key] = "987654"  # stale: no such run
+        real_eval = redis.eval
+
+        async def racing_eval(script, numkeys, k, expected):
+            # Another worker takes the window between our read and our delete.
+            redis.data[k] = "555555"
+            return await real_eval(script, numkeys, k, expected)
+
+        redis.eval = racing_eval
+        out = await dispatch_event(
+            db, event, redis=redis, carrier_settings=carrier.settings
+        )
+        assert out == [], "took over a window another run had just claimed"
+        assert redis.data[key] == "555555"
+        runs = await _runs(db, task)
+        assert runs[0].output_data["coalesced_into_run_id"] == 555555
+
+    async def test_takeover_works_without_eval(self, db: AsyncSession):
+        carrier = await _carrier(db)
+        task = await _trigger(
+            db, carrier, mode="llm", handler=None, cooldown_seconds=600
+        )
+        event = await _event(db, carrier)
+        redis = NoEvalRedis()
+        redis.data[f"event_agent:{task.id}:driver:42"] = "987654"
+        out = await dispatch_event(
+            db, event, redis=redis, carrier_settings=carrier.settings
+        )
+        assert len(out) == 1
