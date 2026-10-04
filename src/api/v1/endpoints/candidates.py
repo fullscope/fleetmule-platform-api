@@ -580,8 +580,16 @@ async def _get_active_datatruck_integration(
 
 
 async def _persist_progress(candidate, app, db: AsyncSession) -> None:
-    """Recalculate application progress and persist it on the candidate."""
+    """Recalculate application progress and persist it on the candidate.
+
+    While the driver is still filling in their application on the driver
+    portal, the portal's number is how close they are to applying, and an
+    edit made here must not knock it back to what the carrier's own copy
+    holds — so the higher of the two stands until the portal reports again.
+    """
     progress, _, _ = app.get_progress()
+    if candidate.portal_progress:
+        progress = max(progress, candidate.portal_progress.get("progress") or 0)
     candidate.application_progress = progress
     await candidate.save(db)
 
@@ -1681,6 +1689,7 @@ async def get_candidate_application(
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
     res["driving_experience"] = [x.model_dump() for x in app.driving_experience]
+    res["portal_progress"] = _portal_progress(candidate)
 
     return res
 
@@ -1823,12 +1832,30 @@ def _ssn_last_four(raw: str | None) -> str | None:
     return digits[-4:] if len(digits) >= 4 else None
 
 
-def _build_application_response(app) -> dict:
+def _portal_progress(candidate) -> dict | None:
+    """The driver portal's progress snapshot, in this API's field names.
+
+    Which application questions a portal applicant has answered so far —
+    booleans, never the answers (core ``driver_application_progress_service``).
+    Core reports the SSN as ``ssn``; this API only ever exposes its last four,
+    so the flag goes under that name, beside the field it describes.
+    """
+    progress = candidate.portal_progress
+    if not progress:
+        return None
+    fields = dict(progress.get("fields") or {})
+    if "ssn" in fields:
+        fields["ssn_last_four"] = fields.pop("ssn")
+    return {**progress, "fields": fields}
+
+
+def _build_application_response(app, candidate) -> dict:
     """Build the standard application response dict."""
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
     res["ssn_last_four"] = _ssn_last_four(app.ssn_decrypted)
     for _, _, rel_attr in COLLECTION_MAP.values():
         res[rel_attr] = [x.model_dump() for x in getattr(app, rel_attr)]
+    res["portal_progress"] = _portal_progress(candidate)
     return res
 
 
@@ -1872,7 +1899,7 @@ async def update_candidate_application(
 
     if not data:
         await db.refresh(app, ["driving_experience"])
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
 
     # Build change diff for audit
     changes = {}
@@ -1918,7 +1945,7 @@ async def update_candidate_application(
         await activity.save(db)
 
     await db.refresh(app, ["driving_experience"])
-    return _build_application_response(app)
+    return _build_application_response(app, candidate)
 
 
 @internal_router.post(
@@ -1986,7 +2013,7 @@ async def add_application_entry(
 
     try:
         await db.refresh(app, ["driving_experience"])
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
     except Exception:
         # PEV sub-operations may have left the DB transaction in a failed
         # state (InFailedSQLTransactionError).  Roll back the broken
@@ -2003,7 +2030,7 @@ async def add_application_entry(
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
 
 
 @internal_router.put(
@@ -2064,7 +2091,7 @@ async def update_application_entry(
 
     try:
         await db.refresh(app, ["driving_experience"])
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
     except Exception:
         # PEV sub-operations may have left the DB transaction in a failed
         # state (InFailedSQLTransactionError).  Roll back the broken
@@ -2079,7 +2106,7 @@ async def update_application_entry(
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
 
 
 @internal_router.delete(
@@ -2169,7 +2196,7 @@ async def delete_application_entry(
 
     try:
         await db.refresh(app, ["driving_experience"])
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
     except Exception:
         logger.warning(
             "delete_application_entry_refresh_failed_rolling_back",
@@ -2180,7 +2207,7 @@ async def delete_application_entry(
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
 
 
 @export_router.get(

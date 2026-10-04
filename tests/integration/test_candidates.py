@@ -1919,6 +1919,101 @@ class TestGetCandidateApplicationSsnLastFour:
 
 
 # ---------------------------------------------------------------------------
+# Driver portal progress before submission (ENG-924)
+# ---------------------------------------------------------------------------
+
+_PORTAL_PROGRESS = {
+    "progress": 62,
+    "fields": {"first_name": True, "ssn": True, "has_felony": False},
+    "employment_history": False,
+    "address_history": True,
+    "started_at": "2026-10-01T12:00:00+00:00",
+    "updated_at": "2026-10-02T08:30:00+00:00",
+}
+
+
+class TestCandidateApplicationPortalProgress:
+    """GET/PATCH .../candidates/{candidate_id}/application carry the portal's
+    filled/not-filled snapshot while the driver has not applied."""
+
+    @pytest.mark.asyncio
+    async def test_get_returns_the_snapshot_in_this_apis_field_names(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PRT100001")
+        driver, _app = await _make_candidate_with_application(db, c.id)
+        driver.portal_progress = _PORTAL_PROGRESS
+        await driver.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        progress = resp.json()["portal_progress"]
+        assert progress["progress"] == 62
+        assert progress["fields"] == {
+            "first_name": True,
+            "ssn_last_four": True,
+            "has_felony": False,
+        }
+        assert progress["employment_history"] is False
+        assert progress["address_history"] is True
+        assert progress["started_at"].startswith("2026-10-01")
+
+    @pytest.mark.asyncio
+    async def test_get_returns_null_for_a_candidate_never_on_the_portal(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PRT100002")
+        driver, _app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["portal_progress"] is None
+
+    @pytest.mark.asyncio
+    async def test_an_edit_keeps_the_portal_progress_and_its_number(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A recruiter's edit does not knock the driver's progress back to
+        what the carrier's own, mostly empty, copy scores."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PRT100003")
+        driver, _app = await _make_candidate_with_application(db, c.id)
+        driver.portal_progress = _PORTAL_PROGRESS
+        driver.application_progress = 62
+        await driver.save(db)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"phone": "5551234567"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["portal_progress"]["progress"] == 62
+        await db.refresh(driver)
+        assert driver.application_progress == 62
+
+
+# ---------------------------------------------------------------------------
 # Recruiter assignment + filtering
 # ---------------------------------------------------------------------------
 
