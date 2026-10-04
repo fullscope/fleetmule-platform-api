@@ -385,7 +385,42 @@ async def start_universal_application(
         )
         await dup_activity.save(db)
 
+    await _announce_new_lead(db, driver)
+
     return {"application_token": driver.application_token}
+
+
+async def _announce_new_lead(db: AsyncSession, driver: Driver) -> None:
+    """Tell the carrier's hiring team a lead started an application.
+
+    Best-effort, after the lead has committed, and in a savepoint: the lead
+    exists whatever happens here, and a failed notice rolls back only itself —
+    it must neither 500 the request nor take anything else with it.
+    """
+    from fleetmule_core.services import notification_service
+
+    driver_id = driver.id
+    client_id = driver.client_id
+    try:
+        async with db.begin_nested():
+            await notification_service.notify_lead_created(
+                client_id=client_id,
+                candidate_id=driver_id,
+                candidate_name=f"{driver.first_name} {driver.last_name}",
+                db=db,
+                intake="universal_link",
+                # This form asks no pre-qualification questions.
+                prequal_summary=None,
+                prequal_mismatch_count=None,
+            )
+        await db.commit()
+    except Exception:
+        logger.warning(
+            "lead_created_notification_failed",
+            driver_id=driver_id,
+            client_id=client_id,
+            exc_info=True,
+        )
 
 
 @router.get("/apply/{token}")
