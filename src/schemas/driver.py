@@ -60,7 +60,6 @@ class PossibleDuplicateRead(BaseModel):
     last_name: str
     email: str | None = None
     license_number: str | None = None
-    lifecycle_stage: str | None = None
     status: str | None = None
     created_at: datetime | None = None
     #: Stable keys explaining the match: ``driver_account``, ``email``,

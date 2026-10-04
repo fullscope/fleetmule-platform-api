@@ -52,7 +52,6 @@ async def _make_driver(
     license_number: str | None = None,
     date_of_birth: date | None = None,
     status: str = "active",
-    lifecycle_stage: str = "active",
     archived: bool = False,
 ) -> Driver:
     """Create and persist a minimal driver under the given carrier."""
@@ -66,9 +65,7 @@ async def _make_driver(
         phone=phone,
         license_number=license_number,
         date_of_birth=date_of_birth,
-        status=status,
-        lifecycle_stage=lifecycle_stage,
-        archived_at=datetime.now(UTC) if archived else None,
+        status="archived" if archived else status,
     )
     await driver.save(db)
     return driver
@@ -856,7 +853,7 @@ class TestSearchResultShape:
         admin_user: User,
         admin_token: str,
     ):
-        """Driver result contains entity_type, title, status, lifecycle_stage, and url."""
+        """Driver result contains entity_type, title, status, status, and url."""
         carrier = await _make_carrier(db, usdot="9950001")
         await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(
@@ -867,7 +864,6 @@ class TestSearchResultShape:
             license_number="LIC9999",
             email="shape@test.com",
             status="active",
-            lifecycle_stage="active",
         )
 
         response = await client.get(
@@ -885,7 +881,6 @@ class TestSearchResultShape:
         assert result["entity_type"] == "driver"
         assert "Shape" in result["title"] and "Test" in result["title"]
         assert result["status"] == "active"
-        assert result["lifecycle_stage"] == "active"
         assert f"/carriers/{carrier.id}/drivers/" in result["url"]
         assert "archived" in result
 
@@ -897,7 +892,7 @@ class TestSearchResultShape:
         admin_user: User,
         admin_token: str,
     ):
-        """Vehicle result contains entity_type, title, status, url, and no lifecycle_stage."""
+        """Vehicle result contains entity_type, title, status, url, and no status."""
         carrier = await _make_carrier(db, usdot="9950002")
         await _give_carrier_access(db, admin_user, carrier)
         await _make_vehicle(
@@ -926,7 +921,6 @@ class TestSearchResultShape:
         assert result["entity_type"] == "vehicle"
         assert "SHAPE-V1" in result["title"]
         assert result["status"] == "active"
-        assert result["lifecycle_stage"] is None
         assert f"/carriers/{carrier.id}/vehicles/" in result["url"]
         assert "archived" in result
 

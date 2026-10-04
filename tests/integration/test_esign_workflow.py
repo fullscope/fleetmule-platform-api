@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignArtifact,
@@ -58,10 +58,9 @@ class TestEsignAgreementCreation:
             first_name="John",
             last_name="Doe",
             email="john@example.com",
-            status="active",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )
@@ -118,10 +117,9 @@ class TestEsignAgreementCreation:
             first_name="Jane",
             last_name="Smith",
             email="jane@example.com",
-            status="active",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )
@@ -174,10 +172,9 @@ class TestEsignAgreementCreation:
             first_name="Bob",
             last_name="Builder",
             email="bob@example.com",
-            status="active",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )
@@ -1464,10 +1461,9 @@ class TestAgreementNameField:
             first_name="Named",
             last_name="Driver",
             email="named@example.com",
-            status="active",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )
@@ -1521,10 +1517,9 @@ class TestAgreementNameField:
             first_name="Default",
             last_name="Driver",
             email="default@example.com",
-            status="active",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )
@@ -2156,10 +2151,9 @@ class TestSendPreviewEndpoint:
             first_name="Alice",
             last_name="Wonder",
             email="alice@example.com",
-            status="active",
             driver_type="company",
             has_password=True,
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
             contact_attempts=0,
             application_progress=0,
         )

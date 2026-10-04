@@ -33,7 +33,7 @@ from fleetmule_core.models.driver import (  # noqa: E402
     ApplicationConsentStatus,
     ApplicationStatus,
     Driver,
-    LifecycleStage,
+    DriverStatus,
 )
 from fleetmule_core.models.driver_application import DriverApplication  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
@@ -91,7 +91,7 @@ async def prepare(
                 select(Driver)
                 .where(
                     Driver.client_id == client_id,
-                    Driver.lifecycle_stage == LifecycleStage.background_check,
+                    Driver.status == DriverStatus.background_check,
                 )
                 .order_by(Driver.id)
                 .limit(1)
@@ -108,7 +108,7 @@ async def prepare(
             if not driver:
                 raise SystemExit(f"No candidates for carrier {client_id}")
 
-        driver.lifecycle_stage = LifecycleStage.background_check
+        driver.status = DriverStatus.background_check
         driver.date_of_birth = driver.date_of_birth or date(1988, 6, 15)
         driver.license_number = driver.license_number or f"OH{driver.id:07d}"
         driver.license_state = (driver.license_state or "OH").upper()[:2]
@@ -182,7 +182,7 @@ async def prepare(
         print(
             f"Prepared candidate id={driver.id} "
             f"{driver.first_name} {driver.last_name} "
-            f"stage={driver.lifecycle_stage} "
+            f"stage={driver.status} "
             f"dl={driver.license_number}/{driver.license_state} "
             f"consent=drug+fcra providers={providers}"
         )

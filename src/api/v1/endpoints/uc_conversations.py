@@ -5,7 +5,7 @@ from typing import Any
 import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task, TaskStatus
 from fleetmule_core.models.uc_contact import UcContact
@@ -78,36 +78,41 @@ _CONVERSATION_RELATIONSHIP_FIELDS = {
     "members",
 }
 
-# Driver lifecycle stages that represent a candidate (in the hiring pipeline)
+# Driver statuses that represent a candidate (in the hiring pipeline)
 # vs. an onboarded driver. Mirrors the set used in documents/esign endpoints.
-_CANDIDATE_LIFECYCLE_STAGES = (
-    LifecycleStage.lead,
-    LifecycleStage.screening,
-    LifecycleStage.background_check,
-    LifecycleStage.offer,
-    LifecycleStage.onboarding,
+_CANDIDATE_STATUSES = (
+    DriverStatus.lead,
+    DriverStatus.screening,
+    DriverStatus.background_check,
+    DriverStatus.offer,
+    DriverStatus.onboarding,
 )
 
-# Maps the inbox-level channel categories the sidebar filters by onto the
-# granular per-message ``ChannelType`` values. "phone" spans both SMS and
-# voice calls.
+# Maps the ``channel_type`` filter values onto the granular per-message
+# ``ChannelType`` values: the inbox-level categories ("phone" spans both SMS
+# and voice calls) and the per-message channels the list's channel chips use.
 _CHANNEL_FILTER_MAP: dict[str, tuple[str, ...]] = {
     "email": (ChannelType.email,),
     "telegram": (ChannelType.telegram,),
     "phone": (ChannelType.sms, ChannelType.phone_call),
+    "sms": (ChannelType.sms,),
+    "phone_call": (ChannelType.phone_call,),
 }
+
+# Statuses the inbox files under "Archive": archived, plus the legacy resolved.
+_ARCHIVED_STATUSES = (ConversationStatus.archived, ConversationStatus.resolved)
 
 
 async def _load_candidate_driver_ids(
     db: AsyncSession, driver_ids: list[int]
 ) -> set[int]:
-    """Return the subset of ``driver_ids`` whose lifecycle stage marks them
+    """Return the subset of ``driver_ids`` whose status marks them
     as a candidate (still in the hiring pipeline)."""
     if not driver_ids:
         return set()
     stmt = select(Driver.id).where(
         Driver.id.in_(driver_ids),
-        Driver.lifecycle_stage.in_(_CANDIDATE_LIFECYCLE_STAGES),
+        Driver.status.in_(_CANDIDATE_STATUSES),
     )
     result = await db.exec(stmt)
     return set(result.all())
@@ -126,7 +131,7 @@ async def _build_contact_read_single(
     db: AsyncSession, contact: UcContact
 ) -> ContactRead:
     """Build ContactRead for a single contact, looking up the linked driver's
-    lifecycle stage when present to populate ``is_candidate``."""
+    status when present to populate ``is_candidate``."""
     candidate_ids: set[int] = set()
     if contact.driver_id is not None:
         candidate_ids = await _load_candidate_driver_ids(db, [contact.driver_id])
@@ -327,6 +332,29 @@ def _no_members_clause():
     return ~sa.exists().where(UcConversationMember.conversation_id == UcConversation.id)
 
 
+def _unread_clause(user_id: int):
+    """SQL clause: the conversation has messages *user_id* has not seen.
+
+    Mirrors ``_get_unread_counts``, so it holds exactly when the row's
+    ``unread_count`` is above zero: a message newer than the user's
+    ``last_seen_at``, or any message when they have no participant row.
+    """
+    seen = (
+        sa.exists()
+        .where(
+            UcConversationParticipant.conversation_id == UcConversation.id,
+            UcConversationParticipant.user_id == user_id,
+            UcConversationParticipant.last_seen_at >= UcMessage.created_at,
+        )
+        .correlate(UcConversation, UcMessage)
+    )
+    return (
+        sa.exists()
+        .where(UcMessage.conversation_id == UcConversation.id, ~seen)
+        .correlate(UcConversation)
+    )
+
+
 # Fewer digits than this in a search term would match most phone numbers, so
 # the digits-only phone comparison is skipped for short numeric fragments.
 _MIN_PHONE_SEARCH_DIGITS = 3
@@ -383,13 +411,15 @@ def _filtered_conversation_stmt(
     channel_type: str | None,
     blocked_only: bool,
     q: str | None = None,
+    archived: bool | None = None,
+    unread_for_user_id: int | None = None,
 ):
     """Build the base conversation query shared by listing and counting.
 
-    Applies scope, carrier, inbox, status, blocked/contact-type, search, and
-    channel narrowing — every filter except the membership ("Mine"/"Unassigned") and
-    ordering/pagination that callers layer on top. Returns ``None`` when the
-    user's scope excludes everything.
+    Applies scope, carrier, inbox, status, archived, unread, blocked/contact-type,
+    search, and channel narrowing — every filter except the membership
+    ("Mine"/"Unassigned") and ordering/pagination that callers layer on top.
+    Returns ``None`` when the user's scope excludes everything.
     """
     scope_where = uc_scope_filter(UcConversation.carrier_id, carrier_scope)
     if scope_where is None:
@@ -404,6 +434,12 @@ def _filtered_conversation_stmt(
         stmt = stmt.where(UcConversation.inbox_id == inbox_id)
     if status_filter is not None:
         stmt = stmt.where(UcConversation.status == status_filter)
+    if archived is True:
+        stmt = stmt.where(UcConversation.status.in_(_ARCHIVED_STATUSES))
+    elif archived is False:
+        stmt = stmt.where(UcConversation.status.notin_(_ARCHIVED_STATUSES))
+    if unread_for_user_id is not None:
+        stmt = stmt.where(_unread_clause(unread_for_user_id))
     search = q.strip() if q else ""
     if search:
         stmt = stmt.where(_search_clause(search))
@@ -428,14 +464,14 @@ def _filtered_conversation_stmt(
                     UcContact.is_guest.is_(False),
                     UcContact.driver_id.isnot(None),
                     UcContact.is_blocked.is_(False),
-                    Driver.lifecycle_stage.notin_(_CANDIDATE_LIFECYCLE_STAGES),
+                    Driver.status.notin_(_CANDIDATE_STATUSES),
                 )
             elif contact_type == "candidate":
                 stmt = stmt.join(Driver, UcContact.driver_id == Driver.id).where(
                     UcContact.is_guest.is_(False),
                     UcContact.driver_id.isnot(None),
                     UcContact.is_blocked.is_(False),
-                    Driver.lifecycle_stage.in_(_CANDIDATE_LIFECYCLE_STAGES),
+                    Driver.status.in_(_CANDIDATE_STATUSES),
                 )
             elif contact_type == "guest":
                 stmt = stmt.where(
@@ -491,6 +527,8 @@ async def list_conversations(
     channel_type: str | None = Query(None, max_length=20),
     blocked_only: bool = False,
     q: str | None = Query(None, max_length=100),
+    archived: bool | None = None,
+    unread_only: bool = False,
     limit: int = Query(default=200, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_uc_db),
@@ -500,20 +538,27 @@ async def list_conversations(
     carrier_id: when provided, narrows the result to a single carrier the user
     has access to. Must fall within the user's carrier_scope for non-admins.
 
+    archived: true returns only archived (and legacy resolved) conversations,
+    false leaves them out; omitted, every status is listed.
+
+    unread_only: when True, returns only conversations with messages the
+    current user has not seen (unread_count > 0).
+
     contact_type filters by the associated contact:
       - "client": is_guest=False, carrier_id IS NOT NULL, driver_id IS NULL
       - "driver": is_guest=False, driver_id IS NOT NULL,
-                  driver.lifecycle_stage NOT IN (hiring stages)
+                  driver.status NOT IN (hiring stages)
       - "candidate": is_guest=False, driver_id IS NOT NULL,
-                     driver.lifecycle_stage IN (lead, screening,
+                     driver.status IN (lead, screening,
                      background_check, offer, onboarding)
       - "guest": is_guest=True
 
-    channel_type filters by the conversation's latest message channel, mapped
-    to the inbox-level channel categories used by the sidebar:
-      - "email":    latest message channel_type == email
-      - "telegram": latest message channel_type == telegram
-      - "phone":    latest message channel_type IN (sms, phone_call)
+    channel_type filters by the conversation's latest message channel:
+      - "email":      latest message channel_type == email
+      - "telegram":   latest message channel_type == telegram
+      - "phone":      latest message channel_type IN (sms, phone_call)
+      - "sms":        latest message channel_type == sms
+      - "phone_call": latest message channel_type == phone_call
     Unknown values are ignored (no channel narrowing applied).
 
     blocked_only: when True, returns only conversations with blocked contacts.
@@ -533,6 +578,8 @@ async def list_conversations(
         channel_type=channel_type,
         blocked_only=blocked_only,
         q=q,
+        archived=archived,
+        unread_for_user_id=current_user.id if unread_only else None,
     )
     if stmt is None:
         return []
@@ -650,6 +697,8 @@ async def list_conversations(
         status_filter=status_filter,
         contact_type=contact_type,
         channel_type=channel_type,
+        archived=archived,
+        unread_only=unread_only,
         searched=bool(q and q.strip()),
     )
     return items
@@ -678,14 +727,17 @@ async def conversation_counts(
     channel_type: str | None = Query(None, max_length=20),
     blocked_only: bool = False,
     q: str | None = Query(None, max_length=100),
+    archived: bool | None = None,
+    unread_only: bool = False,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Conversation counts per "Mine" / "Unassigned" / "All" tab.
 
     Honors the same sidebar filters as the list endpoint (carrier, inbox,
-    status, contact_type, channel_type, blocked_only, q) so the tab badges match
-    what each tab would actually show. "Mine" counts conversations the current
-    user is a member of; "Unassigned" counts those with no members.
+    status, contact_type, channel_type, blocked_only, q, archived, unread_only)
+    so the tab badges match what each tab would actually show. "Mine" counts
+    conversations the current user is a member of; "Unassigned" counts those
+    with no members.
     """
     base = _filtered_conversation_stmt(
         carrier_scope=carrier_scope,
@@ -696,6 +748,8 @@ async def conversation_counts(
         channel_type=channel_type,
         blocked_only=blocked_only,
         q=q,
+        archived=archived,
+        unread_for_user_id=current_user.id if unread_only else None,
     )
     if base is None:
         return ConversationCounts(mine=0, unassigned=0, all=0)

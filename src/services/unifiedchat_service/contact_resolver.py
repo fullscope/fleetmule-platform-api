@@ -15,7 +15,7 @@ from __future__ import annotations
 import sqlalchemy as sa
 import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.uc_contact import UcContact
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -138,7 +138,7 @@ async def find_driver_for_phone(
     result = await db.exec(stmt)
     matches = result.all()
 
-    on_roster = [driver for driver in matches if driver.archived_at is None]
+    on_roster = [driver for driver in matches if driver.status != DriverStatus.archived]
     preferred = on_roster or matches
 
     if len(preferred) != 1:

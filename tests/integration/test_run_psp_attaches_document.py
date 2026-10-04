@@ -21,7 +21,7 @@ import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import EntityDocument, EntityDocumentFile
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.services.psp_service.base import PspOrderResult
@@ -108,7 +108,7 @@ async def _make_candidate(
     client_id: int,
     *,
     last_name: str = "TestDriver",
-    lifecycle_stage: LifecycleStage = LifecycleStage.screening,
+    status: DriverStatus = DriverStatus.screening,
 ) -> Driver:
     driver = Driver(
         client_id=client_id,
@@ -117,7 +117,7 @@ async def _make_candidate(
         license_number="DL123456",
         license_state="TX",
         date_of_birth=date(1985, 6, 15),
-        lifecycle_stage=lifecycle_stage,
+        status=status,
     )
     await driver.save(db)
     return driver
@@ -346,7 +346,7 @@ class TestRunPspAttachesDocument:
             first_name="No",
             last_name="License",
             date_of_birth=date(1990, 1, 1),
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await driver.save(db)
 
