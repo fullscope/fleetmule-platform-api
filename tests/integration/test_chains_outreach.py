@@ -396,6 +396,76 @@ class TestStartAndResults:
         [row] = report["rows"]
         assert (row["status"], row["not_sent_reason"]) == ("not_sent", "send_failed")
 
+    async def test_a_blocked_contact_is_never_messaged(
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token
+    ):
+        carrier = await _carrier(db, admin_user)
+        await _inbox(db, carrier)
+        _, driver = await _unit_with_driver(db, carrier)
+        await UcContact(
+            carrier_id=carrier.id,
+            phone_number="+15555550100",
+            driver_id=driver.id,
+            is_blocked=True,
+        ).save(db)
+        resp, queued = await _start(client, carrier, admin_token, json={})
+        assert resp.json()["units_queued"] == 1
+        factory, service = _twilio()
+        carrier_id = carrier.id
+
+        # Core rolls the session back after a failed send; in production the
+        # batch is already committed, here it lives in the test transaction.
+        with patch.object(db, "rollback", AsyncMock()):
+            await _send(db, queued, factory)
+
+        service.send_sms.assert_not_called()
+        report = (
+            await client.get(
+                URL.format(client_id=carrier_id), headers=_auth(admin_token)
+            )
+        ).json()
+        [row] = report["rows"]
+        assert (row["status"], row["not_sent_reason"]) == ("not_sent", "send_failed")
+
+    async def test_a_number_linked_to_another_driver_is_not_messaged(
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token
+    ):
+        # Team drivers sharing a phone: the contact is linked to the other
+        # one, whose reply would otherwise confirm this driver's unit.
+        carrier = await _carrier(db, admin_user)
+        await _inbox(db, carrier)
+        _, driver = await _unit_with_driver(db, carrier)
+        other = Driver(
+            client_id=carrier.id,
+            first_name="Team",
+            last_name="Mate",
+            phone="+15555550100",
+            status=DriverStatus.active,
+        )
+        await other.save(db)
+        await UcContact(
+            carrier_id=carrier.id, phone_number="+15555550100", driver_id=other.id
+        ).save(db)
+        resp, queued = await _start(client, carrier, admin_token, json={})
+        assert resp.json()["units_queued"] == 1
+        factory, service = _twilio()
+        carrier_id, driver_id = carrier.id, driver.id
+
+        # Core rolls the session back after a failed send; in production the
+        # batch is already committed, here it lives in the test transaction.
+        with patch.object(db, "rollback", AsyncMock()):
+            await _send(db, queued, factory)
+
+        service.send_sms.assert_not_called()
+        report = (
+            await client.get(
+                URL.format(client_id=carrier_id), headers=_auth(admin_token)
+            )
+        ).json()
+        [row] = report["rows"]
+        assert (row["status"], row["not_sent_reason"]) == ("not_sent", "send_failed")
+        assert row["driver_id"] == driver_id
+
     async def test_an_outreach_molly_started_is_credited_to_her(
         self, client: AsyncClient, db: AsyncSession, admin_user, admin_token
     ):
