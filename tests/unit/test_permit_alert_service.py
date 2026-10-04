@@ -1,5 +1,7 @@
 """Unit tests for permit_alert_service."""
 
+import pytest_asyncio
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 from fleetmule_core.models.task import TaskPriority, TaskStatus
 
@@ -23,6 +25,21 @@ def _make_permit(
     )
     permit.id = id
     return permit
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _transaction_begun(db):
+    """Write a row first so SQLite has begun the test's outer transaction.
+
+    ``create_or_touch`` opens a savepoint as its first statement. On SQLite
+    (pysqlite) a savepoint taken before any write starts no transaction, so
+    releasing it commits for real and the task outlives the test, which then
+    shows up in every later test that counts tasks. Production runs Postgres,
+    where this does not happen.
+    """
+    await Carrier(
+        name="Alert Carrier", usdot_number="PA10", driver_count=0, vehicle_count=0
+    ).save(db)
 
 
 class TestCreatePermitFailureTask:
