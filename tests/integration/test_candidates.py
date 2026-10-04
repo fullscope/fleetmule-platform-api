@@ -15,7 +15,7 @@ from fleetmule_core.models.carrier_integration import (
     TelematicsProvider,
 )
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import (
     DriverApplication,
     EmploymentHistory,
@@ -63,13 +63,13 @@ async def _make_candidate(
     *,
     first_name: str = "Candidate",
     last_name: str = "Driver",
-    lifecycle_stage: LifecycleStage = LifecycleStage.lead,
+    status: DriverStatus = DriverStatus.lead,
 ) -> Driver:
     driver = Driver(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        lifecycle_stage=lifecycle_stage,
+        status=status,
     )
     await driver.save(db)
     return driver
@@ -239,7 +239,7 @@ class TestRestoreCandidate:
     ):
         c = await _make_client_with_membership(db, admin_user, usdot="RSC10001")
         candidate = await _make_candidate(db, c.id)
-        candidate.archived_at = datetime.now(UTC)
+        candidate.status = DriverStatus.archived
         await candidate.save(db)
 
         resp = await client.post(
@@ -273,7 +273,7 @@ class TestRestoreCandidate:
         mine = await _make_client_with_membership(db, admin_user, usdot="RSC10003")
         theirs = await _make_client_with_membership(db, admin_user, usdot="RSC10004")
         candidate = await _make_candidate(db, theirs.id)
-        candidate.archived_at = datetime.now(UTC)
+        candidate.status = DriverStatus.archived
         await candidate.save(db)
 
         resp = await client.post(
@@ -284,7 +284,7 @@ class TestRestoreCandidate:
         assert resp.status_code == 404
         assert resp.json()["detail"] == "Candidate not found"
         await db.refresh(candidate)
-        assert candidate.archived_at is not None
+        assert candidate.status == DriverStatus.archived
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +320,7 @@ class TestAdvanceCandidateStage:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert data["driver"]["lifecycle_stage"] == "active"
+        assert data["driver"]["status"] == "active"
         # No Datatruck integration → no push attempted.
         assert data["datatruck"] is None
 
@@ -497,7 +497,7 @@ class TestAdvanceCandidateDatatruck:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert data["driver"]["lifecycle_stage"] == "active"
+        assert data["driver"]["status"] == "active"
         assert data["datatruck"]["created"] is True
         assert data["datatruck"]["datatruck_id"] == 9001
         # Push was invoked with the parsed integer MC number.
@@ -533,7 +533,7 @@ class TestAdvanceCandidateDatatruck:
         push.assert_not_awaited()
         # The hire must NOT have happened.
         result = await db.exec(select(Driver).where(Driver.id == candidate.id))
-        assert result.one().lifecycle_stage != LifecycleStage.active
+        assert result.one().status != DriverStatus.active
 
     @pytest.mark.asyncio
     async def test_hire_with_datatruck_api_failure_is_non_blocking(
@@ -570,7 +570,7 @@ class TestAdvanceCandidateDatatruck:
         # Hire still succeeds; the datatruck failure is reported, not raised.
         assert resp.status_code == 200
         data = resp.json()
-        assert data["driver"]["lifecycle_stage"] == "active"
+        assert data["driver"]["status"] == "active"
         assert data["datatruck"]["created"] is False
         assert data["datatruck"]["error"] == "boom"
 
@@ -640,7 +640,7 @@ async def _make_candidate_with_application(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        lifecycle_stage=LifecycleStage.lead,
+        status=DriverStatus.lead,
     )
     await driver.save(db)
     app = DriverApplication(
@@ -999,7 +999,7 @@ async def _make_candidate_with_phone(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        lifecycle_stage=LifecycleStage.lead,
+        status=DriverStatus.lead,
         phone=phone,
     )
     await driver.save(db)
@@ -1195,7 +1195,7 @@ async def _make_clearinghouse_candidate(
         client_id=client_id,
         first_name="Clearinghouse",
         last_name="Driver",
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
         license_number=license_number,
         license_state=license_state,
         date_of_birth=dob,
@@ -2075,7 +2075,7 @@ class TestCandidateRecruiterAssignment:
             client_id=carrier.id,
             first_name="Cand",
             last_name="Three",
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
             recruiter_user_id=recruiter.id,
             recruiter_assigned="Alex Smith",
         )
@@ -2104,7 +2104,7 @@ class TestCandidateRecruiterAssignment:
             client_id=carrier.id,
             first_name="Cand",
             last_name="Four",
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
             recruiter_assigned="Legacy Free-Text Name",
         )
         await candidate.save(db)
@@ -2146,7 +2146,7 @@ class TestCandidateRecruiterFilter:
                 client_id=carrier.id,
                 first_name=name,
                 last_name="Test",
-                lifecycle_stage=LifecycleStage.lead,
+                status=DriverStatus.lead,
                 recruiter_user_id=rid,
             )
             await d.save(db)
@@ -2215,7 +2215,7 @@ class TestMaybeAutoAdvance:
             client_id=carrier.id,
             first_name="Auto",
             last_name="Test",
-            lifecycle_stage=LifecycleStage.offer,
+            status=DriverStatus.offer,
         )
         await candidate.save(db)
         # Satisfy the drug_test step so enforce_order doesn't block
@@ -2226,9 +2226,9 @@ class TestMaybeAutoAdvance:
             db, candidate=candidate, trigger_step="drug_test"
         )
 
-        assert result == LifecycleStage.onboarding
+        assert result == DriverStatus.onboarding
         await db.refresh(candidate)
-        assert candidate.lifecycle_stage == LifecycleStage.onboarding
+        assert candidate.status == DriverStatus.onboarding
 
     @pytest.mark.asyncio
     async def test_auto_advance_writes_activity_with_auto_metadata(
@@ -2257,7 +2257,7 @@ class TestMaybeAutoAdvance:
             client_id=carrier.id,
             first_name="Meta",
             last_name="Test",
-            lifecycle_stage=LifecycleStage.offer,
+            status=DriverStatus.offer,
         )
         await candidate.save(db)
         candidate.drug_test_status = "passed"
@@ -2314,20 +2314,20 @@ class TestMaybeAutoAdvance:
             client_id=carrier.id,
             first_name="Disabled",
             last_name="Test",
-            lifecycle_stage=LifecycleStage.offer,
+            status=DriverStatus.offer,
         )
         await candidate.save(db)
         candidate.drug_test_status = "passed"
         await candidate.save(db)
 
-        old_stage = candidate.lifecycle_stage
+        old_stage = candidate.status
         result = await hiring_service.maybe_auto_advance(
             db, candidate=candidate, trigger_step="drug_test"
         )
 
         assert result is None
         await db.refresh(candidate)
-        assert candidate.lifecycle_stage == old_stage
+        assert candidate.status == old_stage
 
     @pytest.mark.asyncio
     async def test_auto_advance_default_on_when_config_absent(
@@ -2354,7 +2354,7 @@ class TestMaybeAutoAdvance:
             client_id=carrier.id,
             first_name="DefaultOn",
             last_name="Test",
-            lifecycle_stage=LifecycleStage.offer,
+            status=DriverStatus.offer,
         )
         await candidate.save(db)
         candidate.drug_test_status = "passed"
@@ -2365,7 +2365,7 @@ class TestMaybeAutoAdvance:
         )
 
         # Should advance to onboarding by default rule
-        assert result == LifecycleStage.onboarding
+        assert result == DriverStatus.onboarding
 
     @pytest.mark.asyncio
     async def test_auto_advance_blocked_when_active_stage(
@@ -2392,7 +2392,7 @@ class TestMaybeAutoAdvance:
             client_id=carrier.id,
             first_name="Already",
             last_name="Active",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await candidate.save(db)
         candidate.drug_test_status = "passed"
@@ -2404,7 +2404,7 @@ class TestMaybeAutoAdvance:
 
         assert result is None
         await db.refresh(candidate)
-        assert candidate.lifecycle_stage == LifecycleStage.active
+        assert candidate.status == DriverStatus.active
 
     @pytest.mark.asyncio
     async def test_auto_advance_blocked_by_enforce_order(
@@ -2439,7 +2439,7 @@ class TestMaybeAutoAdvance:
             client_id=carrier.id,
             first_name="Blocked",
             last_name="ByOrder",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await candidate.save(db)
         # drug_test (trigger, pos 1) is complete; mvr (pos 0, prior) is NOT;
@@ -2454,7 +2454,7 @@ class TestMaybeAutoAdvance:
         # Should be blocked because mvr (prior step) is incomplete
         assert result is None
         await db.refresh(candidate)
-        assert candidate.lifecycle_stage == LifecycleStage.screening
+        assert candidate.status == DriverStatus.screening
 
     @pytest.mark.asyncio
     async def test_auto_advance_fires_when_only_prior_steps_complete_later_incomplete(
@@ -2489,7 +2489,7 @@ class TestMaybeAutoAdvance:
             client_id=carrier.id,
             first_name="PriorOnly",
             last_name="Complete",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await candidate.save(db)
         # mvr (pos 0, prior) complete; drug_test (trigger) complete;
@@ -2503,7 +2503,7 @@ class TestMaybeAutoAdvance:
         )
 
         # Should advance because only prior steps (mvr) are checked and mvr is complete
-        assert result == LifecycleStage.onboarding
+        assert result == DriverStatus.onboarding
 
     @pytest.mark.asyncio
     async def test_auto_advance_passes_with_enforce_order_all_prior_complete(
@@ -2531,7 +2531,7 @@ class TestMaybeAutoAdvance:
             client_id=carrier.id,
             first_name="AllPrior",
             last_name="Complete",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await candidate.save(db)
         # Both steps complete
@@ -2543,7 +2543,7 @@ class TestMaybeAutoAdvance:
             db, candidate=candidate, trigger_step="drug_test"
         )
 
-        assert result == LifecycleStage.onboarding
+        assert result == DriverStatus.onboarding
 
     @pytest.mark.asyncio
     async def test_auto_advance_no_op_when_already_at_or_past_target(
@@ -2571,7 +2571,7 @@ class TestMaybeAutoAdvance:
             client_id=carrier.id,
             first_name="Already",
             last_name="There",
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
         )
         await candidate.save(db)
         candidate.drug_test_status = "passed"
@@ -2583,7 +2583,7 @@ class TestMaybeAutoAdvance:
 
         assert result is None
         await db.refresh(candidate)
-        assert candidate.lifecycle_stage == LifecycleStage.onboarding
+        assert candidate.status == DriverStatus.onboarding
 
     @pytest.mark.asyncio
     async def test_auto_advance_uses_custom_rules(
@@ -2615,7 +2615,7 @@ class TestMaybeAutoAdvance:
             client_id=carrier.id,
             first_name="Custom",
             last_name="Rules",
-            lifecycle_stage=LifecycleStage.onboarding,
+            status=DriverStatus.onboarding,
         )
         await candidate.save(db)
         candidate.drug_test_status = "passed"
@@ -2625,7 +2625,7 @@ class TestMaybeAutoAdvance:
             db, candidate=candidate, trigger_step="drug_test"
         )
 
-        assert result == LifecycleStage.active
+        assert result == DriverStatus.active
 
 
 # ---------------------------------------------------------------------------
@@ -2934,7 +2934,7 @@ class TestCandidatePossibleDuplicates:
             "first_name": "Amir",
             "last_name": "Acosta",
             "email": "amir@example.com",
-            "lifecycle_stage": LifecycleStage.onboarding,
+            "status": DriverStatus.onboarding,
         }
         fields.update(overrides)
         driver = Driver(client_id=client_id, **fields)
@@ -2948,7 +2948,7 @@ class TestCandidatePossibleDuplicates:
         c = await _make_client_with_membership_app(db, admin_user, usdot="PDC10001")
         candidate = await self._make_candidate(db, c.id)
         twin = await self._make_candidate(
-            db, c.id, email="Amir@example.com", lifecycle_stage=LifecycleStage.active
+            db, c.id, email="Amir@example.com", status=DriverStatus.active
         )
 
         resp = await client.get(
@@ -2960,7 +2960,7 @@ class TestCandidatePossibleDuplicates:
         data = resp.json()
         assert [d["id"] for d in data] == [twin.id]
         assert data[0]["match_reasons"] == ["email"]
-        assert data[0]["lifecycle_stage"] == "active"
+        assert data[0]["status"] == "active"
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_there_is_no_twin(

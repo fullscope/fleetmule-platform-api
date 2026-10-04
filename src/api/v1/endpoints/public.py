@@ -34,8 +34,8 @@ from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
     Driver,
+    DriverStatus,
     HiringSource,
-    LifecycleStage,
 )
 from fleetmule_core.models.esign import (
     EsignAgreement,
@@ -248,11 +248,11 @@ async def start_universal_application(
 
     # ── Duplicate detection ──────────────────────────────────────────────
     active_hiring_stages = {
-        LifecycleStage.lead,
-        LifecycleStage.screening,
-        LifecycleStage.background_check,
-        LifecycleStage.offer,
-        LifecycleStage.onboarding,
+        DriverStatus.lead,
+        DriverStatus.screening,
+        DriverStatus.background_check,
+        DriverStatus.offer,
+        DriverStatus.onboarding,
     }
 
     duplicate_ids: list[int] = []
@@ -261,7 +261,7 @@ async def start_universal_application(
             select(Driver).where(
                 Driver.client_id == carrier.id,
                 Driver.email == body.email,
-                Driver.lifecycle_stage.in_(active_hiring_stages),  # type: ignore[attr-defined]
+                Driver.status.in_(active_hiring_stages),  # type: ignore[attr-defined]
             )
         )
         for dup in result.all():
@@ -273,7 +273,7 @@ async def start_universal_application(
             select(Driver).where(
                 Driver.client_id == carrier.id,
                 Driver.phone == body.phone,
-                Driver.lifecycle_stage.in_(active_hiring_stages),  # type: ignore[attr-defined]
+                Driver.status.in_(active_hiring_stages),  # type: ignore[attr-defined]
             )
         )
         for dup in result.all():
@@ -293,7 +293,7 @@ async def start_universal_application(
         last_name=body.last_name,
         email=body.email,
         phone=body.phone,
-        lifecycle_stage=LifecycleStage.lead,
+        status=DriverStatus.lead,
         source=HiringSource.universal_link,
         application_status=ApplicationStatus.not_started,
         application_token_expires_at=now + timedelta(days=30),
@@ -412,7 +412,7 @@ async def get_application(
         raise HTTPException(status_code=404, detail="Application not found")
 
     # Only block if driver is truly invalid
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -464,7 +464,7 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -677,7 +677,7 @@ async def get_consent_info(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
@@ -717,7 +717,7 @@ async def get_consent_values(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
@@ -782,7 +782,7 @@ async def patch_consents(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
@@ -4102,7 +4102,7 @@ async def chat_with_agent(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -4197,7 +4197,7 @@ async def link_telegram_account(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -4247,7 +4247,7 @@ async def export_public_consent_pdf(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry

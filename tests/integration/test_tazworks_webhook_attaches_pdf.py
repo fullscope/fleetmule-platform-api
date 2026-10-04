@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.document import EntityDocument, EntityDocumentFile
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -82,7 +82,7 @@ async def _make_driver_with_mvr_order(
     *,
     order_id: str = _ORDER_GUID,
     last_name: str = "WebhookDriver",
-    lifecycle_stage: LifecycleStage = LifecycleStage.background_check,
+    status: DriverStatus = DriverStatus.background_check,
 ) -> Driver:
     driver = Driver(
         client_id=client_id,
@@ -90,7 +90,7 @@ async def _make_driver_with_mvr_order(
         last_name=last_name,
         mvr_order_id=order_id,
         mvr_status="pending",
-        lifecycle_stage=lifecycle_stage,
+        status=status,
     )
     await driver.save(db)
     return driver

@@ -782,7 +782,7 @@ class ConsentPollFakes:
         mock_driver.id = 4386
         mock_driver.client_id = 6
         mock_driver.clearinghouse_query_id = query_id
-        mock_driver.lifecycle_stage = None
+        mock_driver.status = None
         mock_driver.save = AsyncMock()
         return mock_driver
 

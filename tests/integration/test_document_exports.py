@@ -20,7 +20,7 @@ from fleetmule_core.models.document import (
     EntityDocumentFile,
     EntityType,
 )
-from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle
 from fleetmule_core.models.esign import EsignAgreement, EsignArtifact, EsignTemplate
 from fleetmule_core.models.fmcsa import FmcsaInspection
 from fleetmule_core.models.incident import (
@@ -140,7 +140,7 @@ async def _seed_one_of_each(db: AsyncSession, carrier: Client) -> dict:
         client_id=carrier.id,
         first_name="Jo",
         last_name="Doe",
-        lifecycle_stage=LifecycleStage.active,
+        status=DriverStatus.active,
     )
     await driver.save(db)
     vehicle = Vehicle(client_id=carrier.id, unit_number="TRK-9")
@@ -318,7 +318,7 @@ class TestCollectItems:
             client_id=carrier.id,
             first_name="Al",
             last_name="Bo",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
         artifact = await _agreement(db, carrier, driver.id)
