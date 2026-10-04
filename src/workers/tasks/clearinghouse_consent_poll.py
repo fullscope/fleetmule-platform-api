@@ -424,6 +424,32 @@ async def _poll_clearinghouse_consents(redis_client=None) -> None:
                             # outcome, not an operations failure, so it must not
                             # feed the consent-stuck alarm.
                             terminal_no_result_count += 1
+                            # H-035: a refused / cancelled consent needs a
+                            # human decision. Task + notice, once (keyed).
+                            try:
+                                from src.services.clearinghouse_result_followup import (
+                                    handle_not_completed,
+                                )
+
+                                await handle_not_completed(
+                                    db,
+                                    driver=driver,
+                                    query_type="full",
+                                    reason=(
+                                        "consent_refused"
+                                        if result_str
+                                        == ClearinghouseResult.consent_refused.value
+                                        else "query_cancelled"
+                                    ),
+                                    detail=explanation,
+                                )
+                            except Exception:
+                                await db.rollback()
+                                logger.warning(
+                                    "clearinghouse_consent_followup_failed",
+                                    query_id=query_id,
+                                    exc_info=True,
+                                )
                             logger.info(
                                 "clearinghouse_consent_terminal_no_result",
                                 driver_id=driver.id,
