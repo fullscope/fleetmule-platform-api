@@ -463,6 +463,59 @@ def _raise_starpoint_operation_error(exc: Exception) -> Never:
     raise HTTPException(status_code=502, detail=detail) from exc
 
 
+async def _record_starpoint_order_failure(
+    db: Any, exc: Exception, candidate: Any, actor_id: int
+) -> None:
+    """Record ``screening_order_failed`` for a Starpoint order the portal broke.
+
+    Only the categories that mean "the order did not go through": the portal
+    unavailable (the 502 below) and rejected credentials. A 429 cooldown, a 409
+    (already ordered / in flight / outcome unknown) and a 400 input problem are
+    the caller's to act on and are not failed orders - recording a double-tap as
+    a failure would open a task telling a recruiter to re-run an order that is
+    in flight.
+    """
+    category = getattr(getattr(exc, "summary", None), "category", None)
+    not_failures = {
+        "login_cooldown",
+        "validation_error",
+        "order_not_found",
+        "already_ordered",
+        "order_outcome_unknown",
+        "already_in_flight",
+    }
+    if category in not_failures:
+        return
+    from src.services.order_failure_events import record_order_failed
+
+    client_id, driver_id = candidate.client_id, candidate.id
+    name = f"{candidate.first_name or ''} {candidate.last_name or ''}".strip()
+
+    class _Ref:
+        pass
+
+    ref = _Ref()
+    ref.client_id, ref.id, ref.first_name, ref.last_name = (
+        client_id,
+        driver_id,
+        name,
+        None,
+    )
+    await db.rollback()
+    await record_order_failed(
+        db,
+        ref,
+        screening_type="mvr",
+        reason_code=(
+            "provider_not_configured"
+            if category == "invalid_credentials"
+            else "provider_error"
+        ),
+        provider="starpoint",
+        actor_user_id=actor_id,
+    )
+
+
 def _starpoint_redis_client() -> Any | None:
     """Async Redis client for StarPoint's cookie cache / login-cooldown
     breaker, or ``None`` when Redis is not configured — mirrors
@@ -2786,6 +2839,7 @@ async def run_mvr(
             license_confirmed=confirm_license_number,
         )
     except _STARPOINT_ERRORS as exc:
+        await _record_starpoint_order_failure(db, exc, candidate, current_user.id)
         _raise_starpoint_operation_error(exc)
     finally:
         if starpoint_redis is not None:
@@ -2892,6 +2946,7 @@ async def order_starpoint_mvr(
             license_confirmed=confirm_license_number,
         )
     except _STARPOINT_ERRORS as exc:
+        await _record_starpoint_order_failure(db, exc, candidate, current_user.id)
         _raise_starpoint_operation_error(exc)
     finally:
         if starpoint_redis is not None:
@@ -3030,6 +3085,13 @@ async def order_accusource_mvr(
     except _LICENSE_MISMATCH_ERRORS as exc:
         _raise_license_mismatch(exc)
     except DomainValidationError as exc:
+        from src.services.order_failure_events import (
+            record_order_failed_from_exception,
+        )
+
+        await record_order_failed_from_exception(
+            db, exc, candidate, actor_user_id=current_user.id
+        )
         _raise_domain_error(exc)
 
     extras = getattr(result, "_accusource_order_extras", None) or {}
@@ -3071,8 +3133,20 @@ async def _run_mvr_and_debit(
             **_license_confirmation(license_confirmed),
         )
     except _LICENSE_MISMATCH_ERRORS as exc:
+        # Refused before anything was ordered: its own event (H-062), never an
+        # order failure.
         _raise_license_mismatch(exc)
     except DomainValidationError as exc:
+        # A provider-stage failure carries a tag from core (P4R-12); record it
+        # as ``screening_order_failed`` before answering the error. A plain
+        # validation error (consents, a missing field) carries none.
+        from src.services.order_failure_events import (
+            record_order_failed_from_exception,
+        )
+
+        await record_order_failed_from_exception(
+            db, exc, candidate, actor_user_id=current_user.id
+        )
         _raise_domain_error(exc)
     alert = None
     if charge:

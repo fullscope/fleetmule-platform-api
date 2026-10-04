@@ -1,0 +1,333 @@
+"""P4R-12: cooldown per unit of work, a cap that never drops silently, and a
+savepoint around each event the relay dispatches.
+
+asyncio_mode = "auto" - bare ``async def test_*`` needs no decorator.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import pytest
+
+pytest.importorskip(
+    "fleetmule_core.services.screening_order_failure",
+    reason="fleetmule-core pin predates P4R-12",
+)
+
+from fleetmule_core.models.scheduled_task import (
+    ScheduledTask,
+    ScheduledTaskRun,
+    ScheduledTaskStatus,
+    ScheduledTaskType,
+)
+from fleetmule_core.services.agent_trigger_catalog import (
+    ensure_default_agent_triggers,
+)
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.services.event_trigger_dispatch import SKIPPED_PREFIX, dispatch_event
+from src.workers.tasks import domain_event_relay
+from src.workers.tasks.event_handlers import EVENT_HANDLERS
+from tests.workers.test_event_trigger_dispatch import (
+    GATE_ON,
+    _carrier,
+    _event,
+    _trigger,
+)
+
+
+class FakeRedis:
+    """``SET NX EX`` and ``GET`` over a dict: what the cooldown actually uses."""
+
+    def __init__(self) -> None:
+        self.data: dict[str, str] = {}
+
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.data:
+            return None
+        self.data[key] = value
+        return True
+
+    async def get(self, key):
+        value = self.data.get(key)
+        return value.encode() if value is not None else None
+
+
+async def _runs(db: AsyncSession, task: ScheduledTask) -> list[ScheduledTaskRun]:
+    return list(
+        (
+            await db.exec(
+                select(ScheduledTaskRun)
+                .where(ScheduledTaskRun.scheduled_task_id == task.id)
+                .order_by(ScheduledTaskRun.id)
+            )
+        ).all()
+    )
+
+
+class TestDeterministicTriggersAreNotCooledDown:
+    async def test_two_blocked_steps_of_one_candidate_each_get_a_run(
+        self, db: AsyncSession
+    ):
+        """One readiness sync routinely blocks two steps; both need a task."""
+        carrier = await _carrier(db, settings=GATE_ON)
+        await ensure_default_agent_triggers(
+            db, carrier.id, available_handlers=frozenset(EVENT_HANDLERS)
+        )
+        redis = FakeRedis()
+        out = []
+        for step in ("mvr", "psp"):
+            event = await _event(
+                db,
+                carrier,
+                event_type="hiring_step_blocked",
+                source="readiness",
+                entity_id=9,
+                payload={"step_id": step, "reason_code": "not_ordered"},
+            )
+            out += await dispatch_event(
+                db, event, redis=redis, carrier_settings=carrier.settings
+            )
+        assert [d.handler for d in out] == ["hiring_step_blocked_post"] * 2
+        assert redis.data == {}, "a deterministic catalog trigger took a cooldown"
+
+    async def test_a_deterministic_row_that_never_set_a_cooldown_has_none(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        task = await _trigger(db, carrier)
+        # A hand-written row naming no cooldown at all: the schema default
+        # (600s) is not a choice anybody made.
+        task.config = {
+            "event_types": ["mvr_completed"],
+            "handler": "readiness_recompute",
+        }
+        db.add(task)
+        await db.flush()
+        redis = FakeRedis()
+        redis.data[f"event_agent:{task.id}:driver:42"] = "1"
+
+        event = await _event(db, carrier)
+        out = await dispatch_event(
+            db, event, redis=redis, carrier_settings=carrier.settings
+        )
+        assert len(out) == 1
+
+    async def test_an_explicit_deterministic_cooldown_still_applies(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        await _trigger(db, carrier, cooldown_seconds=600)
+        redis = FakeRedis()
+        first = await dispatch_event(
+            db,
+            await _event(db, carrier),
+            redis=redis,
+            carrier_settings=carrier.settings,
+        )
+        second = await dispatch_event(
+            db,
+            await _event(db, carrier),
+            redis=redis,
+            carrier_settings=carrier.settings,
+        )
+        assert len(first) == 1 and second == []
+
+
+class TestLlmCoalescing:
+    async def _llm(self, db, carrier, **kw):
+        return await _trigger(
+            db,
+            carrier,
+            mode="llm",
+            handler=None,
+            cooldown_seconds=600,
+            **kw,
+        )
+
+    async def test_a_burst_is_one_run_plus_rows_pointing_at_it(self, db: AsyncSession):
+        carrier = await _carrier(db)
+        task = await self._llm(db, carrier)
+        redis = FakeRedis()
+        results = []
+        for _ in range(3):
+            results.append(
+                await dispatch_event(
+                    db,
+                    await _event(db, carrier),
+                    redis=redis,
+                    carrier_settings=carrier.settings,
+                )
+            )
+        assert [len(r) for r in results] == [1, 0, 0]
+
+        first, *rest = await _runs(db, task)
+        assert len(rest) == 2
+        for run in rest:
+            assert run.error_message.startswith(SKIPPED_PREFIX)
+            assert run.output_data["coalesced_into_run_id"] == first.id
+
+    async def test_scope_by_payload_key_gives_each_value_its_own_window(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        await self._llm(db, carrier, cooldown_scope="entity+payload_key:step_id")
+        redis = FakeRedis()
+
+        async def fire(step):
+            return await dispatch_event(
+                db,
+                await _event(db, carrier, payload={"step_id": step}),
+                redis=redis,
+                carrier_settings=carrier.settings,
+            )
+
+        assert len(await fire("mvr")) == 1
+        assert len(await fire("psp")) == 1
+        assert await fire("mvr") == []
+
+
+class TestDailyCap:
+    async def test_an_llm_event_over_the_cap_gets_a_closed_run_not_nothing(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        task = await _trigger(
+            db,
+            carrier,
+            mode="llm",
+            handler=None,
+            cooldown_seconds=0,
+            max_runs_per_day=2,
+        )
+        events = [await _event(db, carrier, entity_id=i) for i in range(1, 5)]
+        out = [
+            await dispatch_event(db, e, redis=None, carrier_settings=carrier.settings)
+            for e in events
+        ]
+        assert [len(o) for o in out] == [1, 1, 0, 0]
+
+        runs = await _runs(db, task)
+        assert len(runs) == 4
+        capped = runs[2:]
+        assert {r.error_message for r in capped} == {
+            f"{SKIPPED_PREFIX} daily cap (2/day) reached"
+        }
+        assert {r.trigger_event_id for r in capped} == {e.id for e in events[2:]}
+
+        # A redelivery of a capped event is still a no-op, and the closed rows
+        # did not ratchet the count.
+        again = await dispatch_event(
+            db, events[2], redis=None, carrier_settings=carrier.settings
+        )
+        assert again == []
+        assert len(await _runs(db, task)) == 4
+
+    async def test_deterministic_triggers_are_exempt(self, db: AsyncSession):
+        carrier = await _carrier(db)
+        task = await _trigger(db, carrier, cooldown_seconds=0, max_runs_per_day=1)
+        for i in range(1, 4):
+            out = await dispatch_event(
+                db,
+                await _event(db, carrier, entity_id=i),
+                redis=None,
+                carrier_settings=carrier.settings,
+            )
+            assert len(out) == 1
+        assert all(r.error_message is None for r in await _runs(db, task))
+
+    async def test_cooldown_closed_rows_do_not_count_toward_the_cap(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        task = await _trigger(
+            db,
+            carrier,
+            mode="llm",
+            handler=None,
+            cooldown_seconds=600,
+            max_runs_per_day=2,
+        )
+        redis = FakeRedis()
+        # Five events about one entity: one run, four coalesced rows.
+        for _ in range(5):
+            await dispatch_event(
+                db,
+                await _event(db, carrier),
+                redis=redis,
+                carrier_settings=carrier.settings,
+            )
+        # Another entity still has budget: the cap saw one run, not five rows.
+        out = await dispatch_event(
+            db,
+            await _event(db, carrier, entity_id=99),
+            redis=redis,
+            carrier_settings=carrier.settings,
+        )
+        assert len(out) == 1
+        assert len(await _runs(db, task)) == 6
+
+
+class TestRelayIsolatesEachEvent:
+    async def test_a_failure_after_the_runs_were_made_leaves_no_orphan(
+        self, db: AsyncSession
+    ):
+        """Two triggers match one event; sending fails on the second.
+
+        Before the savepoint the first trigger's ``pending`` run (and the
+        second's) were flushed into the pass's transaction and then committed
+        for the retry bookkeeping: runs with no message behind them.
+        """
+        carrier = await _carrier(db)
+        a = await _trigger(db, carrier, cooldown_seconds=0)
+        b = await _trigger(db, carrier, cooldown_seconds=0)
+        event = await _event(db, carrier)
+
+        calls = {"n": 0}
+
+        def flaky_send(dispatch):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("broker down")
+            return "execute_event_handler"
+
+        with (
+            patch.object(domain_event_relay, "_send", side_effect=flaky_send),
+            patch.object(domain_event_relay, "_dispatch_redis", return_value=None),
+        ):
+            await domain_event_relay.relay_once(db)
+
+        assert await _runs(db, a) == []
+        assert await _runs(db, b) == []
+        await db.refresh(event)
+        assert event.attempts == 1
+        assert event.published_at is None
+        assert "broker down" in event.last_error
+
+    async def test_a_good_event_beside_a_failing_one_keeps_its_runs(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        task = await _trigger(db, carrier, cooldown_seconds=0)
+        bad = await _event(db, carrier, entity_id=1)
+        good = await _event(db, carrier, entity_id=2)
+
+        def send(dispatch):
+            if dispatch.event_id == bad.id:
+                raise RuntimeError("nope")
+            return "execute_event_handler"
+
+        with (
+            patch.object(domain_event_relay, "_send", side_effect=send),
+            patch.object(domain_event_relay, "_dispatch_redis", return_value=None),
+        ):
+            await domain_event_relay.relay_once(db)
+
+        runs = await _runs(db, task)
+        assert [r.trigger_event_id for r in runs] == [good.id]
+        await db.refresh(good)
+        assert good.published_at is not None
+        assert task.status == ScheduledTaskStatus.active
+        assert task.task_type == ScheduledTaskType.event_agent

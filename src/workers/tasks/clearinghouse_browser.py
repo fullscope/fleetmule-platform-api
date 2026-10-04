@@ -761,6 +761,19 @@ async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) ->
         if qt == ClearinghouseQueryType.limited:
             await _refund_limited_ch_if_charged(db, driver)
 
+        # Nothing used to say that the check itself failed (P4R-12). Codes
+        # only - the raw error text stays in the log above. No order ref: each
+        # failed run is its own occurrence.
+        from src.services.order_failure_events import record_order_failed
+
+        await record_order_failed(
+            db,
+            driver,
+            screening_type="clearinghouse",
+            reason_code="check_failed",
+            provider="fmcsa",
+        )
+
 
 async def _refund_limited_ch_if_charged(db, driver) -> None:
     """Idempotently credit back a charged limited Clearinghouse query that failed.

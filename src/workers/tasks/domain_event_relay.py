@@ -373,7 +373,18 @@ async def relay_once(db: AsyncSession) -> int:
                 continue
 
             try:
-                enqueued = await dispatch_domain_event(db, event, redis=redis_client)
+                # A savepoint per event (P4R-12). Dispatch creates run rows and
+                # flushes them before it enqueues anything, so one that raises
+                # halfway - the first of two triggers done, the second not -
+                # left the first's ``pending`` run in this pass's transaction,
+                # and the commit below (kept for the retry bookkeeping) then
+                # persisted a run with no message behind it. The savepoint takes
+                # back exactly that event's rows; the attempt is still recorded
+                # on the event below, in the outer transaction.
+                async with db.begin_nested():
+                    enqueued = await dispatch_domain_event(
+                        db, event, redis=redis_client
+                    )
             except SoftTimeLimitExceeded as exc:
                 # The pass ran out of time; this event did nothing wrong. Counting
                 # it — and the rest of the batch behind it — as failures would
