@@ -34,6 +34,15 @@ class ContactBlocked(Exception):
     """The driver's Inbox contact is blocked; nothing is sent to it."""
 
 
+class ContactLinkedElsewhere(Exception):
+    """The driver's phone/email belongs to a contact linked to another driver.
+
+    The reply would be matched by that contact's driver and could confirm (and
+    tag) someone else's units, so nothing is sent — the same refusal to guess as
+    ``contact_resolver.find_driver_for_phone``.
+    """
+
+
 async def send_to_driver(
     db: AsyncSession,
     *,
@@ -47,8 +56,9 @@ async def send_to_driver(
     """Send ``body`` to ``driver`` on ``channel``; return the conversation id.
 
     ``None`` when the carrier has no inbox, or its inbox has no number (SMS) or
-    address (email) to send from. Raises on a provider failure or a blocked
-    contact, which core records as ``send_failed``.
+    address (email) to send from. Raises on a provider failure, a blocked
+    contact, or a contact linked to another driver, which core records as
+    ``send_failed``.
     """
     from fleetmule_core.models.uc_conversation import ConversationStatus
     from fleetmule_core.services.uc_inbox_defaults import get_carrier_default_inbox
@@ -98,13 +108,17 @@ async def send_to_driver(
     if contact.is_blocked:
         raise ContactBlocked(f"contact {contact.id} is blocked")
     if contact.driver_id != driver.driver_id:
-        # An operator linked this phone/email to someone else. The question
-        # still goes out; the answer will be read as that person's.
+        # An operator linked this phone/email to someone else. The reply would
+        # be read as that person's and could tag their units, so nothing goes
+        # out and the row shows as ``send_failed``.
         logger.warning(
             "chains_outreach_contact_linked_elsewhere",
             contact_id=contact.id,
             driver_id=driver.driver_id,
             linked_driver_id=contact.driver_id,
+        )
+        raise ContactLinkedElsewhere(
+            f"contact {contact.id} is linked to driver {contact.driver_id}"
         )
 
     conversation, _created = await ConversationBuilder(
