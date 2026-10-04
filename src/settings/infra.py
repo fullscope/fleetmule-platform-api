@@ -92,6 +92,19 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
         ),
     )
 
+    # A `scheduled_task_runs` row still `pending` this long after creation will
+    # never start (message never published, or lost in an outage). Must stay
+    # above the longest legitimate countdown (LLM coalesce, 3600 s) plus Celery
+    # queueing delay. See sweep_stale_pending_runs (P4R-08).
+    STALE_PENDING_RUN_HOURS: float = Field(
+        default=6.0,
+        gt=1.0,
+        description=(
+            "Age in hours after which a still-pending scheduled run is closed "
+            "as failed by the pending sweeper."
+        ),
+    )
+
     @field_validator("AGENT_QUEUE_NAME")
     @classmethod
     def _agent_queue_name_is_usable(cls, v: str) -> str:

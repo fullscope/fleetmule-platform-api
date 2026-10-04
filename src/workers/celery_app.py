@@ -92,6 +92,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.automation_runner.reap_zombie_runs",
         "schedule": 300.0,  # every 5 minutes
     },
+    "sweep-stale-pending-automation-runs": {
+        # Close `pending` runs nothing will ever execute (publish failed,
+        # message lost in an outage). The zombie reaper above only sees
+        # `running`. Same default queue, same reason (P4R-08).
+        "task": "src.workers.tasks.automation_runner.sweep_stale_pending_runs",
+        "schedule": 300.0,  # every 5 minutes
+    },
     "process-pev-retries": {
         "task": "src.workers.tasks.pev_retry.process_pev_retries",
         "schedule": 300.0,  # every 5 minutes
