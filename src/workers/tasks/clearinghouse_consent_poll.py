@@ -573,15 +573,15 @@ async def _poll_clearinghouse_consents(redis_client=None) -> None:
                                 exc_info=True,
                             )
 
-                        # Enqueue AI review + notification
-                        from src.workers.tasks.screening_ai_review import (
-                            run_screening_ai_review,
-                        )
-
-                        run_screening_ai_review.delay(
-                            driver_id=driver.id,
-                            screening_type="clearinghouse",
-                            send_notification=True,
+                        # Review + notification. A prohibited result takes the
+                        # urgent human-only path (P4R-25) instead of the
+                        # ordinary review notice; same claim as the browser
+                        # path, so a result seen by both is announced once.
+                        await _follow_up_resolved(
+                            db,
+                            driver=driver,
+                            result=result_str,
+                            query_id=query_id,
                         )
 
                         # SMS temporarily disabled — uncomment when ready to enable
@@ -848,6 +848,31 @@ async def _note_long_consent_waits(db, drivers: list, now) -> int:
                 exc_info=True,
             )
     return noted
+
+
+async def _follow_up_resolved(db, *, driver, result: str, query_id: str) -> None:
+    """Best-effort follow-up for a resolved full query; never fails the poll."""
+    driver_id = driver.id  # read before any rollback expires the row
+    try:
+        from src.services import clearinghouse_result_followup as followup
+        from src.settings.settings import get_settings
+
+        await followup.run_completed_followup(
+            db,
+            driver=driver,
+            query_type="full",
+            result=result,
+            query_ref=str(query_id),
+            redis_url=get_settings().REDIS_URL,
+        )
+    except Exception:
+        await db.rollback()
+        logger.warning(
+            "clearinghouse_consent_result_followup_failed",
+            driver_id=driver_id,
+            query_id=query_id,
+            exc_info=True,
+        )
 
 
 async def _backfill_missing_query_ids(db, service, drivers: list) -> int:

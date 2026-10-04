@@ -824,54 +824,19 @@ async def _follow_up_completed(
     A Redis claim keyed on driver, query type and query id (or task id) keeps a
     redelivered task from notifying twice.
     """
-    from fleetmule_core.models.driver import ClearinghouseQueryType
-
     from src.services import clearinghouse_result_followup as followup
     from src.settings.settings import get_settings
 
     driver_id = driver.id  # read before any rollback expires the row
     try:
         query_ref = str(result.query_id or task_id or now.isoformat())
-        if not followup.claim_result_once(
-            get_settings().REDIS_URL,
-            followup.result_claim_key(driver_id, query_type, query_ref),
-        ):
-            logger.info(
-                "clearinghouse_result_followup_deduped",
-                driver_id=driver_id,
-                query_type=query_type,
-            )
-            return
-
-        prohibited = result.result == "prohibited"
-        if prohibited:
-            await followup.handle_prohibited_result(
-                db, driver=driver, query_type=query_type, query_ref=query_ref
-            )
-
-        if qt == ClearinghouseQueryType.limited:
-            if not prohibited:
-                from fleetmule_core.services.notification_service import (
-                    notify_screening_complete,
-                )
-
-                await notify_screening_complete(
-                    client_id=driver.client_id,
-                    candidate_id=driver.id,
-                    candidate_name=f"{driver.first_name} {driver.last_name}",
-                    screening_type="Clearinghouse",
-                    passed=result.result == "not_prohibited",
-                    db=db,
-                )
-                await db.commit()
-            return
-
-        from src.workers.tasks.screening_ai_review import run_screening_ai_review
-
-        run_screening_ai_review.delay(
-            driver_id=driver_id,
-            screening_type="clearinghouse",
-            send_notification=not prohibited,
+        await followup.run_completed_followup(
+            db,
+            driver=driver,
+            query_type=query_type,
+            result=result.result,
+            query_ref=query_ref,
+            redis_url=get_settings().REDIS_URL,
         )
     except Exception:
         await db.rollback()

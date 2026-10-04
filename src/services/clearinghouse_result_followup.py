@@ -40,6 +40,8 @@ from fleetmule_core.services import agent_task_service
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
+from src.utils.service_accounts import not_service_account
+
 logger = structlog.get_logger(__name__)
 
 _TASK_MODULE = "hiring"
@@ -71,6 +73,7 @@ def claim_result_once(redis_url: str | None, key: str) -> bool:
     """
     if not redis_url:
         return True
+    client = None
     try:
         import redis
 
@@ -79,6 +82,103 @@ def claim_result_once(redis_url: str | None, key: str) -> bool:
     except Exception:
         logger.warning("clearinghouse_result_claim_failed", key=key, exc_info=True)
         return True
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                logger.debug("clearinghouse_result_claim_close_failed", key=key)
+
+
+def release_result_claim(redis_url: str | None, key: str) -> None:
+    """Best-effort delete of a claim whose follow-up failed, so a redelivery
+    retries (fail toward notifying) instead of being swallowed as a duplicate."""
+    if not redis_url:
+        return
+    client = None
+    try:
+        import redis
+
+        client = redis.from_url(redis_url)
+        client.delete(key)
+    except Exception:
+        logger.warning("clearinghouse_result_claim_release_failed", key=key)
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                logger.debug("clearinghouse_result_claim_close_failed", key=key)
+
+
+async def run_completed_followup(
+    db: AsyncSession,
+    *,
+    driver: Driver,
+    query_type: str,
+    result: str,
+    query_ref: str,
+    redis_url: str | None,
+) -> None:
+    """Claim, then notify / review a completed Clearinghouse result.
+
+    Shared by the browser task and the consent poll so every path treats a
+    result alike:
+
+    * prohibited: urgent notification + urgent owned task (ungated), and for a
+      full query a review that sends no second notification.
+    * full, not prohibited / not found: the screening review sends the
+      ``clearinghouse_completed`` notification.
+    * limited, not prohibited / not found: ``notify_screening_complete``.
+
+    If anything raises after the claim is taken the claim is deleted before the
+    error propagates, so a redelivery tries again. Callers own the rollback and
+    logging.
+    """
+    driver_id = driver.id
+    key = result_claim_key(driver_id, query_type, query_ref)
+    if not claim_result_once(redis_url, key):
+        logger.info(
+            "clearinghouse_result_followup_deduped",
+            driver_id=driver_id,
+            query_type=query_type,
+        )
+        return
+
+    try:
+        prohibited = result == "prohibited"
+        if prohibited:
+            await handle_prohibited_result(
+                db, driver=driver, query_type=query_type, query_ref=query_ref
+            )
+
+        if query_type == "limited":
+            if not prohibited:
+                from fleetmule_core.services.notification_service import (
+                    notify_screening_complete,
+                )
+
+                await notify_screening_complete(
+                    client_id=driver.client_id,
+                    candidate_id=driver_id,
+                    candidate_name=f"{driver.first_name} {driver.last_name}",
+                    screening_type="Clearinghouse",
+                    passed=result == "not_prohibited",
+                    db=db,
+                )
+                await db.commit()
+            return
+
+        from src.workers.tasks.screening_ai_review import run_screening_ai_review
+
+        run_screening_ai_review.delay(
+            driver_id=driver_id,
+            screening_type="clearinghouse",
+            send_notification=not prohibited,
+        )
+    except Exception:
+        release_result_claim(redis_url, key)
+        raise
 
 
 async def resolve_assignee_ids(
@@ -96,6 +196,7 @@ async def resolve_assignee_ids(
                     UserCarrierRole.user_id == recruiter_id,
                     UserCarrierRole.carrier_id == carrier_id,
                     User.is_active.is_(True),
+                    not_service_account(),
                 )
             )
         ).first()
@@ -115,11 +216,23 @@ async def resolve_assignee_ids(
                 CarrierRole.name == _ADMIN_ROLE_NAME,
                 col(CarrierRole.carrier_id).is_(None),
                 User.is_active.is_(True),
+                not_service_account(),
             )
             .order_by(col(UserCarrierRole.id))
         )
     ).all()
-    owners = await carrier_owner_ids(db, carrier_id)
+    owners = list(await carrier_owner_ids(db, carrier_id))
+    if owners:
+        allowed = set(
+            (
+                await db.exec(
+                    select(User.id).where(
+                        col(User.id).in_(owners), not_service_account()
+                    )
+                )
+            ).all()
+        )
+        owners = [o for o in owners if o in allowed]
     assignees = list(dict.fromkeys([*admins, *owners]))
     if not assignees:
         logger.warning(

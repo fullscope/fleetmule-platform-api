@@ -7,6 +7,7 @@ a human too. Every path is idempotent.
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.notification import (
     NotificationPriority,
@@ -15,6 +16,7 @@ from fleetmule_core.models.notification import (
 from fleetmule_core.models.notification_preferences import NotificationEventType
 from fleetmule_core.models.task import Task, TaskPriority
 from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
@@ -127,6 +129,65 @@ class TestProhibited:
             db, driver=driver, carrier_id=driver.client_id
         )
 
+        assert ids == [admin_user.id]
+
+    @pytest.mark.asyncio
+    async def test_service_account_recruiter_falls_back_to_owner(
+        self, db: AsyncSession, admin_user: User
+    ):
+        molly = User(
+            email="molly-ch@example.com",
+            first_name="Molly",
+            last_name="Agent",
+            is_active=True,
+            is_service=True,
+        )
+        await molly.save(db)
+        driver = await _setup(db, admin_user, recruiter_user_id=molly.id)
+        role = (
+            await db.exec(select(CarrierRole).where(CarrierRole.name == "recruiter"))
+        ).first()
+        # A service account that holds a real carrier role (as Molly does).
+        await UserCarrierRole(
+            user_id=molly.id,
+            carrier_id=driver.client_id,
+            carrier_role_id=role.id,
+        ).save(db)
+
+        ids = await followup.resolve_assignee_ids(
+            db, driver=driver, carrier_id=driver.client_id
+        )
+
+        assert ids == [admin_user.id]
+
+    @pytest.mark.asyncio
+    async def test_service_account_admin_or_owner_is_never_assigned(
+        self, db: AsyncSession, admin_user: User
+    ):
+        molly = User(
+            email="molly-ch2@example.com",
+            first_name="Molly",
+            last_name="Agent",
+            is_active=True,
+            is_service=True,
+        )
+        await molly.save(db)
+        driver = await _setup(db, admin_user)
+        for name in ("carrier_admin", "carrier_owner"):
+            role = (
+                await db.exec(select(CarrierRole).where(CarrierRole.name == name))
+            ).first()
+            await UserCarrierRole(
+                user_id=molly.id,
+                carrier_id=driver.client_id,
+                carrier_role_id=role.id,
+            ).save(db)
+
+        ids = await followup.resolve_assignee_ids(
+            db, driver=driver, carrier_id=driver.client_id
+        )
+
+        assert molly.id not in ids
         assert ids == [admin_user.id]
 
 

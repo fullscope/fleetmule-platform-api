@@ -62,6 +62,7 @@ class _Harness:
         self.prohibited = AsyncMock(return_value=True)
         self.not_completed = AsyncMock(return_value=True)
         self.review = MagicMock()
+        self.release = MagicMock()
         self.notify = AsyncMock()
 
     def __enter__(self):
@@ -99,6 +100,7 @@ class _Harness:
             )
         )
         p(patch(f"{FOLLOWUP}.claim_result_once", return_value=self.claim))
+        p(patch(f"{FOLLOWUP}.release_result_claim", new=self.release))
         p(patch(f"{FOLLOWUP}.handle_prohibited_result", new=self.prohibited))
         p(patch(f"{FOLLOWUP}.handle_not_completed", new=self.not_completed))
         p(
@@ -181,6 +183,28 @@ class TestCompletedResults:
 
         assert out["success"] is True
         h.db.rollback.assert_awaited()
+
+    async def test_followup_failure_releases_the_claim(self):
+        from src.services import clearinghouse_result_followup as f
+
+        with _Harness(_result(result="prohibited")) as h:
+            h.prohibited.side_effect = RuntimeError("boom")
+            await _run()
+
+        h.release.assert_called_once()
+        assert h.release.call_args.args[1] == f.result_claim_key(1, "full", "q-1")
+
+    async def test_successful_followup_keeps_the_claim(self):
+        with _Harness(_result(result="prohibited")) as h:
+            await _run()
+
+        h.release.assert_not_called()
+
+    async def test_deduped_run_does_not_release_the_other_runs_claim(self):
+        with _Harness(_result(result="prohibited"), claim=False) as h:
+            await _run()
+
+        h.release.assert_not_called()
 
     async def test_claim_key_falls_back_to_task_id_without_a_query_id(self):
         from src.services import clearinghouse_result_followup as f
