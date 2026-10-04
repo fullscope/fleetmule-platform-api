@@ -1467,11 +1467,11 @@ async def invite_member(
 
         captured_password = raw_password
 
-        # Log credentials in dev so you can test without real email delivery
+        # Never log the temporary password (SEC-02): it is a live credential and
+        # reaches the invitee only through the invite email.
         log.info(
             "carrier_invite_user_created",
-            email=data.email,
-            temporary_password=captured_password,
+            user_id=new_user.id,
             carrier_id=carrier.id,
             carrier_role=data.carrier_role_name,
         )
