@@ -331,3 +331,133 @@ class TestRelayIsolatesEachEvent:
         assert good.published_at is not None
         assert task.status == ScheduledTaskStatus.active
         assert task.task_type == ScheduledTaskType.event_agent
+
+
+class TestRetention:
+    async def _event(self, db, carrier, **kw):
+        from fleetmule_core.models.domain_event import DomainEvent
+
+        event = DomainEvent(
+            client_id=carrier.id,
+            event_type="mvr_completed",
+            source="notify",
+            entity_type="driver",
+            entity_id=1,
+            **kw,
+        )
+        db.add(event)
+        await db.flush()
+        return event
+
+    async def _ids(self, db, model):
+        return set((await db.exec(select(model.id))).all())
+
+    async def test_it_deletes_only_what_is_old_and_terminal(self, db: AsyncSession):
+        from datetime import UTC, datetime, timedelta
+
+        from fleetmule_core.models.domain_event import DomainEvent
+
+        now = datetime.now(UTC)
+        carrier = await _carrier(db)
+        old_pub = await self._event(db, carrier, published_at=now - timedelta(days=91))
+        new_pub = await self._event(db, carrier, published_at=now - timedelta(days=89))
+        # Dead letters live 180 days, not 90.
+        old_dead = await self._event(db, carrier, failed_at=now - timedelta(days=181))
+        mid_dead = await self._event(db, carrier, failed_at=now - timedelta(days=100))
+        # A pending event is never pruned, however old (it is still owed).
+        pending = await self._event(db, carrier)
+        pending.created_at = now - timedelta(days=400)
+        db.add(pending)
+        await db.flush()
+
+        counts = await domain_event_relay.prune_once(db, now=now)
+
+        assert counts["domain_events_published"] == 1
+        assert counts["domain_events_dead_lettered"] == 1
+        assert await self._ids(db, DomainEvent) == {
+            new_pub.id,
+            mid_dead.id,
+            pending.id,
+        }
+        assert old_pub.id not in await self._ids(db, DomainEvent)
+        assert old_dead.id not in await self._ids(db, DomainEvent)
+
+    async def test_event_runs_follow_their_own_window_and_status(
+        self, db: AsyncSession
+    ):
+        from datetime import UTC, datetime, timedelta
+
+        from fleetmule_core.models.scheduled_task import (
+            RunStatus,
+            TriggeredBy,
+        )
+
+        now = datetime.now(UTC)
+        carrier = await _carrier(db)
+        task = await _trigger(db, carrier)
+
+        async def run(status, age_days, triggered_by=TriggeredBy.event):
+            r = ScheduledTaskRun(
+                scheduled_task_id=task.id,
+                client_id=carrier.id,
+                status=status,
+                triggered_by=triggered_by,
+            )
+            db.add(r)
+            await db.flush()
+            r.created_at = now - timedelta(days=age_days)
+            db.add(r)
+            await db.flush()
+            return r
+
+        old_ok = await run(RunStatus.success, 100)
+        old_failed = await run(RunStatus.failed, 100)
+        recent = await run(RunStatus.success, 10)
+        stuck_pending = await run(RunStatus.pending, 100)
+        stuck_running = await run(RunStatus.running, 100)
+        scheduled_old = await run(RunStatus.success, 100, TriggeredBy.scheduler)
+
+        counts = await domain_event_relay.prune_once(db, now=now)
+
+        assert counts["event_runs"] == 2
+        left = await self._ids(db, ScheduledTaskRun)
+        assert left == {
+            recent.id,
+            stuck_pending.id,
+            stuck_running.id,
+            scheduled_old.id,
+        }
+        assert old_ok.id not in left and old_failed.id not in left
+
+    async def test_it_drains_a_backlog_in_batches(self, db: AsyncSession):
+        from datetime import UTC, datetime, timedelta
+
+        from fleetmule_core.models.domain_event import DomainEvent
+
+        now = datetime.now(UTC)
+        carrier = await _carrier(db)
+        for _ in range(5):
+            await self._event(db, carrier, published_at=now - timedelta(days=200))
+        with patch.object(domain_event_relay, "PRUNE_BATCH_SIZE", 2):
+            counts = await domain_event_relay.prune_once(db, now=now)
+        assert counts["domain_events_published"] == 5
+        assert await self._ids(db, DomainEvent) == set()
+
+    def test_the_beat_entry_is_a_daily_crontab_on_the_default_queue(self):
+        from celery.schedules import crontab
+
+        from src.workers.celery_app import app
+
+        entry = app.conf.beat_schedule["prune-domain-events"]
+        assert entry["task"] == (
+            "src.workers.tasks.domain_event_relay.prune_domain_events"
+        )
+        assert isinstance(entry["schedule"], crontab)
+
+    def test_the_windows_are_settings(self):
+        from src.settings.settings import get_settings
+
+        s = get_settings()
+        assert s.DOMAIN_EVENT_RETENTION_DAYS == 90
+        assert s.DOMAIN_EVENT_DEAD_LETTER_RETENTION_DAYS == 180
+        assert s.EVENT_RUN_RETENTION_DAYS == 90

@@ -257,10 +257,12 @@ async def order_failed_task(db: AsyncSession, ctx: HandlerContext) -> HandlerRes
     result (MVR "consider", Clearinghouse "prohibited") — the order succeeded
     and ``screening_ai_review`` owns the review task — so treating them as a
     failed order told recruiters to re-run an order that had worked (P4R-02).
-    Until P4R-12 emits the honest event, real order failures (MVR webhook
-    cancelled/error, Starpoint TTL expiry) open no task here: they still get
-    the "flagged" bell, and that gap is accepted. The ENG-952 licence-mismatch
-    refusal is a separate case (H-062) and is not handled here.
+    P4R-12 emits that event for the real failures (MVR webhook cancelled/error
+    and poll error, Starpoint TTL expiry, a PSP error, a Clearinghouse check
+    that errored out, a provider-stage failure on the order routes), and those
+    open the task. The cancelled/expired ones still also send the old "flagged"
+    bell for now. The ENG-952 licence-mismatch refusal is a separate case
+    (``screening_order_refused``, H-062) and is not handled here.
     """
     if ctx.event.event_type != ORDER_FAILED_EVENT_TYPE:
         return HandlerResult(

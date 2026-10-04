@@ -122,6 +122,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.agent_work_sweep.sweep_agent_work",
         "schedule": crontab(hour=7, minute=30),
     },
+    "prune-domain-events": {
+        # Retention for domain_events and event-triggered runs (P4R-12). A
+        # ``crontab`` for the reason given above: a 24h float restarts its
+        # countdown with every deploy. Default queue - DB-only batched deletes.
+        "task": "src.workers.tasks.domain_event_relay.prune_domain_events",
+        "schedule": crontab(hour=3, minute=40),
+    },
     "scan-permit-renewals-daily": {
         "task": "src.workers.tasks.permit_renewal.scan_and_process_renewals",
         "schedule": crontab(hour=6, minute=0),  # Run daily at 6 AM UTC

@@ -111,6 +111,30 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
         ),
     )
 
+    # Retention for the event pipeline's tables (P4R-12). ``domain_events``
+    # grows ~1k rows a day; event-triggered ``scheduled_task_runs`` with it.
+    # Published events are history once every subscriber has run, so 90 days;
+    # dead letters are kept twice as long because they are the evidence for a
+    # replay after a fix ships. See ``prune_domain_events``.
+    DOMAIN_EVENT_RETENTION_DAYS: int = Field(
+        default=90,
+        ge=1,
+        description="Delete published domain events older than this many days.",
+    )
+    DOMAIN_EVENT_DEAD_LETTER_RETENTION_DAYS: int = Field(
+        default=180,
+        ge=1,
+        description="Delete dead-lettered domain events older than this many days.",
+    )
+    EVENT_RUN_RETENTION_DAYS: int = Field(
+        default=90,
+        ge=1,
+        description=(
+            "Delete finished (success/failed) event-triggered scheduled runs "
+            "older than this many days."
+        ),
+    )
+
     @field_validator("AGENT_QUEUE_NAME")
     @classmethod
     def _agent_queue_name_is_usable(cls, v: str) -> str:
