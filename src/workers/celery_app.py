@@ -386,6 +386,8 @@ app.conf.include = [
     "src.workers.tasks.quest_sites",
     # Fleet — daily seasonal winter-chain chase (team summary + driver nudge)
     "src.workers.tasks.chains_chase",
+    # Fleet — read a driver's reply to an on-demand winter-chain question
+    "src.workers.tasks.chains_outreach",
     # Prompt evolution — daily telemetry analysis + proposal drafting
     "src.workers.tasks.prompt_evolution_pass",
     # StarPoint MVR polling — pure httpx, no browser, so it stays on the
@@ -534,6 +536,11 @@ def init_worker_compliance_channel(**_kwargs):
     if not settings.UNIFIEDCHAT_ENABLED:
         return
 
-    from src.services.unifiedchat_service import compliance_channel
+    from src.services.unifiedchat_service import (
+        compliance_channel,
+        driver_outreach_channel,
+    )
 
     compliance_channel.register()
+    # Molly's scheduled runs execute here, and they can start a chain outreach.
+    driver_outreach_channel.register()

@@ -70,6 +70,13 @@ async def _configure_unifiedchat(app: FastAPI) -> None:
 
     compliance_channel.register()
 
+    # And let core's winter-chain outreach message drivers from that inbox.
+    from src.services.unifiedchat_service import (  # noqa: PLC0415
+        driver_outreach_channel,
+    )
+
+    driver_outreach_channel.register()
+
     from redis.asyncio import Redis as AsyncRedis  # noqa: PLC0415
 
     from src.events.dispatcher import UcEventDispatcher  # noqa: PLC0415
