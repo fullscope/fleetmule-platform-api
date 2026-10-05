@@ -10,8 +10,8 @@ asyncio_mode = "auto" — bare ``async def test_*`` needs no decorator.
 
 from __future__ import annotations
 
+import ast
 import itertools
-import re
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +31,7 @@ from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
 )
+from fleetmule_core.services import driver_archive
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -419,24 +420,103 @@ class TestClaimAutopilotProducer:
         assert tasks[0].source_message_id == 70
 
 
+def find_direct_task_constructions(tree: ast.AST) -> list[int]:
+    """Line numbers of every way a module can build a ``Task`` row directly.
+
+    Catches ``Task(...)``, a call through any alias of the model
+    (``from ... import Task as T``; ``import ... as m`` then ``m.Task(...)``),
+    and ``Task.model_validate`` / ``Task.model_construct``. A regex over text
+    misses the aliases and flags comments and strings.
+    """
+    aliases = {"Task"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if a.name == "Task":
+                    aliases.add(a.asname or a.name)
+    hits = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if isinstance(fn, ast.Name) and fn.id in aliases:
+            hits.append(node.lineno)
+        elif isinstance(fn, ast.Attribute):
+            if fn.attr == "Task" and isinstance(fn.value, ast.Name | ast.Attribute):
+                hits.append(node.lineno)
+            elif (
+                fn.attr in {"model_validate", "model_construct"}
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id in aliases
+            ):
+                hits.append(node.lineno)
+    return hits
+
+
+class TestArchivedCandidateEventHandler:
+    async def test_archived_candidate_task_routes_to_hiring(
+        self, db: AsyncSession, admin_user: User
+    ):
+        carrier = await _carrier(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+        hiring = await _staff(db, carrier, admin_user, "recruiter")
+        await _staff(db, carrier, admin_user, "driver_ops")
+        driver = await _driver(db, carrier)
+        await driver_archive.archive(db, driver=driver, actor=None)
+        assert driver.status == DriverStatus.archived
+
+        await _run_twice(
+            "candidate_stall_task",
+            db,
+            carrier,
+            event_type="candidate_stalled",
+            entity_type="driver",
+            entity_id=driver.id,
+            payload={"step_id": "mvr", "days_blocked": 5},
+        )
+
+        tasks = await _tasks(db, carrier)
+        assert len(tasks) == 1
+        assert tasks[0].assignee_ids == [hiring.id]
+        assert tasks[0].assignment_reason == "domain_role:recruiter"
+        assert len(await _notices(db, hiring)) == 1
+
+
 class TestNoDirectTaskConstruction:
-    """Mirror of PAI-B1's grep guard: ``Task(`` is built only by the human route."""
+    """Mirror of PAI-B1's guard: a ``Task`` row is built by the human route only."""
 
     #: The human REST create, which is a person's own action.
     ALLOWED = {"api/v1/endpoints/tasks.py"}
-    PATTERN = re.compile(r"(^|[^A-Za-z0-9_])Task\(")
+
+    def test_detector_catches_each_construction_form(self):
+        code = chr(10).join(
+            [
+                "from m import Task as T",
+                "import m",
+                "Task(a=1)",
+                "T(a=1)",
+                "m.Task(a=1)",
+                "Task.model_validate({})",
+                "T.model_construct()",
+                "# Task(a=1)",
+                "x = 'Task(a=1)'",
+            ]
+        )
+        assert find_direct_task_constructions(ast.parse(code)) == [3, 4, 5, 6, 7]
 
     def test_only_the_human_route_constructs_a_task(self):
         src = Path(__file__).resolve().parents[2] / "src"
+        assert src.is_dir(), f"scan root missing: {src}"
         offenders = []
+        scanned = 0
         for path in src.rglob("*.py"):
             rel = path.relative_to(src).as_posix()
             if rel in self.ALLOWED:
                 continue
-            text = path.read_text(encoding="utf-8")
-            for lineno, line in enumerate(text.splitlines(), 1):
-                if self.PATTERN.search(line) and not line.lstrip().startswith("#"):
-                    offenders.append(f"{rel}:{lineno}")
+            scanned += 1
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+            offenders += [f"{rel}:{n}" for n in find_direct_task_constructions(tree)]
+        assert scanned > 0, "the guard scanned no files"
         assert offenders == [], (
             "Build tasks with agent_task_service.create_or_touch + "
             f"assignee_resolver, not Task(...): {offenders}"
