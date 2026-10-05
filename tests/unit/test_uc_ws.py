@@ -16,7 +16,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import jwt
@@ -856,3 +856,65 @@ class TestInboxWs:
             e.value for e in AgentEventType
         ]
         pubsub.subscribe.assert_awaited_once_with(*expected_channels)
+
+
+class TestResolveWsUserTokenAndCarriers:
+    """ENG-993: the socket accepted any token signed with SECRET_KEY."""
+
+    @pytest.mark.parametrize("token_type", ["mfa", "password_reset", None])
+    async def test_a_token_that_is_not_an_access_token_is_refused(self, token_type):
+        """The MFA step-up token is issued after the password alone."""
+        payload = {
+            "sub": "10",
+            "exp": datetime.now(UTC) + timedelta(hours=1),
+        }
+        if token_type is not None:
+            payload["type"] = token_type
+        token = jwt.encode(payload, _TEST_SECRET, algorithm=_ALGORITHM)
+        find = AsyncMock(return_value=_mock_user(user_id=10))
+        ws = _build_resolve_websocket(
+            _build_app(session_factory=_session_factory_for_user(None, [1]))
+        )
+
+        with (
+            patch(f"{_MODULE}.get_settings", return_value=_mock_settings()),
+            patch(f"{_MODULE}.User.find", new=find),
+        ):
+            assert await uc_ws._resolve_ws_user(ws, token) == (None, set(), False)
+        find.assert_not_awaited()
+
+    async def test_a_soft_deleted_carrier_is_not_in_scope(self, db):
+        from fleetmule_core.models.carrier import Carrier as Client
+        from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+
+        from src.core.security import get_password_hash
+
+        user = User(
+            email="ws-scope@example.com",
+        first_name="Ws",
+        last_name="Scope",
+            hashed_password=get_password_hash("x"),
+            role=SystemRoleEnum.user,
+        )
+        await user.save(db)
+        live = Client(name="Live", usdot_number="WS00001")
+        gone = Client(name="Gone", usdot_number="WS00002")
+        await live.save(db)
+        await gone.save(db)
+        for carrier in (live, gone):
+            await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+        gone.deleted_at = datetime.now(UTC)
+        await gone.save(db)
+
+        @asynccontextmanager
+        async def factory():
+            yield db
+
+        ws = _build_resolve_websocket(_build_app(session_factory=factory))
+        with patch(f"{_MODULE}.get_settings", return_value=_mock_settings()):
+            resolved, carrier_ids, _ = await uc_ws._resolve_ws_user(
+                ws, _make_token(user.id)
+            )
+
+        assert resolved is not None
+        assert carrier_ids == {live.id}

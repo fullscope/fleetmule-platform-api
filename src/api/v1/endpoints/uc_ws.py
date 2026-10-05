@@ -4,6 +4,7 @@ import json
 import jwt
 import structlog
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from redis.asyncio import Redis
@@ -48,6 +49,10 @@ async def _resolve_ws_user(
 
     try:
         payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
+        # Only an access token: the same key signs the MFA step-up token
+        # issued after the password alone, and reset and connector tokens.
+        if payload.get("type") != "access":
+            raise ValueError("not an access token")
         user_id = int(payload["sub"])
     except Exception:
         logger.debug("ws_auth_failed", exc_info=True)
@@ -64,8 +69,11 @@ async def _resolve_ws_user(
             SystemRoleEnum.super_admin,
             SystemRoleEnum.admin,
         )
+        # Soft-deleted carriers excluded, as get_carrier_ids does for HTTP.
         result = await db.exec(
-            select(UserCarrierRole.carrier_id).where(UserCarrierRole.user_id == user.id)
+            select(UserCarrierRole.carrier_id)
+            .join(Client, Client.id == UserCarrierRole.carrier_id)
+            .where(UserCarrierRole.user_id == user.id, Client.deleted_at.is_(None))
         )
         return user, set(result.all()), include_null
 
