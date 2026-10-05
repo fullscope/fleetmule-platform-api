@@ -3703,7 +3703,7 @@ async def test_medstop_login(
         )
         return MedStopLoginTestResponse(
             success=False,
-            message=f"Unexpected MedStop login error: {exc}",
+            message="Unexpected MedStop login error; it was logged.",
             category="unknown",
         )
 

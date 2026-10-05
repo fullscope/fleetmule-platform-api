@@ -21,6 +21,8 @@ from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.v1.endpoints.integrations import VALIDATION_FAILED
+
 
 async def _make_carrier(
     db: AsyncSession, user: User, *, usdot: str = "1000001"
@@ -587,7 +589,9 @@ class TestIntegrationsValidateEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["valid"] is False
-        assert "Connection refused" in data["error"]
+        # The cause is logged; the result carries a fixed message (ENG-993).
+        assert data["error"] == VALIDATION_FAILED
+        assert "Connection refused" not in data["error"]
 
     @pytest.mark.asyncio
     async def test_validate_integration_decrypt_error_returns_200_valid_false(
@@ -1130,44 +1134,41 @@ class TestIntegrationsSyncEndpoint:
         assert response.status_code == 502
         data = response.json()
         assert "detail" in data
-        assert "Samsara API unreachable" in data["detail"]
+        assert data["detail"] == "Sync failed"
+        assert "Samsara API unreachable" not in data["detail"]
 
     @pytest.mark.asyncio
-    async def test_sync_integration_datatruck_missing_company_name_returns_502(
+    async def test_sync_integration_datatruck_missing_company_name_names_the_fix(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Datatruck sync raising ValueError (missing company_name) becomes a 502.
+        """A Datatruck integration with no company name is refused with a 400
+        naming the setting, before any sync runs.
 
-        datatruck_sync_service.sync_fleet raises ValueError when company_name
-        is absent from integration.settings. Without the outer try/except this
-        produced an unhandled 500.
+        Every other sync failure is a 502 with a fixed message, so this is the
+        one cause the caller is told about.
         """
         carrier = await _make_carrier(db, admin_user, usdot="1700004")
         integration = await _make_integration(
             db, carrier, provider=TelematicsProvider.datatruck
         )
-        # settings has no company_name, so sync_fleet will raise
 
         with patch(
             "src.api.v1.endpoints.integrations.datatruck_sync_service"
         ) as mock_svc_mod:
-            mock_svc_mod.sync_fleet = AsyncMock(
-                side_effect=ValueError("company_name missing from integration.settings")
-            )
+            mock_svc_mod.sync_fleet = AsyncMock()
 
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
-        assert response.status_code == 502
-        data = response.json()
-        assert "detail" in data
-        assert "company_name" in data["detail"]
+        assert response.status_code == 400, response.text
+        assert "company name" in response.json()["detail"]
+        mock_svc_mod.sync_fleet.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_sync_integration_without_permission_returns_403(

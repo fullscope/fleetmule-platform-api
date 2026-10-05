@@ -43,6 +43,14 @@ from src.schemas.integration import (
 from src.schemas.safety_event import SyncResult
 from src.settings.settings import get_settings
 
+#: What a failed validation reports. The cause is logged; the result goes to
+#: the settings page and to Molly, and exception text can carry provider URLs,
+#: decryption errors and SQL.
+VALIDATION_FAILED = (
+    "Could not validate this integration. Check the credentials, or reconnect "
+    "it and try again."
+)
+
 router = APIRouter()
 logger = structlog.get_logger(__name__)
 
@@ -156,7 +164,13 @@ async def _validate_motive(
             error="Motive API key is missing or invalid — reconnect the integration.",
         )
     except Exception as exc:  # noqa: BLE001
-        return ValidateResult(valid=False, error=str(exc))
+        logger.warning(
+            "integration_validation_failed",
+            integration_id=integration.id,
+            provider="motive",
+            error=str(exc),
+        )
+        return ValidateResult(valid=False, error=VALIDATION_FAILED)
 
     from src.services.motive_compat import is_webhook_registered as _motive_hook_on
 
@@ -618,7 +632,7 @@ async def validate_integration(
             provider=integration.provider,
             error=str(e),
         )
-        return ValidateResult(valid=False, error=str(e))
+        return ValidateResult(valid=False, error=VALIDATION_FAILED)
 
     logger.info(
         "integration_validated",
@@ -660,6 +674,16 @@ async def trigger_sync(
         encryption_svc = get_encryption_service()
 
         if integration.provider == TelematicsProvider.datatruck:
+            # The one failure a person can fix, answered before the sync so it
+            # names the fix; every other failure is a 502 with a fixed message.
+            if not (integration.settings or {}).get("company_name"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "Set the Datatruck company name in this integration's "
+                        "settings, then sync again."
+                    ),
+                )
             datatruck_svc = get_datatruck_service()
             result = await datatruck_sync_service.sync_fleet(
                 db, integration, datatruck_svc, encryption_svc
@@ -820,7 +844,7 @@ async def trigger_sync(
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Sync failed: {exc}",
+            detail="Sync failed",
         ) from exc
 
 
