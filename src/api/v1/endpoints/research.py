@@ -7,6 +7,7 @@ from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 
 from src.api.deps import CurrentUser
 from src.schemas.research import CarrierDossier
+from src.utils.fmcsa_errors import redact_webkey
 
 logger = structlog.get_logger()
 
@@ -31,7 +32,7 @@ router = APIRouter()
 
 def _log_fmcsa_failure(event: str, exc: Exception, **extra: Any) -> None:
     log_kwargs: dict[str, Any] = {
-        "error": str(exc),
+        "error": redact_webkey(str(exc)),
         "error_type": type(exc).__name__,
         **extra,
     }

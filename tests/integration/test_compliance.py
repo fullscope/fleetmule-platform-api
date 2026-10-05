@@ -41,6 +41,8 @@ from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.utils.fmcsa_errors import SYNC_STEP_FAILED
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -3981,3 +3983,66 @@ class TestManualInspectionReportNumberIsGlobal:
             response.text
         )
         assert "Test Carrier LLC" not in response.text
+
+
+class TestSyncResponseCarriesNoErrorText:
+    """POST /compliance/sync returned each failed step's exception text; the
+    BASICs step's quoted the QCMobile URL, webKey included (ENG-993)."""
+
+    @pytest.mark.asyncio
+    async def test_failed_steps_say_only_that_they_failed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7720001")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        socrata = MagicMock()
+        socrata.sync_all = AsyncMock(
+            return_value={
+                "inspections": {"records_found": 1, "records_upserted": 1},
+                "crashes": {
+                    "error": "(psycopg.errors.X) INSERT INTO fmcsa_crashes ..."
+                },
+            }
+        )
+        socrata.get_sync_status = AsyncMock(return_value=[])
+        fmcsa = MagicMock()
+        fmcsa.cache.ttl = 3600
+        fmcsa.get_carrier_by_dot = AsyncMock(
+            side_effect=RuntimeError(
+                "Client error '429' for url "
+                "'https://mobile.fmcsa.dot.gov/qc/services/carriers/1?webKey=SECRET-KEY'"
+            )
+        )
+
+        with (
+            patch(
+                "src.api.v1.endpoints.compliance.get_socrata_service",
+                return_value=socrata,
+            ),
+            patch(
+                "src.api.v1.endpoints.compliance.get_fmcsa_service", return_value=fmcsa
+            ),
+            # The module logger itself: capture_logs() misses loggers structlog
+            # cached before this test, and an empty capture would pass vacuously.
+            patch("src.api.v1.endpoints.compliance.logger") as logger,
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/compliance/sync",
+                params={"refresh": True},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["basics"] == {"status": "failed", "error": SYNC_STEP_FAILED}
+        assert body["crashes"] == {"error": SYNC_STEP_FAILED}
+        assert body["inspections"] == {"records_found": 1, "records_upserted": 1}
+        assert "SECRET-KEY" not in response.text
+        assert "INSERT INTO" not in response.text
+        logged = repr(logger.mock_calls)
+        assert "Failed to sync FMCSA basics" in logged
+        assert "SECRET-KEY" not in logged

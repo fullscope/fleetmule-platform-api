@@ -101,6 +101,11 @@ from src.schemas.compliance import (
     ViolationRead,
     ViolationWithBasic,
 )
+from src.utils.fmcsa_errors import (
+    SYNC_STEP_FAILED,
+    public_sync_step,
+    redact_webkey,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -926,10 +931,13 @@ async def get_basic_scores(
                     logger.warning(
                         "fmcsa_fetch_failed_returning_stale",
                         dot=dot,
-                        error=str(carrier_res),
+                        error=redact_webkey(str(carrier_res)),
                     )
                     return await _with_carrierok_sms_overlay(db, dot, stale.data)
-                logger.error("Failed to fetch BASIC scores", error=str(carrier_res))
+                logger.error(
+                    "Failed to fetch BASIC scores",
+                    error=redact_webkey(str(carrier_res)),
+                )
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail="Failed to fetch data from FMCSA",
@@ -1041,10 +1049,12 @@ async def get_basic_scores(
         except Exception as e:
             if stale:
                 logger.warning(
-                    "fmcsa_fetch_failed_returning_stale", dot=dot, error=str(e)
+                    "fmcsa_fetch_failed_returning_stale",
+                    dot=dot,
+                    error=redact_webkey(str(e)),
                 )
                 return await _with_carrierok_sms_overlay(db, dot, stale.data)
-            logger.error("Failed to fetch BASIC scores", error=str(e))
+            logger.error("Failed to fetch BASIC scores", error=redact_webkey(str(e)))
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Failed to fetch data from FMCSA",
@@ -2857,8 +2867,8 @@ async def sync_compliance_data(
             "inspections_total": carrier.inspections_total,
         }
     except Exception as e:
-        logger.error("Failed to sync FMCSA basics", error=str(e))
-        basics_result = {"status": "failed", "error": str(e)}
+        logger.error("Failed to sync FMCSA basics", error=redact_webkey(str(e)))
+        basics_result = {"status": "failed", "error": SYNC_STEP_FAILED}
 
     # Get final sync statuses
     try:
@@ -2881,13 +2891,15 @@ async def sync_compliance_data(
         )
         overall_status = "partial" if has_partial else "failed"
 
+    # Each failed step was logged by the sync service with its cause; the
+    # response says only that it failed.
     return SyncResponse(
         status=overall_status,
-        inspections=result.get("inspections"),
-        violations=result.get("violations"),
-        crashes=result.get("crashes"),
+        inspections=public_sync_step(result.get("inspections")),
+        violations=public_sync_step(result.get("violations")),
+        crashes=public_sync_step(result.get("crashes")),
         basics=basics_result,
-        carrier_profile=result.get("carrier_profile"),
-        insurance=result.get("insurance"),
+        carrier_profile=public_sync_step(result.get("carrier_profile")),
+        insurance=public_sync_step(result.get("insurance")),
         sync_statuses=[SyncStatusRead(**s) for s in sync_statuses_raw],
     )
