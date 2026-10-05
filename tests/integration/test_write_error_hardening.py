@@ -396,7 +396,9 @@ class TestCreateAgreementErrorHardening:
                 json={
                     "template_id": template.id,
                     "entity_type": "driver",
-                    "entity_id": 1,
+                    # No entity: a driver id outside the carrier is refused
+                    # before the failure this test injects.
+                    "entity_id": 0,
                     "signers": [
                         {
                             "name": "Test Driver",
@@ -456,7 +458,9 @@ class TestCreatePackageErrorHardening:
                 json={
                     "template_ids": [template.id],
                     "entity_type": "driver",
-                    "entity_id": 1,
+                    # No entity: a driver id outside the carrier is refused
+                    # before the failure this test injects.
+                    "entity_id": 0,
                     "signers": [
                         {
                             "name": "Test Driver",

@@ -157,7 +157,9 @@ class TestCrossTenantTemplateAccess:
         agreement_data = {
             "template_id": template_a.id,
             "entity_type": "driver",
-            "entity_id": 1,
+            # No entity: this test is about the template, and a driver id
+            # outside client B is refused before the template is looked at.
+            "entity_id": 0,
             "signers": [
                 {"name": "Test Signer", "email": "signer@example.com", "order": 1}
             ],
@@ -826,3 +828,54 @@ class TestGlobalEsignTemplatesAdminOnly:
         assert response.status_code == 200, (
             f"Expected 200 for super_admin on GET /esign/global-templates, got {response.status_code}"
         )
+
+
+class TestAgreementEntityBelongsToCarrier:
+    """Signing names the agreement's driver in the carrier's notification, so
+    another carrier's driver id leaked that driver's name (ENG-993)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["agreements", "packages"])
+    async def test_another_carriers_driver_is_not_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        route: str,
+    ):
+        from fleetmule_core.models.driver import Driver
+
+        ours = Client(name="Ours", usdot_number=f"ESE{route[:4]}1")
+        theirs = Client(name="Theirs", usdot_number=f"ESE{route[:4]}2")
+        await ours.save(db)
+        await theirs.save(db)
+        await _give_carrier_access(db, admin_user, ours)
+        foreign = Driver(client_id=theirs.id, first_name="Foreign", last_name="Driver")
+        await foreign.save(db)
+        template = EsignTemplate(
+            client_id=ours.id,
+            name="T",
+            content_html="<p>x</p>",
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+        body = {
+            "entity_type": "candidate",
+            "entity_id": foreign.id,
+            "signers": [{"name": "S", "email": "s@example.com", "order": 1}],
+        }
+        body.update(
+            {"template_id": template.id}
+            if route == "agreements"
+            else {"template_ids": [template.id], "name": "P"}
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{ours.id}/esign/{route}",
+            json=body,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404, response.text
+        assert "Foreign" not in response.text

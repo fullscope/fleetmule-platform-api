@@ -2474,7 +2474,8 @@ async def create_agreement(
         # 1. Resolve entity data (driver) for name enrichment and auto-fill
         driver: Driver | None = None
         if (
-            agreement_in.entity_type == EsignAgreementEntityType.driver
+            agreement_in.entity_type
+            in (EsignAgreementEntityType.driver, EsignAgreementEntityType.candidate)
             and agreement_in.entity_id > 0
         ):
             result = await db.exec(
@@ -2484,11 +2485,14 @@ async def create_agreement(
                 )
             )
             driver = result.one_or_none()
+            # Signing names this person in the carrier's notification and may
+            # advance them, so an id outside the carrier is refused rather
+            # than stored.
             if driver is None:
-                logger.warning(
-                    "esign_create_agreement_driver_not_found",
-                    entity_id=agreement_in.entity_id,
-                    client_id=client.id,
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"{agreement_in.entity_type.value} with id "
+                    f"{agreement_in.entity_id} not found",
                 )
 
         # Load driver application + vehicle for auto-fill
@@ -3860,7 +3864,8 @@ async def create_package(
         # 2. Resolve driver entity for name enrichment and auto-fill
         driver = None
         if (
-            package_in.entity_type == EsignAgreementEntityType.driver
+            package_in.entity_type
+            in (EsignAgreementEntityType.driver, EsignAgreementEntityType.candidate)
             and package_in.entity_id > 0
         ):
             result = await db.exec(
@@ -3870,11 +3875,14 @@ async def create_package(
                 )
             )
             driver = result.one_or_none()
+            # Signing names this person in the carrier's notification and may
+            # advance them, so an id outside the carrier is refused rather
+            # than stored.
             if driver is None:
-                logger.warning(
-                    "esign_create_package_driver_not_found",
-                    entity_id=package_in.entity_id,
-                    client_id=client.id,
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"{package_in.entity_type.value} with id "
+                    f"{package_in.entity_id} not found",
                 )
 
         # Load driver application + vehicle for auto-fill

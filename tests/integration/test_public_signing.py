@@ -2,7 +2,7 @@
 Integration tests for public signing workflows
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -2400,6 +2400,51 @@ class TestLinkDocumentOnSigning:
         assert call_kwargs.kwargs["document_type"] == "Pre-employment verification"
         assert call_kwargs.kwargs["filename"] == "PEV_ACME_Trucking.pdf"
         assert "entity_type" in call_kwargs.kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", ["same", "other"])
+    async def test_signed_notification_names_only_the_carriers_own_driver(
+        self, client: AsyncClient, db, owner: str
+    ):
+        """An agreement stored before create checked its entity can point at
+        another carrier's driver; signing must not name them (ENG-993)."""
+        test_client, driver, _, agreement, signer = await self._create_signing_fixtures(
+            db
+        )
+        if owner == "other":
+            other = Client(name="Other Co", usdot_number="7700099")
+            await other.save(db)
+            driver.client_id = other.id
+            await driver.save(db)
+
+        notify = AsyncMock()
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_agreement_signed",
+                new=notify,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json={
+                    "signer_name": "Jane Doe",
+                    "signature_data": _SIGNATURE_B64,
+                    "user_agent": "Mozilla/5.0",
+                },
+            )
+
+        assert response.status_code == 200, response.text
+        notify.assert_awaited_once()
+        expected = "Jane Doe" if owner == "same" else None
+        assert notify.await_args.kwargs["candidate_name"] == expected
 
     @pytest.mark.asyncio
     async def test_no_pev_request_skips_document_upload(self, client: AsyncClient, db):

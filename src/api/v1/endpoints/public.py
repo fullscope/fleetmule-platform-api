@@ -4069,7 +4069,10 @@ async def sign_esign_document(
             ):
                 _candidate_id = agreement.entity_id
                 _drv = await Driver.find(db, agreement.entity_id)
-                if _drv:
+                # Agreements stored before create checked the entity can name
+                # another carrier's driver; never put that name in this
+                # carrier's notification.
+                if _drv and _drv.client_id == agreement.client_id:
                     _candidate_name = (
                         f"{_drv.first_name} {_drv.last_name or ''}".strip()
                     )
