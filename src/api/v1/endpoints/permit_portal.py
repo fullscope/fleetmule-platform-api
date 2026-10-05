@@ -230,6 +230,17 @@ async def create_permit_config(
     Enforces the unique constraint on (client_id, permit_type) and returns
     HTTP 409 on duplicate.
     """
+    # Same check the update makes: a credential of another carrier would be
+    # linked here, and a missing one would fail the foreign key as a 409.
+    if config_in.credential_id is not None:
+        from fleetmule_core.models.credential import ClientCredential
+
+        cred = await db.get(ClientCredential, config_in.credential_id)
+        if not cred or cred.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Credential not found or does not belong to this carrier.",
+            )
     config = CarrierPermitConfig(
         client_id=client.id,
         **config_in.model_dump(),

@@ -522,6 +522,40 @@ class TestCreatePermitConfigEndpoint:
 # ===========================================================================
 
 
+class TestCreatePermitConfigCredentialOwnership:
+    """Create linked any credential id, as update already refused (ENG-993)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("owner", "expected"), [("other", 422), ("same", 201)])
+    async def test_credential_must_be_the_carriers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        owner: str,
+        expected: int,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9400201")
+        other = Client(name="Other Permit Co", usdot_number="9400202")
+        await other.save(db)
+        cred = ClientCredential(
+            client_id=carrier.id if owner == "same" else other.id,
+            portal_name="kentucky_permit_portal",
+            username="u",
+            password="p",
+        )
+        await cred.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/config",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"permit_type": "kentucky", "credential_id": cred.id},
+        )
+
+        assert response.status_code == expected, response.text
+
+
 class TestUpdatePermitConfigEndpoint:
     """PATCH /api/v1/carriers/{client_id}/permits/config/{config_id}"""
 
