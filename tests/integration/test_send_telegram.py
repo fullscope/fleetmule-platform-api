@@ -844,3 +844,49 @@ class TestSendVehicleDocumentsToTelegram:
         assert data["sent_count"] == 2
         assert data["failed_count"] == 0
         assert data["errors"] == []
+
+
+class TestSendTelegramSkipsForeignKeys:
+    """File keys came from request bodies before they were checked, and
+    sending downloads each one (ENG-993)."""
+
+    @pytest.mark.asyncio
+    async def test_a_file_naming_another_carrier_is_not_downloaded(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        admin_user.telegram_chat_id = "123456789"
+        await admin_user.save(db)
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9100901")
+        own = f"clients/{c.id}/carrier/{c.id}/Insurance/coi.pdf"
+        foreign = f"clients/{c.id + 1000}/driver/7/CDL/cdl.pdf"
+        await _make_doc_with_file(
+            db, c.id, entity_type=EntityType.carrier, entity_id=c.id, s3_key=own
+        )
+        await _make_doc_with_file(
+            db, c.id, entity_type=EntityType.carrier, entity_id=c.id, s3_key=foreign
+        )
+        settings = MagicMock()
+        settings.TELEGRAM_BOT_TOKEN = SecretStr("test-bot-token")
+        s3 = MagicMock()
+        s3.download_object = AsyncMock(return_value=b"%PDF")
+
+        with (
+            patch("src.api.v1.endpoints.documents.get_settings", return_value=settings),
+            patch("src.api.v1.endpoints.documents.get_s3_service", return_value=s3),
+            patch(
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/send-telegram",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200, resp.text
+        assert [c.args[0] for c in s3.download_object.await_args_list] == [own]

@@ -10,8 +10,9 @@ one with no carrier to hold it to.
 
 Rows stored before those checks can still hold a foreign key, so the readers
 that hand a file to a caller — document and template downloads, claim-event
-attachments, public signing, binder files and the carrier export — check again
-on read. The binder PDF render and the Telegram share do not yet.
+attachments, public signing, binder files, the Telegram share and the carrier
+export — check again on read. The binder PDF render, which fleetmule-core
+composes, does not yet.
 """
 
 import re
