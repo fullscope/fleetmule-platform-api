@@ -422,9 +422,11 @@ async def _attach_permit_counts(
     operation_id="list_vehicles",
 )
 # The docstring is this route's MCP tool description, so it stays true at every
-# pin: only the response fields, which are unconditional. Which filters reach
-# the notes belongs on ``search`` and ``has_notes``, which vanish with the
-# parameters where core cannot honour them, as a docstring cannot.
+# pin: only the archived default and the response fields, which are
+# unconditional. Its lead says archived units are left out because without it
+# the model reported an archived unit as never added (ENG-891). Which filters
+# reach the notes belongs on ``search`` and ``has_notes``, which vanish with
+# the parameters where core cannot honour them, as a docstring cannot.
 async def list_vehicles(
     client: ClientDep,
     db: AsyncSessionDep,
@@ -434,14 +436,19 @@ async def list_vehicles(
     search: str | None = Query(
         None, max_length=200, description=VEHICLE_SEARCH_DESCRIPTION
     ),
-    archived_only: bool = False,
+    archived_only: bool = Query(
+        False,
+        description="List only archived units, which are otherwise left out.",
+    ),
     has_chains: bool | None = Query(
         None, description="Filter by winter-chain tag (true = tagged)."
     ),
     notes: VehicleNotesParams = Depends(),
     exclusion: VehicleStatusExclusionParams = Depends(),
 ):
-    """List all vehicles for a carrier.
+    """List a carrier's vehicles. Archived units are left out unless
+    ``archived_only=true``, which lists only them: a unit missing from the
+    default list may be archived rather than absent.
 
     Each row carries the unit's ``notes`` — where a carrier records an
     owner-operator leaving and coming back — and ``moved_to_active_at``, which

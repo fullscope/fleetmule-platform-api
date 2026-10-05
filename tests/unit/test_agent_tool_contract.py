@@ -459,3 +459,51 @@ class TestSteeringSurvivesIntoTheManifest:
             "the committed manifest entry is stale against the route's "
             "docstring — re-run scripts/generate_agent_tool_manifest.py"
         )
+
+
+class TestListVehiclesSaysArchivedUnitsAreLeftOut:
+    """``list_vehicles`` leaves archived units out unless ``archived_only`` is
+    set. Its description used to read "List all vehicles", so the fleet agent
+    searched for an archived unit, found nothing, and told the user it had
+    never been added (ENG-891). The lead paragraph is all a model reads."""
+
+    @pytest.fixture(scope="class")
+    def operation(self, openapi_schema) -> dict:
+        for path_item in openapi_schema.get("paths", {}).values():
+            for operation in path_item.values():
+                if (
+                    isinstance(operation, dict)
+                    and operation.get("operationId") == "list_vehicles"
+                ):
+                    return operation
+        pytest.fail("list_vehicles is not in the app's OpenAPI schema")
+
+    @pytest.fixture(scope="class")
+    def summary(self, operation) -> str:
+        return _load_generator().manifest_summary(operation)
+
+    def test_the_description_says_archived_units_are_left_out(
+        self, summary: str
+    ) -> None:
+        assert "Archived units are left out" in summary, summary
+        assert "archived_only" in summary, summary
+        assert not summary.endswith("..."), summary
+
+    def test_the_parameter_says_what_it_does(self, operation: dict) -> None:
+        (param,) = [
+            p for p in operation.get("parameters", []) if p["name"] == "archived_only"
+        ]
+        assert "archived" in param.get("description", ""), param
+
+    def test_the_committed_manifest_carries_that_same_text(self, summary: str) -> None:
+        path = Path(__file__).resolve().parents[2] / "artifacts"
+        manifest = json.loads((path / "agent_tool_manifest.json").read_text())
+        (entry,) = [
+            t for t in manifest["tools"] if t["operation_id"] == "list_vehicles"
+        ]
+        assert entry["summary"] == summary, (
+            "the committed manifest entry is stale against the route's "
+            "docstring — re-run scripts/generate_agent_tool_manifest.py"
+        )
+        archived_only = entry["parameters_json_schema"]["properties"]["archived_only"]
+        assert "archived" in archived_only.get("description", ""), archived_only
