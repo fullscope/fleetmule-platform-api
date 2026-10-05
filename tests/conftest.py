@@ -35,7 +35,7 @@ from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.schemas.driver import CDLScanResult, DriverCreate
 from httpx import ASGITransport, AsyncClient
 from moto import mock_aws
-from sqlalchemy import JSON
+from sqlalchemy import JSON, event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -524,6 +524,20 @@ async def engine(test_settings: Settings):
     engine = create_async_engine(
         test_settings.DATABASE_URL, connect_args={"check_same_thread": False}
     )
+
+    # pysqlite's legacy transaction handling never emits BEGIN itself, so a
+    # SAVEPOINT (what the ``db`` fixture's ``create_savepoint`` mode relies on)
+    # is not honoured and a session rollback ends up escaping the test's outer
+    # transaction. The documented workaround: take transaction control away
+    # from the driver and emit BEGIN ourselves.
+    @event.listens_for(engine.sync_engine, "connect")
+    def _sqlite_disable_driver_transactions(dbapi_connection, _record):
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine.sync_engine, "begin")
+    def _sqlite_emit_begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
 
@@ -545,9 +559,16 @@ async def db(engine: AsyncEngine):
     async with engine.connect() as connection:
         transaction = await connection.begin()
 
+        # "create_savepoint": the session's own commit()/rollback() only
+        # release or roll back a SAVEPOINT inside the outer transaction. With
+        # the default mode a session.rollback() (production code does one before
+        # recording an order failure) ends the *outer* transaction, the next
+        # commit() then persists for real into the shared in-memory SQLite, and
+        # the rows leak into whatever test runs next.
         async_session = AsyncSession(
             bind=connection,
             expire_on_commit=False,
+            join_transaction_mode="create_savepoint",
         )
 
         yield async_session
