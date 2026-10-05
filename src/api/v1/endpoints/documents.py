@@ -611,6 +611,15 @@ async def create_document(
         ) from exc
 
 
+# An MVR/PSP screening review is dispatched for every upload whatever
+# ``use_ai`` says (best-effort, in its own try/except, via
+# ``link_and_dispatch_screening_review``): the review task downloads the PDF
+# itself, so it does not need extraction to have run first. A typed "MVR
+# Report"/"PSP Report" upload with ``use_ai`` off still gets an immediate
+# review instead of waiting up to 24h for the backfill; a generic "Other"
+# upload only links once extraction (from ``use_ai`` or a later
+# backfill/manual "Extract") detects and promotes the type. Exactly one
+# dispatch happens per upload.
 @router.post(
     "/upload",
     response_model=EntityDocumentRead,
@@ -631,8 +640,8 @@ async def upload_document(
 ) -> Any:
     """Upload a document file directly to the backend.
 
-    The backend handles S3 upload, creates document + file records, and returns
-    the full document with file info.
+    Stores the file, creates the document and file records, and returns the
+    full document with file info.
 
     When ``use_ai`` is ``True``, AI extraction runs automatically after the
     upload completes. Extraction is best-effort — if it fails the upload still
@@ -640,17 +649,8 @@ async def upload_document(
     include ``labels``, ``summary``, and ``extracted_data`` when extraction
     succeeds. Defaults to ``False``: a CDL Front/Back is then read in the
     background straight away, and other documents are picked up by the daily
-    "Document Analysis" system automation (``document_ai_backfill``).
-
-    Independently of ``use_ai``, an MVR/PSP screening review is always
-    dispatched (best-effort, in its own try/except) via
-    ``link_and_dispatch_screening_review`` — the review task downloads the
-    PDF itself, so it does not need extraction to have run first. A typed
-    "MVR Report"/"PSP Report" upload with ``use_ai`` off still gets an
-    immediate review instead of waiting up to 24h for the backfill; a
-    generic "Other" upload only links once extraction (from ``use_ai`` or a
-    later backfill/manual "Extract") detects and promotes the type. Exactly
-    one dispatch happens per upload.
+    "Document Analysis" automation. A document uploaded as an MVR or PSP report
+    is reviewed straight away either way.
     """
     # Validate entity_type
     from fleetmule_core.models.document import EntityType as ET
@@ -1794,7 +1794,7 @@ async def bulk_document_intake(
     1. Detects the document type using AI vision
     2. Extracts relevant data
     3. Creates or links to the corresponding entity (Driver, Vehicle)
-    4. Uploads the file to S3 and creates document records
+    4. Stores the file and creates document records
 
     Supports: CDL, Driver License, Vehicle Registration, Vehicle Title,
     Insurance Certificate, Medical Card, W-9, Agreements, and general documents.

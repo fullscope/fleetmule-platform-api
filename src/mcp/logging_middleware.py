@@ -13,6 +13,7 @@ from src.mcp._identity import (
     get_mcp_http_scope,
     get_origin,
 )
+from src.mcp.file_bridge import redact_inline_content
 from src.mcp.usage_persistence import (
     Mode,
     Outcome,
@@ -51,7 +52,9 @@ class ToolCallLoggingMiddleware(Middleware):
 
     def _sanitize(self, args: dict[str, Any]) -> dict[str, Any]:
         return {
-            k: "[REDACTED]" if any(s in k.lower() for s in SENSITIVE_KEYS) else v
+            k: "[REDACTED]"
+            if any(s in k.lower() for s in SENSITIVE_KEYS)
+            else redact_inline_content(v)
             for k, v in args.items()
         }
 
