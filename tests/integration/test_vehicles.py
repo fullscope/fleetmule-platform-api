@@ -1327,6 +1327,110 @@ class TestVehiclesUnassignEndpoint:
         assert response.status_code == 404
 
 
+class TestArchivedVehicleReachable:
+    """ENG-891: the vehicle page loads an archived unit, which the Archived tab
+    and a driver's assignment history link to, and a driver can be taken off
+    one; writes onto it are still refused."""
+
+    async def _seated_archived(self, db: AsyncSession, admin_user: User, usdot: str):
+        tc = await _make_client(db, usdot, "Archived Reach")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "6566", archived=True)
+        driver = await _make_driver(db, tc.id, "Seated", f"{usdot}@example.com")
+        await VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=driver.id,
+            client_id=tc.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        ).save(db)
+        return tc, vehicle, driver
+
+    @pytest.mark.asyncio
+    async def test_get_archived_vehicle_returns_it(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle, _ = await self._seated_archived(db, admin_user, "ARV111111")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == vehicle.id
+        assert data["archived_at"] is not None
+
+    @pytest.mark.asyncio
+    async def test_list_assignments_of_archived_vehicle(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle, driver = await self._seated_archived(db, admin_user, "ARV222222")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/assignments",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert [a["driver_id"] for a in response.json()] == [driver.id]
+
+    @pytest.mark.asyncio
+    async def test_unassign_driver_from_archived_vehicle(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle, driver = await self._seated_archived(db, admin_user, "ARV333333")
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/unassign",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"driver_id": driver.id},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "ended"
+
+    @pytest.mark.asyncio
+    async def test_writes_to_archived_vehicle_are_still_refused(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle, _ = await self._seated_archived(db, admin_user, "ARV444444")
+        other = await _make_driver(db, tc.id, "Other", "arv-other@example.com")
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        base = f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}"
+
+        assigned = await client.post(
+            f"{base}/assign", headers=headers, json={"driver_id": other.id}
+        )
+        updated = await client.patch(base, headers=headers, json={"make": "Volvo"})
+
+        for response in (assigned, updated):
+            assert response.status_code == 400
+            assert response.json()["detail"] == "Vehicle is archived"
+
+    @pytest.mark.asyncio
+    async def test_archived_vehicle_of_another_carrier_is_404(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        _, vehicle, driver = await self._seated_archived(db, admin_user, "ARV555555")
+        mine = await _make_client(db, "ARV666666", "Archived Reach Mine")
+        await _add_membership(db, admin_user, mine)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        base = f"/api/v1/carriers/{mine.id}/vehicles/{vehicle.id}"
+
+        responses = [
+            await client.get(base, headers=headers),
+            await client.get(f"{base}/assignments", headers=headers),
+            await client.post(
+                f"{base}/unassign", headers=headers, json={"driver_id": driver.id}
+            ),
+        ]
+
+        assert [r.status_code for r in responses] == [404, 404, 404]
+
+
 # ---------------------------------------------------------------------------
 # TestVehicleIsReviewedToggle
 # ---------------------------------------------------------------------------

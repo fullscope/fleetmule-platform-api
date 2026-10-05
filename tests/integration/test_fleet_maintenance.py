@@ -459,16 +459,16 @@ class TestPMSchedules:
         ]
 
     @pytest.mark.asyncio
-    async def test_pm_schedule_on_archived_vehicle_can_still_be_updated_and_deleted(
+    async def test_pm_schedule_on_archived_vehicle_can_still_be_read_updated_and_deleted(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Unlike list and create, update and delete do not refuse an archived
-        vehicle: they never did, and refusing them would leave its schedules
-        removable only by restoring the vehicle first."""
+        """Only create refuses an archived vehicle. Listing serves the archived
+        vehicle's page (ENG-891), and refusing update and delete would leave its
+        schedules removable only by restoring the vehicle first."""
         tc = await _make_client(db, "PM800001", "PM Archived Vehicle")
         await _add_membership(db, admin_user, tc)
         vehicle = await _make_vehicle(db, tc.id, "PM-ARCHIVED")
@@ -487,8 +487,8 @@ class TestPMSchedules:
         schedules = f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules"
 
         listed = await client.get(schedules, headers=headers)
-        assert listed.status_code == 400
-        assert listed.json()["detail"] == "Vehicle is archived"
+        assert listed.status_code == 200, listed.text
+        assert [s["id"] for s in listed.json()] == [schedule_id]
         created = await client.post(
             schedules,
             headers=headers,
@@ -505,6 +505,66 @@ class TestPMSchedules:
         assert deleted.status_code == 204, deleted.text
         db.expire_all()
         assert await PMSchedule.find(db, schedule_id) is None
+
+
+class TestArchivedVehicleHistoryIsReadable:
+    """ENG-891: an archived vehicle's page lists its history; nothing new can
+    be recorded against it."""
+
+    _LISTS = (
+        "odometer-history",
+        "pm-schedules",
+        "maintenance-records",
+        "work-orders",
+        "dvir",
+        "dvir-defects",
+    )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("listing", _LISTS)
+    async def test_listing_on_archived_vehicle_is_served(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        listing: str,
+    ):
+        tc = await _make_client(db, "ARH100001", "Archived History")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "ARH-1")
+        vehicle.archived_at = datetime.now(UTC)
+        await vehicle.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/{listing}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+
+    @pytest.mark.asyncio
+    async def test_recording_on_archived_vehicle_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        tc = await _make_client(db, "ARH100002", "Archived History Writes")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "ARH-2")
+        vehicle.archived_at = datetime.now(UTC)
+        await vehicle.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/odometer",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"miles": 1000},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Vehicle is archived"
 
 
 # ---------------------------------------------------------------------------

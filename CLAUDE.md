@@ -175,6 +175,8 @@ UnifiedChat scoping (`get_uc_carrier_scope()`) returns a `UcScope(carrier_ids, i
 
 Resource-specific dependencies (`DriverDep`, `CandidateDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s. `DriverDep` and `CandidateDep` load the same `drivers` row but each names only its own path id — `{driver_id}` or `{candidate_id}` — because a dependency declaring both publishes the other as a query parameter on every route, and the agent tool manifest then offers the model two ids for one record.
 
+`VehicleDep` refuses an archived vehicle with a 400, which suits a write. Reads take `CarrierVehicleDep`, the same tenant check without that refusal: the vehicle page and its history lists, which the Archived tab and a driver's assignment history link to, and unassign, which is how a driver comes off an archived unit. On `VehicleDep` the page answered "Vehicle not found" for every archived unit (ENG-891).
+
 A dependency for a resource nested under another in its path resolves the parent and checks the child against it (`TaskAttachmentDep` takes `TaskDep`; `PMScheduleDep` resolves its vehicle without `VehicleDep`'s archived refusal, so a schedule on an archived vehicle can still be updated or deleted): checked against the carrier alone, `/vehicles/999/pm-schedules/3` acted on schedule 3 whichever vehicle it belonged to.
 
 ### Request Flow

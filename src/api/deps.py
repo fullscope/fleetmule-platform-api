@@ -732,6 +732,22 @@ async def get_vehicle(
 VehicleDep = Annotated[Vehicle, Depends(get_vehicle)]
 
 
+async def get_carrier_vehicle(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    vehicle_id: int,
+) -> Vehicle:
+    """Dependency for a vehicle of the client's, archived or not."""
+    return await _carrier_vehicle(db, client, vehicle_id)
+
+
+#: ``VehicleDep`` without its archived refusal: for reads, which an archived
+#: vehicle's page makes (the Archived tab and a driver's assignment history
+#: link to it), and for ending an assignment, which is how a driver is taken
+#: off an archived unit.
+CarrierVehicleDep = Annotated[Vehicle, Depends(get_carrier_vehicle)]
+
+
 async def _carrier_vehicle(
     db: AsyncSession, client: Client, vehicle_id: int
 ) -> Vehicle:

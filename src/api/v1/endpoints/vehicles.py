@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
+    CarrierVehicleDep,
     ClientDep,
     CurrentUser,
     VehicleDep,
@@ -651,7 +652,7 @@ async def set_chains_tag(
     operation_id="get_vehicle",
 )
 async def get_vehicle_detail(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
 ):
     """Get detailed information for a specific vehicle."""
@@ -836,7 +837,7 @@ async def update_odometer(
     operation_id="list_vehicle_assignments",
 )
 async def list_assignments(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
 ):
     """List driver assignments for a vehicle."""
@@ -881,7 +882,7 @@ async def assign_driver(
     openapi_extra=agent_action("link_record"),
 )
 async def unassign_driver(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     current_user: CurrentUser,
     db: AsyncSessionDep,
     data: UnassignDriver,
