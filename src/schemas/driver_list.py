@@ -1,8 +1,8 @@
-"""Extended driver list item schema with medical and screening fields.
+"""The driver list's row schema, with medical and screening fields.
 
-``DriverListItem`` in ``fleetmule_core`` is the canonical lightweight
-representation for paginated driver lists.  This module extends it locally
-with two additional surface areas that the new-UI Drivers table needs:
+It began as a copy of ``fleetmule_core``'s ``DriverListItem``, which no route
+serves; this is the shape the driver list returns. Beyond the driver's own
+columns it carries two surface areas the Drivers table needs:
 
 1. **Medical card** — ``dot_medical_expiration`` (date, from the driver's
    uploaded **"Medical card"** ``EntityDocument`` ``expiry_date``) plus a
@@ -58,21 +58,24 @@ def _derive_medical_card_status(
 class DriverListItemExtended(SQLModel):
     """Lightweight driver representation for paginated list endpoints.
 
-    Extends ``fleetmule_core.schemas.driver.DriverListItem`` with:
-    - ``dot_medical_expiration`` — from ``driver_applications``
+    Beyond the driver's own columns:
+    - ``dot_medical_expiration`` — from the driver's Medical-card document
     - ``medical_card_status``   — derived from expiry date
     - ``drug_test_status``      — from ``Driver``
     - ``clearinghouse_status``  — from ``Driver``
     - ``mvr_status``            — from ``Driver``
     """
 
-    # Core fields (mirrors DriverListItem exactly so the transformer can
-    # produce this from an enriched dict without a separate mapping step)
+    # The driver's own columns, under their own names, so the transformer
+    # builds this from ``Driver.model_dump()`` without a mapping step. The
+    # assistant reads these rows through ``list_drivers``, and a field left
+    # out reads to it as empty, so they carry every field its roster keeps.
     id: int
     client_id: int
     first_name: str
     last_name: str
     email: str | None = None
+    phone: str | None = None
     status: DriverStatus
     driver_type: DriverType
     source: HiringSource | None = None
