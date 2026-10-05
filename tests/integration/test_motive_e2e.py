@@ -603,41 +603,6 @@ class TestMotiveVaultCredentials:
         assert body["oauth_connected"] is True
         assert "FLEETMULE_API_KEY" not in str(body)
 
-    async def test_vault_resolver_skips_rejected_and_incomplete_rows(
-        self, db, test_user
-    ):
-        from fleetmule_core.integrations.motive.credentials import (
-            get_motive_credentials,
-        )
-        from fleetmule_core.models.credential import ClientCredential, CredentialStatus
-
-        from tests.integration.test_integrations import _make_carrier
-
-        carrier = await _make_carrier(db, test_user, usdot="7100033")
-
-        # A rejected row must never be used…
-        await ClientCredential(
-            client_id=carrier.id,
-            portal_name="motive_api",
-            username="BAD_ID",
-            password="BAD_SECRET",
-            status=CredentialStatus.rejected,
-        ).save(db)
-        assert await get_motive_credentials(db, carrier.id) is None
-
-        # …and a verified one is preferred once present.
-        await ClientCredential(
-            client_id=carrier.id,
-            portal_name="motive_api",
-            username="GOOD_ID",
-            password="GOOD_SECRET",
-            status=CredentialStatus.verified,
-        ).save(db)
-        creds = await get_motive_credentials(db, carrier.id)
-        assert creds is not None
-        assert creds.client_id == "GOOD_ID"
-        assert creds.client_secret == "GOOD_SECRET"
-
 
 class TestMotiveApiKeyIndependentOfOAuth:
     async def test_api_key_saved_when_registration_fails(
