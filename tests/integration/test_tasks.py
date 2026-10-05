@@ -422,6 +422,9 @@ class TestTasksCreateEndpoint:
         """All optional fields are accepted and persisted."""
         carrier = await _make_carrier(db, "9991002")
         await _add_membership(db, admin_user, carrier)
+        await UserClientMembership(
+            user_id=test_user.id, client_id=carrier.id, access_scope="full"
+        ).save(db)
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/tasks/",
@@ -2595,3 +2598,72 @@ class TestTaskLinksWithSideEffects:
         await db.refresh(own)
         assert foreign.status == PevRequestStatus.sent
         assert own.status == PevRequestStatus.completed
+
+
+class TestAssigneesAreMembers:
+    """Assigning notifies the assignee with the task title, so an assignee
+    from another carrier received this carrier's messages (ENG-993)."""
+
+    @pytest.mark.asyncio
+    async def test_create_refuses_a_user_of_another_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_user: User,
+    ):
+        ours = await _make_carrier(db, "9993001")
+        theirs = await _make_carrier(db, "9993002")
+        await _add_membership(db, admin_user, ours)
+        await _add_membership(db, test_user, theirs)
+
+        response = await client.post(
+            f"/api/v1/carriers/{ours.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Click this link", "assignee_ids": [test_user.id]},
+        )
+
+        assert response.status_code == 422, response.text
+        notes = await db.exec(
+            select(UserNotification).where(UserNotification.user_id == test_user.id)
+        )
+        assert notes.all() == []
+
+    @pytest.mark.asyncio
+    async def test_update_checks_only_added_assignees_and_subtasks_too(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_user: User,
+    ):
+        ours = await _make_carrier(db, "9993003")
+        theirs = await _make_carrier(db, "9993004")
+        await _add_membership(db, admin_user, ours)
+        await _add_membership(db, test_user, theirs)
+        legacy = await _make_task(
+            db, ours.id, created_by=admin_user.id, assignee_ids=[test_user.id]
+        )
+        task = await _make_task(db, ours.id, created_by=admin_user.id)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        base = f"/api/v1/carriers/{ours.id}/tasks"
+
+        kept = await client.put(
+            f"{base}/{legacy.id}",
+            headers=headers,
+            json={"title": "Renamed", "assignee_ids": [test_user.id]},
+        )
+        added = await client.put(
+            f"{base}/{task.id}", headers=headers, json={"assignee_ids": [test_user.id]}
+        )
+        subtask = await client.post(
+            f"{base}/{task.id}/subtasks",
+            headers=headers,
+            json={"title": "Sub", "assignee_id": test_user.id},
+        )
+
+        assert kept.status_code == 200, kept.text
+        assert added.status_code == 422, added.text
+        assert subtask.status_code == 422, subtask.text

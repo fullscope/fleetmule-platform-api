@@ -51,6 +51,14 @@ async def _add_membership(db: AsyncSession, user: User, carrier: Client) -> None
     await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
 
+async def _add_assignee_membership(
+    db: AsyncSession, user: User, carrier: Client
+) -> None:
+    await UserClientMembership(
+        user_id=user.id, client_id=carrier.id, access_scope="full"
+    ).save(db)
+
+
 async def _make_task(
     db: AsyncSession,
     client_id: int,
@@ -180,6 +188,8 @@ class TestSubtaskCRUD:
         """POST with assignee_id persists the assigned user."""
         carrier = await _make_carrier(db, "7771002")
         await _add_membership(db, admin_user, carrier)
+        # Assignees must be members of the carrier (ENG-993).
+        await _add_assignee_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Assigned parent")
 
         resp = await client.post(
@@ -469,6 +479,8 @@ class TestSubtaskAssignmentNotifications:
         """POST with assignee_id creates a task_assigned notification for them."""
         carrier = await _make_carrier(db, "7773001")
         await _add_membership(db, admin_user, carrier)
+        # Assignees must be members of the carrier (ENG-993).
+        await _add_assignee_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Onboard Jane Doe")
 
         resp = await client.post(
@@ -518,6 +530,8 @@ class TestSubtaskAssignmentNotifications:
         """PUT that changes assignee_id notifies the new owner exactly once."""
         carrier = await _make_carrier(db, "7773003")
         await _add_membership(db, admin_user, carrier)
+        # Assignees must be members of the carrier (ENG-993).
+        await _add_assignee_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Reassign parent")
         subtask = await _create_subtask(
             client, carrier.id, task.id, admin_token, title="Unowned step"
@@ -547,6 +561,8 @@ class TestSubtaskAssignmentNotifications:
         """A title edit must not re-notify the existing assignee."""
         carrier = await _make_carrier(db, "7773004")
         await _add_membership(db, admin_user, carrier)
+        # Assignees must be members of the carrier (ENG-993).
+        await _add_assignee_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Edit parent")
         subtask = await _create_subtask(
             client,

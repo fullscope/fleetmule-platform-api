@@ -1,5 +1,6 @@
 import re
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -7,6 +8,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.dispute import Dispute, Lawyer
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.insurance_notification import InsuranceNotification
@@ -19,6 +21,7 @@ from fleetmule_core.models.task import (
     TaskStatus,
 )
 from fleetmule_core.models.task_attachment import TaskAttachment
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services import audit_service, notification_service
 from fleetmule_core.services.task_autoclose_service import overdue_open_predicate
@@ -136,6 +139,42 @@ async def _assert_link_owned(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"{noun} not found for this carrier",
+        )
+
+
+async def _assert_assignees_are_members(
+    db: AsyncSessionDep, client_id: int, user_ids: Iterable[int | None]
+) -> None:
+    """422 naming any assignee who is not a member of this carrier.
+
+    Assigning notifies the assignee in-app and by email or Telegram with the
+    task's title, so an unchecked id let a task in one carrier message any
+    user of another. Either membership table counts, as everywhere a member
+    is looked up by id.
+    """
+    wanted = {uid for uid in user_ids if uid is not None}
+    if not wanted:
+        return
+    with_role = await db.exec(
+        select(UserCarrierRole.user_id).where(
+            UserCarrierRole.carrier_id == client_id,
+            UserCarrierRole.user_id.in_(wanted),
+        )
+    )
+    with_membership = await db.exec(
+        select(UserClientMembership.user_id).where(
+            UserClientMembership.client_id == client_id,
+            UserClientMembership.user_id.in_(wanted),
+        )
+    )
+    outsiders = wanted - set(with_role.all()) - set(with_membership.all())
+    if outsiders:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "Assignees must be members of this carrier: "
+                f"{', '.join(map(str, sorted(outsiders)))}"
+            ),
         )
 
 
@@ -455,6 +494,7 @@ async def create_task(
         await _assert_link_owned(
             db, client.id, task_in.linked_entity_type, task_in.linked_entity_id
         )
+        await _assert_assignees_are_members(db, client.id, task_in.assignee_ids or [])
         task = Task(
             client_id=client.id,
             created_by=current_user.id,
@@ -601,6 +641,12 @@ async def update_task(
 
     # Capture the prior assignee set so we can notify only newly-added users.
     prior_assignee_ids = set(task.assignee_ids or [])
+    if "assignee_ids" in update_data:
+        await _assert_assignees_are_members(
+            db,
+            client.id,
+            set(update_data["assignee_ids"] or []) - prior_assignee_ids,
+        )
 
     # Build changes diff BEFORE applying updates
     def _json_safe(v: Any) -> Any:
@@ -1403,6 +1449,7 @@ async def create_subtask(
     """Create a new subtask under a task."""
     try:
         await _ensure_task_visible(db, task, current_user, client.id)
+        await _assert_assignees_are_members(db, client.id, [body.assignee_id])
 
         # Auto-assign sort_order = max + 1
         max_stmt = select(func.max(Subtask.sort_order)).where(
@@ -1495,6 +1542,8 @@ async def update_subtask(
 
     old_completed = subtask.is_completed
     prior_assignee_id = subtask.assignee_id
+    if update_data.get("assignee_id") not in (None, prior_assignee_id):
+        await _assert_assignees_are_members(db, client.id, [update_data["assignee_id"]])
 
     for field, value in update_data.items():
         setattr(subtask, field, value)
