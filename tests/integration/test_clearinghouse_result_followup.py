@@ -125,9 +125,7 @@ class TestProhibited:
     ):
         driver = await _setup(db, admin_user, recruiter_user_id=test_user.id)
 
-        ids = await followup.resolve_assignee_ids(
-            db, driver=driver, carrier_id=driver.client_id
-        )
+        ids = (await followup.resolve_assignment(db, driver=driver)).user_ids
 
         assert ids == [admin_user.id]
 
@@ -154,9 +152,7 @@ class TestProhibited:
             carrier_role_id=role.id,
         ).save(db)
 
-        ids = await followup.resolve_assignee_ids(
-            db, driver=driver, carrier_id=driver.client_id
-        )
+        ids = (await followup.resolve_assignment(db, driver=driver)).user_ids
 
         assert ids == [admin_user.id]
 
@@ -183,9 +179,7 @@ class TestProhibited:
                 carrier_role_id=role.id,
             ).save(db)
 
-        ids = await followup.resolve_assignee_ids(
-            db, driver=driver, carrier_id=driver.client_id
-        )
+        ids = (await followup.resolve_assignment(db, driver=driver)).user_ids
 
         assert molly.id not in ids
         assert ids == [admin_user.id]

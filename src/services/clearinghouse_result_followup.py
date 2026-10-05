@@ -18,9 +18,8 @@ Safety rules this follows (event catalog H-034 / H-035):
 * Best effort. A failed follow-up never fails the query that was already
   recorded; the caller wraps these in ``try``/``except``.
 
-The "who" is the interim rule until P4R-10's resolver lands: the candidate's
-recruiter while they are an active member of the carrier, otherwise the
-carrier's admins and owners.
+The "who" comes from core's assignee resolver (P4R-10/P4R-11) through
+``agent_work.candidate_assignment``.
 """
 
 from __future__ import annotations
@@ -28,19 +27,15 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import structlog
-from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.notification import NotificationPriority
 from fleetmule_core.models.notification_preferences import NotificationEventType
 from fleetmule_core.models.task import TaskPriority
-from fleetmule_core.models.user import User
-from fleetmule_core.models.user_carrier_role import UserCarrierRole
-from fleetmule_core.rbac.carrier_role_service import carrier_owner_ids
 from fleetmule_core.services import agent_task_service
+from fleetmule_core.services.assignee_resolver import Assignment
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col, select
 
-from src.utils.service_accounts import not_service_account
+from src.services import agent_work
 
 logger = structlog.get_logger(__name__)
 
@@ -181,66 +176,14 @@ async def run_completed_followup(
         raise
 
 
-async def resolve_assignee_ids(
-    db: AsyncSession, *, driver: Driver, carrier_id: int
-) -> list[int]:
-    """Interim rule: the candidate's recruiter if an active member, else
-    carrier_admin / carrier_owner holders. Replaced by P4R-10's resolver."""
-    recruiter_id = getattr(driver, "recruiter_user_id", None)
-    if recruiter_id is not None:
-        member = (
-            await db.exec(
-                select(UserCarrierRole.user_id)
-                .join(User, col(User.id) == col(UserCarrierRole.user_id))
-                .where(
-                    UserCarrierRole.user_id == recruiter_id,
-                    UserCarrierRole.carrier_id == carrier_id,
-                    User.is_active.is_(True),
-                    not_service_account(),
-                )
-            )
-        ).first()
-        if member is not None:
-            return [recruiter_id]
+async def resolve_assignment(db: AsyncSession, *, driver: Driver) -> Assignment:
+    """Who owns the follow-up: the core resolver's answer (P4R-11).
 
-    admins = (
-        await db.exec(
-            select(UserCarrierRole.user_id)
-            .join(
-                CarrierRole,
-                col(CarrierRole.id) == col(UserCarrierRole.carrier_role_id),
-            )
-            .join(User, col(User.id) == col(UserCarrierRole.user_id))
-            .where(
-                UserCarrierRole.carrier_id == carrier_id,
-                CarrierRole.name == _ADMIN_ROLE_NAME,
-                col(CarrierRole.carrier_id).is_(None),
-                User.is_active.is_(True),
-                not_service_account(),
-            )
-            .order_by(col(UserCarrierRole.id))
-        )
-    ).all()
-    owners = list(await carrier_owner_ids(db, carrier_id))
-    if owners:
-        allowed = set(
-            (
-                await db.exec(
-                    select(User.id).where(
-                        col(User.id).in_(owners), not_service_account()
-                    )
-                )
-            ).all()
-        )
-        owners = [o for o in owners if o in allowed]
-    assignees = list(dict.fromkeys([*admins, *owners]))
-    if not assignees:
-        logger.warning(
-            "clearinghouse_followup_no_assignee",
-            client_id=carrier_id,
-            driver_id=driver.id,
-        )
-    return assignees
+    The candidate's recruiter while they are an eligible member of the carrier,
+    otherwise last human actor, hiring owner role, ``carrier_admin``,
+    ``carrier_owner``. Replaces this module's interim recruiter-else-admins rule.
+    """
+    return await agent_work.candidate_assignment(db, driver=driver)
 
 
 def _name(driver: Driver) -> str:
@@ -276,7 +219,7 @@ async def handle_prohibited_result(
 
     client_id = driver.client_id
     name = _name(driver)
-    assignees = await resolve_assignee_ids(db, driver=driver, carrier_id=client_id)
+    assignment = await resolve_assignment(db, driver=driver)
 
     _, created = await agent_task_service.create_or_touch(
         db,
@@ -291,7 +234,7 @@ async def handle_prohibited_result(
         module=_TASK_MODULE,
         linked_entity_type="driver",
         linked_entity_id=driver.id,
-        assignee_ids=assignees,
+        assignment=assignment,
         due_date=_next_business_day(datetime.now(UTC)),
         priority=TaskPriority.urgent,
         source_row=f"clearinghouse:{query_type}:{query_ref}",
@@ -341,7 +284,7 @@ async def handle_not_completed(
 
     client_id = driver.client_id
     name = _name(driver)
-    assignees = await resolve_assignee_ids(db, driver=driver, carrier_id=client_id)
+    assignment = await resolve_assignment(db, driver=driver)
     _, created = await agent_task_service.create_or_touch(
         db,
         client_id=client_id,
@@ -353,7 +296,7 @@ async def handle_not_completed(
         module=_TASK_MODULE,
         linked_entity_type="driver",
         linked_entity_id=driver.id,
-        assignee_ids=assignees,
+        assignment=assignment,
         due_date=_next_business_day(datetime.now(UTC)),
         priority=TaskPriority.high,
         source_row=f"clearinghouse:{query_type}:{reason}",
