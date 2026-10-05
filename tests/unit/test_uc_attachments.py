@@ -45,9 +45,14 @@ def _make_mock_settings(bot_token: str = "test-bot-token") -> MagicMock:
     return mock
 
 
-def _make_uc_message(content_attributes: dict | None = None) -> MagicMock:
+def _make_uc_message(
+    content_attributes: dict | None = None, carrier_id: int | None = None
+) -> MagicMock:
+    """A message on the platform inbox by default, which the admin test user
+    may read; pass ``carrier_id`` for a carrier's message."""
     msg = MagicMock()
     msg.content_attributes = content_attributes or {}
+    msg.carrier_id = carrier_id
     msg.save = AsyncMock()
     return msg
 
@@ -56,6 +61,7 @@ def _mock_db_with_message(msg) -> AsyncMock:
     """Return a mock AsyncSession whose exec().first() returns *msg*."""
     result_mock = MagicMock()
     result_mock.first = MagicMock(return_value=msg)
+    result_mock.all = MagicMock(return_value=[msg] if msg is not None else [])
     db = AsyncMock()
     db.exec = AsyncMock(return_value=result_mock)
     return db
@@ -63,6 +69,11 @@ def _mock_db_with_message(msg) -> AsyncMock:
 
 def _mock_db_no_message() -> AsyncMock:
     return _mock_db_with_message(None)
+
+
+def _mock_db_uncached_telegram_file() -> AsyncMock:
+    """A message holding the file id but no cached Telegram file path."""
+    return _mock_db_with_message(_make_uc_message({"telegram_file_id": "x"}))
 
 
 def _make_httpx_response(
@@ -140,7 +151,7 @@ class TestProxyTelegramFile:
 
     def test_returns_503_when_bot_token_not_configured(self):
         """Returns 503 when settings.unifiedchat.telegram.bot_token is falsy."""
-        db = _mock_db_no_message()
+        db = _mock_db_uncached_telegram_file()
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -295,7 +306,7 @@ class TestProxyTelegramFile:
 
     def test_calls_getfile_api_on_cache_miss(self):
         """Calls Telegram getFile when no telegram_file_path cached in DB."""
-        db = _mock_db_no_message()
+        db = _mock_db_uncached_telegram_file()
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -331,7 +342,7 @@ class TestProxyTelegramFile:
 
     def test_returns_404_when_telegram_getfile_says_not_found(self):
         """Returns 404 when Telegram getFile API returns ok=False."""
-        db = _mock_db_no_message()
+        db = _mock_db_uncached_telegram_file()
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -358,7 +369,7 @@ class TestProxyTelegramFile:
 
     def test_returns_502_when_telegram_api_is_unreachable(self):
         """Returns 502 when httpx.RequestError is raised during getFile call."""
-        db = _mock_db_no_message()
+        db = _mock_db_uncached_telegram_file()
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -461,7 +472,7 @@ class TestProxyTelegramFile:
             captured["auth"] = request.headers.get("Authorization")
             raise HTTPException(status_code=401)
 
-        db = _mock_db_no_message()
+        db = _mock_db_uncached_telegram_file()
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -1057,3 +1068,68 @@ class TestProxySmsAttachment:
             resp = client.get("/attachments/sms/sms-att-1")
 
         assert resp.status_code == 502
+
+
+class TestTelegramFileIsScopedToTheCaller:
+    """The bot can fetch any file id it has seen, whichever carrier's chat
+    it came from, so the proxy now serves only a file a message the caller
+    may read carries (ENG-993)."""
+
+    def _request(self, msg, *, member: bool):
+        db = _mock_db_with_message(msg)
+        app = _build_app(db)
+
+        membership = MagicMock()
+        membership.first = MagicMock(return_value=7 if member else None)
+
+        async def _main_db():
+            main_db = AsyncMock()
+            main_db.exec = AsyncMock(return_value=membership)
+            yield main_db
+
+        app.dependency_overrides[get_db] = _main_db
+        http_mock = AsyncMock()
+        http_mock.get = AsyncMock(return_value=_make_httpx_response(200, b"bytes"))
+        http_ctx = MagicMock()
+        http_ctx.__aenter__ = AsyncMock(return_value=http_mock)
+        http_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        async def _carrier_user(request):
+            user = MagicMock()
+            user.id = 5
+            user.role = SystemRoleEnum.user
+            return user
+
+        with (
+            patch(_REQUIRE_AUTH_PATCH, side_effect=_carrier_user),
+            patch(_SETTINGS_PATCH, return_value=_make_mock_settings()),
+            patch(_HTTPX_PATCH, return_value=http_ctx),
+        ):
+            resp = TestClient(app, raise_server_exceptions=False).get(
+                "/attachments/telegram/abc123"
+            )
+        return resp, http_mock
+
+    def _carrier_message(self):
+        return _make_uc_message(
+            {"telegram_file_id": "abc123", "telegram_file_path": "photos/f.jpg"},
+            carrier_id=7,
+        )
+
+    def test_a_file_of_a_carrier_the_caller_is_not_in_is_not_found(self):
+        resp, http = self._request(self._carrier_message(), member=False)
+
+        assert resp.status_code == 404
+        http.get.assert_not_awaited()
+
+    def test_a_file_no_message_holds_is_not_found(self):
+        resp, http = self._request(None, member=True)
+
+        assert resp.status_code == 404
+        http.get.assert_not_awaited()
+
+    def test_a_member_of_the_carrier_gets_the_file(self):
+        resp, _ = self._request(self._carrier_message(), member=True)
+
+        assert resp.status_code == 200
+        assert resp.content == b"bytes"
