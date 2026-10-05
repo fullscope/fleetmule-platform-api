@@ -832,6 +832,34 @@ path is one forgotten check away from the same:
   (`conversation/voice_transcription.py`), for the recordings it fetches and
   for the transcription record it trusts.
 
+### An id or key from a request body names this carrier's row, or nothing
+
+`require_carrier_permission` authorises the carrier in the path and nothing
+else. Any other id a body or query carries — a driver, document entity,
+assignee, inbox, credential, service type, linked task entity, Telegram chat —
+must be checked against that carrier before it is stored or acted on, with one
+outside it answered like a missing one. The ENG-993 audit found the check
+missing across many modules; a new id field gets it in the same PR.
+
+S3 keys are the sharpest case: one bucket holds every carrier's files and a
+presigned URL is minted for any key, so a body key is held to the carrier's
+upload prefixes (`src/utils/s3_keys.py`), and the readers that hand a file back
+refuse a stored key naming another carrier (`names_other_carrier`). Read-time
+uses a deny rule, not the allowlist, because server-side writers file under
+layouts with no carrier in them (`esign/agreements/{uuid}/…`).
+
+A catch-all handler never puts the caught exception's text in a response.
+`detail=f"Failed to ...: {exc}"` and `{"error": str(exc)}` sent SQL, bound
+parameters and provider error text to the caller and to Molly — from the
+FMCSA sync, the API key itself. Log the cause and return a fixed message. `tests/unit/test_no_exception_text_in_responses.py`
+scans every route module and names its deliberate exceptions.
+
+The Quest drug-test webhook is authenticated by its path:
+`APP_QUEST_ESP__WEBHOOK_PATH` is set to `/api/v1/webhooks/quest/<token>`, fm-core
+puts it in every order's ResponseURL, and prod and staging refuse the bare
+default. Quest signs nothing, and a result names its candidate by
+`{client_id}:{driver_id}`.
+
 ### MCP Server (src/mcp/)
 
 A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's tool-eligible routes as MCP tools via `FastMCP.from_fastapi`. Two auth paths:
