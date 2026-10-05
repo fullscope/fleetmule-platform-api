@@ -326,6 +326,11 @@ class TestCreateDocumentErrorHardening:
         await _give_access(db, user, carrier)
         token = _token(user)
 
+        # A real driver of this carrier: an id outside it is refused before
+        # the save this test makes fail.
+        driver = Driver(client_id=carrier.id, first_name="Doc", last_name="Owner")
+        await driver.save(db)
+
         with patch(
             "src.api.v1.endpoints.documents.EntityDocument.save",
             new_callable=AsyncMock,
@@ -335,7 +340,7 @@ class TestCreateDocumentErrorHardening:
                 f"/api/v1/carriers/{carrier.id}/documents/",
                 json={
                     "entity_type": "driver",
-                    "entity_id": 9999,
+                    "entity_id": driver.id,
                     "document_type": "CDL",
                     "s3_key": "clients/1/driver/9999/CDL/test.pdf",
                 },

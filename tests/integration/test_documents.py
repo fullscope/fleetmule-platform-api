@@ -2,7 +2,7 @@
 Integration tests for document unlinked + link endpoints.
 """
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
@@ -3070,3 +3070,99 @@ class TestDocumentCountsDoesNotWidenFleetVisibility:
 
         assert resp.status_code == 200
         assert resp.json()["items"][0]["entity_name"] == "TRK-SECRET"
+
+
+class TestDocumentEntityBelongsToCarrier:
+    """A document's entity_id was stored unchecked, and the upload
+    notification named that entity — another carrier's driver's full name
+    landed in this carrier's feed (ENG-993)."""
+
+    async def _foreign_driver(self, db: AsyncSession) -> Driver:
+        other = Client(name="Other Carrier", usdot_number="6900099")
+        await other.save(db)
+        driver = Driver(
+            client_id=other.id,
+            first_name="Foreign",
+            last_name="Person",
+            status=DriverStatus.active,
+        )
+        await driver.save(db)
+        return driver
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["create", "upload"])
+    async def test_another_carriers_driver_is_not_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        route: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot=f"69000{1 if route == 'create' else 2}"
+        )
+        foreign = await self._foreign_driver(db)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_document_uploaded"
+            ) as notify,
+        ):
+            if route == "create":
+                resp = await client.post(
+                    f"/api/v1/carriers/{c.id}/documents/",
+                    headers=headers,
+                    json={
+                        "entity_type": "driver",
+                        "entity_id": foreign.id,
+                        "document_type": "CDL",
+                    },
+                )
+            else:
+                resp = await client.post(
+                    f"/api/v1/carriers/{c.id}/documents/upload",
+                    headers=headers,
+                    files={"file": ("cdl.pdf", b"%PDF-1.4", "application/pdf")},
+                    data={
+                        "entity_type": "driver",
+                        "entity_id": str(foreign.id),
+                        "document_type": "CDL",
+                    },
+                )
+
+        assert resp.status_code == 404, resp.text
+        notify.assert_not_called()
+        mock_s3.upload_file.assert_not_called()
+        stored = await db.exec(
+            select(EntityDocument).where(EntityDocument.client_id == c.id)
+        )
+        assert stored.all() == []
+
+    @pytest.mark.asyncio
+    async def test_the_upload_notification_never_names_another_carriers_entity(
+        self, db: AsyncSession
+    ):
+        """Rows stored before the check are named by type and id only."""
+        from src.api.v1.endpoints.documents import _resolve_entity_display_name
+
+        foreign = await self._foreign_driver(db)
+
+        assert (
+            await _resolve_entity_display_name(
+                db, "driver", foreign.id, foreign.client_id + 1000
+            )
+            == f"driver #{foreign.id}"
+        )
+        assert (
+            await _resolve_entity_display_name(
+                db, "driver", foreign.id, foreign.client_id
+            )
+            == "Foreign Person"
+        )

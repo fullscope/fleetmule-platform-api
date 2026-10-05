@@ -198,24 +198,60 @@ def _dispatch_cdl_extraction(document_id: int, client_id: int) -> None:
         )
 
 
+async def _require_entity_of_carrier(
+    db: AsyncSession, client_id: int, entity_type: EntityType, entity_id: int
+) -> None:
+    """404 unless ``entity_id`` names a record of ``entity_type`` in this carrier.
+
+    A missing record and another carrier's answer alike, so the check confirms
+    nothing about ids outside the carrier. Every way a document gets its
+    entity goes through here: the document's own reads are scoped by
+    ``client_id``, but the upload notification and AI extraction load the
+    entity by id.
+    """
+    if entity_type == EntityType.carrier:
+        found = entity_id == client_id
+    else:
+        model = {
+            EntityType.driver: Driver,
+            EntityType.candidate: Driver,  # candidates are driver rows
+            EntityType.vehicle: Vehicle,
+            EntityType.inspection: FmcsaInspection,
+        }[entity_type]
+        result = await db.exec(
+            select(model.id).where(model.id == entity_id, model.client_id == client_id)
+        )
+        found = result.first() is not None
+    if not found:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"{entity_type.value} with id {entity_id} not found",
+        )
+
+
 async def _resolve_entity_display_name(
     db: AsyncSession,
     entity_type: str,
     entity_id: int,
+    client_id: int,
 ) -> str:
-    """Resolve a human-readable name for a document's parent entity."""
+    """Resolve a human-readable name for a document's parent entity.
+
+    Only an entity of ``client_id`` is named; anything else falls back to
+    ``"<type> #<id>"`` rather than reading another carrier's record.
+    """
     try:
         if entity_type in ("driver", "candidate"):
             from fleetmule_core.models.driver import Driver
 
             drv = await Driver.find(db, entity_id)
-            if drv:
+            if drv and drv.client_id == client_id:
                 return f"{drv.first_name} {drv.last_name or ''}".strip()
         elif entity_type == "vehicle":
             from fleetmule_core.models.driver import Vehicle
 
             veh = await Vehicle.find(db, entity_id)
-            if veh:
+            if veh and veh.client_id == client_id:
                 return veh.unit_number or f"Vehicle #{entity_id}"
     except Exception:
         pass
@@ -525,6 +561,9 @@ async def create_document(
         _reject_global_type_for_entity_upload(
             document_in.entity_type, document_in.document_type
         )
+        await _require_entity_of_carrier(
+            db, client.id, document_in.entity_type, document_in.entity_id
+        )
 
         # Create document record
         document = EntityDocument(client_id=client.id, **document_in.model_dump())
@@ -548,7 +587,7 @@ async def create_document(
                     entity_type=_et_str,
                     entity_id=document_in.entity_id,
                     entity_name=await _resolve_entity_display_name(
-                        db, _et_str, document_in.entity_id
+                        db, _et_str, document_in.entity_id, client.id
                     ),
                     doc_name=document_in.document_type or "Document",
                     db=db,
@@ -665,6 +704,7 @@ async def upload_document(
         ) from e
 
     _reject_global_type_for_entity_upload(et, document_type)
+    await _require_entity_of_carrier(db, client.id, et, entity_id)
 
     # Read file content
     file_content = await file.read()
@@ -740,7 +780,9 @@ async def upload_document(
                 client_id=client.id,
                 entity_type=et.value,
                 entity_id=entity_id,
-                entity_name=await _resolve_entity_display_name(db, et.value, entity_id),
+                entity_name=await _resolve_entity_display_name(
+                    db, et.value, entity_id, client.id
+                ),
                 doc_name=filename,
                 db=db,
             )
