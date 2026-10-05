@@ -2,6 +2,7 @@
 
 import re
 from datetime import UTC, datetime
+from typing import Any
 
 import httpx
 import structlog
@@ -245,6 +246,25 @@ async def list_pm_schedules(
     return [PMScheduleRead.model_validate(r) for r in rows]
 
 
+async def _require_carrier_row(
+    db: AsyncSessionDep, model: Any, row_id: int | None, client_id: int, noun: str
+) -> None:
+    """404 unless ``row_id`` is empty or names this carrier's ``model`` row.
+
+    Schedules and records store these ids as given, and their lists read the
+    service type's name back by id alone.
+    """
+    if row_id is None:
+        return
+    found = await db.exec(
+        select(model.id).where(model.id == row_id, model.client_id == client_id)
+    )
+    if found.first() is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=f"{noun} not found"
+        )
+
+
 @vehicle_router.post(
     "/{vehicle_id}/pm-schedules",
     response_model=PMScheduleRead,
@@ -259,6 +279,9 @@ async def create_pm_schedule(
     db: AsyncSessionDep,
     data: PMScheduleCreate,
 ):
+    await _require_carrier_row(
+        db, MaintenanceServiceType, data.service_type_id, client.id, "Service type"
+    )
     try:
         schedule = await fleet_service.create_pm_schedule(
             db,
@@ -379,6 +402,16 @@ async def create_maintenance_record(
     db: AsyncSessionDep,
     data: MaintenanceRecordCreate,
 ):
+    await _require_carrier_row(
+        db,
+        MaintenanceServiceType,
+        data.service_type_id,
+        vehicle.client_id,
+        "Service type",
+    )
+    await _require_carrier_row(
+        db, WorkOrder, data.work_order_id, vehicle.client_id, "Work order"
+    )
     try:
         record = await fleet_service.create_maintenance_record(
             db,

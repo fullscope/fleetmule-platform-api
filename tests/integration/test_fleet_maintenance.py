@@ -2754,3 +2754,65 @@ class TestVINDecodeTidyPath:
         paths = app.openapi()["paths"]
         assert "/api/v1/vehicles/vehicles/vin-decode" in paths
         assert "/api/v1/vehicles/vin-decode" not in paths
+
+
+class TestMaintenanceIdsBelongToCarrier:
+    """PM schedules and records stored service_type_id and work_order_id as
+    given, and their lists read the service type's name back by id alone, so
+    another carrier's custom service-type names could be listed (ENG-993)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("route", "field"),
+        [
+            ("pm-schedules", "service_type_id"),
+            ("maintenance-records", "service_type_id"),
+            ("maintenance-records", "work_order_id"),
+        ],
+    )
+    async def test_another_carriers_id_is_not_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        route: str,
+        field: str,
+    ):
+        from fleetmule_core.models.fleet_maintenance import (
+            MaintenanceServiceType,
+            WorkOrder,
+        )
+
+        ours = await _make_client(db, f"MID{route[:2]}{field[:2]}1", "Ours")
+        theirs = await _make_client(db, f"MID{route[:2]}{field[:2]}2", "Theirs")
+        await _add_membership(db, admin_user, ours)
+        vehicle = await _make_vehicle(db, ours.id, "MID-1")
+        their_vehicle = await _make_vehicle(db, theirs.id, "MID-2")
+        if field == "service_type_id":
+            row = MaintenanceServiceType(
+                client_id=theirs.id, name="Secret Recipe Inspection"
+            )
+        else:
+            row = WorkOrder(
+                vehicle_id=their_vehicle.id,
+                client_id=theirs.id,
+                work_order_number="WO-THEIRS",
+                title="Theirs",
+            )
+        await row.save(db)
+        body = (
+            {"service_name": "Oil", "interval_days": 90}
+            if route == "pm-schedules"
+            else {"performed_at": "2026-09-30T12:00:00Z"}
+        )
+        body[field] = row.id
+
+        response = await client.post(
+            f"/api/v1/carriers/{ours.id}/vehicles/{vehicle.id}/{route}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json=body,
+        )
+
+        assert response.status_code == 404, response.text
+        assert "Secret Recipe" not in response.text
