@@ -25,6 +25,9 @@ _CHANNELS = [e.value for e in UcEventType] + [e.value for e in AgentEventType]
 #: person's alone, down to which records it lists.
 _PERSONAL_CHANNELS = frozenset({AgentEventType.DIGEST_READY.value})
 
+#: How often an open socket re-reads its user's carrier membership.
+SCOPE_REFRESH_SECONDS = 60
+
 
 async def _resolve_ws_user(
     websocket: WebSocket, token: str
@@ -58,7 +61,19 @@ async def _resolve_ws_user(
         logger.debug("ws_auth_failed", exc_info=True)
         return None, set(), False
 
-    # Get a DB session from the app's unifiedchat session factory
+    return await _load_scope(websocket, user_id)
+
+
+async def _load_scope(
+    websocket: WebSocket, user_id: int
+) -> tuple[User | None, set[int], bool]:
+    """The user's current scope, or ``(None, set(), False)`` if they may not have one.
+
+    Read at connect and again every :data:`SCOPE_REFRESH_SECONDS`: HTTP
+    re-checks membership on every request, and a socket left on the connect-time
+    answer kept streaming a carrier's events to someone removed from it, or
+    deactivated, until the browser closed.
+    """
     session_factory = websocket.app.state.unifiedchat_db_session
     async with session_factory() as db:
         user = await User.find(db, id=user_id)
@@ -151,6 +166,9 @@ async def inbox_ws(websocket: WebSocket):
         include_null=include_null,
     )
 
+    # Read by the reader on every event, replaced by the refresher.
+    scope = {"carrier_ids": member_carrier_ids, "include_null": include_null}
+
     # --- Subscribe to Redis pub/sub ---
     redis: Redis = websocket.app.state.unifiedchat_redis
     pubsub = redis.pubsub()
@@ -180,8 +198,8 @@ async def inbox_ws(websocket: WebSocket):
                 )
                 if not _event_visible_to(
                     data,
-                    member_carrier_ids,
-                    include_null,
+                    scope["carrier_ids"],
+                    scope["include_null"],
                     channel=channel,
                     user_id=user.id,
                 ):
@@ -205,8 +223,32 @@ async def inbox_ws(websocket: WebSocket):
         except Exception as exc:
             logger.debug("ws_pinger_error", error=str(exc))
 
+    async def _scope_refresher():
+        """Re-read membership; close the socket once the user may not hold one.
+
+        A failed read keeps the last scope and tries again next tick, rather
+        than ending the refresh and leaving that scope in place for good.
+        """
+        while True:
+            await asyncio.sleep(SCOPE_REFRESH_SECONDS)
+            try:
+                current, carrier_ids, null_ok = await _load_scope(websocket, user.id)
+            except Exception:
+                logger.error("ws_scope_refresh_error", user_id=user.id, exc_info=True)
+                continue
+            if current is None:
+                logger.info("ws_closed_user_inactive", user_id=user.id)
+                try:
+                    await websocket.close(code=4003, reason="Access revoked")
+                except Exception:
+                    logger.debug("ws_close_after_revoke_failed", exc_info=True)
+                return
+            scope["carrier_ids"] = carrier_ids
+            scope["include_null"] = null_ok
+
     reader_task = asyncio.create_task(_reader())
     pinger_task = asyncio.create_task(_pinger())
+    refresh_task = asyncio.create_task(_scope_refresher())
 
     try:
         # Keep connection open — wait for client disconnect
@@ -217,6 +259,7 @@ async def inbox_ws(websocket: WebSocket):
     finally:
         reader_task.cancel()
         pinger_task.cancel()
+        refresh_task.cancel()
         await pubsub.unsubscribe(*_CHANNELS)
         await pubsub.close()
         logger.info("ws_disconnected", user_id=user.id)

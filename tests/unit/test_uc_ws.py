@@ -891,8 +891,8 @@ class TestResolveWsUserTokenAndCarriers:
 
         user = User(
             email="ws-scope@example.com",
-        first_name="Ws",
-        last_name="Scope",
+            first_name="Ws",
+            last_name="Scope",
             hashed_password=get_password_hash("x"),
             role=SystemRoleEnum.user,
         )
@@ -918,3 +918,59 @@ class TestResolveWsUserTokenAndCarriers:
 
         assert resolved is not None
         assert carrier_ids == {live.id}
+
+
+class TestScopeIsReReadDuringTheSession:
+    """HTTP re-checks membership per request; the socket used to keep its
+    connect-time answer until the browser closed (ENG-993)."""
+
+    def _connect(self, app, user, refreshed):
+        return (
+            patch(f"{_MODULE}.get_settings", return_value=_mock_settings()),
+            patch(
+                f"{_MODULE}._resolve_ws_user",
+                new=AsyncMock(return_value=(user, {10}, False)),
+            ),
+            patch(f"{_MODULE}._load_scope", new=AsyncMock(return_value=refreshed)),
+            patch(f"{_MODULE}.SCOPE_REFRESH_SECONDS", 0.01),
+        )
+
+    def test_a_deactivated_user_is_disconnected(self):
+        from starlette.websockets import WebSocketDisconnect
+
+        user = _mock_user(user_id=3)
+        app = _build_app()
+        p1, p2, p3, p4 = self._connect(app, user, (None, set(), False))
+
+        with p1, p2, p3, p4, TestClient(app, raise_server_exceptions=False) as client:
+            with client.websocket_connect("/ws") as ws:
+                ws.send_text(json.dumps({"token": _make_token(3)}))
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    ws.receive_json()
+
+        assert closed.value.code == 4003
+
+    def test_a_carrier_left_mid_session_stops_sending(self):
+        user = _mock_user(user_id=4)
+
+        async def listen():
+            # After the refresher has run: carrier 10 was left, 20 joined.
+            await asyncio.sleep(0.2)
+            for carrier_id in (10, 20):
+                yield {
+                    "type": "message",
+                    "channel": UcEventType.CONVERSATION_CREATED.value,
+                    "data": json.dumps({"carrier_id": carrier_id}),
+                }
+
+        pubsub = _make_redis_pubsub([])
+        pubsub.listen = listen
+        app = _build_app(redis=_make_redis(pubsub))
+        p1, p2, p3, p4 = self._connect(app, user, (user, {20}, False))
+
+        with p1, p2, p3, p4, TestClient(app, raise_server_exceptions=False) as client:
+            with client.websocket_connect("/ws") as ws:
+                ws.send_text(json.dumps({"token": _make_token(4)}))
+                event = ws.receive_json()
+
+        assert event["data"]["carrier_id"] == 20
