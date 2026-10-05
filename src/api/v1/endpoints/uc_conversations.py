@@ -55,10 +55,7 @@ from src.services.unifiedchat_service.channel_permissions import (
 )
 from src.services.unifiedchat_service.contact_resolver import (
     digits_only,
-    find_contact_for_carrier,
-    find_driver_for_phone,
-    normalize_email,
-    normalize_phone,
+    find_or_create_contact,
 )
 from src.services.unifiedchat_service.conversation_member_service import (
     add_member,
@@ -91,14 +88,19 @@ _CANDIDATE_STATUSES = (
     DriverStatus.onboarding,
 )
 
-# Maps the inbox-level channel categories the sidebar filters by onto the
-# granular per-message ``ChannelType`` values. "phone" spans both SMS and
-# voice calls.
+# Maps the ``channel_type`` filter values onto the granular per-message
+# ``ChannelType`` values: the inbox-level categories ("phone" spans both SMS
+# and voice calls) and the per-message channels the list's channel chips use.
 _CHANNEL_FILTER_MAP: dict[str, tuple[str, ...]] = {
     "email": (ChannelType.email,),
     "telegram": (ChannelType.telegram,),
     "phone": (ChannelType.sms, ChannelType.phone_call),
+    "sms": (ChannelType.sms,),
+    "phone_call": (ChannelType.phone_call,),
 }
+
+# Statuses the inbox files under "Archive": archived, plus the legacy resolved.
+_ARCHIVED_STATUSES = (ConversationStatus.archived, ConversationStatus.resolved)
 
 
 async def _load_candidate_driver_ids(
@@ -317,111 +319,6 @@ class ConversationStartResponse(BaseModel):
     created: bool
 
 
-async def _driver_id_for_phone(
-    db: AsyncSession,
-    carrier_id: int | None,
-    norm_phone: str | None,
-) -> int | None:
-    """Driver id for ``norm_phone`` under ``carrier_id``, when exactly one matches.
-
-    Starting a thread by typing a number should reach the same person as an
-    inbound message from it, so this mirrors the inbound builder's link step
-    for the case where the operator did not launch from a driver profile.
-    """
-    if carrier_id is None or not norm_phone:
-        return None
-    driver = await find_driver_for_phone(
-        db, carrier_id=carrier_id, phone_number=norm_phone
-    )
-    return driver.id if driver is not None else None
-
-
-async def _find_or_create_contact(
-    db: AsyncSession,
-    email: str | None,
-    phone_number: str | None,
-    name: str | None,
-    carrier_id: int | None,
-    driver_id: int | None = None,
-) -> UcContact:
-    """Find an existing contact by (carrier_id, email OR phone) or create one.
-
-    The OR'd lookup ensures a person who already has a contact under this
-    carrier (matched by either identifier) is reused, even when only the
-    other identifier was provided originally. When creating a new contact
-    and both identifiers are present, both are stored so the next inbound
-    message on the other channel finds the same row.
-
-    When ``driver_id`` is provided (launch from a driver / candidate profile
-    page), the contact is linked to that driver row and promoted out of
-    guest status. An existing match is backfilled with the link when it
-    was previously unlinked.
-    """
-    norm_email = normalize_email(email)
-    norm_phone = normalize_phone(phone_number)
-
-    norm_name = (name or "").strip() or None
-
-    existing = await find_contact_for_carrier(
-        db,
-        carrier_id=carrier_id,
-        email=norm_email,
-        phone_number=norm_phone,
-    )
-    if existing:
-        # Backfill the channel that was missing on the existing row so a
-        # subsequent inbound on that channel matches by direct lookup.
-        changed = False
-        if norm_email and not existing.email:
-            existing.email = norm_email
-            changed = True
-        if norm_phone and not existing.phone_number:
-            existing.phone_number = norm_phone
-            changed = True
-        if norm_name and not existing.name:
-            existing.name = norm_name
-            changed = True
-        resolved_driver_id = driver_id
-        if resolved_driver_id is None and existing.driver_id is None:
-            resolved_driver_id = await _driver_id_for_phone(db, carrier_id, norm_phone)
-        if resolved_driver_id is not None and existing.driver_id is None:
-            existing.driver_id = resolved_driver_id
-            existing.is_guest = False
-            changed = True
-        if changed:
-            await existing.save(db)
-            logger.info(
-                "uc_contact_backfilled",
-                contact_id=existing.id,
-                carrier_id=carrier_id,
-                driver_id=existing.driver_id,
-            )
-        return existing
-
-    if driver_id is None:
-        driver_id = await _driver_id_for_phone(db, carrier_id, norm_phone)
-
-    contact = UcContact(
-        name=norm_name,
-        email=norm_email,
-        phone_number=norm_phone,
-        is_guest=carrier_id is None and driver_id is None,
-        carrier_id=carrier_id,
-        driver_id=driver_id,
-    )
-    await contact.save(db)
-    logger.info(
-        "uc_contact_created",
-        contact_id=contact.id,
-        carrier_id=carrier_id,
-        driver_id=driver_id,
-        is_guest=contact.is_guest,
-        has_email=bool(norm_email),
-        has_phone=bool(norm_phone),
-    )
-    return contact
-
-
 def _member_exists_clause(user_id: int):
     """SQL clause: the conversation has *user_id* as a member ("Mine")."""
     return sa.exists().where(
@@ -433,6 +330,29 @@ def _member_exists_clause(user_id: int):
 def _no_members_clause():
     """SQL clause: the conversation has no members at all ("Unassigned")."""
     return ~sa.exists().where(UcConversationMember.conversation_id == UcConversation.id)
+
+
+def _unread_clause(user_id: int):
+    """SQL clause: the conversation has messages *user_id* has not seen.
+
+    Mirrors ``_get_unread_counts``, so it holds exactly when the row's
+    ``unread_count`` is above zero: a message newer than the user's
+    ``last_seen_at``, or any message when they have no participant row.
+    """
+    seen = (
+        sa.exists()
+        .where(
+            UcConversationParticipant.conversation_id == UcConversation.id,
+            UcConversationParticipant.user_id == user_id,
+            UcConversationParticipant.last_seen_at >= UcMessage.created_at,
+        )
+        .correlate(UcConversation, UcMessage)
+    )
+    return (
+        sa.exists()
+        .where(UcMessage.conversation_id == UcConversation.id, ~seen)
+        .correlate(UcConversation)
+    )
 
 
 # Fewer digits than this in a search term would match most phone numbers, so
@@ -491,13 +411,15 @@ def _filtered_conversation_stmt(
     channel_type: str | None,
     blocked_only: bool,
     q: str | None = None,
+    archived: bool | None = None,
+    unread_for_user_id: int | None = None,
 ):
     """Build the base conversation query shared by listing and counting.
 
-    Applies scope, carrier, inbox, status, blocked/contact-type, search, and
-    channel narrowing — every filter except the membership ("Mine"/"Unassigned") and
-    ordering/pagination that callers layer on top. Returns ``None`` when the
-    user's scope excludes everything.
+    Applies scope, carrier, inbox, status, archived, unread, blocked/contact-type,
+    search, and channel narrowing — every filter except the membership
+    ("Mine"/"Unassigned") and ordering/pagination that callers layer on top.
+    Returns ``None`` when the user's scope excludes everything.
     """
     scope_where = uc_scope_filter(UcConversation.carrier_id, carrier_scope)
     if scope_where is None:
@@ -512,6 +434,12 @@ def _filtered_conversation_stmt(
         stmt = stmt.where(UcConversation.inbox_id == inbox_id)
     if status_filter is not None:
         stmt = stmt.where(UcConversation.status == status_filter)
+    if archived is True:
+        stmt = stmt.where(UcConversation.status.in_(_ARCHIVED_STATUSES))
+    elif archived is False:
+        stmt = stmt.where(UcConversation.status.notin_(_ARCHIVED_STATUSES))
+    if unread_for_user_id is not None:
+        stmt = stmt.where(_unread_clause(unread_for_user_id))
     search = q.strip() if q else ""
     if search:
         stmt = stmt.where(_search_clause(search))
@@ -599,6 +527,8 @@ async def list_conversations(
     channel_type: str | None = Query(None, max_length=20),
     blocked_only: bool = False,
     q: str | None = Query(None, max_length=100),
+    archived: bool | None = None,
+    unread_only: bool = False,
     limit: int = Query(default=200, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_uc_db),
@@ -607,6 +537,12 @@ async def list_conversations(
 
     carrier_id: when provided, narrows the result to a single carrier the user
     has access to. Must fall within the user's carrier_scope for non-admins.
+
+    archived: true returns only archived (and legacy resolved) conversations,
+    false leaves them out; omitted, every status is listed.
+
+    unread_only: when True, returns only conversations with messages the
+    current user has not seen (unread_count > 0).
 
     contact_type filters by the associated contact:
       - "client": is_guest=False, carrier_id IS NOT NULL, driver_id IS NULL
@@ -617,11 +553,12 @@ async def list_conversations(
                      background_check, offer, onboarding)
       - "guest": is_guest=True
 
-    channel_type filters by the conversation's latest message channel, mapped
-    to the inbox-level channel categories used by the sidebar:
-      - "email":    latest message channel_type == email
-      - "telegram": latest message channel_type == telegram
-      - "phone":    latest message channel_type IN (sms, phone_call)
+    channel_type filters by the conversation's latest message channel:
+      - "email":      latest message channel_type == email
+      - "telegram":   latest message channel_type == telegram
+      - "phone":      latest message channel_type IN (sms, phone_call)
+      - "sms":        latest message channel_type == sms
+      - "phone_call": latest message channel_type == phone_call
     Unknown values are ignored (no channel narrowing applied).
 
     blocked_only: when True, returns only conversations with blocked contacts.
@@ -641,6 +578,8 @@ async def list_conversations(
         channel_type=channel_type,
         blocked_only=blocked_only,
         q=q,
+        archived=archived,
+        unread_for_user_id=current_user.id if unread_only else None,
     )
     if stmt is None:
         return []
@@ -758,6 +697,8 @@ async def list_conversations(
         status_filter=status_filter,
         contact_type=contact_type,
         channel_type=channel_type,
+        archived=archived,
+        unread_only=unread_only,
         searched=bool(q and q.strip()),
     )
     return items
@@ -786,14 +727,17 @@ async def conversation_counts(
     channel_type: str | None = Query(None, max_length=20),
     blocked_only: bool = False,
     q: str | None = Query(None, max_length=100),
+    archived: bool | None = None,
+    unread_only: bool = False,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Conversation counts per "Mine" / "Unassigned" / "All" tab.
 
     Honors the same sidebar filters as the list endpoint (carrier, inbox,
-    status, contact_type, channel_type, blocked_only, q) so the tab badges match
-    what each tab would actually show. "Mine" counts conversations the current
-    user is a member of; "Unassigned" counts those with no members.
+    status, contact_type, channel_type, blocked_only, q, archived, unread_only)
+    so the tab badges match what each tab would actually show. "Mine" counts
+    conversations the current user is a member of; "Unassigned" counts those
+    with no members.
     """
     base = _filtered_conversation_stmt(
         carrier_scope=carrier_scope,
@@ -804,6 +748,8 @@ async def conversation_counts(
         channel_type=channel_type,
         blocked_only=blocked_only,
         q=q,
+        archived=archived,
+        unread_for_user_id=current_user.id if unread_only else None,
     )
     if base is None:
         return ConversationCounts(mine=0, unassigned=0, all=0)
@@ -871,7 +817,7 @@ async def start_conversation(
     # a channel it isn't allowed to send on.
     await assert_can_send_channel(db, current_user, inbox, channel_type)
 
-    contact = await _find_or_create_contact(
+    contact = await find_or_create_contact(
         db=db,
         email=body.email,
         phone_number=body.phone_number,

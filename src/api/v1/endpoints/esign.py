@@ -1,7 +1,10 @@
 import asyncio
+import base64
 import copy
 import threading
+import zipfile
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from typing import Any
 from uuid import uuid4
 
@@ -47,11 +50,14 @@ from fleetmule_core.services.docs.esign import (
     resolve_auto_fill_values,
     validate_sender_required_fields,
 )
+from fleetmule_core.services.docs.pdf import normalize_signature_image
 from fleetmule_core.services.docs.pdf.utils import format_field_label
+from PIL import Image
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
+from starlette.responses import StreamingResponse
 
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
@@ -102,7 +108,11 @@ from src.schemas.esign import (
     TemplatePdfPagesResponse,
 )
 from src.settings import settings
-from src.utils.filenames import detect_content_type, sanitize_filename
+from src.utils.filenames import (
+    detect_content_type,
+    sanitize_filename,
+    sanitize_s3_segment,
+)
 
 # Content types an e-sign attachment may actually be, checked against the
 # bytes rather than the client-supplied header.
@@ -119,9 +129,10 @@ _ESIGN_ATTACHMENT_CONTENT_TYPES: frozenset[str] = frozenset(
 logger = structlog.get_logger()
 
 global_router = APIRouter()
-# Designer page insert/delete stays off the agent:* surface: overlay page
-# remapping lives in the browser, and a model that called this then saved
-# the new s3_key would silently shift every later placement.
+# Routes kept off the agent:* surface. Designer page insert/delete: overlay
+# page remapping lives in the browser, and a model that called this then saved
+# the new s3_key would silently shift every later placement. Package download:
+# it returns a zip, which the agent REST transport would read as text.
 pages_router = APIRouter()
 
 # "Notify Again" reminder emails are rate-limited to once per this window,
@@ -129,6 +140,107 @@ pages_router = APIRouter()
 NOTIFY_RATE_LIMIT = timedelta(minutes=15)
 _PDF_PAGE_MUTATE_TIMEOUT_SECONDS = 45.0
 _MAX_MUTATE_PDF_BYTES = 50 * 1024 * 1024
+
+
+# Same bounds the signer-side signature capture is held to.
+_SENDER_SIGNATURE_MAX_LENGTH = 500_000
+_SENDER_SIGNATURE_PREFIX = "data:image/"
+# normalize_signature_image's own source bound; larger images come back raw.
+_SENDER_SIGNATURE_MAX_DIMENSION = 8000
+_SENDER_SIGNATURE_FORMATS = ("PNG", "JPEG")
+
+
+def _prepare_sender_signature(value: str) -> str | None:
+    """Return *value* normalized to a PNG data URI, or None if it isn't an image.
+
+    normalize_signature_image never raises — on failure it returns its input
+    unchanged — so it cannot be the validator. Decode the image here first.
+    """
+    header, sep, payload = value.partition(",")
+    if (
+        not sep
+        or not header.startswith(_SENDER_SIGNATURE_PREFIX)
+        or not header.endswith(";base64")
+    ):
+        return None
+    try:
+        with Image.open(BytesIO(base64.b64decode(payload, validate=True))) as img:
+            if (
+                img.format not in _SENDER_SIGNATURE_FORMATS
+                or img.width > _SENDER_SIGNATURE_MAX_DIMENSION
+                or img.height > _SENDER_SIGNATURE_MAX_DIMENSION
+            ):
+                return None
+            img.verify()
+    except (ValueError, OSError, Image.DecompressionBombError):
+        return None
+    return normalize_signature_image(value)
+
+
+def _drop_non_sender_signature_values(
+    fields_definition: dict | None,
+    field_values: dict[str, str],
+) -> dict[str, str]:
+    """Return *field_values* without signature/initials owned by a signer.
+
+    A signer's signature slot is filled only when that signer signs. A value
+    the sender supplies under its id — e.g. a package-wide ``sig_1`` that is
+    the sender's signature in one template and the driver's in another —
+    would be stamped as the signer's signature, so it is dropped (not
+    rejected: the rest of the request is still valid).
+    """
+    if not fields_definition or not field_values:
+        return field_values
+    signer_owned = {
+        field.get("id")
+        for section in fields_definition.get("sections", [])
+        for field in section.get("fields", [])
+        if field.get("type") in ("signature", "initials")
+        and field.get("filled_by") != "sender"
+    }
+    return {k: v for k, v in field_values.items() if k not in signer_owned}
+
+
+async def _normalize_sender_signature_values(
+    fields_definition: dict | None,
+    field_values: dict[str, str],
+) -> list[dict]:
+    """Validate and normalize sender-captured signature/initials images in place.
+
+    A sender-filled signature field carries the image drawn on the send
+    screen as a data URI. Returns the fields whose value is not a usable
+    image (empty list = valid); blank values are left to the required check.
+    """
+    invalid: list[dict] = []
+    if not fields_definition:
+        return invalid
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            if (
+                field.get("type") not in ("signature", "initials")
+                or field.get("filled_by") != "sender"
+            ):
+                continue
+            fid = field.get("id")
+            value = field_values.get(fid) if fid else None
+            if not value:
+                continue
+            normalized = None
+            if isinstance(value, str) and len(value) <= _SENDER_SIGNATURE_MAX_LENGTH:
+                normalized = await asyncio.get_running_loop().run_in_executor(
+                    None, _prepare_sender_signature, value
+                )
+            if normalized is None:
+                invalid.append(
+                    {
+                        "field_id": fid,
+                        "label": field.get("label", fid),
+                        "type": field.get("type"),
+                    }
+                )
+                continue
+            field_values[fid] = normalized
+    return invalid
 
 
 def _pdf_page_count(pdf_bytes: bytes) -> int:
@@ -2405,7 +2517,23 @@ async def create_agreement(
 
         # Merge sender-provided field values (override auto-fill where present)
         if agreement_in.field_values:
-            pre_filled_values.update(agreement_in.field_values)
+            pre_filled_values.update(
+                _drop_non_sender_signature_values(
+                    template_for_autofill.fields_definition, agreement_in.field_values
+                )
+            )
+
+        invalid_signatures = await _normalize_sender_signature_values(
+            template_for_autofill.fields_definition, pre_filled_values
+        )
+        if invalid_signatures:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "message": "Sender signature is not a valid image",
+                    "invalid_fields": invalid_signatures,
+                },
+            )
 
         # Validate that all required sender fields have been supplied
         missing = validate_sender_required_fields(
@@ -2923,6 +3051,167 @@ async def download_agreement(
         )
 
     return {"url": url}
+
+
+#: A package is a handful of signed forms; this only stops a pathological one
+#: from being assembled in the API's memory.
+_PACKAGE_ZIP_MAX_BYTES = 100 * 1024**2
+_PACKAGE_ZIP_MISSING_NOTE = "Missing documents.txt"
+
+
+def _agreement_label(agreement: EsignAgreement) -> str:
+    """The name the MuleSign list shows for an agreement."""
+    if agreement.name:
+        return agreement.name
+    if agreement.template and agreement.template.name:
+        return agreement.template.name
+    return f"Agreement {agreement.id}"
+
+
+def _package_zip_entry_name(label: str, taken: set[str]) -> str:
+    """A unique, traversal-safe ``<label>.pdf`` for one agreement in the zip."""
+    # A slash in a document name ("W-4/W-9") is part of the name, not a path.
+    stem = sanitize_s3_segment(
+        label.replace("/", "-").replace("\\", "-"), fallback="Signed document"
+    )
+    stem = stem[:100].rstrip(". ") or "Signed document"
+    name = f"{stem}.pdf"
+    n = 2
+    # Compared case-insensitively: Windows and macOS extract "W-9.pdf" and
+    # "w-9.pdf" onto one file, the second overwriting the first.
+    while name.lower() in taken:
+        name = f"{stem} ({n}).pdf"
+        n += 1
+    taken.add(name.lower())
+    return name
+
+
+def _package_zip_filename(package: EsignPackage) -> str:
+    # ASCII only, and no quotes: it goes into the Content-Disposition header.
+    base = sanitize_s3_segment(package.name, fallback="")
+    base = base.encode("ascii", "ignore").decode().strip()
+    return f"{base or f'signing-package-{package.id}'}.zip"
+
+
+# Bytes, so off the agent:* router for the reason binder PDFs are: the agent
+# REST transport returns ``response.text``, and a tool built from this route
+# would pour the zip into the model's context.
+@pages_router.get(
+    "/packages/{package_id}/download",
+    operation_id="download_esign_package",
+    response_class=StreamingResponse,
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def download_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+) -> Any:
+    """Zip the signed PDF of every completed agreement in a package.
+
+    Agreements that are not completed are left out, as "Link All to Entity"
+    leaves them out. A completed one whose PDF cannot be fetched is named in a
+    note inside the zip rather than dropped silently.
+    """
+    from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.models.esign import EsignArtifact
+
+    result = await db.exec(
+        select(EsignPackage)
+        .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+        .options(
+            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+        )
+    )
+    package = result.one_or_none()
+    if package is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+        )
+
+    completed = [
+        agreement
+        for agreement in sorted(
+            package.agreements or [], key=lambda a: a.package_order or 0
+        )
+        if agreement.status == EsignAgreementStatus.completed
+    ]
+    if not completed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No documents in this package have been signed yet",
+        )
+
+    artifact_result = await db.exec(
+        select(EsignArtifact).where(
+            EsignArtifact.agreement_id.in_([a.id for a in completed]),
+            EsignArtifact.type == EsignArtifactType.final_pdf,
+        )
+    )
+    s3_keys = {a.agreement_id: a.s3_key for a in artifact_result.all()}
+
+    s3_service = get_s3_service()
+    buffer = BytesIO()
+    taken: set[str] = set()
+    missing: list[EsignAgreement] = []
+    total_bytes = 0
+    # Stored, not deflated: signed PDFs are compressed already.
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as zf:
+        for agreement in completed:
+            s3_key = s3_keys.get(agreement.id)
+            payload = (
+                await asyncio.to_thread(s3_service.download_file, s3_key)
+                if s3_key
+                else None
+            )
+            if payload is None:
+                missing.append(agreement)
+                continue
+            total_bytes += len(payload)
+            if total_bytes > _PACKAGE_ZIP_MAX_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=(
+                        "This package is too large to download at once. "
+                        "Download its documents one at a time."
+                    ),
+                )
+            zf.writestr(
+                _package_zip_entry_name(_agreement_label(agreement), taken), payload
+            )
+
+        if missing:
+            logger.warning(
+                "esign_package_download_missing_pdfs",
+                package_id=package.id,
+                client_id=client.id,
+                agreement_ids=[a.id for a in missing],
+            )
+            if len(missing) == len(completed):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Signed documents not found in storage",
+                )
+            zf.writestr(
+                _PACKAGE_ZIP_MISSING_NOTE,
+                "These documents are marked signed, but their signed PDFs could "
+                "not be retrieved, so they are not in this download:\n\n"
+                + "".join(f"- {_agreement_label(a)}\n" for a in missing)
+                + f'\nContact support and mention the package "{package.name}".\n',
+            )
+
+    buffer.seek(0)
+    return StreamingResponse(
+        buffer,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{_package_zip_filename(package)}"'
+            ),
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 async def _validate_link_entity(
@@ -3632,7 +3921,25 @@ async def create_package(
             if package_in.field_values:
                 template_field_vals = package_in.field_values.get(str(template_id), {})
                 if template_field_vals:
-                    pre_filled_values.update(template_field_vals)
+                    pre_filled_values.update(
+                        _drop_non_sender_signature_values(
+                            template_for_autofill.fields_definition,
+                            template_field_vals,
+                        )
+                    )
+
+            invalid_signatures = await _normalize_sender_signature_values(
+                template_for_autofill.fields_definition, pre_filled_values
+            )
+            if invalid_signatures:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail={
+                        "message": "Sender signature is not a valid image",
+                        "invalid_fields": invalid_signatures,
+                        "template_id": template_id,
+                    },
+                )
 
             # Validate that all required sender fields have been supplied
             missing = validate_sender_required_fields(

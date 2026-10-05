@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import get_password_hash
+from tests.conftest import requires_eng907_core
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1846,6 +1847,101 @@ class TestGetCandidateApplicationSsnLastFour:
 
 
 # ---------------------------------------------------------------------------
+# Driver portal progress before submission (ENG-924)
+# ---------------------------------------------------------------------------
+
+_PORTAL_PROGRESS = {
+    "progress": 62,
+    "fields": {"first_name": True, "ssn": True, "has_felony": False},
+    "employment_history": False,
+    "address_history": True,
+    "started_at": "2026-10-01T12:00:00+00:00",
+    "updated_at": "2026-10-02T08:30:00+00:00",
+}
+
+
+class TestCandidateApplicationPortalProgress:
+    """GET/PATCH .../candidates/{candidate_id}/application carry the portal's
+    filled/not-filled snapshot while the driver has not applied."""
+
+    @pytest.mark.asyncio
+    async def test_get_returns_the_snapshot_in_this_apis_field_names(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PRT100001")
+        driver, _app = await _make_candidate_with_application(db, c.id)
+        driver.portal_progress = _PORTAL_PROGRESS
+        await driver.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        progress = resp.json()["portal_progress"]
+        assert progress["progress"] == 62
+        assert progress["fields"] == {
+            "first_name": True,
+            "ssn_last_four": True,
+            "has_felony": False,
+        }
+        assert progress["employment_history"] is False
+        assert progress["address_history"] is True
+        assert progress["started_at"].startswith("2026-10-01")
+
+    @pytest.mark.asyncio
+    async def test_get_returns_null_for_a_candidate_never_on_the_portal(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PRT100002")
+        driver, _app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["portal_progress"] is None
+
+    @pytest.mark.asyncio
+    async def test_an_edit_keeps_the_portal_progress_and_its_number(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A recruiter's edit does not knock the driver's progress back to
+        what the carrier's own, mostly empty, copy scores."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PRT100003")
+        driver, _app = await _make_candidate_with_application(db, c.id)
+        driver.portal_progress = _PORTAL_PROGRESS
+        driver.application_progress = 62
+        await driver.save(db)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"phone": "5551234567"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["portal_progress"]["progress"] == 62
+        await db.refresh(driver)
+        assert driver.application_progress == 62
+
+
+# ---------------------------------------------------------------------------
 # Recruiter assignment + filtering
 # ---------------------------------------------------------------------------
 
@@ -1945,11 +2041,11 @@ class TestCandidateRecruiterAssignment:
         assert "recruiter_user_id" in resp.json()["detail"]
 
     @pytest.mark.asyncio
-    async def test_create_requires_an_email(
+    async def test_create_without_an_email_or_a_phone_is_refused(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
-        """Same rule as ``POST /drivers``: a candidate without an email is the
-        record the driver portal cannot find when they apply."""
+        """Same rule as ``POST /drivers``: with neither, nobody could send the
+        person an application. Holds at either core pin."""
         carrier = await _make_client_with_membership(db, admin_user, usdot="REC10003")
 
         resp = await client.post(
@@ -1959,7 +2055,31 @@ class TestCandidateRecruiterAssignment:
         )
 
         assert resp.status_code == 422
-        assert any(e["loc"][-1] == "email" for e in resp.json()["detail"])
+        assert any(
+            e["loc"][-1] == "email" or "email address or phone number" in e["msg"]
+            for e in resp.json()["detail"]
+        )
+
+    @requires_eng907_core
+    @pytest.mark.asyncio
+    async def test_create_with_only_a_phone(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """ENG-907: Molly refused a candidate the recruiter had only a number
+        for, and the lead could not be added at all."""
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10004")
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "Jane", "last_name": "Doe", "phone": "3125550188"},
+        )
+
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert body["phone"] == "3125550188"
+        assert body.get("email") is None
+        assert body["status"] == "lead"
 
     @pytest.mark.asyncio
     async def test_update_clears_recruiter_when_set_to_null(

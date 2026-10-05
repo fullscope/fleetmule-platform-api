@@ -26,8 +26,10 @@ from fleetmule_core.rbac.carrier_role_service import (
 )
 from httpx import AsyncClient, Response
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 from src.core.security import get_password_hash
+from tests.conftest import requires_eng907_core
 
 
 class TestDriversListEndpoint:
@@ -638,7 +640,7 @@ class TestDriversCreateEndpoint:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("email", [None, "", "   ", "not-an-email"])
-    async def test_create_driver_requires_an_email(
+    async def test_create_driver_without_a_usable_contact_is_refused(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -646,10 +648,11 @@ class TestDriversCreateEndpoint:
         admin_token: str,
         email: str | None,
     ):
-        """A driver created without an email is the half of a duplicate the
-        driver portal cannot find when that person later applies."""
+        """No usable email and no phone: nobody could reach the person. Holds at
+        either core pin — an older one requires the email outright, a newer one
+        an email or a phone."""
         test_client = Client(
-            name="Email Required Test",
+            name="No Contact Test",
             usdot_number="5555556",
             driver_count=0,
             vehicle_count=0,
@@ -671,7 +674,47 @@ class TestDriversCreateEndpoint:
         )
 
         assert response.status_code == 422
-        assert any(e["loc"][-1] == "email" for e in response.json()["detail"])
+        assert any(
+            e["loc"][-1] == "email" or "email address or phone number" in e["msg"]
+            for e in response.json()["detail"]
+        )
+        assert (
+            await db.execute(select(Driver).where(Driver.client_id == test_client.id))
+        ).first() is None
+
+    @requires_eng907_core
+    @pytest.mark.asyncio
+    async def test_create_driver_with_only_a_phone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """ENG-907: a recruiter often has only the driver's number."""
+        test_client = Client(
+            name="Phone Only Test",
+            usdot_number="5555557",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=admin_user.id, client_id=test_client.id, access_scope="full"
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "Phone", "last_name": "Only", "phone": "3125550188"},
+        )
+
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert body["phone"] == "3125550188"
+        assert body.get("email") is None
 
     @pytest.mark.asyncio
     async def test_create_driver_client_not_found(

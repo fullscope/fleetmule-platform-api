@@ -4,10 +4,22 @@ from datetime import timedelta
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
 from fleetmule_core.constants.required_documents import (
     global_applies_to,
+    global_display_name,
+    is_cdl_slot,
     is_global_doc_type,
+    normalize_doc_type,
 )
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3 import get_s3_service
@@ -60,6 +72,7 @@ from src.schemas.document import (
     TelegramShareResponse,
 )
 from src.schemas.document_request import DocumentRequestCreate, DocumentRequestRead
+from src.services.compliance_rescan import dispatch_compliance_rescan
 from src.services.document_names import entity_names
 from src.settings import get_settings
 from src.utils.filenames import (
@@ -81,33 +94,6 @@ router = APIRouter()
 def _entity_type_str(entity_type: Any) -> str:
     """Normalize an EntityType enum member or plain string to its string value."""
     return entity_type.value if hasattr(entity_type, "value") else str(entity_type)
-
-
-def _dispatch_compliance_rescan(client_id: int) -> None:
-    """Opportunistically dispatch a background compliance alert rescan.
-
-    Document create/upload/update/delete all change whether a required
-    document is present/expiring, but nothing was previously re-running
-    ``generate_client_alerts`` after these events. That left stale "missing
-    document" / expiry alerts active indefinitely for documents that were
-    since uploaded or deleted — the alert set only got refreshed by an
-    unrelated trigger (a CDL/compliance-field driver edit) or a manual
-    "Generate Alerts" click (SUP-94 / SUP-55 / SUP-117).
-
-    Wrapped in try/except so a Redis outage never turns a successful
-    document operation into a 500 — the next scan (manual or triggered by
-    some other event) will catch up.
-    """
-    try:
-        from src.workers.tasks.driver_post_save import run_compliance_scan
-
-        run_compliance_scan.delay(client_id)
-    except Exception:
-        logger.warning(
-            "compliance_rescan_dispatch_failed",
-            client_id=client_id,
-            exc_info=True,
-        )
 
 
 def _reject_global_type_for_entity_upload(entity_type: Any, document_type: str) -> None:
@@ -187,6 +173,26 @@ async def _fetch_global_documents_for_entity(
     return matches
 
 
+def _dispatch_cdl_extraction(document_id: int, client_id: int) -> None:
+    """Queue the read of a CDL just filed (``tasks/cdl_extraction``).
+
+    Best-effort: a broker outage must not fail an upload that already
+    succeeded, and the CDL is then read by the daily backfill instead — an
+    order placed before that goes unchecked, as every order did before.
+    """
+    try:
+        from src.workers.tasks.cdl_extraction import extract_cdl_document
+
+        extract_cdl_document.delay(document_id, client_id)
+    except Exception:
+        logger.warning(
+            "cdl_extraction_dispatch_failed",
+            document_id=document_id,
+            client_id=client_id,
+            exc_info=True,
+        )
+
+
 async def _resolve_entity_display_name(
     db: AsyncSession,
     entity_type: str,
@@ -249,8 +255,17 @@ async def list_documents(
     sort: SortParams = Depends(),
     entity_type: str | None = None,
     entity_id: int | None = None,
+    document_type: str | None = Query(
+        default=None,
+        description=(
+            "Only documents of this type, as the slot names it (e.g. "
+            '"IRP apportioned registration cab card"); case is ignored.'
+        ),
+    ),
 ) -> Any:
-    """List documents for a specific entity or all client documents.
+    """List documents for a specific entity or all client documents. Pass
+    ``document_type`` to list one type's copies only — current and expired —
+    rather than paging through an entity's whole history.
 
     A candidate's documents are listed under ``entity_type=driver``, the same
     as a hired driver's; ``candidate`` is accepted as a deprecated alias.
@@ -267,6 +282,14 @@ async def list_documents(
         stmt = stmt.where(EntityDocument.entity_type == entity_type)
     if entity_id:
         stmt = stmt.where(EntityDocument.entity_id == entity_id)
+    # The stored type is compared lowered and trimmed, as the compliance scan
+    # compares a slot's, so the copies listed are the ones its alerts read.
+    # Blank means no filter, the same as absent.
+    wanted_type = normalize_doc_type(document_type or "")
+    if wanted_type:
+        stmt = stmt.where(
+            func.lower(func.trim(EntityDocument.document_type)) == wanted_type
+        )
 
     stmt = apply_sorting(
         stmt,
@@ -290,6 +313,18 @@ async def list_documents(
         global_docs = await _fetch_global_documents_for_entity(
             db, client, entity_type, entity_id
         )
+        if wanted_type:
+            # A global row is stored under its prefixed type and shown under
+            # its display name; asking for either finds it.
+            global_docs = [
+                d
+                for d in global_docs
+                if wanted_type
+                in (
+                    normalize_doc_type(d.document_type),
+                    normalize_doc_type(global_display_name(d.document_type)),
+                )
+            ]
         if global_docs:
             existing_ids = {item.id for item in page.items}
             new_globals = [d for d in global_docs if d.id not in existing_ids]
@@ -549,7 +584,7 @@ async def create_document(
         # Opportunistic compliance rescan so a newly-recorded document that
         # satisfies a required-document check resolves any stale "missing"/expiry
         # alert promptly instead of waiting for an unrelated trigger (SUP-55).
-        _dispatch_compliance_rescan(client.id)
+        dispatch_compliance_rescan(client.id)
 
         # Reload with files relationship to avoid MissingGreenlet on serialization
         result = await db.exec(
@@ -604,9 +639,9 @@ async def upload_document(
     upload completes. Extraction is best-effort — if it fails the upload still
     succeeds and the error is logged as a warning. The returned document will
     include ``labels``, ``summary``, and ``extracted_data`` when extraction
-    succeeds. Defaults to ``False``: documents uploaded without immediate
-    extraction are picked up by the daily "Document Analysis" system
-    automation (``document_ai_backfill``) within 24 hours.
+    succeeds. Defaults to ``False``: a CDL Front/Back is then read in the
+    background straight away, and other documents are picked up by the daily
+    "Document Analysis" system automation (``document_ai_backfill``).
 
     Independently of ``use_ai``, an MVR/PSP screening review is always
     dispatched (best-effort, in its own try/except) via
@@ -749,6 +784,11 @@ async def upload_document(
             structlog.get_logger(__name__).warning(
                 "auto_extraction_failed", document_id=document.id, error=str(exc)
             )
+    elif is_cdl_slot(document_type):
+        # An MVR or PSP order is checked against the number read off the CDL
+        # on file, so a CDL is read now rather than whenever the backfill
+        # reaches it — off the request, since a read takes tens of seconds.
+        _dispatch_cdl_extraction(document.id, client.id)
 
     # Always link + dispatch the MVR/PSP screening review, independently of
     # ``use_ai`` — the review task downloads the PDF itself, so a typed
@@ -771,7 +811,7 @@ async def upload_document(
     # Opportunistic compliance rescan so a newly-uploaded document that
     # satisfies a required-document check resolves any stale "missing"/expiry
     # alert promptly instead of waiting for an unrelated trigger (SUP-55).
-    _dispatch_compliance_rescan(client.id)
+    dispatch_compliance_rescan(client.id)
 
     # Reload with files relationship
     result = await db.exec(
@@ -836,6 +876,11 @@ async def extract_document_data_endpoint(
     )
 
     await link_and_dispatch_screening_review(db, document_with_files, force=True)
+
+    # Extraction is what dates a document. An upload without ``use_ai`` was
+    # scanned while the new copy was still undated, so the old copy beside it
+    # keeps its expiry alert until something rescans after this (ENG-928).
+    dispatch_compliance_rescan(client.id)
 
     # Reload with files relationship
     result = await db.exec(
@@ -1182,7 +1227,7 @@ async def update_document(
 
     # Opportunistic compliance rescan: an edited expiry_date/status can
     # resolve or reopen a document alert (SUP-94 / SUP-55 / SUP-117).
-    _dispatch_compliance_rescan(document.client_id)
+    dispatch_compliance_rescan(document.client_id)
 
     # Reload with files relationship
     result = await db.exec(
@@ -1351,7 +1396,7 @@ async def delete_document(
         # "missing document" alert (or leave a stale expiry alert dangling) —
         # nothing previously re-ran generate_client_alerts() after a delete, so
         # deleted documents' alerts sat unresolved indefinitely (SUP-94).
-        _dispatch_compliance_rescan(client.id)
+        dispatch_compliance_rescan(client.id)
     except HTTPException:
         raise
     except DomainValidationError as exc:
@@ -1452,7 +1497,7 @@ async def link_document(
     # Opportunistic compliance rescan: reassigning an unlinked document to a
     # driver/vehicle/carrier can resolve a "missing document" alert
     # for that entity (SUP-55).
-    _dispatch_compliance_rescan(document.client_id)
+    dispatch_compliance_rescan(document.client_id)
 
     # Reload with files relationship
     result = await db.exec(

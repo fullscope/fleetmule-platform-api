@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -15,7 +16,7 @@ from fleetmule_core.models.driver import (
     VehicleStatus,
     VehicleType,
 )
-from fleetmule_core.services import fleet_service
+from fleetmule_core.services import fleet_service, vehicle_equipment_service
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.agent_action import agent_action
@@ -259,7 +260,7 @@ class ChainsSummaryRead(BaseModel):
     total: int = 0
 
 
-def _require_chains_enabled(client) -> None:
+def require_chains_enabled(client) -> None:
     """400 unless the carrier switched winter chains on in Settings.
 
     Keeps a disabled carrier's data untouched: with the feature off there is no
@@ -415,6 +416,19 @@ async def _attach_permit_counts(
         it.permits_total = total
 
 
+async def _attach_equipment_types(
+    db, client_id: int, items: Sequence[VehicleListItem | VehicleRead]
+) -> None:
+    """Which kinds of device each unit carries — one query for all of them."""
+    if not items:
+        return
+    by_vehicle = await vehicle_equipment_service.equipment_types_by_vehicle(
+        db, client_id=client_id, vehicle_ids=[it.id for it in items]
+    )
+    for it in items:
+        it.equipment_types = by_vehicle.get(it.id, [])
+
+
 @router.get(
     "/",
     response_model=FleetPage[VehicleListItem],
@@ -486,6 +500,7 @@ async def list_vehicles(
         await _attach_permit_counts(
             db, client.id, result, permit_doctype_map, permit_total
         )
+        await _attach_equipment_types(db, client.id, result)
         return result
 
     return await paginate(db, stmt, transformer=transform)
@@ -518,7 +533,7 @@ async def create_vehicle(
     client_id, user_id = client.id, current_user.id
     try:
         if vehicle_in.has_chains:
-            _require_chains_enabled(client)
+            require_chains_enabled(client)
         return await fleet_service.create_vehicle(
             db,
             actor=current_user,
@@ -612,7 +627,7 @@ async def set_chains_tag(
     from fleetmule_core.models.driver import Vehicle
     from sqlmodel import select
 
-    _require_chains_enabled(client)
+    require_chains_enabled(client)
 
     rows = await db.execute(
         select(Vehicle).where(
@@ -650,7 +665,9 @@ async def get_vehicle_detail(
     """Get detailed information for a specific vehicle."""
     try:
         response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
-        return VehicleRead.model_validate(response_data)
+        result = VehicleRead.model_validate(response_data)
+        await _attach_equipment_types(db, vehicle.client_id, [result])
+        return result
     except HTTPException:
         raise
     except DomainValidationError as exc:
@@ -710,7 +727,7 @@ async def update_vehicle(
             and (data["chains_note"] or None) != vehicle.chains_note
         )
         if chains_changed or note_changed:
-            _require_chains_enabled(client)
+            require_chains_enabled(client)
         if not chains_changed:
             data.pop("has_chains", None)
         elif data["has_chains"]:

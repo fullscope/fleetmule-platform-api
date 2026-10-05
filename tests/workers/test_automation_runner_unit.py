@@ -1836,6 +1836,9 @@ class TestInactiveCandidateFollowup:
         # Should be in archived list
         assert len(result["output_data"]["archived"]) == 1
         assert result["output_data"]["archived"][0]["name"] == "Jane Smith"
+        # The report names the stage it was archived from, not "archived".
+        assert result["output_data"]["archived"][0]["stage"] == "screening"
+        assert "screening" in result["output_text"]
         # Auto-archive sets the archived status and records the archive.
         assert mock_candidate.status == DriverStatus.archived
         archive_activities = [

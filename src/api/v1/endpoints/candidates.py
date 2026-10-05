@@ -4,7 +4,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from importlib.util import find_spec
-from typing import Any, Never
+from typing import Annotated, Any, Never
 
 import structlog
 from fastapi import (
@@ -230,6 +230,61 @@ try:
     from fleetmule_core.integrations.accusource import ACCUSOURCE_MESSAGE_PREFIX
 except ImportError:  # pragma: no cover - only at a pre-prefix core pin
     ACCUSOURCE_MESSAGE_PREFIX = "AccuSource: "
+
+# Pin-window guard: the licence-against-CDL check (ENG-952) arrives with a
+# later fleetmule-core release. Until the pin carries it no order is checked —
+# exactly today's behaviour — and ``confirm_license_number`` is accepted with
+# nothing to confirm.
+_LICENSE_CHECK_IN_CORE = (
+    find_spec("fleetmule_core.services.screening_license_check") is not None
+)
+if _LICENSE_CHECK_IN_CORE:
+    from fleetmule_core.services.screening_license_check import (
+        LicenseMismatchError as _LicenseMismatchError,
+    )
+    from fleetmule_core.services.screening_license_check import (
+        verify_license_against_cdl as _verify_license_against_cdl,
+    )
+
+    _LICENSE_MISMATCH_ERRORS: tuple[type[Exception], ...] = (_LicenseMismatchError,)
+else:  # pragma: no cover - exercised only at a pre-check core pin
+    _LICENSE_MISMATCH_ERRORS = ()
+
+
+def _license_confirmation(confirmed: bool) -> dict[str, bool]:
+    """The ``license_confirmed`` keyword for a core order function, when the
+    pinned core takes one."""
+    return {"license_confirmed": confirmed} if _LICENSE_CHECK_IN_CORE else {}
+
+
+def _raise_license_mismatch(exc: Exception) -> Never:
+    """409 naming both numbers, so a caller can ask a human which is right
+    and order again with ``confirm_license_number=true``."""
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "license_mismatch",
+            "message": str(exc),
+            # The number the order would have sent, and whether it came from
+            # the record or from an order form's override.
+            "ordered_license_number": getattr(exc, "ordered_license_number", None),
+            "from_record": getattr(exc, "from_record", None),
+            "cdl_license_number": getattr(exc, "cdl_license_number", None),
+            "cdl_document_id": getattr(exc, "cdl_document_id", None),
+        },
+    ) from exc
+
+
+ConfirmLicenseNumber = Annotated[
+    bool,
+    Query(
+        description=(
+            "Order even though the license number ordered on differs from the "
+            "CDL on file. Set only after a person has confirmed that number is "
+            "the right one."
+        ),
+    ),
+]
 
 router = APIRouter()
 internal_router = APIRouter()
@@ -525,8 +580,16 @@ async def _get_active_datatruck_integration(
 
 
 async def _persist_progress(candidate, app, db: AsyncSession) -> None:
-    """Recalculate application progress and persist it on the candidate."""
+    """Recalculate application progress and persist it on the candidate.
+
+    While the driver is still filling in their application on the driver
+    portal, the portal's number is how close they are to applying, and an
+    edit made here must not knock it back to what the carrier's own copy
+    holds — so the higher of the two stands until the portal reports again.
+    """
     progress, _, _ = app.get_progress()
+    if candidate.portal_progress:
+        progress = max(progress, candidate.portal_progress.get("progress") or 0)
     candidate.application_progress = progress
     await candidate.save(db)
 
@@ -1626,6 +1689,7 @@ async def get_candidate_application(
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
     res["driving_experience"] = [x.model_dump() for x in app.driving_experience]
+    res["portal_progress"] = _portal_progress(candidate)
 
     return res
 
@@ -1768,12 +1832,30 @@ def _ssn_last_four(raw: str | None) -> str | None:
     return digits[-4:] if len(digits) >= 4 else None
 
 
-def _build_application_response(app) -> dict:
+def _portal_progress(candidate) -> dict | None:
+    """The driver portal's progress snapshot, in this API's field names.
+
+    Which application questions a portal applicant has answered so far —
+    booleans, never the answers (core ``driver_application_progress_service``).
+    Core reports the SSN as ``ssn``; this API only ever exposes its last four,
+    so the flag goes under that name, beside the field it describes.
+    """
+    progress = candidate.portal_progress
+    if not progress:
+        return None
+    fields = dict(progress.get("fields") or {})
+    if "ssn" in fields:
+        fields["ssn_last_four"] = fields.pop("ssn")
+    return {**progress, "fields": fields}
+
+
+def _build_application_response(app, candidate) -> dict:
     """Build the standard application response dict."""
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
     res["ssn_last_four"] = _ssn_last_four(app.ssn_decrypted)
     for _, _, rel_attr in COLLECTION_MAP.values():
         res[rel_attr] = [x.model_dump() for x in getattr(app, rel_attr)]
+    res["portal_progress"] = _portal_progress(candidate)
     return res
 
 
@@ -1817,7 +1899,7 @@ async def update_candidate_application(
 
     if not data:
         await db.refresh(app, ["driving_experience"])
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
 
     # Build change diff for audit
     changes = {}
@@ -1863,7 +1945,7 @@ async def update_candidate_application(
         await activity.save(db)
 
     await db.refresh(app, ["driving_experience"])
-    return _build_application_response(app)
+    return _build_application_response(app, candidate)
 
 
 @internal_router.post(
@@ -1931,7 +2013,7 @@ async def add_application_entry(
 
     try:
         await db.refresh(app, ["driving_experience"])
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
     except Exception:
         # PEV sub-operations may have left the DB transaction in a failed
         # state (InFailedSQLTransactionError).  Roll back the broken
@@ -1948,7 +2030,7 @@ async def add_application_entry(
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
 
 
 @internal_router.put(
@@ -2009,7 +2091,7 @@ async def update_application_entry(
 
     try:
         await db.refresh(app, ["driving_experience"])
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
     except Exception:
         # PEV sub-operations may have left the DB transaction in a failed
         # state (InFailedSQLTransactionError).  Roll back the broken
@@ -2024,7 +2106,7 @@ async def update_application_entry(
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
 
 
 @internal_router.delete(
@@ -2114,7 +2196,7 @@ async def delete_application_entry(
 
     try:
         await db.refresh(app, ["driving_experience"])
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
     except Exception:
         logger.warning(
             "delete_application_entry_refresh_failed_rolling_back",
@@ -2125,7 +2207,7 @@ async def delete_application_entry(
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
-        return _build_application_response(app)
+        return _build_application_response(app, candidate)
 
 
 @export_router.get(
@@ -2375,8 +2457,12 @@ async def run_mvr(
     client: ClientDep,
     candidate: CandidateDep,
     background_tasks: BackgroundTasks,
+    confirm_license_number: ConfirmLicenseNumber = False,
 ) -> Any:
     """Initiate an MVR check using the carrier's configured default provider.
+    Refused with 409 ``license_mismatch`` when the license number ordered on
+    differs from the CDL on file: show the user both numbers, and pass
+    ``confirm_license_number=true`` only once they confirm that number is right.
 
     Prefer ``POST .../mvr/tazworks/order`` or ``POST .../mvr/accusource/order``.
     Rejected when the carrier set ``default_providers.mvr`` to ``disabled``.
@@ -2410,6 +2496,7 @@ async def run_mvr(
             # AccuSource/StarPoint are vendor-billed; only TazWorks draws
             # prepaid balance.
             charge=(mvr_provider == "tazworks"),
+            license_confirmed=confirm_license_number,
         )
 
     if not _STARPOINT_IN_CORE:
@@ -2431,6 +2518,7 @@ async def run_mvr(
                 capsolver_api_key=_starpoint_capsolver_api_key(),
             ),
             charge=False,
+            license_confirmed=confirm_license_number,
         )
     except _STARPOINT_ERRORS as exc:
         _raise_starpoint_operation_error(exc)
@@ -2451,8 +2539,12 @@ async def order_tazworks_mvr(
     current_user: CurrentUser,
     client: ClientDep,
     candidate: CandidateDep,
+    confirm_license_number: ConfirmLicenseNumber = False,
 ) -> Any:
     """Order an MVR through TazWorks.
+    Refused with 409 ``license_mismatch`` when the license number ordered on
+    differs from the CDL on file: show the user both numbers, and pass
+    ``confirm_license_number=true`` only once they confirm that number is right.
 
     Requires carrier ``default_providers.mvr`` to be ``tazworks``.
     """
@@ -2462,6 +2554,7 @@ async def order_tazworks_mvr(
         client=client,
         candidate=candidate,
         order_fn=hiring_service.order_tazworks_mvr,
+        license_confirmed=confirm_license_number,
     )
 
 
@@ -2477,8 +2570,12 @@ async def order_starpoint_mvr(
     current_user: CurrentUser,
     client: ClientDep,
     candidate: CandidateDep,
+    confirm_license_number: ConfirmLicenseNumber = False,
 ) -> Any:
     """Order an MVR through StarPoint Screening.
+    Refused with 409 ``license_mismatch`` when the license number ordered on
+    differs from the CDL on file: show the user both numbers, and pass
+    ``confirm_license_number=true`` only once they confirm that number is right.
 
     Requires carrier ``default_providers.mvr`` to be ``starpoint``.
     Vendor-billed: StarPoint charges the carrier's own card on file at order
@@ -2515,6 +2612,7 @@ async def order_starpoint_mvr(
                 capsolver_api_key=_starpoint_capsolver_api_key(),
             ),
             charge=False,
+            license_confirmed=confirm_license_number,
         )
     except _STARPOINT_ERRORS as exc:
         _raise_starpoint_operation_error(exc)
@@ -2570,8 +2668,12 @@ async def order_accusource_mvr(
     client: ClientDep,
     candidate: CandidateDep,
     body: AccuSourceMvrOrderBody | None = Body(default=None),
+    confirm_license_number: ConfirmLicenseNumber = False,
 ) -> Any:
     """Order an MVR through AccuSource SourceDirect V2.
+    Refused with 409 ``license_mismatch`` when the license number ordered on
+    differs from the CDL on file: show the user both numbers, and pass
+    ``confirm_license_number=true`` only once they confirm that number is right.
 
     Requires carrier ``default_providers.mvr`` to be ``accusource``.
     AccuSource is billed by the vendor — no Fleetmule prepaid debit.
@@ -2633,7 +2735,10 @@ async def order_accusource_mvr(
             candidate=candidate,
             options=options,
             save_to_fleetmule=save_to_fleetmule,
+            **_license_confirmation(confirm_license_number),
         )
+    except _LICENSE_MISMATCH_ERRORS as exc:
+        _raise_license_mismatch(exc)
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
@@ -2657,18 +2762,26 @@ async def _run_mvr_and_debit(
     candidate: Any,
     order_fn,
     charge: bool = True,
+    license_confirmed: bool = False,
 ) -> Any:
     """Shared order + optional prepaid debit for provider-specific MVR endpoints.
 
     ``charge=True`` (TazWorks): enforce delinquency gate and debit prepaid balance.
     ``charge=False`` (AccuSource): place the order only — vendor bills separately.
+    ``license_confirmed`` is the route's ``confirm_license_number``.
     """
     if charge:
         await ensure_can_charge(db, client.id)
     try:
         result = await order_fn(
-            db, actor=current_user, client_id=client.id, candidate=candidate
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            **_license_confirmation(license_confirmed),
         )
+    except _LICENSE_MISMATCH_ERRORS as exc:
+        _raise_license_mismatch(exc)
     except DomainValidationError as exc:
         _raise_domain_error(exc)
     alert = None
@@ -5378,14 +5491,32 @@ async def run_psp(
     current_user: CurrentUser,
     client: ClientDep,
     candidate: CandidateDep,
+    confirm_license_number: ConfirmLicenseNumber = False,
 ) -> Any:
-    """Initiate a PSP (Pre-Employment Screening Program) check."""
+    """Initiate a PSP (Pre-Employment Screening Program) check.
+    Refused with 409 ``license_mismatch`` when the license number ordered on
+    differs from the CDL on file: show the user both numbers, and pass
+    ``confirm_license_number=true`` only once they confirm that number is right.
+    """
     await ensure_can_charge(db, client.id)
     if candidate.psp_ordered_at is not None:
         raise HTTPException(
             status_code=409,
             detail="PSP has already been run for this candidate and cannot be re-ordered.",
         )
+
+    # The order below goes straight to the provider, past core's run_psp, so
+    # the licence check that core runs for every MVR is asked for here.
+    if _LICENSE_CHECK_IN_CORE:
+        try:
+            await _verify_license_against_cdl(
+                db,
+                candidate,
+                purpose="PSP report",
+                confirmed=confirm_license_number,
+            )
+        except _LICENSE_MISMATCH_ERRORS as exc:
+            _raise_license_mismatch(exc)
 
     from fleetmule_core.services.psp_service import get_psp_service
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
