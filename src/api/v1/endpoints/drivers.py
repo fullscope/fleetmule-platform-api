@@ -73,8 +73,9 @@ MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 # what its description tells a caller it accepts.
 _DRIVER_SORT_COLUMNS: dict[str, Any] = {
     "created_at": Driver.created_at,
-    # Name as displayed ("First Last"), case-insensitive; id keeps
-    # drivers sharing a name in a stable order across pages.
+    # First name, then last name, case-insensitive — the list shows a middle
+    # name between them but does not sort on it. id keeps drivers sharing a
+    # name in a stable order across pages.
     "name": (
         func.lower(Driver.first_name),
         func.lower(Driver.last_name),

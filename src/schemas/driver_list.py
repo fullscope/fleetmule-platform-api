@@ -69,10 +69,12 @@ class DriverListItemExtended(SQLModel):
     # The driver's own columns, under their own names, so the transformer
     # builds this from ``Driver.model_dump()`` without a mapping step. The
     # assistant reads these rows through ``list_drivers``, and a field left
-    # out reads to it as empty, so they carry every field its roster keeps.
+    # out reads to it as empty, so they carry every field its roster keeps —
+    # ``tests/unit/test_list_rows_send_what_the_agent_keeps.py`` holds that.
     id: int
     client_id: int
     first_name: str
+    middle_name: str | None = None
     last_name: str
     email: str | None = None
     phone: str | None = None
