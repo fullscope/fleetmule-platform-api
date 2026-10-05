@@ -100,7 +100,16 @@ async def receive_ringcentral_event(
                 has_header=bool(received_token),
             )
             raise HTTPException(status_code=403, detail="Invalid verification token")
+    elif not creds.get("ringcentral_client_id"):
+        # No RingCentral app on this inbox, so no subscription points here:
+        # an unsigned event for a Twilio, email or Telegram inbox is a forgery,
+        # and processing it writes a contact and message into that carrier.
+        logger.warning("rc_webhook_not_a_ringcentral_inbox", inbox_id=inbox.id)
+        raise HTTPException(status_code=404, detail="Inbox not found")
     else:
+        # A RingCentral inbox subscribed before verification tokens were
+        # provisioned. Still accepted — refusing it cuts the inbox off — until
+        # a token is set and the subscription re-created.
         logger.info("rc_webhook_unverified", inbox_id=inbox.id)
 
     try:
