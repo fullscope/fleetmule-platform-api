@@ -3153,3 +3153,52 @@ class TestCandidateRouteActsOnItsPathRecord:
 
         assert resp.status_code == 404
         assert resp.json()["detail"] == "Candidate not found"
+
+
+class TestDrugTestNotesAreIntegrationState:
+    """The drug-test routes act on vendor ids read from drug_test_notes, on
+    platform-wide vendor logins, so a PATCH must not be able to write it."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["candidates", "drivers"])
+    async def test_patch_refuses_drug_test_notes_and_keeps_the_stored_ones(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        route: str,
+    ):
+        c = await _make_clearinghouse_client(db, admin_user, usdot=f"DTN{route[:4]}")
+        stored = {"provider": "quest", "quest_order_id": "Q-OWN-1"}
+        person = Driver(
+            client_id=c.id,
+            first_name="Notes",
+            last_name="Holder",
+            status=DriverStatus.screening
+            if route == "candidates"
+            else DriverStatus.active,
+            drug_test_notes=stored,
+        )
+        await person.save(db)
+        url = f"/api/v1/carriers/{c.id}/{route}/{person.id}"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        refused = await client.patch(
+            url,
+            headers=headers,
+            json={
+                "first_name": "Changed",
+                "drug_test_notes": {"quest_order_id": "Q-OTHER"},
+            },
+        )
+        accepted = await client.patch(
+            url, headers=headers, json={"first_name": "Changed"}
+        )
+
+        assert refused.status_code == 422, refused.text
+        assert "drug_test_notes" in refused.json()["detail"]
+        assert accepted.status_code == 200, accepted.text
+        await db.refresh(person)
+        assert person.drug_test_notes == stored
+        assert person.first_name == "Changed"

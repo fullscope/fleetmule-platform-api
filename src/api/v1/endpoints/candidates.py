@@ -203,6 +203,7 @@ from src.services.archive_fields import fill_archive_fields, fill_archive_fields
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
+from src.utils.integration_fields import refuse_integration_fields
 from src.utils.recruiter import resolve_recruiter_assignment
 
 # Pin-window guard (see api.py's _SCREENING_ACCOUNTS_IN_CORE): the StarPoint
@@ -1170,6 +1171,7 @@ async def update_candidate(
     )
 
     data = candidate_in.model_dump(exclude_unset=True)
+    refuse_integration_fields(data)
     await resolve_recruiter_assignment(db, candidate.client_id, data)
     try:
         result = await hiring_service.update_candidate(

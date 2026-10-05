@@ -61,6 +61,7 @@ from src.services.archive_fields import fill_archive_fields
 from src.services.termination_followup_service import (
     create_termination_followup_tasks,
 )
+from src.utils.integration_fields import refuse_integration_fields
 from src.utils.recruiter import resolve_recruiter_assignment
 
 logger = structlog.get_logger()
@@ -454,6 +455,7 @@ async def update_driver(
         )
 
         data = driver_in.model_dump(exclude_unset=True)
+        refuse_integration_fields(data)
         await resolve_recruiter_assignment(db, driver.client_id, data)
 
         if "is_reviewed" in data:
