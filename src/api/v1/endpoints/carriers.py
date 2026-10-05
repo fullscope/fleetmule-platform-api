@@ -1280,11 +1280,11 @@ async def invite_member(
 
         captured_password = raw_password
 
-        # Log credentials in dev so you can test without real email delivery
+        # Never the password: this line ships to the log store in every
+        # environment, and the temporary password signs the new user in.
         log.info(
             "carrier_invite_user_created",
-            email=data.email,
-            temporary_password=captured_password,
+            user_id=new_user.id,
             carrier_id=carrier.id,
             carrier_role=data.carrier_role_name,
         )
