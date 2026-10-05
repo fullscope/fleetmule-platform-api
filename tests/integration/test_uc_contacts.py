@@ -10,8 +10,9 @@ Endpoints tested:
 """
 
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 import pytest_asyncio
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
@@ -1655,3 +1656,114 @@ class TestDeleteContact:
             assert await UcContact.find(db, contact.id) is not None
         finally:
             app.dependency_overrides.clear()
+
+
+class TestContactWritesStayInScope:
+    """PATCH and call checked the contact's carrier but not the carrier,
+    driver or inbox the body named (ENG-993)."""
+
+    async def test_moving_a_contact_to_a_carrier_outside_scope_is_not_found(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        ours = await _make_carrier(db, usdot="8889101")
+        theirs = await _make_carrier(db, usdot="8889102")
+        contact = await _make_contact(db, carrier_id=ours.id, email="mv@example.com")
+
+        async def scope():
+            return UcScope(carrier_ids=[ours.id], include_null=False)
+
+        app.dependency_overrides[get_uc_carrier_scope] = scope
+        try:
+            response = await ac.patch(
+                BASE + f"/{contact.id}",
+                json={"carrier_id": theirs.id},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        finally:
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
+
+        assert response.status_code == 404, response.text
+        await db.refresh(contact)
+        assert contact.carrier_id == ours.id
+
+    @pytest.mark.parametrize("contact_carrier", ["own", "none"])
+    async def test_linking_a_driver_outside_scope_is_not_found(
+        self, uc_client: tuple, db: AsyncSession, contact_carrier: str
+    ):
+        """With no carrier on the contact the driver check was skipped and the
+        driver's name, email and phone were copied onto the contact."""
+        ac, _, token = uc_client
+        ours = await _make_carrier(db, usdot="8889103")
+        theirs = await _make_carrier(db, usdot="8889104")
+        foreign_driver = await _make_driver(db, client_id=theirs.id)
+        contact = await _make_contact(
+            db,
+            name="Unlinked",
+            carrier_id=ours.id if contact_carrier == "own" else None,
+            email="unlinked@example.com",
+        )
+
+        async def scope():
+            return UcScope(carrier_ids=[ours.id], include_null=True)
+
+        app.dependency_overrides[get_uc_carrier_scope] = scope
+        try:
+            response = await ac.patch(
+                BASE + f"/{contact.id}",
+                json={"driver_id": foreign_driver.id},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        finally:
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
+
+        assert response.status_code == 404, response.text
+        assert "driver@example.com" not in response.text
+        await db.refresh(contact)
+        assert contact.driver_id is None
+        assert contact.name == "Unlinked"
+
+    @pytest.mark.parametrize(
+        ("inbox_owner", "expected"), [("theirs", 400), ("primary", 400), ("ours", 201)]
+    )
+    async def test_call_only_through_the_contacts_carriers_inbox(
+        self, uc_client: tuple, db: AsyncSession, inbox_owner: str, expected: int
+    ):
+        ac, _, token = uc_client
+        ours = await _make_carrier(db, usdot="8889105")
+        theirs = await _make_carrier(db, usdot="8889106")
+        contact = await _make_contact(db, carrier_id=ours.id, email="call@example.com")
+        owner = {"ours": ours.id, "theirs": theirs.id, "primary": None}[inbox_owner]
+        inbox = await _make_inbox(db, carrier_id=owner, phone_number="+15550001111")
+
+        async def scope():
+            return UcScope(carrier_ids=[ours.id], include_null=False)
+
+        app.dependency_overrides[get_uc_carrier_scope] = scope
+        conversation = MagicMock(id=1, carrier_id=ours.id, inbox_id=inbox.id)
+        message = MagicMock(id=2)
+        try:
+            with (
+                patch(
+                    "src.api.v1.endpoints.uc_twilio_voice.is_user_busy",
+                    AsyncMock(return_value=False),
+                ),
+                patch(
+                    "src.services.unifiedchat_service.calls.send.InitiateCallService.initiate",
+                    AsyncMock(return_value=(conversation, message)),
+                ) as initiate,
+                patch(
+                    "src.services.unifiedchat_service.inbox_resolver.resolve_transport_inbox",
+                    AsyncMock(return_value=inbox),
+                ),
+            ):
+                response = await ac.post(
+                    BASE + f"/{contact.id}/call",
+                    json={"inbox_id": inbox.id},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+        finally:
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
+
+        assert response.status_code == expected, response.text
+        assert initiate.await_count == (1 if expected == 201 else 0)

@@ -358,8 +358,17 @@ async def update_contact(
     # When assigning a client, auto-populate contact fields from the client record
     new_carrier_id = data.get("carrier_id")
     carrier_changed = "carrier_id" in data and new_carrier_id != contact.carrier_id
+    # The move carries the contact's conversations and messages with it, so
+    # the destination needs the same scope as the source; a carrier outside it
+    # reads as missing.
+    if carrier_changed and new_carrier_id is None:
+        assert_in_uc_scope(carrier_scope, None)
     if new_carrier_id is not None and new_carrier_id != contact.carrier_id:
-        client = await Client.find(db, new_carrier_id)
+        client = (
+            await Client.find(db, new_carrier_id)
+            if new_carrier_id in carrier_scope.carrier_ids
+            else None
+        )
         if not client:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -372,7 +381,9 @@ async def update_contact(
     new_driver_id = data.get("driver_id")
     if new_driver_id is not None and new_driver_id != contact.driver_id:
         driver = await Driver.find(db, new_driver_id)
-        if not driver:
+        # A driver outside the caller's carriers reads as missing: the contact
+        # is filled from the driver's name, email and phone below.
+        if not driver or driver.client_id not in carrier_scope.carrier_ids:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Driver not found",
@@ -1010,7 +1021,14 @@ async def initiate_contact_call(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Contact is blocked")
 
     inbox = await UcInbox.find(db, body.inbox_id)
-    if not inbox:
+    # The call's conversation and caller ID come from this inbox, so it must
+    # be the contact's carrier's own, or — for platform staff, whose scope
+    # alone admits it — the primary inbox. Anything else reads as missing.
+    if (
+        not inbox
+        or inbox.carrier_id not in (contact.carrier_id, None)
+        or (inbox.carrier_id is None and not carrier_scope.include_null)
+    ):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
     # When the carrier inbox flags ``use_system_default`` for the phone
