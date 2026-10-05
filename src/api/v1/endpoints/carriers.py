@@ -1367,8 +1367,26 @@ async def assign_member_role(
     carrier_id: int = Path(...),
     user_id: int = Path(...),
 ) -> Any:
-    """Assign a carrier role to an existing member."""
-    target_user = await db.get(User, user_id)
+    """Assign a carrier role to an existing member of this carrier.
+
+    New people join through ``POST /{carrier_id}/members/invite``.
+    """
+    # Membership first, answered like an unknown id: without it any platform
+    # user could be pulled into this carrier and their email and name read
+    # back from the response. Either table counts — invitations still write
+    # the legacy row, which revoking the last role removes.
+    has_role = select(UserCarrierRole.id).where(
+        UserCarrierRole.user_id == user_id,
+        UserCarrierRole.carrier_id == carrier_id,
+    )
+    has_membership = select(UserClientMembership.id).where(
+        UserClientMembership.user_id == user_id,
+        UserClientMembership.client_id == carrier_id,
+    )
+    is_member = (await db.exec(has_role.limit(1))).first() is not None or (
+        await db.exec(has_membership.limit(1))
+    ).first() is not None
+    target_user = await db.get(User, user_id) if is_member else None
     if target_user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"

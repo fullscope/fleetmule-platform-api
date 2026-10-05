@@ -19,11 +19,13 @@ import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
 )
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from structlog.testing import capture_logs
 
@@ -409,7 +411,9 @@ class TestMemberManagement:
         carrier = await _make_carrier(db, name="Assign Role Carrier")
         await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
         await _give_membership(db, owner, carrier)
-        await _give_membership(db, member, carrier)
+        await assign_carrier_role(
+            db, user=member, carrier_id=carrier.id, role_name="recruiter", actor=owner
+        )
         await db.commit()
         token = _token_for(owner)
 
@@ -421,6 +425,41 @@ class TestMemberManagement:
         assert response.status_code == 200
         data = response.json()
         assert "viewer" in data["roles"]
+
+    @pytest.mark.asyncio
+    async def test_assign_role_to_a_user_of_another_carrier_is_not_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Assigning used to add any platform user and return their email."""
+        owner = await _make_user(
+            db, email="owner2b@example.com", role=SystemRoleEnum.user
+        )
+        outsider = await _make_user(
+            db, email="outsider2b@example.com", role=SystemRoleEnum.user
+        )
+        carrier = await _make_carrier(db, name="Assign Role Carrier B")
+        elsewhere = await _make_carrier(db, name="Outsider's Carrier")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await auto_assign_carrier_owner(db, user=outsider, carrier=elsewhere)
+        await db.commit()
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/members/{outsider.id}/roles",
+            json={"carrier_role_name": "viewer"},
+            headers={"Authorization": f"Bearer {_token_for(owner)}"},
+        )
+
+        assert response.status_code == 404, response.text
+        assert "outsider2b@example.com" not in response.text
+        roles = await db.exec(
+            select(UserCarrierRole).where(
+                UserCarrierRole.user_id == outsider.id,
+                UserCarrierRole.carrier_id == carrier.id,
+            )
+        )
+        assert roles.all() == []
 
     @pytest.mark.asyncio
     async def test_revoke_role_from_member(
