@@ -359,13 +359,16 @@ class TestCreateTemplateValidation:
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates",
-            json={"name": "PDF Template", "s3_key": "templates/contract.pdf"},
+            json={
+                "name": "PDF Template",
+                "s3_key": f"esign/attachments/{test_client.id}/u/contract.pdf",
+            },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 201
         data = response.json()
-        assert data["s3_key"] == "templates/contract.pdf"
+        assert data["s3_key"] == f"esign/attachments/{test_client.id}/u/contract.pdf"
         assert data["content_html"] is None
 
     @pytest.mark.asyncio
@@ -437,7 +440,7 @@ class TestCreateTemplateValidation:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Both Template",
-                "s3_key": "templates/doc.pdf",
+                "s3_key": f"esign/attachments/{test_client.id}/u/doc.pdf",
                 "content_html": "<p>Content</p>",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -3234,7 +3237,10 @@ class TestSigningModeCRUD:
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates",
-            json={"name": "Default Mode Template", "s3_key": "docs/default-mode.pdf"},
+            json={
+                "name": "Default Mode Template",
+                "s3_key": f"esign/attachments/{test_client.id}/u/default-mode.pdf",
+            },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -3260,7 +3266,7 @@ class TestSigningModeCRUD:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Inline Mode Template",
-                "s3_key": "docs/inline-mode.pdf",
+                "s3_key": f"esign/attachments/{test_client.id}/u/inline-mode.pdf",
                 "signing_mode": "inline",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -3322,7 +3328,10 @@ class TestSigningModeCRUD:
         # Create template with default (guided) mode
         create_resp = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates",
-            json={"name": "Patch Mode Template", "s3_key": "docs/patch-mode.pdf"},
+            json={
+                "name": "Patch Mode Template",
+                "s3_key": f"esign/attachments/{test_client.id}/u/patch-mode.pdf",
+            },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert create_resp.status_code == 201
@@ -3357,7 +3366,7 @@ class TestSigningModeCRUD:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Round Trip Template",
-                "s3_key": "docs/round-trip.pdf",
+                "s3_key": f"esign/attachments/{test_client.id}/u/round-trip.pdf",
                 "signing_mode": "inline",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -3392,7 +3401,7 @@ class TestSigningModeCRUD:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Choice Mode Template",
-                "s3_key": "docs/choice-mode.pdf",
+                "s3_key": f"esign/attachments/{test_client.id}/u/choice-mode.pdf",
                 "signing_mode": "choice",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -3421,7 +3430,7 @@ class TestSigningModeCRUD:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Patch To Choice Template",
-                "s3_key": "docs/patch-choice.pdf",
+                "s3_key": f"esign/attachments/{test_client.id}/u/patch-choice.pdf",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
         )

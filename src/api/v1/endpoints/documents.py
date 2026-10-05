@@ -81,6 +81,7 @@ from src.utils.filenames import (
     sanitize_s3_segment,
     storage_headers,
 )
+from src.utils.s3_keys import names_other_carrier, require_carrier_key
 from src.utils.telegram_link import (
     telegram_delivery_target,
     telegram_link_is_dead,
@@ -1252,6 +1253,9 @@ async def create_document_file(
     file_in: EntityDocumentFileCreate,
 ) -> Any:
     """Record a file uploaded to S3 for a document."""
+    # The key must be one the carrier's own upload endpoints issue: every
+    # carrier shares one bucket, and the download route presigns this key.
+    require_carrier_key(file_in.s3_key, document.client_id)
     file_record = EntityDocumentFile(
         document_id=document.id,
         uploaded_by_id=str(current_user.id),
@@ -1298,7 +1302,11 @@ async def download_document_file(
     # send_document_to_chat tool catches that 404 as a ModelRetry with the
     # unhelpful message "URL may have expired" — surface a real 410 Gone
     # here so callers (including the MCP-driven agent) can reason about it.
-    if not s3_service.object_exists(file_record.s3_key):
+    # A key recorded before create_document_file checked it can name another
+    # carrier's object: answer it as missing, which confirms nothing.
+    if names_other_carrier(
+        file_record.s3_key, document.client_id
+    ) or not s3_service.object_exists(file_record.s3_key):
         logger.warning(
             "document_download_s3_object_missing",
             document_id=document.id,

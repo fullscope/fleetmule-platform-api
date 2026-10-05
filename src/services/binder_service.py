@@ -25,6 +25,7 @@ from fleetmule_core.services.binder import (
 )
 
 from src.settings import get_settings
+from src.utils.s3_keys import names_other_carrier
 
 __all__ = [
     "PDF_MIME",
@@ -103,11 +104,17 @@ async def snapshot_pdf(link: BinderShareLink, binder: Binder) -> tuple[bytes, st
     return payload, filename
 
 
-async def fetch_document_file(binder_file: BinderFile) -> bytes | None:
+async def fetch_document_file(binder_file: BinderFile, carrier_id: int) -> bytes | None:
     """One binder file's bytes, for the proxied per-document download.
 
     Proxied rather than presigned on purpose: a presigned S3 URL outlives the
     share token that authorized it, which would leave an inspector holding a
     working link to a carrier's document after the binder link had expired.
+
+    ``None`` for a file whose key names another carrier: document file keys
+    were taken from a request body before that was checked, and a binder
+    share link reaches people outside the carrier.
     """
+    if names_other_carrier(binder_file.s3_key, carrier_id):
+        return None
     return await fetch_binder_file(binder_file)

@@ -555,7 +555,7 @@ class TestPublicBinder:
         body = (await client.get(f"/api/v1/public/binder/{share['token']}")).json()
         doc = [d for s in body["sections"] for d in s["documents"]][0]
 
-        async def _bytes(_file):
+        async def _bytes(_file, _carrier_id):
             return b"%PDF-1.4 stub"
 
         monkeypatch.setattr(binder_service, "fetch_document_file", _bytes)

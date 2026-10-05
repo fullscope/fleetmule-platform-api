@@ -315,7 +315,7 @@ async def get_public_binder_file(
         if f.file_id == file_id
     )
 
-    payload = await binder_service.fetch_document_file(binder_file)
+    payload = await binder_service.fetch_document_file(binder_file, link.client_id)
     if not payload:
         logger.warning(
             "binder_public_file_missing",

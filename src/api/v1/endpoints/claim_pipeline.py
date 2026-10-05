@@ -50,6 +50,7 @@ from src.schemas.incident import (
 from src.services import incident_activity
 from src.services.claim_analysis import analyze_claim_timeline
 from src.utils.filenames import is_inline_unsafe
+from src.utils.s3_keys import is_carrier_key, require_carrier_key
 
 logger = structlog.get_logger()
 
@@ -127,7 +128,9 @@ def _user_is_admin(user: User) -> bool:
     return user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
 
 
-async def _serialize_event(db: AsyncSessionDep, event: ClaimEvent) -> ClaimEventRead:
+async def _serialize_event(
+    db: AsyncSessionDep, event: ClaimEvent, client_id: int
+) -> ClaimEventRead:
     attachments_stmt = (
         select(ClaimEventAttachment)
         .where(ClaimEventAttachment.event_id == event.id)
@@ -139,11 +142,12 @@ async def _serialize_event(db: AsyncSessionDep, event: ClaimEvent) -> ClaimEvent
     for a in attachments:
         a_data = a.model_dump()
         a_data["download_url"] = None
-        if a.s3_key:
+        # The key came from a request body, so a row stored before writes were
+        # checked can name another carrier's object: never presign one.
+        if is_carrier_key(a.s3_key, client_id):
             try:
                 a_data["download_url"] = s3.get_presigned_download_url(
                     a.s3_key,
-                    # TODO: check and authorize the key so it belongs to the right tenant
                     filename=a.filename,
                     content_type=a.mime_type,
                     # Markup is never previewed inline — that is stored XSS.
@@ -268,7 +272,7 @@ async def get_claim_pipeline(
     ).all()
     event_reads: list[ClaimEventRead] = []
     for ev in events:
-        event_reads.append(await _serialize_event(db, ev))
+        event_reads.append(await _serialize_event(db, ev, client.id))
 
     stakeholders = (
         await db.exec(
@@ -516,7 +520,7 @@ async def list_claim_events(
     ).all()
     out: list[ClaimEventRead] = []
     for r in rows:
-        out.append(await _serialize_event(db, r))
+        out.append(await _serialize_event(db, r, client.id))
     return out
 
 
@@ -537,6 +541,8 @@ async def create_claim_event(
     data: ClaimEventCreate,
 ) -> Any:
     claim = await _get_claim(db, client.id, incident_id, claim_id)
+    for att in data.attachments or []:
+        require_carrier_key(att.s3_key, client.id)
 
     event = ClaimEvent(
         claim_id=claim_id,
@@ -600,7 +606,7 @@ async def create_claim_event(
     await db.refresh(event)
     # No action: the event *is* the activity entry, via the claim timeline.
     await _touch_incident(db, incident_id=incident_id, actor=current_user)
-    return await _serialize_event(db, event)
+    return await _serialize_event(db, event, client.id)
 
 
 @router.patch(
@@ -644,6 +650,8 @@ async def update_claim_event(
         event.payload = update_payload["payload"] or {}
 
     if "attachments" in update_payload:
+        for att in data.attachments or []:
+            require_carrier_key(att.s3_key, client.id)
         # Replace-all semantics: drop existing rows, add new ones.
         existing = (
             await db.exec(
@@ -677,7 +685,7 @@ async def update_claim_event(
     await db.commit()
     await db.refresh(event)
     await _touch_incident(db, incident_id=incident_id, actor=current_user)
-    return await _serialize_event(db, event)
+    return await _serialize_event(db, event, client.id)
 
 
 @router.delete(

@@ -198,7 +198,7 @@ class TestIsGlobalPrivilegeEscalation:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Attempted Global Template",
-                "s3_key": "templates/test.pdf",
+                "s3_key": f"esign/attachments/{test_client.id}/u/test.pdf",
                 "is_global": True,
             },
             headers={"Authorization": f"Bearer {admin_token}"},

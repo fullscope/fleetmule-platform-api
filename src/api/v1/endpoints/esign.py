@@ -113,6 +113,11 @@ from src.utils.filenames import (
     sanitize_filename,
     sanitize_s3_segment,
 )
+from src.utils.s3_keys import (
+    GLOBAL_TEMPLATE_PREFIX,
+    names_other_carrier,
+    require_carrier_key,
+)
 
 # Content types an e-sign attachment may actually be, checked against the
 # bytes rather than the client-supplied header.
@@ -1387,6 +1392,31 @@ async def get_template(
         ) from exc
 
 
+def _require_template_keys(
+    client_id: int,
+    template_in: EsignTemplateCreate | EsignTemplateUpdate,
+    existing: EsignTemplate | None = None,
+) -> None:
+    """Refuse a template PDF or attachment key outside this carrier's uploads.
+
+    Signing, preview and download all presign these keys, and agreements copy
+    the attachments as trusted. A key the template already holds passes: the
+    editor re-sends it on every save, and a template copied or imported from a
+    global one keeps that template's key.
+    """
+    held: set[str] = set()
+    if existing is not None:
+        held.update(k for k in [existing.s3_key] if k)
+        held.update(
+            a.get("s3_key") for a in existing.attachments or [] if a.get("s3_key")
+        )
+    keys = [template_in.s3_key] + [a.s3_key for a in template_in.attachments or []]
+    for key in keys:
+        if key is None or key in held:
+            continue
+        require_carrier_key(key, client_id, shared=(GLOBAL_TEMPLATE_PREFIX,))
+
+
 @router.post(
     "/templates",
     response_model=EsignTemplateRead,
@@ -1412,6 +1442,7 @@ async def create_template(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Either s3_key (PDF upload), content_html (form-based), or overlay_config (PDF overlay) is required",
             )
+        _require_template_keys(client.id, template_in)
         template = EsignTemplate(
             client_id=client.id,
             is_global=False,
@@ -1457,6 +1488,7 @@ async def update_template(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Template is locked and cannot be modified. Copy it first to make changes.",
             )
+        _require_template_keys(client.id, template_in, template)
         for key, value in template_in.model_dump(exclude_unset=True).items():
             setattr(template, key, value)
         await template.save(db)
@@ -1502,7 +1534,11 @@ async def download_template(
 
     s3_service = get_s3_service()
 
-    if not s3_service.object_exists(template.s3_key):
+    # A key stored before create/update checked it can name another carrier's
+    # object; answer it like a missing file so it confirms nothing either.
+    if names_other_carrier(template.s3_key, client.id) or not s3_service.object_exists(
+        template.s3_key
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found in storage",

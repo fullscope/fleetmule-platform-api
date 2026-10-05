@@ -25,6 +25,7 @@ from redis.asyncio import Redis
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.settings import get_settings
+from src.utils.s3_keys import carrier_key_prefixes
 
 logger = structlog.get_logger(__name__)
 
@@ -183,11 +184,7 @@ def validate_s3_key(
 
 
 def tenant_prefixes_for_client(client_id: int) -> tuple[str, ...]:
-    return (
-        f"clients/{client_id}/",
-        f"esign/{client_id}/",
-        f"esign/attachments/{client_id}/",
-    )
+    return carrier_key_prefixes(client_id)
 
 
 async def apply_progress(redis: Redis, job_id: str, event: dict[str, Any]) -> None:

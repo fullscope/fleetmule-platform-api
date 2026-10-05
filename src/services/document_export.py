@@ -71,6 +71,7 @@ from sqlmodel import col, select
 
 from src.services.document_names import entity_names
 from src.utils.filenames import sanitize_s3_segment
+from src.utils.s3_keys import is_carrier_key, names_other_carrier
 
 logger = structlog.get_logger(__name__)
 
@@ -702,6 +703,19 @@ async def collect_items(
         items += await _collect_signed_agreements(
             db, client, user, {i.s3_key for i in items}
         )
+    # Document-file and claim-attachment keys were taken from request bodies
+    # before those were checked, so a stored one can name another carrier's
+    # object; claim attachments have no server-side writer, so theirs must
+    # also sit under this carrier's own upload prefixes.
+    items = [
+        i
+        for i in items
+        if not names_other_carrier(i.s3_key, client.id)
+        and (
+            not i.source.startswith("claim_event_attachment:")
+            or is_carrier_key(i.s3_key, client.id)
+        )
+    ]
     assign_paths(items)
     return items
 

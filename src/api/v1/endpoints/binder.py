@@ -1532,7 +1532,7 @@ async def download_vehicle_binder_document_file(
             detail="That file is not in this truck's binder.",
         )
 
-    payload = await binder_service.fetch_document_file(binder_file)
+    payload = await binder_service.fetch_document_file(binder_file, client.id)
     if not payload:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
