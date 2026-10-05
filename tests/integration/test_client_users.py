@@ -468,3 +468,74 @@ class TestInviteClientUserEndpoint:
         )
 
         assert response.status_code == 422
+
+
+class TestInviteCannotWidenAuthority:
+    """The legacy invite wrote the role row itself, skipping the checks
+    assign_carrier_role makes for the v2 invite."""
+
+    @pytest.mark.asyncio
+    async def test_invite_as_carrier_owner_is_refused(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8200101", carrier_role="carrier_admin"
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/users/invite",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "email": "second-owner@carrier.com",
+                "first_name": "Second",
+                "last_name": "Owner",
+                "carrier_role": "carrier_owner",
+            },
+        )
+
+        assert response.status_code == 400, response.text
+        assert (
+            await db.exec(select(User).where(User.email == "second-owner@carrier.com"))
+        ).one_or_none() is None
+
+    @pytest.mark.asyncio
+    async def test_another_carriers_custom_role_is_unknown_here(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8200102", carrier_role="carrier_admin"
+        )
+        other = Client(name="Other Carrier", usdot_number="8200103")
+        await other.save(db)
+        theirs = CarrierRole(
+            name="night_dispatch", carrier_id=other.id, is_system=False
+        )
+        ours = CarrierRole(name="day_dispatch", carrier_id=carrier.id, is_system=False)
+        db.add_all([theirs, ours])
+        await db.commit()
+        url = f"/api/v1/carriers/{carrier.id}/users/invite"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        foreign = await client.post(
+            url,
+            headers=headers,
+            json={
+                "email": "a@carrier.com",
+                "first_name": "A",
+                "last_name": "B",
+                "carrier_role": "night_dispatch",
+            },
+        )
+        own = await client.post(
+            url,
+            headers=headers,
+            json={
+                "email": "b@carrier.com",
+                "first_name": "A",
+                "last_name": "B",
+                "carrier_role": "day_dispatch",
+            },
+        )
+
+        assert foreign.status_code == 400, foreign.text
+        assert own.status_code == 201, own.text

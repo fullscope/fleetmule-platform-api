@@ -9,12 +9,16 @@ from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlmodel import or_, select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
-from src.deps.rbac import MOLLY_SERVICE_ROLE, not_service_account
+from src.deps.rbac import (
+    CARRIER_OWNER_ROLE,
+    MOLLY_SERVICE_ROLE,
+    not_service_account,
+)
 from src.schemas.client_users import ClientUserInvite, ClientUserRead
 
 log = structlog.get_logger()
@@ -147,9 +151,13 @@ async def invite_client_user(
 ) -> Any:
     """Invite a user (carrier-tier role, default ``recruiter``) to this client."""
     try:
-        # Permission check: all callers need members.invite on this carrier.
+        # Inviting attaches a role, so it takes both keys, as
+        # POST /carriers/{carrier_id}/members/invite does through
+        # assign_carrier_role.
         allowed = await has_carrier_permission(
             db, current_user, client.id, "members.invite"
+        ) and await has_carrier_permission(
+            db, current_user, client.id, "members.assign_role"
         )
         if not allowed:
             raise HTTPException(
@@ -170,9 +178,26 @@ async def invite_client_user(
                 ),
             )
 
-        # Resolve the requested carrier role.
+        # Ownership changes only through transfer, never by invitation.
+        if data.carrier_role == CARRIER_OWNER_ROLE:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "carrier_owner cannot be given by invitation; ownership "
+                    "changes only through an ownership transfer."
+                ),
+            )
+
+        # A built-in role, or a custom role of this carrier — never another
+        # carrier's custom role that happens to share the name.
         role_row = await db.exec(
-            select(CarrierRole).where(CarrierRole.name == data.carrier_role)
+            select(CarrierRole).where(
+                CarrierRole.name == data.carrier_role,
+                or_(
+                    CarrierRole.carrier_id.is_(None),
+                    CarrierRole.carrier_id == client.id,
+                ),
+            )
         )
         carrier_role = role_row.one_or_none()
         if carrier_role is None:
