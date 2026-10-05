@@ -1395,17 +1395,73 @@ async def stripe_webhook(request: Request, db: AsyncSessionDep) -> Any:
 # ---------------------------------------------------------------------------
 
 
+_QUEST_WEBHOOK_BASE = "/api/v1/webhooks/quest"
+
+
+def _require_quest_webhook_path(request: Request) -> None:
+    """Accept a Quest callback only on the configured ResponseURL path.
+
+    Quest signs nothing and sends no secret, so the secret is the URL: each
+    order carries ``APP_API_BASE_URL + APP_QUEST_ESP__WEBHOOK_PATH`` as its
+    ResponseURL (fleetmule-core ``build_quest_response_url``), and that path is
+    set to ``/api/v1/webhooks/quest/<random token>``. Without it anyone could
+    post a result for any pending candidate — ``ClientReferenceID`` is just
+    ``{client_id}:{driver_id}``.
+    """
+    configured = "/" + (get_settings().quest_esp.webhook_path or "").strip().strip("/")
+    if configured.rstrip("/") == _QUEST_WEBHOOK_BASE:
+        env = get_settings().ENV
+        if env in ("prod", "staging"):
+            logger.error(
+                "quest_webhook_secret_path_not_configured_in_strict_env",
+                env=env,
+                hint=f"Set APP_QUEST_ESP__WEBHOOK_PATH to {_QUEST_WEBHOOK_BASE}/<token>",
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Webhook verification not configured",
+            )
+        if request.url.path.rstrip("/") != _QUEST_WEBHOOK_BASE:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return
+    if not secrets_equal(request.url.path.rstrip("/"), configured.rstrip("/")):
+        logger.warning("quest_webhook_wrong_path")
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
 @router.post("/quest")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def quest_webhook(
     request: Request,
     db: AsyncSessionDep,
 ) -> Any:
-    """Unified Quest ESP webhook (ESP spec §3.1 / §3.2).
+    """Unified Quest ESP webhook (ESP spec §3.1 / §3.2), without a path token.
 
-    Receives both OrderStatus and OrderResult XML in the request body and
-    dispatches on the root element. No shared-secret query/header is required.
+    Served only where ``APP_QUEST_ESP__WEBHOOK_PATH`` is the bare default,
+    which prod and staging refuse; see :func:`_require_quest_webhook_path`.
     """
+    return await _handle_quest_webhook(request, db)
+
+
+@router.post("/quest/{token}")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
+async def quest_webhook_with_token(
+    request: Request,
+    db: AsyncSessionDep,
+    token: str,
+) -> Any:
+    """Unified Quest ESP webhook at the configured ResponseURL path."""
+    return await _handle_quest_webhook(request, db)
+
+
+async def _handle_quest_webhook(request: Request, db: AsyncSessionDep) -> Any:
+    """Receive OrderStatus and OrderResult XML and dispatch on the root element.
+
+    The response carries no driver id or error text: whoever reaches this has
+    the path, but a body naming which candidates have a test pending answers
+    more than Quest needs.
+    """
+    _require_quest_webhook_path(request)
     raw = await request.body()
     xml_text = raw.decode("utf-8", errors="replace")
 
@@ -1437,14 +1493,8 @@ async def quest_webhook(
                 reference_test_id=data.get("ReferenceTestID"),
                 status=data.get("OrderStatusID"),
             )
-            event = await process_quest_order_status(db, xml_text)
-            return {
-                "message_type": "OrderStatus",
-                "received": True,
-                "event_id": event.id,
-                "driver_id": event.driver_id,
-                "error": event.error,
-            }
+            await process_quest_order_status(db, xml_text)
+            return {"message_type": "OrderStatus", "received": True}
 
         if root_tag == "OrderResult":
             data = parse_inbound_order_result(xml_text)
@@ -1454,14 +1504,8 @@ async def quest_webhook(
                 reference_test_id=data.get("ReferenceTestID"),
                 result=data.get("OrderResultID"),
             )
-            event = await process_quest_order_result(db, xml_text)
-            return {
-                "message_type": "OrderResult",
-                "received": True,
-                "event_id": event.id,
-                "driver_id": event.driver_id,
-                "error": event.error,
-            }
+            await process_quest_order_result(db, xml_text)
+            return {"message_type": "OrderResult", "received": True}
 
         logger.warning("quest_webhook_unknown_root_element", root_tag=root_tag)
         raise HTTPException(

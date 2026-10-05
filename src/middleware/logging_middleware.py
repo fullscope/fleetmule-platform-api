@@ -43,6 +43,7 @@ _SECRET_PATH_SEGMENTS: tuple[tuple[tuple[str, ...], int | None], ...] = (
     (("api", "v1", "public", "sign", "package"), 1),
     (("api", "v1", "public", "sign"), 1),
     (("api", "v1", "webhooks", "motive"), 0),
+    (("api", "v1", "webhooks", "quest"), 0),
     (("api", "v1", "webhooks", "samsara"), 0),
 )
 
