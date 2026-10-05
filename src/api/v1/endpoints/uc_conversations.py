@@ -817,6 +817,13 @@ async def start_conversation(
     # a channel it isn't allowed to send on.
     await assert_can_send_channel(db, current_user, inbox, channel_type)
 
+    # The contact is linked to this driver, and reads then report the
+    # driver's hiring status: only a driver of the inbox's carrier may be named.
+    if body.driver_id is not None:
+        driver = await Driver.find(db, body.driver_id)
+        if driver is None or driver.client_id != inbox.carrier_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Driver not found")
+
     contact = await find_or_create_contact(
         db=db,
         email=body.email,

@@ -2037,3 +2037,43 @@ class TestConversationMembers:
         )
         assert resp.status_code == 201
         assert [m["user_id"] for m in resp.json()] == [member.id]
+
+
+class TestStartConversationDriverBelongsToCarrier:
+    """body.driver_id was linked onto the contact unchecked, after which
+    reads reported that other carrier's driver's hiring status (ENG-993)."""
+
+    @pytest.mark.parametrize(("owner", "expected"), [("other", 404), ("same", 201)])
+    async def test_driver_must_be_the_inboxs_carriers(
+        self, uc_client: tuple, db: AsyncSession, owner: str, expected: int
+    ):
+        from fleetmule_core.models.carrier import Carrier
+        from fleetmule_core.models.driver import Driver
+
+        ac, _, token = uc_client
+        if await Carrier.find(db, _DEFAULT_CARRIER_ID) is None:
+            await Carrier(
+                id=_DEFAULT_CARRIER_ID, name="Default", usdot_number="UCD0001"
+            ).save(db)
+        other = Carrier(name="Other", usdot_number="UCD0002")
+        await other.save(db)
+        driver = Driver(
+            client_id=_DEFAULT_CARRIER_ID if owner == "same" else other.id,
+            first_name="Linked",
+            last_name="Driver",
+        )
+        await driver.save(db)
+        inbox = await _make_inbox(db, email="inbox@test.com")
+
+        response = await ac.post(
+            BASE + "/",
+            json={
+                "inbox_id": inbox.id,
+                "channel": "email",
+                "email": "linked@example.com",
+                "driver_id": driver.id,
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == expected, response.text
