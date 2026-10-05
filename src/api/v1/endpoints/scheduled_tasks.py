@@ -35,6 +35,7 @@ from src.services.schedule_service import (
     compute_next_run,
     validate_schedule,
 )
+from src.services.telegram_destination_service import partition_chat_ids
 from src.workers.run_failure import close_unqueued_run
 
 router = APIRouter()
@@ -53,6 +54,36 @@ router = APIRouter()
 brief_router = APIRouter()
 
 logger = structlog.get_logger(__name__)
+
+
+async def _refuse_unconnected_chat_ids(
+    db: AsyncSessionDep, carrier_id: int, chat_ids: list[str] | None
+) -> None:
+    """422 naming any Telegram chat id this carrier has not connected.
+
+    The platform bot sits in every carrier's groups, so an id taken as given
+    sends this carrier's report — a cron_agent's covers drivers, fleet and
+    compliance — into another carrier's chat or a stranger's DM. Callers pass
+    only the ids being added, so a task already holding a chat that has since
+    been disconnected stays editable.
+    """
+    if not chat_ids:
+        return
+    _connected, unconnected = await partition_chat_ids(db, carrier_id, chat_ids)
+    if unconnected:
+        logger.warning(
+            "scheduled_task_telegram_destination_refused",
+            carrier_id=carrier_id,
+            unconnected_chat_ids=unconnected,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Telegram chat IDs not connected to this carrier: "
+                f"{', '.join(map(str, unconnected))}. Connect the chat to this "
+                "carrier before sending a scheduled task to it."
+            ),
+        )
 
 
 #: ``ScheduledTaskType.event_agent`` if this deploy's ``fleetmule-core`` has it.
@@ -421,6 +452,7 @@ async def create_scheduled_task(
                 detail="Maximum of 3 cron_agent tasks allowed per client",
             )
 
+    await _refuse_unconnected_chat_ids(db, client.id, data.get("telegram_chat_ids"))
     task = ScheduledTask(
         client_id=client.id,
         created_by=current_user.id,
@@ -629,6 +661,13 @@ async def update_scheduled_task(
             )
 
     update_data = task_in.model_dump(exclude_unset=True)
+    if update_data.get("telegram_chat_ids"):
+        held = set(map(str, task.telegram_chat_ids or []))
+        await _refuse_unconnected_chat_ids(
+            db,
+            client.id,
+            [c for c in update_data["telegram_chat_ids"] if str(c) not in held],
+        )
     for field, value in update_data.items():
         setattr(task, field, value)
 

@@ -2240,3 +2240,83 @@ class TestScheduleTypeUpdates:
 
         assert response.status_code == 200, response.text
         assert response.json()["days_of_week"] == [2, 5]
+
+
+class TestScheduledTaskTelegramDestinations:
+    """The platform bot is in every carrier's groups, so a scheduled task may
+    send only to chats its own carrier connected (ENG-993)."""
+
+    async def _connected(
+        self, db: AsyncSession, carrier: Client, group_id: str
+    ) -> None:
+        from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
+
+        await BotAllowedGroup(
+            telegram_group_id=group_id,
+            telegram_group_title="Ops",
+            client_id=carrier.id,
+            is_active=True,
+        ).save(db)
+
+    def _body(self, chat_ids: list[str]) -> dict:
+        return {
+            "name": "Weekly KPI",
+            "task_type": "compliance_scan",
+            "interval_minutes": 1440,
+            "delivery_channels": ["telegram"],
+            "telegram_chat_ids": chat_ids,
+        }
+
+    @pytest.mark.asyncio
+    async def test_create_refuses_another_carriers_group(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        ours = await _make_carrier(db, "1239101")
+        theirs = await _make_carrier(db, "1239102")
+        await _add_membership(db, admin_user, ours)
+        await self._connected(db, ours, "-100111")
+        await self._connected(db, theirs, "-100222")
+        url = f"/api/v1/carriers/{ours.id}/scheduled-tasks/"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        refused = await client.post(url, headers=headers, json=self._body(["-100222"]))
+        accepted = await client.post(url, headers=headers, json=self._body(["-100111"]))
+
+        assert refused.status_code == 422, refused.text
+        assert "-100222" in refused.json()["detail"]
+        assert accepted.status_code == 201, accepted.text
+
+    @pytest.mark.asyncio
+    async def test_update_checks_only_the_ids_it_adds(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A task already holding a since-disconnected chat stays editable."""
+        ours = await _make_carrier(db, "1239103")
+        theirs = await _make_carrier(db, "1239104")
+        await _add_membership(db, admin_user, ours)
+        await self._connected(db, theirs, "-100444")
+        task = ScheduledTask(
+            client_id=ours.id,
+            name="Legacy",
+            task_type=ScheduledTaskType.compliance_scan,
+            interval_minutes=1440,
+            delivery_channels=["telegram"],
+            telegram_chat_ids=["-100333"],
+        )
+        await task.save(db)
+        url = f"/api/v1/carriers/{ours.id}/scheduled-tasks/{task.id}"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        kept = await client.patch(
+            url,
+            headers=headers,
+            json={"name": "Renamed", "telegram_chat_ids": ["-100333"]},
+        )
+        added = await client.patch(
+            url, headers=headers, json={"telegram_chat_ids": ["-100333", "-100444"]}
+        )
+
+        assert kept.status_code == 200, kept.text
+        assert added.status_code == 422, added.text
+        await db.refresh(task)
+        assert task.telegram_chat_ids == ["-100333"]
