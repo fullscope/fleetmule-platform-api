@@ -1365,6 +1365,49 @@ class TestClearinghouseCheckEndpoints:
         assert data["task_id"] == "test-task-uuid-123"
         assert data["status"] == "dispatched"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("employer", ["own", "other"])
+    async def test_clearinghouse_check_files_only_under_the_candidates_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        employer: str,
+    ):
+        """The query runs on one platform login and selects the employer by
+        USDOT, so another carrier's id filed it under that carrier."""
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100101")
+        other = Client(name="Other Employer", usdot_number="CHK100102")
+        await other.save(db)
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        employer_id = c.id if employer == "own" else other.id
+
+        with (
+            patch("src.settings.settings.get_settings") as mock_settings,
+            patch(
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="test-task-uuid-456",
+            ) as enqueue,
+        ):
+            mock_settings.return_value.fmcsa_clearinghouse = MagicMock(
+                email="test@test.com", password="pass", totp_secret="TOTP"
+            )
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                json={"query_type": "full", "employer_id": employer_id},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        if employer == "own":
+            assert resp.status_code == 202, resp.text
+            assert "CHK100101" in repr(enqueue.call_args)
+            assert "CHK100102" not in repr(enqueue.call_args)
+        else:
+            assert resp.status_code == 422, resp.text
+            assert "Other Employer" not in resp.text
+            enqueue.assert_not_called()
+
     # -----------------------------------------------------------------------
     # B. GET /{candidate_id}/run-clearinghouse-check/{task_id}/status
     # -----------------------------------------------------------------------

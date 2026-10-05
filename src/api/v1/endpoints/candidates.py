@@ -2917,17 +2917,21 @@ async def query_clearinghouse_check(
                 detail="Clearinghouse consent is required from the candidate before running a Limited Query",
             )
 
-    # Resolve the querying employer. The FMCSA querying employer for a hire is
-    # the carrier hiring the driver (candidate.client_id); the request may pass
-    # an explicit employer_id but it should resolve to that same carrier.
+    # The FMCSA querying employer for a hire is the carrier hiring the driver.
+    # employer_id is accepted only as that carrier: the query runs on one
+    # platform-wide login, so any other id files it under someone else's
+    # employer account.
     from fleetmule_core.models.carrier import Carrier
 
-    employer_id = (
-        body.employer_id
-        if body and body.employer_id is not None
-        else candidate.client_id
-    )
-    employer = await Carrier.find(db, employer_id)
+    if body and body.employer_id not in (None, candidate.client_id):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "employer_id must be this candidate's carrier; omit it to use "
+                "that carrier"
+            ),
+        )
+    employer = await Carrier.find(db, candidate.client_id)
     if not employer:
         raise HTTPException(status_code=404, detail="Employer carrier not found")
 
