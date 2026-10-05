@@ -7,6 +7,7 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
 from fleetmule_core.models.notification import UserNotification
+from fleetmule_core.models.pev import PevRequest, PevRequestStatus
 from fleetmule_core.models.task import (
     Task,
     TaskCreatedSource,
@@ -2490,3 +2491,107 @@ class TestLinkedEntityLabel:
         items = response.json()["items"]
         assert len(items) == 2
         assert all(i["linked_entity_label"] is None for i in items)
+
+
+async def _make_pev_request(db: AsyncSession, carrier: Client) -> PevRequest:
+    from fleetmule_core.models.driver import Driver
+
+    driver = Driver(client_id=carrier.id, first_name="Pev", last_name="Driver")
+    await driver.save(db)
+    pev = PevRequest(
+        driver_id=driver.id,
+        client_id=carrier.id,
+        employer_name="Prior Employer LLC",
+        status=PevRequestStatus.sent,
+    )
+    await pev.save(db)
+    return pev
+
+
+class TestTaskLinksWithSideEffects:
+    """Completing a task linked to a PEV request marks that request verified,
+    so a link to another carrier's request is a write into that carrier."""
+
+    @pytest.mark.asyncio
+    async def test_create_rejects_another_carriers_pev_request(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        ours = await _make_carrier(db, "7114201")
+        theirs = await _make_carrier(db, "7114202")
+        await _add_membership(db, admin_user, ours)
+        foreign = await _make_pev_request(db, theirs)
+        own = await _make_pev_request(db, ours)
+
+        def body(pev: PevRequest) -> dict:
+            return {
+                "title": "Employer replied",
+                "linked_entity_type": "pev_request",
+                "linked_entity_id": pev.id,
+            }
+
+        url = f"/api/v1/carriers/{ours.id}/tasks/"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        refused = await client.post(url, headers=headers, json=body(foreign))
+        accepted = await client.post(url, headers=headers, json=body(own))
+
+        assert refused.status_code == 422, refused.text
+        assert accepted.status_code == 201, accepted.text
+
+    @pytest.mark.asyncio
+    async def test_update_rejects_another_carriers_insurance_notification(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        from fleetmule_core.models.driver import Driver
+        from fleetmule_core.models.insurance_notification import (
+            InsuranceNotification,
+        )
+
+        ours = await _make_carrier(db, "7114203")
+        theirs = await _make_carrier(db, "7114204")
+        await _add_membership(db, admin_user, ours)
+        driver = Driver(client_id=theirs.id, first_name="Ins", last_name="Driver")
+        await driver.save(db)
+        foreign = InsuranceNotification(
+            driver_id=driver.id, client_id=theirs.id, contact_email="a@b.test"
+        )
+        await foreign.save(db)
+        task = await _make_task(db, ours.id)
+
+        response = await client.put(
+            f"/api/v1/carriers/{ours.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "linked_entity_type": "insurance_notification",
+                "linked_entity_id": foreign.id,
+            },
+        )
+
+        assert response.status_code == 422, response.text
+
+    @pytest.mark.asyncio
+    async def test_completing_a_stored_foreign_link_leaves_that_carrier_alone(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Tasks linked before the check existed are completed without the
+        side effect; the carrier's own link still applies it."""
+        ours = await _make_carrier(db, "7114205")
+        theirs = await _make_carrier(db, "7114206")
+        await _add_membership(db, admin_user, ours)
+        foreign = await _make_pev_request(db, theirs)
+        own = await _make_pev_request(db, ours)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        for pev in (foreign, own):
+            task = await _make_task(
+                db, ours.id, linked_entity_type="pev_request", linked_entity_id=pev.id
+            )
+            response = await client.post(
+                f"/api/v1/carriers/{ours.id}/tasks/{task.id}/complete",
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+
+        await db.refresh(foreign)
+        await db.refresh(own)
+        assert foreign.status == PevRequestStatus.sent
+        assert own.status == PevRequestStatus.completed

@@ -9,6 +9,8 @@ from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.dispute import Dispute, Lawyer
 from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.insurance_notification import InsuranceNotification
+from fleetmule_core.models.pev import PevRequest
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import (
     Task,
@@ -79,36 +81,61 @@ async def _inject_subtask_counts(db: AsyncSessionDep, task: Task) -> None:
 
 
 LINKED_DISPUTE = "dispute"
+LINKED_PEV_REQUEST = "pev_request"
+LINKED_INSURANCE_NOTIFICATION = "insurance_notification"
 LINKED_DRIVER = "driver"
 # A candidate id is a driver id — candidates are drivers in a hiring stage.
 LINKED_CANDIDATE = "candidate"
 
 
-async def _assert_dispute_link_owned(
+#: Link types that name a row of another table, each with the column holding
+#: its carrier. Completing a task linked to a PEV request or an insurance
+#: notification writes to that row (``_apply_reply_task_completion``), so a
+#: link to another carrier's row is a write into that carrier.
+_OWNED_LINKS: dict[str, Any] = {
+    LINKED_DISPUTE: Dispute.client_id,
+    LINKED_PEV_REQUEST: PevRequest.client_id,
+    LINKED_INSURANCE_NOTIFICATION: InsuranceNotification.client_id,
+}
+
+
+async def _link_is_owned(
+    db: AsyncSessionDep,
+    client_id: int,
+    linked_entity_type: str | None,
+    linked_entity_id: int | None,
+) -> bool:
+    """Whether a link of a type in ``_OWNED_LINKS`` names this carrier's row.
+
+    Other link types (and an empty link) are not checked here and pass.
+    """
+    owner = _OWNED_LINKS.get(linked_entity_type or "")
+    if owner is None or linked_entity_id is None:
+        return True
+    model = owner.class_
+    result = await db.exec(
+        select(model.id).where(model.id == linked_entity_id, owner == client_id)
+    )
+    return result.first() is not None
+
+
+async def _assert_link_owned(
     db: AsyncSessionDep,
     client_id: int,
     linked_entity_type: str | None,
     linked_entity_id: int | None,
 ) -> None:
-    """Reject a dispute link that points outside this carrier.
+    """Reject a dispute, PEV or insurance link that points outside this carrier.
 
     ``linked_entity_*`` is polymorphic and unconstrained by a foreign key, so
-    without this check a caller could store any carrier's dispute id on their
-    own task. Reads are already tenant-scoped, so this only stops the bad
-    reference from being persisted in the first place.
+    without this check a caller could store any carrier's row id on their
+    own task.
     """
-    if linked_entity_type != LINKED_DISPUTE or linked_entity_id is None:
-        return
-    result = await db.exec(
-        select(Dispute.id).where(
-            Dispute.id == linked_entity_id,
-            Dispute.client_id == client_id,
-        )
-    )
-    if result.first() is None:
+    if not await _link_is_owned(db, client_id, linked_entity_type, linked_entity_id):
+        noun = linked_entity_type.replace("_", " ").capitalize()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Dispute not found for this carrier",
+            detail=f"{noun} not found for this carrier",
         )
 
 
@@ -254,13 +281,25 @@ async def _apply_reply_task_completion(
     if not task.linked_entity_id:
         return
     try:
-        if task.linked_entity_type == "pev_request":
+        # Rows linked before create/update checked the link can name another
+        # carrier's PEV request or notification; completing them must not
+        # write into that carrier.
+        if not await _link_is_owned(
+            db, task.client_id, task.linked_entity_type, task.linked_entity_id
+        ):
+            logger.warning(
+                "reply_task_completion_foreign_link",
+                task_id=task.id,
+                linked_entity_type=task.linked_entity_type,
+            )
+            return
+        if task.linked_entity_type == LINKED_PEV_REQUEST:
             from fleetmule_core.services.pev_service import pev_service
 
             await pev_service.complete_via_email_reply(
                 db, pev_request_id=task.linked_entity_id, actor_id=actor_id
             )
-        elif task.linked_entity_type == "insurance_notification":
+        elif task.linked_entity_type == LINKED_INSURANCE_NOTIFICATION:
             from fleetmule_core.services import insurance_notification_service
 
             await insurance_notification_service.record_response_from_reply(
@@ -413,7 +452,7 @@ async def create_task(
 ) -> Any:
     """Create a new task under this client."""
     try:
-        await _assert_dispute_link_owned(
+        await _assert_link_owned(
             db, client.id, task_in.linked_entity_type, task_in.linked_entity_id
         )
         task = Task(
@@ -543,7 +582,7 @@ async def update_task(
     # Only when the caller touches the link — validating on every edit would
     # block unrelated changes to rows that predate this check.
     if "linked_entity_type" in update_data or "linked_entity_id" in update_data:
-        await _assert_dispute_link_owned(
+        await _assert_link_owned(
             db,
             client.id,
             update_data.get("linked_entity_type", task.linked_entity_type),
