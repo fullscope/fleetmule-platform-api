@@ -25,6 +25,7 @@ from fleetmule_core.rbac.carrier_role_service import (
 )
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
+from structlog.testing import capture_logs
 
 from src.core.security import create_access_token, get_password_hash
 
@@ -349,6 +350,48 @@ class TestMemberManagement:
         data = response.json()
         assert data["email"] == "invited@example.com"
         assert "recruiter" in data["roles"]
+
+    @pytest.mark.asyncio
+    async def test_invite_never_logs_the_temporary_password(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """The invite log line reached production with a working password on it."""
+        owner = await _make_user(
+            db, email="owner-log@example.com", role=SystemRoleEnum.user
+        )
+        carrier = await _make_carrier(db, name="Invite Log Carrier")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await db.commit()
+        password = "Known-Temp-Password-1!"
+
+        with (
+            patch(
+                "src.api.v1.endpoints.carriers.generate_password",
+                return_value=password,
+            ),
+            capture_logs() as logs,
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/members/invite",
+                json={"email": "logged@example.com", "carrier_role_name": "viewer"},
+                headers={"Authorization": f"Bearer {_token_for(owner)}"},
+            )
+
+        assert response.status_code == 201, response.text
+        created = [e for e in logs if e["event"] == "carrier_invite_user_created"]
+        assert len(created) == 1
+        # The mock email service logs the whole message, and the message is
+        # where the password belongs; it only runs with no email provider set.
+        leaked = [
+            e
+            for e in logs
+            if password in repr(e)
+            and e["event"] != "debug_skipped_email_sending_success_by_mock"
+        ]
+        assert leaked == []
 
     @pytest.mark.asyncio
     async def test_assign_role_to_existing_member(
