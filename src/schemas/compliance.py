@@ -506,7 +506,7 @@ class ManualInspectionCreate(BaseModel):
     """Payload for creating a manual (non-FMCSA-synced) inspection record.
 
     The ``report_number`` field acts as the de-dup key: if the same
-    report_number already exists for this carrier (even one created by an
+    report_number already exists for any carrier (even one created by an
     FMCSA sync), the endpoint returns 409 Conflict instead of creating a
     duplicate.
     """

@@ -3944,3 +3944,40 @@ class TestBasicsTrajectoryPinWindow:
         )
 
         assert response.status_code == 200
+
+
+class TestManualInspectionReportNumberIsGlobal:
+    """report_number is unique across carriers and the FMCSA sync upserts by
+    it, so a manual row holding another carrier's number captured that
+    carrier's inspection on its next sync (ENG-993)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("holder", ["ours", "theirs", "nobody"])
+    async def test_create_refuses_a_report_number_on_file_anywhere(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        holder: str,
+    ):
+        ours = await _make_client_with_dot(db, "7710001")
+        theirs = await _make_client_with_dot(db, "7710002")
+        await _add_carrier_owner_access(db, admin_user, ours)
+        if holder != "nobody":
+            await _make_inspection(
+                db,
+                (ours if holder == "ours" else theirs).id,
+                report_number="TX7710001",
+            )
+
+        response = await client.post(
+            f"/api/v1/carriers/{ours.id}/compliance/inspections",
+            json={"report_number": "TX7710001", "inspection_date": "2026-09-30"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == (201 if holder == "nobody" else 409), (
+            response.text
+        )
+        assert "Test Carrier LLC" not in response.text

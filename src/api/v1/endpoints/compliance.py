@@ -1820,8 +1820,8 @@ async def create_manual_inspection(
     """Create a manually-entered (non-FMCSA-synced) inspection record.
 
     ``report_number`` is the de-dup key: if an inspection with the same
-    report_number already exists for this carrier (including one created by an
-    FMCSA sync), returns 409 Conflict instead of creating a duplicate.
+    report_number already exists (including one created by an FMCSA sync),
+    returns 409 Conflict instead of creating a duplicate.
     """
     if not client.usdot_number:
         raise HTTPException(
@@ -1829,19 +1829,26 @@ async def create_manual_inspection(
             detail="Client has no DOT number configured",
         )
 
-    # De-dup on report_number (scoped to this carrier).
+    # De-dup on report_number across every carrier, as its unique index
+    # does. Report numbers are FMCSA's and public, and the sync upserts by
+    # report number alone: a manual row holding another carrier's number would
+    # be filled with that carrier's inspection on its next sync.
     existing_result = await db.exec(
-        select(FmcsaInspection).where(
-            FmcsaInspection.client_id == client.id,
+        select(FmcsaInspection.client_id).where(
             FmcsaInspection.report_number == body.report_number,
         )
     )
-    if existing_result.one_or_none() is not None:
+    holder = existing_result.first()
+    if holder is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
                 f"An inspection with report number {body.report_number} "
-                "already exists for this carrier"
+                + (
+                    "already exists for this carrier"
+                    if holder == client.id
+                    else "is already on file and cannot be entered by hand"
+                )
             ),
         )
 
