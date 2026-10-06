@@ -48,6 +48,8 @@ from fleetmule_core.rbac.carrier_role_admin_service import (
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
+    expand_with_legacy_aliases,
+    get_carrier_permissions_for,
     list_carrier_members,
     revoke_carrier_role,
 )
@@ -1729,6 +1731,31 @@ async def list_permissions_catalog(
     ]
 
 
+async def _refuse_keys_beyond_actor(
+    db: AsyncSessionDep, actor: User, carrier_id: int, permission_keys: list[str]
+) -> None:
+    """403 naming any key the actor does not hold at this carrier.
+
+    ``roles.manage`` and ``members.assign_role`` together let a role holder
+    write a custom role and give it to themselves, so without this a
+    ``carrier_admin`` reached ``billing.view``, ``usage.view`` and
+    ``members.remove``, which their own role withholds.
+    """
+    held = await get_carrier_permissions_for(db, actor, carrier_id)
+    held |= expand_with_legacy_aliases(set(held))
+    # Unknown keys are left to the role service, which answers them with 422.
+    known = {p.key for p in await list_carrier_permission_catalog(db)}
+    beyond = sorted((set(permission_keys) & known) - held)
+    if beyond:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "A role can only be given permissions you hold yourself. "
+                f"You do not hold: {', '.join(beyond)}."
+            ),
+        )
+
+
 @router.post(
     "/{carrier_id}/roles",
     response_model=CarrierRoleRead,
@@ -1747,8 +1774,10 @@ async def create_role(
     """Create a new custom role scoped to the carrier.
 
     Returns 409 on name conflict (built-in or existing custom role),
-    422 if an unknown permission key is supplied.
+    422 if an unknown permission key is supplied, 403 if a key is one the
+    caller does not hold themselves.
     """
+    await _refuse_keys_beyond_actor(db, current_user, carrier_id, data.permission_keys)
     try:
         role = await create_custom_carrier_role(
             db,
@@ -1818,9 +1847,11 @@ async def update_role(
 ) -> Any:
     """Update the description and/or permission set of a custom role.
 
-    Returns 403 if the role is built-in or belongs to a different carrier,
-    404 if the role does not exist, 422 on unknown permission keys.
+    Returns 403 if the role is built-in or belongs to a different carrier, or
+    a key is one the caller does not hold themselves; 404 if the role does
+    not exist; 422 on unknown permission keys.
     """
+    await _refuse_keys_beyond_actor(db, current_user, carrier_id, data.permission_keys)
     try:
         role = await update_custom_carrier_role(
             db,

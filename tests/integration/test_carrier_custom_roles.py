@@ -1011,3 +1011,80 @@ class TestCrossTenantRoleIsolation:
         )
         # Service raises PermissionDenied (cross-carrier) → 403, or RoleNotFound → 404
         assert resp.status_code in (403, 404)
+
+
+class TestCustomRolesCannotExceedTheActor:
+    """roles.manage plus members.assign_role let a carrier_admin write a role
+    with keys their own role withholds and take it themselves (ENG-993)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("actor_role", "keys", "expected"),
+        [
+            ("carrier_admin", ["billing.view"], 403),
+            ("carrier_admin", ["drivers.view", "members.remove"], 403),
+            ("carrier_admin", ["drivers.view"], 201),
+            ("carrier_owner", ["billing.view", "members.remove"], 201),
+        ],
+    )
+    async def test_create_refuses_keys_the_actor_lacks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        actor_role: str,
+        keys: list[str],
+        expected: int,
+    ):
+        carrier = await _make_carrier(db, name="Escalation Carrier")
+        owner, token = await _setup_owner(
+            db, email=f"esc-owner-{actor_role}-{len(keys)}@example.com", carrier=carrier
+        )
+        if actor_role == "carrier_admin":
+            _, token = await _setup_member_with_role(
+                db,
+                email=f"esc-admin-{len(keys)}-{keys[0]}@example.com",
+                carrier=carrier,
+                role_name="carrier_admin",
+                actor=owner,
+            )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/roles",
+            json={"name": f"Ops {expected} {len(keys)}", "permission_keys": keys},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == expected, resp.text
+        if expected == 403:
+            assert "billing.view" in resp.text or "members.remove" in resp.text
+
+    @pytest.mark.asyncio
+    async def test_update_refuses_keys_the_actor_lacks(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        carrier = await _make_carrier(db, name="Escalation Update Carrier")
+        owner, _ = await _setup_owner(
+            db, email="esc-up-owner@example.com", carrier=carrier
+        )
+        _, admin_token = await _setup_member_with_role(
+            db,
+            email="esc-up-admin@example.com",
+            carrier=carrier,
+            role_name="carrier_admin",
+            actor=owner,
+        )
+        created = await client.post(
+            f"/api/v1/carriers/{carrier.id}/roles",
+            json={"name": "Dispatch", "permission_keys": ["drivers.view"]},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert created.status_code == 201, created.text
+
+        resp = await client.put(
+            f"/api/v1/carriers/{carrier.id}/roles/{created.json()['id']}",
+            json={"permission_keys": ["drivers.view", "usage.view"]},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 403, resp.text
+        assert "usage.view" in resp.json()["detail"]
