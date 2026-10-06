@@ -16,6 +16,7 @@ class TestSyncUserWithDb:
             {
                 "email": "does-not-exist@example.com",
                 "sub": "google-id-123",
+                "email_verified": True,
             },
         )
         assert result is None
@@ -23,7 +24,12 @@ class TestSyncUserWithDb:
     async def test_unknown_email_is_logged_by_fingerprint_only(self, db: AsyncSession):
         with structlog.testing.capture_logs() as logs:
             await sync_user_with_db(
-                db, {"email": "stranger@example.com", "sub": "google-id-999"}
+                db,
+                {
+                    "email": "stranger@example.com",
+                    "sub": "google-id-999",
+                    "email_verified": True,
+                },
             )
 
         rejected = [
@@ -43,6 +49,7 @@ class TestSyncUserWithDb:
             {
                 "email": test_user.email,
                 "sub": "google-sub-456",
+                "email_verified": True,
                 "picture": "https://lh3.google.com/photo.jpg",
             },
         )
@@ -64,6 +71,7 @@ class TestSyncUserWithDb:
             {
                 "email": test_user.email,
                 "sub": "google-sub-789",
+                "email_verified": True,
                 "given_name": "AutoFilled",
             },
         )
@@ -80,8 +88,67 @@ class TestSyncUserWithDb:
             {
                 "email": test_user.email,
                 "sub": "google-sub-101",
+                "email_verified": True,
                 "given_name": "ShouldBeIgnored",
             },
         )
         assert result is not None
         assert result.first_name == "ExistingName"
+
+    @pytest.mark.parametrize("verified", [None, False, "true", 1])
+    async def test_unverified_email_is_refused(
+        self, db: AsyncSession, test_user, verified
+    ):
+        """Only an explicit boolean ``true`` from Google links by email."""
+        info = {"email": test_user.email, "sub": "google-sub-unverified"}
+        if verified is not None:
+            info["email_verified"] = verified
+
+        assert await sync_user_with_db(db, info) is None
+        await db.refresh(test_user)
+        assert test_user.google_id is None
+
+    async def test_token_without_subject_is_refused(self, db: AsyncSession, test_user):
+        """No ``sub`` means nothing to link the account to."""
+        result = await sync_user_with_db(
+            db, {"email": test_user.email, "email_verified": True}
+        )
+
+        assert result is None
+        await db.refresh(test_user)
+        assert test_user.google_id is None
+
+    async def test_different_google_identity_is_refused(
+        self, db: AsyncSession, test_user
+    ):
+        test_user.google_id = "google-sub-original"
+        await test_user.save(db)
+
+        result = await sync_user_with_db(
+            db,
+            {
+                "email": test_user.email,
+                "sub": "google-sub-someone-else",
+                "email_verified": True,
+            },
+        )
+
+        assert result is None
+        await db.refresh(test_user)
+        assert test_user.google_id == "google-sub-original"
+
+    async def test_same_google_identity_signs_in(self, db: AsyncSession, test_user):
+        test_user.google_id = "google-sub-original"
+        await test_user.save(db)
+
+        result = await sync_user_with_db(
+            db,
+            {
+                "email": test_user.email,
+                "sub": "google-sub-original",
+                "email_verified": True,
+            },
+        )
+
+        assert result is not None
+        assert result.id == test_user.id

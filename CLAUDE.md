@@ -810,6 +810,12 @@ service account, Google-only account — spends one through
 `security.spend_password_check`, and `/auth/forgot-password` sends its email as a
 background task after the 202. A new branch on either route keeps that.
 
+Google sign-in matches an account by email only when Google says
+`email_verified` is `true`, and once an account carries a `google_id` only that
+Google identity (`sub`) signs in to it (`db/crud/user.py::sync_user_with_db`,
+ENG-1022). Nothing in the app clears a stored `google_id`, so someone who
+replaces their Google account signs in with a password or a reset link.
+
 ### A sent message's attributes are its sender's
 
 The UnifiedChat send services store the `content_attributes` they are given, and
