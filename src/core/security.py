@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import secrets
 import string
@@ -31,6 +32,21 @@ def verify_password(plain_password, hashed_password) -> bool:
     if not hashed_password:
         return False
     return password_hash.verify(plain_password, hashed_password)
+
+
+@functools.cache
+def _dummy_hash() -> str:
+    return password_hash.hash(secrets.token_urlsafe(16))
+
+
+def spend_password_check(plain_password: str) -> None:
+    """Take as long as checking a password against a real stored hash.
+
+    For the login branches that have no hash to check — unknown address,
+    service account, Google-only account — so that response time does not
+    say which addresses are registered.
+    """
+    password_hash.verify(plain_password, _dummy_hash())
 
 
 _MIN_PASSWORD_LENGTH = 8

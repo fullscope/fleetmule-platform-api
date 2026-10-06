@@ -72,6 +72,33 @@ class TestForgotPassword:
         assert call_kwargs["unsubscribable"] is False
 
     @pytest.mark.asyncio
+    async def test_email_is_sent_after_the_response(
+        self, client: AsyncClient, test_user: User
+    ):
+        """A provider call inside the request would make a registered address
+        answer measurably slower than an unknown one."""
+        from fastapi import BackgroundTasks
+
+        from src.api.v1.endpoints import auth
+
+        with (
+            patch.object(BackgroundTasks, "add_task", autospec=True) as add_task,
+            patch("fleetmule_core.integrations.email.get_email_service") as get_service,
+        ):
+            response = await client.post(FORGOT_URL, json={"email": test_user.email})
+
+        assert response.status_code == 202
+        scheduled = [
+            c
+            for c in add_task.call_args_list
+            if c.args[1] is auth._send_password_reset_email
+        ]
+        assert len(scheduled) == 1
+        assert scheduled[0].kwargs["user_id"] == test_user.id
+        # The route itself sent nothing: the send is only the scheduled task.
+        get_service.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_send_failure_logs_no_provider_text(
         self, client: AsyncClient, test_user: User
     ):

@@ -2,6 +2,8 @@
 Integration tests for authentication endpoints.
 """
 
+from unittest.mock import patch
+
 import pytest
 import structlog
 from fleetmule_core.models.user import User, UserRole
@@ -9,6 +11,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.endpoints.auth import limiter as _auth_limiter
+from src.core import security
 from src.core.security import (
     create_access_token,
     email_fingerprint,
@@ -138,6 +141,43 @@ class TestAuthLogin:
         assert failures[0]["email_hash"] == email_fingerprint(typed)
         assert typed not in repr(logs)
         assert typed.lower() not in repr(logs)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["registered", "unknown", "no_hash", "service"])
+    async def test_every_failed_login_spends_one_hash_check(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, case: str
+    ):
+        """Response time must not say whether an address is registered."""
+        email = {
+            "registered": test_user.email,
+            "unknown": "nobody-here@example.com",
+            "no_hash": "google-only-timing@example.com",
+            "service": "service-timing@example.com",
+        }[case]
+        if case == "no_hash":
+            await User(
+                email=email, first_name="G", hashed_password=None, is_active=True
+            ).save(db)
+        if case == "service":
+            # A service account with a password it must never sign in with.
+            await User(
+                email=email,
+                first_name="S",
+                hashed_password=get_password_hash("wrong_password"),
+                is_active=True,
+                is_service=True,
+            ).save(db)
+
+        with patch.object(
+            security.password_hash, "verify", wraps=security.password_hash.verify
+        ) as verify:
+            response = await client.post(
+                "/api/v1/auth/login",
+                data={"username": email, "password": "wrong_password"},
+            )
+
+        assert response.status_code == 401
+        assert verify.call_count == 1
 
     @pytest.mark.asyncio
     async def test_login_missing_username(self, client: AsyncClient):

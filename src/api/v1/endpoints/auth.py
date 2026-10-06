@@ -1,3 +1,4 @@
+import hashlib
 import html
 import urllib.parse
 from typing import Annotated
@@ -5,7 +6,14 @@ from typing import Annotated
 import jwt
 import structlog
 from authlib.integrations.starlette_client import OAuth
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Request,
+    status,
+)
 from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from fleetmule_core.models.user import User
@@ -74,11 +82,19 @@ async def login(
     # no credential to sign in with, and a distinct response would confirm the
     # account exists. ``getattr`` because the pinned core may predate the
     # column, and a bare attribute access would break every login.
-    if (
-        not user
-        or getattr(user, "is_service", False)
-        or not security.verify_password(form_data.password, user.hashed_password)
-    ):
+    # Every branch spends one hash check, so timing does not tell the cases
+    # apart either.
+    checkable = (
+        user is not None
+        and not getattr(user, "is_service", False)
+        and bool(user.hashed_password)
+    )
+    if checkable:
+        password_ok = security.verify_password(form_data.password, user.hashed_password)
+    else:
+        security.spend_password_check(form_data.password)
+        password_ok = False
+    if not password_ok:
         logger.warning(
             "login_failed",
             email_hash=security.email_fingerprint(form_data.username),
@@ -89,7 +105,12 @@ async def login(
             detail="Incorrect email or password",
         )
 
+    assert user is not None  # password_ok implies a user with a hash
+
     # Issue #1: prevent deactivated users from obtaining a JWT.
+    # A distinct 403 here does confirm the password to whoever typed it. Kept
+    # on purpose: it is the only place a deactivated person learns why they
+    # cannot sign in, and the account it confirms cannot be signed in to.
     if not user.is_active:
         logger.warning("login_failed", user_id=user.id, reason="inactive_account")
         raise HTTPException(
@@ -272,6 +293,38 @@ def _password_reset_email_html(first_name: str | None, reset_url: str) -> str:
 </html>"""
 
 
+def _send_password_reset_email(
+    *, user_id: int, to: str, first_name: str | None, token: str, reset_url: str
+) -> None:
+    """Send the reset email. Runs as a background task, so takes plain values."""
+    from fleetmule_core.integrations.email import get_email_service
+
+    try:
+        # Each call mints a brand-new token (embeds its own `exp`), so this
+        # key is effectively unique per request — it exists to stop
+        # `resend_send_missing_idempotency_key` from firing here, not to
+        # dedupe retries (there is nothing stable to dedupe on: a resend on
+        # retry is the intended behavior for "forgot password").
+        token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+        get_email_service().send_notification_email(
+            to=to,
+            subject="Reset your Fleetmule password",
+            html=_password_reset_email_html(first_name, reset_url),
+            idempotency_key=f"pwreset:{user_id}:{token_fingerprint}",
+            # Account-recovery mail never carries List-Unsubscribe.
+            unsubscribable=False,
+        )
+        logger.info("password_reset_email_sent", user_id=user_id)
+    except Exception as exc:
+        # The caller already has its generic 202. The type only: provider
+        # errors quote the recipient.
+        logger.error(
+            "password_reset_email_failed",
+            user_id=user_id,
+            error_type=type(exc).__name__,
+        )
+
+
 @router.post(
     "/forgot-password",
     response_model=ForgotPasswordResponse,
@@ -283,6 +336,7 @@ async def forgot_password(
     request: Request,
     db: AsyncSessionDep,
     body: ForgotPasswordRequest,
+    background_tasks: BackgroundTasks,
 ) -> ForgotPasswordResponse:
     """Always returns 202 with a generic acknowledgement so the caller cannot
     enumerate registered accounts.
@@ -317,34 +371,17 @@ async def forgot_password(
         f"{settings.FRONTEND_BASE_URL}/reset-password"
         f"?token={urllib.parse.quote(token, safe='')}"
     )
-    try:
-        import hashlib
-
-        from fleetmule_core.integrations.email import get_email_service
-
-        # Each call mints a brand-new token (embeds its own `exp`), so this
-        # key is effectively unique per request — it exists to stop
-        # `resend_send_missing_idempotency_key` from firing here, not to
-        # dedupe retries (there is nothing stable to dedupe on: a resend on
-        # retry is the intended behavior for "forgot password").
-        token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
-        get_email_service().send_notification_email(
-            to=user.email,
-            subject="Reset your Fleetmule password",
-            html=_password_reset_email_html(user.first_name, reset_url),
-            idempotency_key=f"pwreset:{user.id}:{token_fingerprint}",
-            # Account-recovery mail never carries List-Unsubscribe.
-            unsubscribable=False,
-        )
-        logger.info("password_reset_email_sent", user_id=user.id)
-    except Exception as exc:
-        # Swallow — surfacing a 500 would leak that the address maps to a real
-        # account. The type only: provider errors quote the recipient.
-        logger.error(
-            "password_reset_email_failed",
-            user_id=user.id,
-            error_type=type(exc).__name__,
-        )
+    # Sent after the response, never inside it: a real account would otherwise
+    # answer only once the provider call returned, and that difference in
+    # timing says which addresses are registered.
+    background_tasks.add_task(
+        _send_password_reset_email,
+        user_id=user.id,
+        to=user.email,
+        first_name=user.first_name,
+        token=token,
+        reset_url=reset_url,
+    )
 
     return ForgotPasswordResponse(detail=_FORGOT_ACK)
 

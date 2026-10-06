@@ -804,6 +804,12 @@ spends a seat. A new query over `user_carrier_roles` that means "people" does
 the same. Nor is she invited like one: both invite routes refuse her address,
 and they and the member-role route refuse to give a person `molly_agent`.
 
+Sign-in must not say which addresses are registered by *timing* either
+(ENG-1029): every `/auth/login` branch with no hash to check — unknown address,
+service account, Google-only account — spends one through
+`security.spend_password_check`, and `/auth/forgot-password` sends its email as a
+background task after the 202. A new branch on either route keeps that.
+
 ### A sent message's attributes are its sender's
 
 The UnifiedChat send services store the `content_attributes` they are given, and
