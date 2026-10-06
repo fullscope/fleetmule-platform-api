@@ -177,3 +177,37 @@ class TestIncidentNumberUpdate:
             headers=_auth(test_token),
         )
         assert resp.status_code == 403
+
+
+class TestIncidentNumberCollisions:
+    """The update set incident_number unchecked; the unique, NOT NULL column
+    answered a collision or a cleared number with a 500 (ENG-993)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("number", "expected"),
+        [("INC-TAKEN", 409), ("", 422), (None, 422), ("INC-SELF", 200)],
+    )
+    async def test_patch_refuses_a_taken_or_empty_number(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        number: str | None,
+        expected: int,
+    ):
+        carrier = await _carrier(db, "INCN0001")
+        await _grant_owner(db, admin_user, carrier)
+        await _incident(db, carrier, "INC-TAKEN")
+        inc = await _incident(db, carrier, "INC-SELF")
+
+        resp = await client.patch(
+            _url(carrier.id, inc.id),
+            json={"incident_number": number},
+            headers=_auth(admin_token),
+        )
+
+        assert resp.status_code == expected, resp.text
+        await db.refresh(inc)
+        assert inc.incident_number == "INC-SELF"

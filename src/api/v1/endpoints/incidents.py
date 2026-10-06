@@ -1465,6 +1465,30 @@ async def update_incident(
 ) -> Any:
     incident = await _get_incident(db, client.id, incident_id)
     update_payload = data.model_dump(exclude_unset=True)
+    if "incident_number" in update_payload:
+        # The same check create makes, for the same reason: the column is
+        # NOT NULL and unique per carrier, and the index would answer a
+        # collision or a cleared number with an unhandled IntegrityError.
+        number = update_payload["incident_number"]
+        number = number.strip() if isinstance(number, str) else number
+        if not number:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="incident_number cannot be empty.",
+            )
+        update_payload["incident_number"] = number
+        if number != incident.incident_number:
+            taken = await db.exec(
+                select(Incident.id).where(
+                    Incident.client_id == client.id,
+                    Incident.incident_number == number,
+                )
+            )
+            if taken.first() is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Incident number {number} is already in use.",
+                )
 
     # Claims are managed through dedicated claim endpoints, not this one.
     # _replace_claims would delete and recreate every row, wiping pipeline
