@@ -2068,3 +2068,68 @@ class TestPevEmployerPhoneField:
         assert resp.status_code == 200
         data = resp.json()
         assert data["employer_phone"] == "555-111-2222"
+
+
+class TestSigningLinkNeedsHiringManage:
+    """The PEV reads are gated on hiring.view, which the read-only viewer
+    holds, and returned the employer's signing link — the credential that
+    submits the verification (ENG-993)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["viewer", "carrier_owner"])
+    async def test_only_hiring_managers_get_the_signing_link(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        role: str,
+    ):
+        from datetime import timedelta
+
+        from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
+
+        from src.core.security import create_access_token, get_password_hash
+
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        employment = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, employment.id)
+        template = await _make_pev_esign_template(db)
+        agreement = await _make_esign_agreement(db, carrier.id, driver.id, template.id)
+        await _make_esign_signer(db, agreement.id)
+        # The test shares the app's session: reload the collection the signer
+        # was added to after the agreement was first loaded.
+        await db.refresh(agreement, ["signers"])
+        pev.esign_agreement_id = agreement.id
+        await pev.save(db)
+        reader = admin_user
+        if role == "viewer":
+            reader = User(
+                email="pev-viewer@example.com",
+                first_name="V",
+                last_name="R",
+                hashed_password=get_password_hash("x"),
+            )
+            await reader.save(db)
+            await assign_carrier_role(
+                db,
+                user=reader,
+                carrier_id=carrier.id,
+                role_name="viewer",
+                actor=admin_user,
+            )
+            await db.commit()
+        token = create_access_token(subject=reader.id, expires_delta=timedelta(hours=1))
+        base = f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev"
+        headers = {"Authorization": f"Bearer {token}"}
+
+        listed = await client.get(f"{base}/", headers=headers)
+        one = await client.get(f"{base}/{pev.id}", headers=headers)
+
+        assert listed.status_code == 200, listed.text
+        assert one.status_code == 200, one.text
+        links = [listed.json()[0]["esign_signing_url"], one.json()["esign_signing_url"]]
+        if role == "viewer":
+            assert links == [None, None]
+        else:
+            assert all(link and "/sign/" in link for link in links)

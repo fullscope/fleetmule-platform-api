@@ -28,6 +28,8 @@ from fleetmule_core.models.pev import (
     PevScheduledSendStatus,
 )
 from fleetmule_core.models.task import Task
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services.pev_service import pev_service
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -71,6 +73,21 @@ def _as_aware_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+async def _withhold_signing_links(
+    db: AsyncSessionDep, user: User, client_id: int, reads: list[PevRequestRead]
+) -> None:
+    """Null ``esign_signing_url`` unless ``user`` holds ``hiring.manage``.
+
+    The link is the previous employer's signing credential: whoever holds it
+    can submit the verification. The reads that return it are gated on
+    ``hiring.view``, which the read-only ``viewer`` role has.
+    """
+    if await has_carrier_permission(db, user, client_id, "hiring.manage"):
+        return
+    for read in reads:
+        read.esign_signing_url = None
 
 
 async def _enrich_pev_request(
@@ -536,6 +553,7 @@ async def list_pev_requests(
                 tasks_by_id=tasks_by_id,
             )
         )
+    await _withhold_signing_links(db, current_user, client_id_val, enriched)
     return enriched
 
 
@@ -557,6 +575,7 @@ async def get_pev_request(
 
     # Base enrichment
     base = await _enrich_pev_request(db, pev_req)
+    await _withhold_signing_links(db, current_user, client.id, [base])
     detail_data = base.model_dump()
 
     # Load linked EmploymentHistory for employment context

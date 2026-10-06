@@ -88,7 +88,9 @@ class PevRequestRead(SQLModel):
     esign_agreement_id: int | None = None
     esign_agreement_status: str | None = None  # enriched from linked agreement
     esign_signer_status: str | None = None  # "pending" | "viewed" | "signed"
-    esign_signing_url: str | None = None  # for admin visibility
+    # The employer's signing link — a credential. Null unless the reader
+    # holds hiring.manage (endpoints/pev.py::_withhold_signing_links).
+    esign_signing_url: str | None = None
     created_at: datetime
     updated_at: datetime | None = None
     attempts: list[PevAttemptRead] = []
