@@ -18,6 +18,12 @@ _TELEGRAM_API_BASE = "https://api.telegram.org"
 
 router = APIRouter()
 
+#: Every file here is one carrier's, served to a caller just authorised for
+#: it: ``private`` keeps it in the browser's cache and out of any shared cache
+#: between the browser and the API, which would hand it to the next requester
+#: of the same URL without asking who they are.
+_CACHE_CONTROL = "private, max-age=86400"
+
 
 async def _resolve_file_path(
     http: httpx.AsyncClient, bot_token: str, file_id: str
@@ -180,7 +186,7 @@ async def proxy_telegram_file(
             content=file_resp.content,
             media_type=media_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": _CACHE_CONTROL,
                 "Content-Disposition": disposition,
                 # Never let the browser second-guess the declared type — that
                 # is how a "harmless" attachment becomes an HTML page.
@@ -261,7 +267,7 @@ async def proxy_email_attachment(
             content=content,
             media_type=media_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": _CACHE_CONTROL,
                 "Content-Disposition": disposition,
                 # Never let the browser second-guess the declared type — that
                 # is how a "harmless" attachment becomes an HTML page.
@@ -400,7 +406,7 @@ async def proxy_email_attachment(
             content=file_resp.content,
             media_type=media_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": _CACHE_CONTROL,
                 "Content-Disposition": disposition,
                 # Never let the browser second-guess the declared type — that
                 # is how a "harmless" attachment becomes an HTML page.
@@ -506,7 +512,7 @@ async def proxy_sms_attachment(
         content=content,
         media_type=media_type,
         headers={
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": _CACHE_CONTROL,
             "Content-Disposition": disposition,
             "X-Content-Type-Options": "nosniff",
         },

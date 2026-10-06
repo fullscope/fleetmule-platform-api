@@ -512,7 +512,7 @@ class TestProxyTelegramFile:
         assert resp.status_code == 502
 
     def test_sets_cache_control_header(self):
-        """Response includes Cache-Control: public, max-age=86400."""
+        """Response is cacheable by the browser only (private, max-age=86400)."""
         msg = _make_uc_message(
             {
                 "telegram_file_id": "abc123",
@@ -538,7 +538,7 @@ class TestProxyTelegramFile:
             resp = client.get("/attachments/telegram/abc123")
 
         assert resp.status_code == 200
-        assert "max-age=86400" in resp.headers["cache-control"]
+        assert resp.headers["cache-control"] == "private, max-age=86400"
 
 
 # ===========================================================================
@@ -847,7 +847,7 @@ class TestProxyEmailAttachment:
         assert disposition.startswith("inline")
 
     def test_sets_cache_control_header(self):
-        """Response includes Cache-Control: public, max-age=86400."""
+        """Response is cacheable by the browser only (private, max-age=86400)."""
         future_expiry = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
         msg = _make_uc_message(
             {
@@ -882,7 +882,7 @@ class TestProxyEmailAttachment:
             resp = client.get("/attachments/email/att-007")
 
         assert resp.status_code == 200
-        assert "max-age=86400" in resp.headers["cache-control"]
+        assert resp.headers["cache-control"] == "private, max-age=86400"
 
     def test_authenticates_via_bearer_header(self):
         """The endpoint authenticates the request via the Authorization header
@@ -1054,7 +1054,7 @@ class TestProxySmsAttachment:
         assert resp.headers["content-type"] == "image/jpeg"
         assert resp.headers["content-disposition"].startswith("inline")
         assert "mms_0.jpg" in resp.headers["content-disposition"]
-        assert "max-age=86400" in resp.headers["cache-control"]
+        assert resp.headers["cache-control"] == "private, max-age=86400"
 
     def test_returns_502_when_s3_download_fails(self):
         db = _mock_db_with_message(self._sms_message())
