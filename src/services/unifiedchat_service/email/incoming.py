@@ -1,6 +1,8 @@
 import structlog
 from fleetmule_core.models.carrier import Carrier
+from fleetmule_core.models.uc_conversation import ConversationStatus
 from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_inbox_sender_rule import SenderRuleAction
 from fleetmule_core.models.uc_message import (
     ChannelType,
     ContentType,
@@ -20,6 +22,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
+from src.services.unifiedchat_service.sender_rules import resolve_sender_action
 from src.services.unifiedchat_service.usage_tracking import track_email_incoming
 
 logger = structlog.get_logger(__name__)
@@ -71,14 +74,27 @@ class IncomingEmailService:
             )
             return
 
-        # Step 2: find or create conversation
+        # Step 2: find or create conversation. A sender the carrier has blocked
+        # still gets one — nothing vanishes and the record stays auditable —
+        # but it is filed in the archive with AI task creation off.
+        ignored = await self._is_ignored_sender(
+            record_inbox.carrier_id, contact, from_address
+        )
         builder = ConversationBuilder(
             db=self.db,
             inbox_id=record_inbox.id,
             contact_id=contact.id,
             carrier_id=record_inbox.carrier_id,
         )
-        conversation, created = await builder.find_or_create()
+        if ignored:
+            conversation, created = await builder.find_or_create(
+                status=ConversationStatus.archived, reuse_archived=True
+            )
+            if conversation.ai_task_creation_enabled:
+                conversation.ai_task_creation_enabled = False
+                await conversation.save(self.db)
+        else:
+            conversation, created = await builder.find_or_create()
 
         # Step 3: create message
         content = body_text or body_html or ""
@@ -120,6 +136,9 @@ class IncomingEmailService:
             contact_id=contact.id,
             content_attributes=content_attributes,
             channel_type=ChannelType.email,
+            update_conversation_status=not (
+                ignored and conversation.status == ConversationStatus.archived
+            ),
         )
 
         await track_email_incoming(
@@ -130,6 +149,25 @@ class IncomingEmailService:
         )
 
         # Step 4: dispatch events
+        if ignored:
+            # A filtered sender must not notify, be triaged or be summarised —
+            # only the inbox list needs to learn the archive grew.
+            await self.dispatcher.dispatch(
+                UcEventType.INBOX_UPDATED,
+                {
+                    "carrier_id": conversation.carrier_id,
+                    "inbox_id": record_inbox.id,
+                    "event": UcEventType.INBOX_UPDATED.value,
+                },
+            )
+            logger.info(
+                "email_sender_ignored",
+                inbox_id=record_inbox.id,
+                conversation_id=conversation.id,
+                contact_id=contact.id,
+            )
+            return
+
         preview_source = subject or body_text or body_html or ""
         content_preview = (
             preview_source[:140] + "…" if len(preview_source) > 140 else preview_source
@@ -168,6 +206,19 @@ class IncomingEmailService:
                 "event": UcEventType.INBOX_UPDATED.value,
             },
         )
+
+    async def _is_ignored_sender(
+        self, carrier_id: int | None, contact, from_address: str
+    ) -> bool:
+        """True when the carrier's sender rules say to file this mail away.
+
+        A contact already linked to a driver is never filtered: a driver writing
+        in is fleet operations by definition, whatever address they use.
+        """
+        if contact.driver_id is not None:
+            return False
+        action = await resolve_sender_action(self.db, carrier_id, from_address)
+        return action == SenderRuleAction.block
 
     async def _already_ingested(self, inbox_id: int, source_id: str) -> bool:
         """True when this inbox already holds the arrival with this ``Message-ID``.

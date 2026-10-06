@@ -81,6 +81,7 @@ from src.api.v1.endpoints import (
     uc_inboxes,
     uc_messages,
     uc_ringcentral_voice,
+    uc_sender_rules,
     uc_twilio_voice,
     uc_webhook_agentmail,
     uc_webhook_calls,
@@ -937,6 +938,16 @@ api_router.include_router(
     uc_inboxes.router,
     prefix="/unifiedchat/inboxes",
     tags=["unifiedchat-inboxes"],
+    dependencies=_uc_gate,
+)
+# uc_sender_rules: which email senders a carrier files away without AI follow-up
+# (ENG-945). Carrier-scoped path rather than under /inboxes/{inbox_id}: the
+# rules apply to every inbox the carrier owns. Deliberately NO ``agent:*`` tag —
+# see the module docstring.
+api_router.include_router(
+    uc_sender_rules.router,
+    prefix="/carriers/{client_id}/unifiedchat/sender-rules",
+    tags=["unifiedchat-sender-rules"],
     dependencies=_uc_gate,
 )
 api_router.include_router(
