@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.integrations.samsara.samsara_service import get_samsara_service
 from fleetmule_core.models.carrier_integration import (
@@ -93,6 +93,17 @@ async def _enrich_events(
     return enriched
 
 
+def _parse_bound(name: str, value: str) -> datetime:
+    """``value`` as a datetime, or a 422 naming the parameter."""
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{name} must be an ISO 8601 date or datetime, e.g. 2026-10-01",
+        ) from None
+
+
 @router.get(
     "/",
     response_model=list[SafetyEventRead],
@@ -143,13 +154,13 @@ async def list_safety_events(
         conditions.append(SafetyEvent.event_state == event_state)
 
     if start_date is not None:
-        start_dt = datetime.fromisoformat(start_date)
+        start_dt = _parse_bound("start_date", start_date)
         if start_dt.tzinfo is None:
             start_dt = start_dt.replace(tzinfo=UTC)
         conditions.append(SafetyEvent.event_time >= start_dt)
 
     if end_date is not None:
-        end_dt = datetime.fromisoformat(end_date)
+        end_dt = _parse_bound("end_date", end_date)
         if end_dt.tzinfo is None:
             end_dt = end_dt.replace(tzinfo=UTC)
         conditions.append(SafetyEvent.event_time <= end_dt)

@@ -1154,3 +1154,28 @@ class TestSafetyViewPermission:
         for path in paths:
             response = await client.get(path, headers=headers)
             assert response.status_code == 403, path
+
+
+class TestSafetyEventDateFilters:
+    """A malformed date raised an unhandled ValueError, a 500 (ENG-993)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("param", ["start_date", "end_date"])
+    async def test_a_malformed_date_is_a_422_naming_the_parameter(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        param: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot=f"29900{len(param)}")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/",
+            params={param: "last tuesday"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 422, response.text
+        assert param in response.json()["detail"]
