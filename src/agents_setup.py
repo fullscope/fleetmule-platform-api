@@ -115,6 +115,12 @@ def configure_agents() -> bool:
         config_dict.setdefault("logfire_service_name", "fm-api")
         config_dict.setdefault("logfire_environment", s.ENV)
         config_dict.setdefault("logfire_include_content", s.LOGFIRE_INCLUDE_CONTENT)
+        # The access log's ``path`` is already credential-redacted
+        # (``logging_middleware._SECRET_PATH_SEGMENTS``) and carries no query
+        # string; without this Logfire's scrubber rewrites every /auth/* and
+        # /credentials path to "[Scrubbed due to 'auth']" (ENG-1034). Ignored by
+        # a fleetmule-agents release that predates the field.
+        config_dict.setdefault("logfire_unscrubbed_attributes", ("path",))
 
         # Coerce empty-string optional secrets to None so pydantic sees an
         # absent secret rather than a truthy empty string at read time.

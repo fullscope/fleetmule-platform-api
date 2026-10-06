@@ -277,6 +277,19 @@ class TestConfigureAgentsLogfire:
         assert kwargs["logfire_environment"] == "dev"
         assert kwargs["logfire_include_content"] is True
 
+    def test_request_path_is_exempt_from_scrubbing(self):
+        """ENG-1034: the access log's path, already credential-redacted, must
+        not arrive as "[Scrubbed due to 'auth']"."""
+        kwargs = _run_configure(_build_settings_stub())
+        assert kwargs is not None
+        assert tuple(kwargs["logfire_unscrubbed_attributes"]) == ("path",)
+
+    def test_pinned_agents_config_accepts_the_exemption(self):
+        """A fleetmule-agents release without the field must still boot."""
+        from fleetmule_agents.core.config import AgentsConfig
+
+        AgentsConfig(google_api_key="test", logfire_unscrubbed_attributes=("path",))
+
     def test_enabled_with_token_forwarded(self):
         s = _build_settings_stub(
             logfire_enabled=True, logfire_token="lf-token", env="prod"
