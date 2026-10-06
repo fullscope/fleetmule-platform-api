@@ -218,6 +218,18 @@ class TestTwoFactorLoginFlow:
             json={"mfa_token": first.json()["mfa_token"], "code": "000000"},
         )
         assert verify.status_code == 401
+        # The client keeps the user on the code step for this one.
+        assert verify.json()["detail"]["code"] == "invalid_code"
+
+    @pytest.mark.asyncio
+    async def test_login_verify_names_a_dead_session(self, client: AsyncClient):
+        """The client sends the user back to the password step for this one."""
+        verify = await client.post(
+            "/api/v1/auth/login/verify",
+            json={"mfa_token": "not-a-token", "code": "000000"},
+        )
+        assert verify.status_code == 401
+        assert verify.json()["detail"]["code"] == "mfa_session_expired"
 
     @pytest.mark.asyncio
     async def test_disabled_2fa_skips_second_step(

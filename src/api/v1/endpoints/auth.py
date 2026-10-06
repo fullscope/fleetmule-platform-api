@@ -163,6 +163,15 @@ async def login(
     return {"access_token": access_token, "token_type": "bearer"}
 
 
+# The two ways the 2FA step refuses, with a code a client can branch on: one
+# keeps the user on the code step, the other sends them back to the password.
+_MFA_INVALID_CODE = {"code": "invalid_code", "message": "Invalid authentication code"}
+_MFA_SESSION_EXPIRED = {
+    "code": "mfa_session_expired",
+    "message": "Invalid or expired verification session. Please sign in again.",
+}
+
+
 @router.post("/login/verify")
 @limiter.limit(lambda: settings.AUTH_RATE_LIMIT_LOGIN)
 async def login_verify(
@@ -179,8 +188,7 @@ async def login_verify(
         user_id = security.decode_mfa_token(body.mfa_token)
     except jwt.InvalidTokenError:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired verification session. Please sign in again.",
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=_MFA_SESSION_EXPIRED
         ) from None
 
     throttle_key = login_throttle.mfa_key(user_id)
@@ -195,8 +203,7 @@ async def login_verify(
         or not user.totp_secret
     ):
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired verification session. Please sign in again.",
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=_MFA_SESSION_EXPIRED
         )
 
     # Try TOTP first, then fall back to consuming a one-time backup code.
@@ -213,8 +220,7 @@ async def login_verify(
     if not matched:
         logger.warning("login_mfa_failed", user_id=user.id)
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication code",
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=_MFA_INVALID_CODE
         )
 
     await login_throttle.clear(throttle_key)

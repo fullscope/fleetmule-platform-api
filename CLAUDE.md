@@ -832,6 +832,11 @@ Google identity (`sub`) signs in to it (`db/crud/user.py::sync_user_with_db`,
 ENG-1022). Nothing in the app clears a stored `google_id`, so someone who
 replaces their Google account signs in with a password or a reset link.
 
+`/auth/login/verify` refuses with `detail: {"code", "message"}`, and fm-web's 2FA
+step branches on the code: `invalid_code` keeps the user on the step,
+`mfa_session_expired` sends them back to the password. Renaming either moves
+that user to the wrong step.
+
 ### A sent message's attributes are its sender's
 
 The UnifiedChat send services store the `content_attributes` they are given, and
