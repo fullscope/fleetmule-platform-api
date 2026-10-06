@@ -1259,3 +1259,57 @@ class TestUpdateCarrierUsdotChange:
 
         assert response.status_code == 200
         assert response.json()["usdot_number"] == "88990022"
+
+
+class TestUpdateCarrierNumbers:
+    """PATCH /carriers/{id} wrote usdot_number/mc_number unchecked; another
+    carrier's number hit the unique index as a 500 (ENG-993)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("field", "value_for", "expected"),
+        [
+            ("usdot_number", "other", 409),
+            ("mc_number", "other", 409),
+            ("usdot_number", "own", 200),
+            ("mc_number", "shared", 200),
+        ],
+    )
+    async def test_a_number_another_carrier_holds_is_a_409(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        field: str,
+        value_for: str,
+        expected: int,
+    ):
+        owner = await _make_user(db, email=f"num-{field}-{value_for}@example.com")
+        # The other carrier first: a holder lookup with no ordering then finds
+        # it before the carrier being edited, which is what the shared case
+        # must survive.
+        other = await _make_carrier(db, name="Other Numbers Carrier")
+        carrier = await _make_carrier(db, name="Numbers Carrier")
+        carrier.mc_number, other.mc_number = f"MC{carrier.id}", f"MC{other.id}"
+        await carrier.save(db)
+        await other.save(db)
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await db.commit()
+        if value_for == "shared":
+            # Two carriers already sharing an MC (create alone enforces it):
+            # re-sending the unchanged number must not be refused.
+            other.mc_number = carrier.mc_number
+            await other.save(db)
+            await db.commit()
+        source = other if value_for == "other" else carrier
+        value = getattr(source, field)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}",
+            json={field: value},
+            headers={"Authorization": f"Bearer {_token_for(owner)}"},
+        )
+
+        assert resp.status_code == expected, resp.text
+        if expected == 409:
+            assert "already registered" in resp.json()["detail"]

@@ -390,6 +390,22 @@ async def list_carriers(
         ) from exc
 
 
+def _duplicate_detail(label: str, value: str, *, closed: bool = False) -> str:
+    if closed:
+        # A closed carrier keeps its number (the unique index covers
+        # soft-deleted rows) and can never be joined, so "ask to be
+        # added" would be a dead end.
+        return (
+            f"{label} {value} belongs to a carrier that has been closed on "
+            "Fleetmule. Contact support to reopen it or release the number."
+        )
+    return (
+        f"{label} {value} is already registered to another carrier on "
+        "Fleetmule. Check the number for a typo, or ask an administrator "
+        "to add you to the existing carrier."
+    )
+
+
 @router.post(
     "/",
     response_model=CarrierRead,
@@ -425,20 +441,6 @@ async def create_carrier(
     # that for the UX, and still do not name the carrier holding the number —
     # carrier visibility is membership-scoped (see ``list_carriers``) and the
     # caller may hold no role on it.
-    def _duplicate_detail(label: str, value: str, *, closed: bool = False) -> str:
-        if closed:
-            # A closed carrier keeps its number (the unique index covers
-            # soft-deleted rows) and can never be joined, so "ask to be
-            # added" would be a dead end.
-            return (
-                f"{label} {value} belongs to a carrier that has been closed on "
-                "Fleetmule. Contact support to reopen it or release the number."
-            )
-        return (
-            f"{label} {value} is already registered to another carrier on "
-            "Fleetmule. Check the number for a typo, or ask an administrator "
-            "to add you to the existing carrier."
-        )
 
     usdot = (carrier_in.usdot_number or "").strip()
     mc = (carrier_in.mc_number or "").strip() if carrier_in.mc_number else ""
@@ -605,6 +607,26 @@ async def update_carrier(
     """Update a carrier."""
     previous_usdot = (carrier.usdot_number or "").strip()
     update_data = carrier_update.model_dump(exclude_unset=True)
+    # Create's check, for a number being changed: USDOT is unique, so a taken
+    # one was the index's IntegrityError as a 500, and MC is held unique by
+    # create alone. A number left as it was is not re-checked — the form
+    # re-sends every field, and carriers that already share an MC must stay
+    # editable.
+    for field, column, label in (
+        ("usdot_number", Client.usdot_number, "USDOT number"),
+        ("mc_number", Client.mc_number, "MC number"),
+    ):
+        value = (update_data.get(field) or "").strip()
+        if not value or value == (getattr(carrier, field) or "").strip():
+            continue
+        holder = await _find_number_holder(db, column, value)
+        if holder and holder.id != carrier.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=_duplicate_detail(
+                    label, value, closed=holder.deleted_at is not None
+                ),
+            )
     for field, value in update_data.items():
         setattr(carrier, field, value)
 
