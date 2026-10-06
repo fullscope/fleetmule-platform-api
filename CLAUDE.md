@@ -796,6 +796,22 @@ because the pinned core may predate the column;
 `test_service_account_credentials.py` covers both sides and skips until it
 exists.
 
+Sign-in attempts are counted per account in Redis (`services/login_throttle.py`,
+ENG-1021): passwords per typed address — registered or not, so the lock says
+nothing about which addresses exist — and 2FA codes per user. Each attempt is
+counted by one atomic `INCR` *before* it is checked, so a parallel burst cannot
+slip past the limit. After `LOGIN_FAILURE_LIMIT` attempts without a success
+inside `LOGIN_FAILURE_WINDOW_SECONDS`, `/auth/login` and `/auth/login/verify`
+answer 429 with `Retry-After` without checking anything. A success clears the
+count, and so does either password reset (self-service or admin): a locked-out
+person resets and must be able to sign in at once. Anyone can lock an address
+for a window by guessing at it; that is the price of a lock that ignores the
+caller's IP. The slowapi limit beside it is per IP and per process, and the IP
+is only as good as `X-Forwarded-For`, which a client controls while
+`PROXY_TRUSTED_HOSTS` is `"*"`; production should set it to the load balancer's
+subnets. Redis down lets sign-in through. The suite never reaches a real Redis:
+the autouse `login_throttle_store` fixture replaces it.
+
 People *counted* rather than authenticated need the same care: the members
 list, the usage page's team-members seat count, and the admin carrier and
 hierarchy views each join `users` and filter with `not_service_account()` from

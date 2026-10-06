@@ -479,6 +479,43 @@ async def db(engine: AsyncEngine):
         await transaction.rollback()
 
 
+class _InMemoryLoginThrottleRedis:
+    """Just enough Redis for ``src.services.login_throttle``.
+
+    Time does not pass: a TTL stays what it was set to. ``eval`` runs the one
+    script that module sends — INCR, EXPIRE on the first count or on a key
+    without an expiry, return ``[count, ttl]`` — rather than interpreting Lua.
+    """
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self.ttls: dict[str, int] = {}
+
+    async def eval(self, script, numkeys, key, window):
+        self.counts[key] = self.counts.get(key, 0) + 1
+        if self.counts[key] == 1 or key not in self.ttls:
+            self.ttls[key] = int(window)
+        return [self.counts[key], self.ttls[key]]
+
+    async def delete(self, key):
+        self.counts.pop(key, None)
+        self.ttls.pop(key, None)
+
+
+@pytest.fixture(autouse=True)
+def login_throttle_store():
+    """Keep the sign-in attempt counter off any Redis the developer has running.
+
+    Same reason as ``_no_real_portal_claims`` below: real keys outlive the
+    test, and a run that failed ten logins for ``test@example.com`` would lock
+    that address for the next quarter hour of runs. Yields the store so a test
+    can read or seed the counts.
+    """
+    store = _InMemoryLoginThrottleRedis()
+    with patch("src.services.login_throttle._redis", return_value=store):
+        yield store
+
+
 @pytest.fixture(autouse=True)
 def _no_real_portal_claims():
     """Keep the permit portal claims off any Redis the developer has running.

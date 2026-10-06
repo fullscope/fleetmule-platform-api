@@ -152,11 +152,12 @@ def decode_mfa_token(token: str) -> int:
 
 
 def email_fingerprint(email: str | None) -> str:
-    """Short SHA-256 of a trimmed, lowercased email, for logs.
+    """Short SHA-256 of a trimmed, lowercased email.
 
     The auth routes log what was *typed*, which is sometimes a password pasted
     into the wrong box, so the raw value never goes to a log. The fingerprint
-    still lets one person's attempts be followed across log lines.
+    still lets one person's attempts be followed across log lines, and keys
+    the per-account sign-in lock (``services/login_throttle``).
     """
     normalized = (email or "").strip().lower()
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]

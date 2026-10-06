@@ -1,5 +1,6 @@
 import hashlib
 import html
+import math
 import urllib.parse
 from typing import Annotated
 
@@ -31,6 +32,7 @@ from src.schemas.password_reset import (
     ResetPasswordResponse,
 )
 from src.schemas.two_factor import LoginVerifyRequest
+from src.services import login_throttle
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -38,10 +40,11 @@ logger = structlog.get_logger(__name__)
 settings = get_settings()
 router = APIRouter()
 
-# Rate limiter keyed on the real client IP.
-# ProxyHeadersMiddleware (registered in main.py) already resolves the true IP
-# from X-Forwarded-For before requests reach the route layer, so
-# ``request.client.host`` always contains the correct client address in prod.
+# Rate limiter keyed on the client IP, per process. ProxyHeadersMiddleware
+# (main.py) sets ``request.client.host`` from X-Forwarded-For — and while
+# PROXY_TRUSTED_HOSTS is "*" that is the leftmost entry, which the client
+# writes itself. So this slows a careless script; the per-account lock in
+# ``services/login_throttle`` is what stops guessing at one account.
 limiter = Limiter(key_func=lambda request: request.client.host)
 
 
@@ -66,6 +69,23 @@ oauth.register(
 )
 
 
+async def _count_attempt(throttle_key: str) -> None:
+    """Count this attempt; 429 once *throttle_key* has used up the window."""
+    wait = await login_throttle.admit(throttle_key)
+    if wait is None:
+        return
+    logger.warning("login_locked", throttle_key=throttle_key, retry_after=wait)
+    minutes = max(1, math.ceil(wait / 60))
+    raise HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=(
+            "Too many failed sign-in attempts. "
+            f"Try again in {minutes} minute{'s' if minutes != 1 else ''}."
+        ),
+        headers={"Retry-After": str(wait)},
+    )
+
+
 @router.post("/login")
 @limiter.limit(lambda: settings.AUTH_RATE_LIMIT_LOGIN)
 async def login(
@@ -74,6 +94,11 @@ async def login(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
 ):
     """Authenticate with email and password, returns JWT tokens."""
+    # Counted, and refused, before anything is checked: a locked address is not
+    # an oracle for its password, and parallel guesses are each counted.
+    throttle_key = login_throttle.password_key(form_data.username)
+    await _count_attempt(throttle_key)
+
     statement = select(User).where(User.email == form_data.username)
     result = await db.exec(statement)
     user = result.one_or_none()
@@ -106,6 +131,7 @@ async def login(
         )
 
     assert user is not None  # password_ok implies a user with a hash
+    await login_throttle.clear(throttle_key)
 
     # Issue #1: prevent deactivated users from obtaining a JWT.
     # A distinct 403 here does confirm the password to whoever typed it. Kept
@@ -157,6 +183,9 @@ async def login_verify(
             detail="Invalid or expired verification session. Please sign in again.",
         ) from None
 
+    throttle_key = login_throttle.mfa_key(user_id)
+    await _count_attempt(throttle_key)
+
     user = await User.find(db, user_id)
     if (
         not user
@@ -188,6 +217,7 @@ async def login_verify(
             detail="Invalid authentication code",
         )
 
+    await login_throttle.clear(throttle_key)
     access_token = security.create_access_token(subject=user.id)
     return {"access_token": access_token, "token_type": "bearer"}
 
@@ -420,6 +450,9 @@ async def reset_password(
 
     user.hashed_password = security.get_password_hash(body.new_password)
     await user.save(db)
+    # Someone locked out by failed sign-ins who resets their password must be
+    # able to use it now, not when the window ends.
+    await login_throttle.clear(login_throttle.password_key(user.email))
     logger.info("password_reset_completed", user_id=user.id)
 
     return ResetPasswordResponse(detail="Your password has been reset.")
