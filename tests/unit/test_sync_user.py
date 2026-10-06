@@ -1,8 +1,10 @@
 """Tests for src.db.crud.user.sync_user_with_db."""
 
 import pytest
+import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.security import email_fingerprint
 from src.db.crud.user import sync_user_with_db
 
 
@@ -17,6 +19,20 @@ class TestSyncUserWithDb:
             },
         )
         assert result is None
+
+    async def test_unknown_email_is_logged_by_fingerprint_only(self, db: AsyncSession):
+        with structlog.testing.capture_logs() as logs:
+            await sync_user_with_db(
+                db, {"email": "stranger@example.com", "sub": "google-id-999"}
+            )
+
+        rejected = [
+            e for e in logs if e["event"] == "google_login_rejected_unknown_email"
+        ]
+        assert len(rejected) == 1
+        assert rejected[0]["email_hash"] == email_fingerprint("stranger@example.com")
+        assert "stranger@example.com" not in repr(logs)
+        assert "google-id-999" not in repr(logs)
 
     async def test_existing_user_updates_google_fields(
         self, db: AsyncSession, test_user

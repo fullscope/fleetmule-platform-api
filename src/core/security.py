@@ -26,6 +26,10 @@ password_hash = PasswordHash((Argon2Hasher(),))
 
 
 def verify_password(plain_password, hashed_password) -> bool:
+    # A Google-only account has no stored hash, and pwdlib raises TypeError on
+    # None — a 500 out of the login route instead of the wrong-password 401.
+    if not hashed_password:
+        return False
     return password_hash.verify(plain_password, hashed_password)
 
 
@@ -129,6 +133,17 @@ def decode_mfa_token(token: str) -> int:
     if payload.get("type") != "mfa":
         raise jwt.InvalidTokenError("Not an MFA token")
     return int(payload["sub"])
+
+
+def email_fingerprint(email: str | None) -> str:
+    """Short SHA-256 of a trimmed, lowercased email, for logs.
+
+    The auth routes log what was *typed*, which is sometimes a password pasted
+    into the wrong box, so the raw value never goes to a log. The fingerprint
+    still lets one person's attempts be followed across log lines.
+    """
+    normalized = (email or "").strip().lower()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
 def password_reset_fingerprint(hashed_password: str | None) -> str:

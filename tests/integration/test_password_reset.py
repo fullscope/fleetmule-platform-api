@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import jwt
 import pytest
+import structlog
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -67,6 +68,44 @@ class TestForgotPassword:
         mock_email.send_notification_email.assert_called_once()
         call_kwargs = mock_email.send_notification_email.call_args.kwargs
         assert call_kwargs["idempotency_key"].startswith(f"pwreset:{test_user.id}:")
+        # Account-recovery mail must not carry List-Unsubscribe.
+        assert call_kwargs["unsubscribable"] is False
+
+    @pytest.mark.asyncio
+    async def test_send_failure_logs_no_provider_text(
+        self, client: AsyncClient, test_user: User
+    ):
+        """Provider errors quote the recipient; only the type is logged."""
+        mock_email = MagicMock()
+        mock_email.send_notification_email.side_effect = RuntimeError(
+            f"rejected recipient {test_user.email}"
+        )
+
+        with (
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=mock_email,
+            ),
+            structlog.testing.capture_logs() as logs,
+        ):
+            response = await client.post(FORGOT_URL, json={"email": test_user.email})
+
+        assert response.status_code == 202
+        failures = [e for e in logs if e["event"] == "password_reset_email_failed"]
+        assert len(failures) == 1
+        assert failures[0]["error_type"] == "RuntimeError"
+        assert test_user.email not in repr(logs)
+
+    @pytest.mark.asyncio
+    async def test_unknown_email_is_not_logged(self, client: AsyncClient):
+        typed = "someone-unregistered@example.com"
+        with structlog.testing.capture_logs() as logs:
+            response = await client.post(FORGOT_URL, json={"email": typed})
+
+        assert response.status_code == 202
+        no_send = [e for e in logs if e["event"] == "password_reset_requested_no_send"]
+        assert len(no_send) == 1
+        assert typed not in repr(logs)
 
     @pytest.mark.asyncio
     async def test_rejects_invalid_email_shape(self, client: AsyncClient):

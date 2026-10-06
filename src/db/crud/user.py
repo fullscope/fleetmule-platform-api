@@ -3,6 +3,8 @@ from fleetmule_core.models.user import User
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from src.core.security import email_fingerprint
+
 logger = structlog.get_logger(__name__)
 
 
@@ -25,8 +27,7 @@ async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User | None:
     if user is None:
         logger.warning(
             "google_login_rejected_unknown_email",
-            email=email,
-            google_id=google_id,
+            email_hash=email_fingerprint(email),
         )
         return None
 

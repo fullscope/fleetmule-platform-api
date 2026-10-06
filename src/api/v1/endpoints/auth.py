@@ -80,7 +80,9 @@ async def login(
         or not security.verify_password(form_data.password, user.hashed_password)
     ):
         logger.warning(
-            "login_failed", email=form_data.username, reason="invalid_credentials"
+            "login_failed",
+            email_hash=security.email_fingerprint(form_data.username),
+            reason="invalid_credentials",
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -89,9 +91,7 @@ async def login(
 
     # Issue #1: prevent deactivated users from obtaining a JWT.
     if not user.is_active:
-        logger.warning(
-            "login_failed", email=form_data.username, reason="inactive_account"
-        )
+        logger.warning("login_failed", user_id=user.id, reason="inactive_account")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is inactive",
@@ -304,7 +304,7 @@ async def forgot_password(
     ):
         logger.info(
             "password_reset_requested_no_send",
-            email=body.email,
+            email_hash=security.email_fingerprint(body.email),
             has_user=user is not None,
         )
         return ForgotPasswordResponse(detail=_FORGOT_ACK)
@@ -333,12 +333,18 @@ async def forgot_password(
             subject="Reset your Fleetmule password",
             html=_password_reset_email_html(user.first_name, reset_url),
             idempotency_key=f"pwreset:{user.id}:{token_fingerprint}",
+            # Account-recovery mail never carries List-Unsubscribe.
+            unsubscribable=False,
         )
         logger.info("password_reset_email_sent", user_id=user.id)
     except Exception as exc:
         # Swallow — surfacing a 500 would leak that the address maps to a real
-        # account.
-        logger.error("password_reset_email_failed", user_id=user.id, error=str(exc))
+        # account. The type only: provider errors quote the recipient.
+        logger.error(
+            "password_reset_email_failed",
+            user_id=user.id,
+            error_type=type(exc).__name__,
+        )
 
     return ForgotPasswordResponse(detail=_FORGOT_ACK)
 
