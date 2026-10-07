@@ -25,6 +25,7 @@ from fleetmule_core.services import client_service, user_service
 from sqlalchemy import distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.db.crud.user import find_user_by_email
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
 from src.utils.secret_compare import secrets_equal
@@ -304,7 +305,7 @@ async def get_current_user(
             # OAuth path (Claude Desktop / Google): use email claim.
             email = mcp_token.claims.get("email")
             if email:
-                user = await user_service.find_by_email(db, email)
+                user = await find_user_by_email(db, email)
                 if user and user.is_active:
                     structlog.contextvars.bind_contextvars(
                         user_id=user.id,

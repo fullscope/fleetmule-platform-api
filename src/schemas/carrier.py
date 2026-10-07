@@ -17,6 +17,8 @@ from fleetmule_core.models.carrier import AuthorityStatus, CarrierLifecycleStatu
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
+from src.utils.email_address import normalize_email_field
+
 # ---------------------------------------------------------------------------
 # Carrier (tenant) schemas — canonical names
 # ---------------------------------------------------------------------------
@@ -111,6 +113,12 @@ class CarrierMemberInvite(BaseModel):
 
     email: str
     carrier_role_name: str
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, v: object) -> object:
+        # Stored and matched trimmed and lowercased (ENG-1023).
+        return normalize_email_field(v)
 
 
 class CarrierTransferOwnership(BaseModel):

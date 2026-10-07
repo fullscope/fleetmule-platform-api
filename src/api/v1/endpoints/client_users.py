@@ -14,6 +14,7 @@ from sqlmodel import select
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
+from src.db.crud.user import find_user_by_email
 from src.deps.rbac import MOLLY_SERVICE_ROLE, not_service_account
 from src.schemas.client_users import ClientUserInvite, ClientUserRead
 
@@ -182,8 +183,7 @@ async def invite_client_user(
             )
 
         # Check if the user already exists.
-        result = await db.exec(select(User).where(User.email == data.email))
-        existing_user = result.one_or_none()
+        existing_user = await find_user_by_email(db, data.email)
 
         # A service account is never a member anyone invites. Its address is a
         # fixed internal one, so refusing it by name leaks nothing — and letting
