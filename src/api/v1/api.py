@@ -74,7 +74,6 @@ from src.api.v1.endpoints import (
     subscription,
     tasks,
     telegram,
-    telegram_auth,
     uc_attachments,
     uc_contacts,
     uc_conversations,
@@ -169,7 +168,6 @@ api_router = APIRouter()
 
 # Auth & Users — no agent:* tag → excluded from MCP/Tier-2 automatically
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
-api_router.include_router(telegram_auth.router, prefix="/auth", tags=["auth"])
 # users.context_router: GET /me — not needed by sub-agents via MCP/REST.
 api_router.include_router(
     users.context_router,

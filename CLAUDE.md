@@ -324,7 +324,10 @@ disconnects, as `DELETE /users/me/telegram` does. A chat id is set only by
 fleetmule-core's `consume_telegram_link_token`, run by
 `fleetmule-agent-tgbot` — the token is what proves the Telegram account opened
 the link, and the same call moves the id off any other holder and clears the
-dead-link marker (ENG-1016). No route changes an address — the admin update
+dead-link marker (ENG-1016). Once a link commits, core queues
+`tasks/account_notices.send_telegram_linked_notice` by name, which emails the
+owner who linked and how to disconnect; it sends nothing for a link that has
+changed since (ENG-1031). No route changes an address — the admin update
 takes none — so it is a support change, since nothing on this route proves
 the new one is the caller's (ENG-1017).
 
@@ -779,8 +782,8 @@ the agent policy above; `tests/conftest.py` carries `requires_portal_login_core`
 
 Service accounts (`users.is_service`, today only Molly) are refused at **every
 route that issues a credential** — password login and its 2FA step, the Google
-callback, forgot-password and the reset link, the admin password reset, the
-Telegram token exchange and 2FA setup — and answered like an unknown account
+callback, forgot-password and the reset link, the admin password reset and 2FA
+setup — and answered like an unknown account
 wherever a distinct response would confirm one exists. They are **not** refused
 in JWT resolution (`get_current_user`, `authenticate_request`): Molly's runs
 authenticate through a token minted for her id, so a refusal there switches off

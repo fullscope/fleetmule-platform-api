@@ -351,6 +351,8 @@ app.conf.include = [
     "src.workers.tasks.autopilot",
     # Notification dispatch (email, Telegram, automation rules)
     "src.workers.tasks.notification_dispatch",
+    # Security notices to an account's owner, queued by fleetmule-core
+    "src.workers.tasks.account_notices",
     # Carrier document export zips (built on request, swept hourly)
     "src.workers.tasks.document_export",
     # Files staged by MCP clients for upload tools (swept hourly)
