@@ -103,8 +103,8 @@ class AgentPolicyMiddleware:
         replay = _replaying(body, receive)
         headers = Headers(scope=scope)
 
-        permission_key = _permission_key(route)
         async with _session(scope) as db:
+            permission_key = await _permission_key(route, db, path_params, body)
             user = await _acting_user(db, headers)
             carrier_id = await _carrier_id(db, path_params)
             if (
@@ -299,14 +299,25 @@ def _summary(route: APIRoute, entity_type: str | None, entity_id: int | None) ->
     return text
 
 
-def _permission_key(route: APIRoute) -> str | None:
-    """The carrier permission the route enforces, if it declares one."""
+async def _permission_key(
+    route: APIRoute, db: Any, path_params: dict[str, Any], body: bytes
+) -> str | None:
+    """The carrier permission the route enforces, if it declares one.
+
+    A gate whose permission depends on the record and the request — a status
+    change (``src.services.status_change``) — declares a
+    ``resolve_permission_key`` coroutine instead of a fixed key, and is asked
+    with the request this middleware already read.
+    """
     pending = list(route.dependant.dependencies)
     while pending:
         dependency = pending.pop(0)
         key = getattr(dependency.call, "permission_key", None)
         if isinstance(key, str):
             return key
+        resolve = getattr(dependency.call, "resolve_permission_key", None)
+        if resolve is not None:
+            return await resolve(db, path_params, body)
         pending.extend(dependency.dependencies)
     return None
 

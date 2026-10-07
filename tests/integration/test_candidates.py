@@ -2365,18 +2365,19 @@ class TestMaybeAutoAdvance:
         stmt = (
             select(CandidateActivity)
             .where(CandidateActivity.driver_id == candidate.id)
-            .where(CandidateActivity.type == "stage_change")
+            .where(CandidateActivity.type == "status_changed")
         )
         result = await db.exec(stmt)
         activities = list(result.all())
-        assert activities, "Expected at least one stage_change activity"
+        assert activities, "Expected at least one status_changed activity"
         auto_activities = [
             a for a in activities if a.metadata_ and a.metadata_.get("auto") is True
         ]
         assert auto_activities, (
-            "Expected a stage_change activity with metadata.auto==True"
+            "Expected a status_changed activity with metadata.auto==True"
         )
         assert auto_activities[0].metadata_["trigger_step"] == "drug_test"
+        assert auto_activities[0].metadata_["source"] == "auto"
         # HIGH 4: auto-advance must NOT be attributed to a random super_admin;
         # actor_id must be None (system action).
         assert auto_activities[0].actor_id is None, (

@@ -1,5 +1,5 @@
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Annotated, Any
 
 import structlog
 from fastapi import (
@@ -19,6 +19,7 @@ from fleetmule_core.models.document import DocumentStatus, EntityDocument, Entit
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
 from fleetmule_core.services import driver_archive, driver_service, fleet_service
+from fleetmule_core.services.driver_status_service import StatusChangeNotHere
 from sqlalchemy import func
 from sqlmodel import select
 
@@ -54,10 +55,16 @@ from src.schemas.driver_list import (
     DriverListItemExtended,
     _derive_medical_card_status,
 )
+from src.schemas.driver_status import (
+    ArchiveRequest,
+    DriverStatusChangeRead,
+    DriverStatusChangeRequest,
+)
 from src.schemas.safety_event import EvaluationResetCreate, EvaluationResetRead
 from src.schemas.vehicle import VehicleAssignmentRead
-from src.services import attribution_read, duplicate_read
+from src.services import attribution_read, duplicate_read, status_change
 from src.services.archive_fields import fill_archive_fields
+from src.services.status_change import require_status_change_permission
 from src.services.termination_followup_service import (
     create_termination_followup_tasks,
 )
@@ -439,6 +446,9 @@ async def update_driver(
 
     An explicit null on any of those five clears the stored value, if one is
     stored; omitting the key leaves it alone.
+
+    A status is not changed here: use change_driver_status (POST
+    .../status). A status other than the current one is refused with a 422.
     """
     try:
         from fleetmule_core.services.driver_service import CDL_FIELDS, COMPLIANCE_FIELDS
@@ -521,6 +531,10 @@ async def update_driver(
         return result
     except HTTPException:
         raise
+    except StatusChangeNotHere as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
     except DomainValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -650,19 +664,60 @@ async def annual_review_driver(
 
 
 @router.post(
+    "/{driver_id}/status",
+    response_model=DriverStatusChangeRead,
+    dependencies=[Depends(require_status_change_permission("driver_id"))],
+    operation_id="change_driver_status",
+    openapi_extra=agent_action("advance_stage"),
+)
+async def change_driver_status(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver: DriverDep,
+    body: DriverStatusChangeRequest,
+) -> Any:
+    """The only way to change a driver's or candidate's status. Hiring stage:
+    optional notes. active (hire or rehire): date_of_hire, today if left out.
+    inactive: notes required. terminated: notes and termination_date required.
+    archived: reason required. restore: back to the status it was archived
+    from, never active. A move not allowed from the current status is a 400.
+
+    The move is recorded on the record's timeline and the carrier feed. A
+    termination also ends the driver's vehicle assignments, sends the notices
+    asked for and opens the AP and insurance-removal follow-up tasks. A hire
+    moves the candidate's documents to the driver and, with
+    create_in_datatruck, creates the driver in Datatruck.
+
+    Who may: hiring.manage for a record in hiring (stage moves, the hire,
+    archiving it) and for restoring one archived as a candidate; drivers.edit
+    for a hired driver's other moves; drivers.delete to archive or restore a
+    hired driver.
+    """
+    return await status_change.change(
+        db, actor=current_user, client=client, driver=driver, request=body
+    )
+
+
+@router.post(
     "/{driver_id}/archive",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
     operation_id="archive_driver_post",
     openapi_extra=agent_action("update_driver"),
+    deprecated=True,
 )
 async def archive_driver_post(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     driver: DriverDep,
+    body: Annotated[ArchiveRequest | None, Body()] = None,
 ) -> None:
-    """Archive via POST: status ``archived``, recorded as an activity."""
-    await driver_service.archive_driver(db, actor=current_user, driver=driver)
+    """**Deprecated** — use change_driver_status with status archived. Archive
+    via POST: status ``archived``, recorded as an activity."""
+    await driver_service.archive_driver(
+        db, actor=current_user, driver=driver, reason=body.reason if body else None
+    )
 
 
 @router.delete(
@@ -671,14 +726,19 @@ async def archive_driver_post(
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
     operation_id="archive_driver",
     openapi_extra=agent_action("update_driver"),
+    deprecated=True,
 )
 async def archive_driver(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     driver: DriverDep,
+    body: Annotated[ArchiveRequest | None, Body()] = None,
 ) -> None:
-    """Archive via DELETE: status ``archived``, recorded as an activity."""
-    await driver_service.archive_driver(db, actor=current_user, driver=driver)
+    """**Deprecated** — use change_driver_status with status archived. Archive
+    via DELETE: status ``archived``, recorded as an activity."""
+    await driver_service.archive_driver(
+        db, actor=current_user, driver=driver, reason=body.reason if body else None
+    )
 
 
 @router.post(
@@ -687,6 +747,7 @@ async def archive_driver(
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
     operation_id="restore_driver",
     openapi_extra=agent_action("update_driver"),
+    deprecated=True,
 )
 async def restore_driver(
     db: AsyncSessionDep,
@@ -694,7 +755,8 @@ async def restore_driver(
     client: ClientDep,
     driver_id: int,
 ) -> Any:
-    """Restore an archived driver: back to inactive, or terminated if they were."""
+    """**Deprecated** — use change_driver_status with status restore. Restore
+    an archived driver: back to inactive, or terminated if they were."""
     try:
         driver = await driver_service.find_by_id_for_client(db, driver_id, client.id)
         return await driver_service.restore_driver(
@@ -716,6 +778,7 @@ async def restore_driver(
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
     operation_id="terminate_driver",
     openapi_extra=agent_action("terminate_driver"),
+    deprecated=True,
 )
 async def terminate_driver(
     db: AsyncSessionDep,
@@ -724,9 +787,10 @@ async def terminate_driver(
     driver: DriverDep,
     terminate_in: DriverTerminateRequest,
 ) -> Any:
-    """Terminate a driver: set status to terminated, end active vehicle
-    assignments, optionally send insurance emails and/or a driver-facing
-    termination email, and log activity.
+    """**Deprecated** — use change_driver_status with status terminated, which
+    requires notes. Terminate a driver: set status to terminated, end active
+    vehicle assignments, optionally send insurance emails and/or a
+    driver-facing termination email, and log activity.
 
     Also opens the two closeout tasks a termination always needs — AP/final pay
     and insurance removal. Both are idempotent, so terminating twice does not

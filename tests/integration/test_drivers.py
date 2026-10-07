@@ -860,7 +860,8 @@ class TestDriversUpdateEndpoint:
                 "first_name": "Updated",
                 "last_name": "Name",
                 "email": "updated@example.com",
-                "status": "inactive",
+                # The current status: accepted for one release as a no-op.
+                "status": "active",
                 "driver_type": "lease",
             },
         )
@@ -869,7 +870,7 @@ class TestDriversUpdateEndpoint:
         data = response.json()
         assert data["first_name"] == "Updated"
         assert data["email"] == "updated@example.com"
-        assert data["status"] == "inactive"
+        assert data["status"] == "active"
 
     @pytest.mark.asyncio
     async def test_update_compliance_field_dispatches_compliance_scan(
@@ -1239,6 +1240,9 @@ class TestDriversRestoreEndpoint:
             email="restore@example.com",
             driver_type="company",
             status=DriverStatus.archived,
+            # Hired once: with no archive entry to read, a record that was
+            # never hired comes back a lead instead (ENG-968).
+            moved_to_active_at=datetime(2025, 3, 1, tzinfo=UTC),
         )
         await driver.save(db)
 

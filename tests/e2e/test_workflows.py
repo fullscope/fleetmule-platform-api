@@ -222,7 +222,6 @@ class TestDriverManagementFlow:
                 "first_name": "Updated",
                 "last_name": "Driver",
                 "email": "updated.driver@example.com",
-                "status": "inactive",
                 "driver_type": "lease",
             },
         )
@@ -230,7 +229,16 @@ class TestDriverManagementFlow:
         assert update_response.status_code == 200
         updated_driver = update_response.json()
         assert updated_driver["first_name"] == "Updated"
-        assert updated_driver["status"] == "inactive"
+
+        # Step 6: Change their status — only through the status endpoint.
+        status_response = await client.post(
+            f"/api/v1/carriers/{client_id}/drivers/{driver_id}/status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "inactive", "notes": "Seasonal break"},
+        )
+
+        assert status_response.status_code == 200
+        assert status_response.json()["driver"]["status"] == "inactive"
 
 
 class TestPermissionEnforcementFlow:

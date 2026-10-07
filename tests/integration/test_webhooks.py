@@ -171,7 +171,7 @@ async def _mvr_auto_advance_activities(
     result = await db.execute(
         select(CandidateActivity).where(
             CandidateActivity.driver_id == driver_id,
-            CandidateActivity.type == "stage_change",
+            CandidateActivity.type == "status_changed",
         )
     )
     return [

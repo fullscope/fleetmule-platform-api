@@ -726,7 +726,11 @@ async def _handle_inactive_candidate_followup(db, task, _run):
     from fleetmule_core.models.carrier import Activity
     from fleetmule_core.models.driver import Driver, DriverStatus
     from fleetmule_core.models.driver_application import DriverApplication
-    from fleetmule_core.services import driver_archive
+    from fleetmule_core.schemas.driver_status import (
+        DriverStatusChangeRequest,
+        StatusChangeTarget,
+    )
+    from fleetmule_core.services import driver_status_service
     from sqlmodel import func, select
 
     config = task.config or {}
@@ -836,14 +840,20 @@ async def _handle_inactive_candidate_followup(db, task, _run):
                 if hasattr(driver.status, "value")
                 else str(driver.status)
             )
-            await driver_archive.archive(
+            # ``audit=False``: the run commits once, at the end.
+            await driver_status_service.change_status(
                 db,
-                driver=driver,
                 actor=None,
-                reason=(
-                    "Auto-archived by the Inactive Candidate Follow-up "
-                    f"automation — no activity for {hours_inactive}h"
+                driver=driver,
+                request=DriverStatusChangeRequest(
+                    status=StatusChangeTarget.archived,
+                    reason=(
+                        "Auto-archived by the Inactive Candidate Follow-up "
+                        f"automation — no activity for {hours_inactive}h"
+                    ),
                 ),
+                source="auto",
+                audit=False,
                 now=now,
                 extra_metadata={
                     "auto": True,

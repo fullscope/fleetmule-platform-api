@@ -354,6 +354,13 @@ api_router.include_router(
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates"],
 )
+# The candidate mirror of change_driver_status: deliberately NO ``agent:*``
+# tag, so a model has one status tool, not two for the same row.
+api_router.include_router(
+    candidates.status_router,
+    prefix="/carriers/{client_id}/candidates",
+    tags=["candidates"],
+)
 # application questions: the carrier's own questions appended to the driver
 # application. Edited in Settings → Hiring Pipeline, answered in the driver
 # portal.

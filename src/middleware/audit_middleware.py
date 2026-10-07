@@ -27,6 +27,12 @@ _SPECIAL_ACTIONS: list[tuple[re.Pattern[str], str, str]] = [
     (re.compile(r"^drivers/(\d+)/terminate$"), "driver.terminated", "driver"),
     (re.compile(r"^drivers/(\d+)/restore$"), "driver.restored", "driver"),
     (re.compile(r"^drivers/(\d+)/reactivate$"), "driver.reactivated", "driver"),
+    (re.compile(r"^drivers/(\d+)/status$"), "driver.status_changed", "driver"),
+    (
+        re.compile(r"^candidates/(\d+)/status$"),
+        "candidate.status_changed",
+        "candidate",
+    ),
     (re.compile(r"^vehicles/(\d+)/archive$"), "vehicle.archived", "vehicle"),
     (re.compile(r"^vehicles/(\d+)/restore$"), "vehicle.restored", "vehicle"),
     (re.compile(r"^candidates/(\d+)/advance$"), "candidate.advanced", "candidate"),

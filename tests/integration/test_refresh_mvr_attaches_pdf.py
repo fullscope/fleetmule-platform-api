@@ -492,7 +492,7 @@ class TestRefreshThenWebhookOrdering:
         result = await db.execute(
             select(CandidateActivity).where(
                 CandidateActivity.driver_id == candidate.id,
-                CandidateActivity.type == "stage_change",
+                CandidateActivity.type == "status_changed",
             )
         )
         auto_moves = [

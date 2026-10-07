@@ -525,8 +525,11 @@ class TestDescribingTheRequest:
     def test_a_path_with_only_the_carrier_names_no_record(self):
         assert agent_policy._entity({"client_id": "1"}) == (None, None)
 
-    def test_the_permission_is_the_one_the_route_enforces(self):
-        assert agent_policy._permission_key(self._route("delete_task")) == "tasks.edit"
+    @pytest.mark.asyncio
+    async def test_the_permission_is_the_one_the_route_enforces(self, db: AsyncSession):
+        route = self._route("delete_task")
+
+        assert await agent_policy._permission_key(route, db, {}, b"") == "tasks.edit"
 
     def test_the_summary_is_the_route_s_own_description(self):
         summary = agent_policy._summary(self._route("run_mvr"), "candidate", 5)

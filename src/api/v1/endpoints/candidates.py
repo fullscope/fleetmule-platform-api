@@ -23,14 +23,10 @@ from fleetmule_core.constants.required_documents import (
     MVR_REPORT_DOC_TYPE,
     PSP_REPORT_DOC_TYPE,
 )
-from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
-from fleetmule_core.integrations.datatruck.datatruck_service import (
-    get_datatruck_service,
-)
 from fleetmule_core.integrations.sms import (
     SmsAuthenticationError,
     SmsDeliveryError,
@@ -42,8 +38,6 @@ from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.carrier_integration import (
     CarrierIntegration,
-    IntegrationStatus,
-    TelematicsProvider,
 )
 from fleetmule_core.models.driver import (
     ClearinghouseQueryType,
@@ -70,10 +64,10 @@ from fleetmule_core.schemas.candidate_readiness import CandidateReadiness
 from fleetmule_core.services import (
     candidate_readiness_service,
     client_service,
-    datatruck_sync_service,
     driver_archive,
     hiring_service,
 )
+from fleetmule_core.services.driver_status_service import StatusChangeNotHere
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -116,7 +110,6 @@ from src.schemas.candidate import (
     CdlReviewUpdate,
     ClearinghouseQueryRequest,
     ClearinghouseTaskStatusResponse,
-    DatatruckHireResult,
     DrugTestResultRequest,
     DrugTestScheduleRequest,
     HiringFlagCreate,
@@ -198,8 +191,14 @@ from src.schemas.driver_application import (
     UnemploymentPeriodCreate,
     ViolationCreate,
 )
-from src.services import attribution_read, duplicate_read
+from src.schemas.driver_status import (
+    ArchiveRequest,
+    DriverStatusChangeRead,
+    DriverStatusChangeRequest,
+)
+from src.services import attribution_read, duplicate_read, status_change
 from src.services.archive_fields import fill_archive_fields, fill_archive_fields_on
+from src.services.status_change import require_status_change_permission
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
@@ -293,6 +292,10 @@ internal_router = APIRouter()
 # result: a model has no way to pass one on, and the tag is what would offer
 # it as something to call. The web app downloads them exactly as before.
 export_router = APIRouter()
+# The candidate mirror of ``change_driver_status``, mounted without an
+# ``agent:*`` tag: a candidate is a driver row, and two tools for one change
+# would leave a model to choose between them. Molly uses the driver route.
+status_router = APIRouter()
 logger = structlog.get_logger(__name__)
 
 
@@ -551,32 +554,6 @@ async def ensure_can_charge(db: AsyncSession, client_id: int) -> None:
                 f"past due ({status_info['step']}). Settle the balance to resume."
             ),
         )
-
-
-def _parse_mc_number(raw: str | None) -> int | None:
-    """Extract the integer MC number Datatruck requires from a stored string.
-
-    Carrier MC numbers are stored as free-form strings (e.g. "MC-123456");
-    Datatruck wants a bare integer. Returns ``None`` when no digits are present.
-    """
-    if not raw:
-        return None
-    digits = "".join(ch for ch in str(raw) if ch.isdigit())
-    return int(digits) if digits else None
-
-
-async def _get_active_datatruck_integration(
-    db: AsyncSession, client_id: int
-) -> CarrierIntegration | None:
-    """Return the carrier's active Datatruck integration, if any."""
-    result = await db.exec(
-        select(CarrierIntegration).where(
-            CarrierIntegration.client_id == client_id,
-            CarrierIntegration.provider == TelematicsProvider.datatruck,
-            CarrierIntegration.status == IntegrationStatus.active,
-        )
-    )
-    return result.one_or_none()
 
 
 async def _persist_progress(candidate, app, db: AsyncSession) -> None:
@@ -1163,6 +1140,10 @@ async def update_candidate(
 
     An explicit null on any of those five clears the stored value, if one is
     stored; omitting the key leaves it alone.
+
+    A status is not changed here: use change_driver_status (POST
+    .../drivers/{id}/status). A status other than the current one is refused
+    with a 422.
     """
     from src.services.unifiedchat_service.driver_contact_sync import (
         driver_contact_fields_changed,
@@ -1179,6 +1160,10 @@ async def update_candidate(
             candidate=candidate,
             data=data,
         )
+    except StatusChangeNotHere as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
     except DomainValidationError as exc:
         _raise_domain_error(exc)
     except DomainPermissionDenied:
@@ -1200,22 +1185,49 @@ async def update_candidate(
     return result
 
 
+@status_router.post(
+    "/{candidate_id}/status",
+    response_model=DriverStatusChangeRead,
+    dependencies=[Depends(require_status_change_permission("candidate_id"))],
+    operation_id="change_candidate_status",
+)
+async def change_candidate_status(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: CandidateDep,
+    body: DriverStatusChangeRequest,
+) -> Any:
+    """``change_driver_status`` under the candidate path — same request, same
+    rules, same permissions (``src.services.status_change``)."""
+    return await status_change.change(
+        db, actor=current_user, client=client, driver=candidate, request=body
+    )
+
+
 @router.delete(
     "/{candidate_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="archive_candidate",
     openapi_extra=agent_action("update_driver"),
+    deprecated=True,
 )
 async def archive_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     candidate: CandidateDep,
+    body: Annotated[ArchiveRequest | None, Body()] = None,
 ) -> None:
-    """Archive: status ``archived``, recorded as an activity."""
+    """**Deprecated** — use change_driver_status with status archived.
+    Archive: status ``archived``, recorded as an activity."""
     try:
         await hiring_service.archive_candidate(
-            db, actor=current_user, client_id=candidate.client_id, candidate=candidate
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            reason=body.reason if body else None,
         )
     except DomainPermissionDenied:
         raise HTTPException(
@@ -1242,6 +1254,7 @@ async def archive_candidate(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="restore_candidate",
     openapi_extra=agent_action("update_driver"),
+    deprecated=True,
 )
 async def restore_candidate(
     db: AsyncSessionDep,
@@ -1249,7 +1262,8 @@ async def restore_candidate(
     client: ClientDep,
     candidate: CandidateDep,
 ) -> Any:
-    """Restore an archived candidate to the stage it was archived from."""
+    """**Deprecated** — use change_driver_status with status restore. Restore
+    an archived candidate to the stage it was archived from."""
     try:
         return await hiring_service.restore_candidate(
             db, actor=current_user, client_id=client.id, candidate=candidate
@@ -1336,6 +1350,7 @@ async def transfer_candidate(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="advance_stage",
     openapi_extra=agent_action("advance_stage"),
+    deprecated=True,
 )
 async def advance_stage(
     db: AsyncSessionDep,
@@ -1344,7 +1359,8 @@ async def advance_stage(
     client: ClientDep,
     candidate: CandidateDep,
 ) -> Any:
-    """Advance candidate to next stage (with gating checks).
+    """**Deprecated** — use change_driver_status. Move a candidate to another
+    stage; the move must be one change_driver_status allows.
 
     When ``stage_in.create_in_datatruck`` is set and the candidate is being
     hired (stage=active) for a carrier with an active Datatruck integration,
@@ -1357,17 +1373,9 @@ async def advance_stage(
     datatruck_integration: CarrierIntegration | None = None
     mc_number: int | None = None
     if stage_in.create_in_datatruck and stage_in.stage == DriverStatus.active:
-        datatruck_integration = await _get_active_datatruck_integration(db, client.id)
-        if datatruck_integration is not None:
-            mc_number = _parse_mc_number(client.mc_number)
-            if mc_number is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "Carrier MC number is required to create a driver in "
-                        "DataTruck. Set the carrier's MC number first."
-                    ),
-                )
+        datatruck_integration, mc_number = await status_change.datatruck_hire_target(
+            db, client
+        )
 
     old_stage = candidate.status
     try:
@@ -1382,44 +1390,21 @@ async def advance_stage(
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    # --- Notification: Candidate Stage Changed ---
-    try:
-        from fleetmule_core.services.notification_service import (
-            notify_candidate_stage_changed,
-        )
-
-        await notify_candidate_stage_changed(
-            client_id=client.id,
-            candidate_id=candidate.id,
-            candidate_name=f"{candidate.first_name} {candidate.last_name or ''}".strip(),
-            old_stage=old_stage.value.replace("_", " ").title()
-            if old_stage
-            else "Unknown",
-            new_stage=stage_in.stage.value.replace("_", " ").title(),
-            db=db,
-        )
-    except Exception:
-        logger.exception(
-            "stage_changed_notification_failed",
-            candidate_id=candidate.id,
-        )
+    await status_change.notify_stage_changed(
+        db,
+        client_id=client.id,
+        driver=candidate,
+        previous=old_stage,
+        new=stage_in.stage,
+    )
 
     # Commit the hire first so it is durable regardless of the Datatruck push.
     await db.commit()
 
     # --- Best-effort Datatruck driver creation ---
-    datatruck_result: DatatruckHireResult | None = None
-    if datatruck_integration is not None and mc_number is not None:
-        push = await datatruck_sync_service.push_driver_to_datatruck(
-            db,
-            integration=datatruck_integration,
-            driver=candidate,
-            mc_number=mc_number,
-            datatruck_svc=get_datatruck_service(),
-            encryption_svc=get_encryption_service(),
-        )
-        datatruck_result = DatatruckHireResult(**push)
-
+    datatruck_result = await status_change.push_hire_to_datatruck(
+        db, integration=datatruck_integration, mc_number=mc_number, driver=candidate
+    )
     return AdvanceResult(driver=result, datatruck=datatruck_result)
 
 
