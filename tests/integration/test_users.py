@@ -633,3 +633,29 @@ class TestCarrierPermissionsInMeEndpoint:
         assert carrier_deleted.id not in carrier_ids, (
             "Soft-deleted carrier must not appear in carriers[] even with a role"
         )
+
+
+class TestTheLinkTokenIsNeverReturned:
+    """ENG-1031: the pending connect link is a bearer secret, so no profile
+    response carries it — the client has the link from the route that mints
+    it."""
+
+    @pytest.mark.asyncio
+    async def test_no_profile_response_carries_the_token(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        from fleetmule_core.services import user_service
+
+        await user_service.generate_telegram_link_token(db, test_user)
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        responses = [
+            await client.get("/api/v1/users/me", headers=headers),
+            await client.patch(
+                "/api/v1/users/me", json={"first_name": "Same"}, headers=headers
+            ),
+        ]
+
+        for response in responses:
+            assert response.status_code == 200, response.text
+            assert "telegram_link_token" not in response.json()
