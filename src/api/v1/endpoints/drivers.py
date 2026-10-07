@@ -17,6 +17,7 @@ from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
 from fleetmule_core.models.driver import Driver
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
 from fleetmule_core.services import driver_archive, driver_service, fleet_service
 from sqlalchemy import func
@@ -308,6 +309,7 @@ async def get_driver(
     # candidate becomes a driver without either changing.
     detail.question_answers = await attribution_read.load_question_answers(db, driver)
     detail.referral = await attribution_read.build_referral_read(db, driver)
+    detail.ssn_on_file = await driver_service.ssn_on_file(db, driver.id)
     return detail
 
 
@@ -439,7 +441,24 @@ async def update_driver(
 
     An explicit null on any of those five clears the stored value, if one is
     stored; omitting the key leaves it alone.
+
+    ``ssn`` goes on the application too, write-only: a blank or null keeps the
+    one on file. Sending one needs hiring permission (403 without it), the
+    same as ordering the MVR it is for.
     """
+    if (driver_in.ssn or "").strip() and not await has_carrier_permission(
+        db, current_user, driver.client_id, "hiring.manage"
+    ):
+        # ``drivers.edit`` is held by driver_ops and molly_agent, neither of
+        # which may write an SSN through the application's own route; this
+        # route must not be the way around that (ENG-1048).
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Entering an SSN needs hiring permission, the same as "
+                "ordering an MVR. Nothing was saved."
+            ),
+        )
     try:
         from fleetmule_core.services.driver_service import CDL_FIELDS, COMPLIANCE_FIELDS
 
