@@ -316,14 +316,17 @@ from "set up and broken". `notifications.send_telegram` spends its three
 Celery retries on a 5xx only: a dead chat is unlinked and any other 4xx is
 recorded and dropped.
 
-`PATCH /users/me` does not write `telegram_chat_id`: a request naming a
-different id is refused with 400, and one repeating the stored id is a no-op,
-since a form that reloads the profile and sends it back re-sends it;
-`telegram_chat_id: null` disconnects, as `DELETE /users/me/telegram` does. A
-chat id is set only by fleetmule-core's `consume_telegram_link_token`, run by
+`PATCH /users/me` writes neither `telegram_chat_id` nor `email`: a request
+naming a different value is refused with 400, and one repeating the stored
+value (an email in any spelling) is a no-op, since a form that reloads the
+profile and sends it back re-sends both; `telegram_chat_id: null`
+disconnects, as `DELETE /users/me/telegram` does. A chat id is set only by
+fleetmule-core's `consume_telegram_link_token`, run by
 `fleetmule-agent-tgbot` — the token is what proves the Telegram account opened
 the link, and the same call moves the id off any other holder and clears the
-dead-link marker (ENG-1016).
+dead-link marker (ENG-1016). No route changes an address — the admin update
+takes none — so it is a support change, since nothing on this route proves
+the new one is the caller's (ENG-1017).
 
 The vehicle list's `search` reaches a unit's notes and its `has_notes` filter
 selects the units carrying one, both from fleetmule-core. At a pin that

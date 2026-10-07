@@ -197,23 +197,48 @@ class TestUserEndpoints:
         assert data["last_name"] == "Name"
 
     @pytest.mark.asyncio
-    async def test_update_user_email(
-        self, client: AsyncClient, test_user: User, test_token: str
+    @pytest.mark.parametrize("sent", ["newemail@example.com", None])
+    async def test_update_user_email_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        sent: str | None,
     ):
-        """Test updating email via own profile"""
-        update_data = {
-            "email": "newemail@example.com",
-        }
+        """ENG-1017: the sign-in and reset address moved on a session alone,
+        with nothing proving the new address was the caller's."""
+        original = test_user.email
 
         response = await client.patch(
             "/api/v1/users/me",
-            json=update_data,
+            json={"first_name": "Renamed", "email": sent},
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["email"] == "newemail@example.com"
+        assert response.status_code == 400
+        assert "support" in response.json()["detail"]
+        await db.refresh(test_user)
+        assert test_user.email == original
+        assert test_user.first_name != "Renamed"
+
+    @pytest.mark.asyncio
+    async def test_resending_the_stored_email_in_any_spelling_is_a_no_op(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """A form that sends the profile back is not a change of address."""
+        original = test_user.email
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"first_name": "Same", "email": f"  {original.upper()} "},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["first_name"] == "Same"
+        await db.refresh(test_user)
+        assert test_user.email == original
 
     @pytest.mark.asyncio
     async def test_update_user_password(

@@ -31,6 +31,7 @@ from src.schemas.two_factor import (
 )
 from src.schemas.user import UserPublic, UserUpdate
 from src.settings import get_settings
+from src.utils.email_address import normalize_email
 
 router = APIRouter()  # Self-management (write) — UNTAGGED for agents
 context_router = APIRouter()  # Context-only (read) — agent:hiring tagged
@@ -155,18 +156,29 @@ async def update_user_me(
     """
     Update own user profile.
 
-    The Telegram chat id is not changed here: a request naming a different one
-    is refused with 400, and one repeating the stored id changes nothing.
-    ``telegram_chat_id: null`` disconnects Telegram, as
-    ``DELETE /users/me/telegram`` does.
+    The email address and the Telegram chat id are not changed here: a request
+    naming a different one is refused with 400, and one repeating the stored
+    value is accepted and changes nothing. ``telegram_chat_id: null``
+    disconnects Telegram, as ``DELETE /users/me/telegram`` does.
     """
     update_data = user_in.model_dump(exclude_unset=True)
 
-    # A chat id set here skipped fleetmule-core's link flow — the token proving
-    # the Telegram account opened it, the move off any other holder, the
-    # dead-link marker — so any chat id could be attached to any account
-    # (ENG-1016). Removing one's own link needs no proof. A form re-sending the
-    # stored value is not a change.
+    # Both identify the account to something outside it, so a session alone
+    # cannot move them. An email is the sign-in and reset address, nothing here
+    # proves the new one belongs to whoever is signed in, and no other route
+    # changes it, so support does (ENG-1017). A chat id set here skipped
+    # fleetmule-core's link flow — the token proving the Telegram account opened
+    # it, the move off any other holder, the dead-link marker — so any chat id
+    # could be attached to any account (ENG-1016). Removing one's own link
+    # needs no proof. A form re-sending the stored value is not a change.
+    if "email" in update_data:
+        sent = update_data.pop("email")
+        if sent is None or normalize_email(sent) != normalize_email(current_user.email):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Your email address can't be changed here. "
+                "Contact Fleetmule support to change it.",
+            )
     disconnect_telegram = False
     if "telegram_chat_id" in update_data:
         sent = update_data.pop("telegram_chat_id")
