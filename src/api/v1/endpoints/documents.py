@@ -81,6 +81,7 @@ from src.utils.filenames import (
     sanitize_s3_segment,
     storage_headers,
 )
+from src.utils.s3_keys import is_carrier_s3_key
 from src.utils.telegram_link import (
     telegram_delivery_target,
     telegram_link_is_dead,
@@ -1252,6 +1253,10 @@ async def create_document_file(
     file_in: EntityDocumentFileCreate,
 ) -> Any:
     """Record a file uploaded to S3 for a document."""
+    if not is_carrier_s3_key(file_in.s3_key, document.client_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid file reference."
+        )
     file_record = EntityDocumentFile(
         document_id=document.id,
         uploaded_by_id=str(current_user.id),
@@ -1283,7 +1288,14 @@ async def download_document_file(
         )
 
     file_record = await EntityDocumentFile.find(db, file_id)
-    if file_record is None or file_record.document_id != document.id:
+    # A row pointing outside the carrier's prefix answers like a missing one,
+    # and before the existence check, which would otherwise say whether
+    # another carrier's object exists.
+    if (
+        file_record is None
+        or file_record.document_id != document.id
+        or not is_carrier_s3_key(file_record.s3_key, document.client_id)
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="File not found"
         )
