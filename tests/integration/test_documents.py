@@ -1791,7 +1791,9 @@ class TestRequiredDocumentTypesEndpoint:
             is_active=True,
         )
         await user.save(db)
-        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
 
         carrier = Client(
             name="ReqTypes FM Co",
@@ -3005,7 +3007,9 @@ class TestDocumentCountsDoesNotWidenFleetVisibility:
             )
         )
         await db.commit()
-        return create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        return create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
 
     async def _carrier_with_documented_vehicle(
         self, db: AsyncSession, usdot: str

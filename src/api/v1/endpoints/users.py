@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
-from src.core import two_factor
+from src.core import sessions, two_factor
 from src.core.security import (
     get_password_hash,
     validate_password_strength,
@@ -178,6 +178,9 @@ async def update_user_me(
                 detail=str(exc),
             ) from exc
         current_user.hashed_password = get_password_hash(update_data["password"])
+        # Every session ends with the old password, this one included: the
+        # client signs in again with the new one (ENG-1020).
+        await sessions.revoke_sessions(db, current_user)
 
     previous_telegram_chat_id = current_user.telegram_chat_id
 

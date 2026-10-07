@@ -179,7 +179,7 @@ class TestResetPassword:
     ):
         """A regular access token must not be accepted as a reset token."""
         assert test_user.id is not None
-        access = security.create_access_token(subject=test_user.id)
+        access = security.create_access_token(token_version=0, subject=test_user.id)
 
         response = await client.post(
             RESET_URL,

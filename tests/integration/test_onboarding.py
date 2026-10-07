@@ -42,7 +42,9 @@ async def carrier_token(test_user: User, carrier: Client, db: AsyncSession) -> s
 
     from src.core.security import create_access_token
 
-    return create_access_token(subject=test_user.id, expires_delta=timedelta(hours=24))
+    return create_access_token(
+        token_version=0, subject=test_user.id, expires_delta=timedelta(hours=24)
+    )
 
 
 # ---------------------------------------------------------------------------

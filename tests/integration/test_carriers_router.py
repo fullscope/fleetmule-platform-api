@@ -52,7 +52,9 @@ async def _make_user(
 
 
 def _token_for(user: User) -> str:
-    return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    return create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=24)
+    )
 
 
 _usdot_counter = 10000000  # incremented for each carrier to ensure uniqueness

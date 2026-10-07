@@ -600,7 +600,9 @@ class TestStaleRoleAssignmentDoesNotEscalate:
         await user.save(db)
 
         # 3. The demoted user must get 403 on an admin-only endpoint.
-        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
         response = await client.get(
             "/api/v1/esign/global-templates",
             headers={"Authorization": f"Bearer {token}"},
@@ -636,7 +638,9 @@ class TestGlobalEsignTemplatesAdminOnly:
         )
         await user.save(db)
 
-        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
         headers = {"Authorization": f"Bearer {token}"}
 
         response = await client.get("/api/v1/esign/global-templates", headers=headers)
@@ -658,7 +662,9 @@ class TestGlobalEsignTemplatesAdminOnly:
         )
         await user.save(db)
 
-        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
         headers = {"Authorization": f"Bearer {token}"}
 
         # 999999 is non-existent; 403 must fire before the DB lookup.
@@ -683,7 +689,9 @@ class TestGlobalEsignTemplatesAdminOnly:
         )
         await user.save(db)
 
-        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
         headers = {"Authorization": f"Bearer {token}"}
 
         response = await client.post(
@@ -709,7 +717,9 @@ class TestGlobalEsignTemplatesAdminOnly:
         )
         await user.save(db)
 
-        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
         headers = {"Authorization": f"Bearer {token}"}
 
         response = await client.patch(
@@ -735,7 +745,9 @@ class TestGlobalEsignTemplatesAdminOnly:
         )
         await user.save(db)
 
-        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
         headers = {"Authorization": f"Bearer {token}"}
 
         response = await client.delete(
@@ -760,7 +772,9 @@ class TestGlobalEsignTemplatesAdminOnly:
         )
         await user.save(db)
 
-        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
         headers = {"Authorization": f"Bearer {token}"}
 
         response = await client.post(
@@ -787,7 +801,9 @@ class TestGlobalEsignTemplatesAdminOnly:
         )
         await user.save(db)
 
-        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
         headers = {"Authorization": f"Bearer {token}"}
 
         response = await client.post(

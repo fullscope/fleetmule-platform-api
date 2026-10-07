@@ -88,7 +88,9 @@ async def test_state_token_rejects_other_token_types():
     from src.core.security import create_access_token
 
     with pytest.raises(pyjwt.InvalidTokenError):
-        connector_token_service.decode_state_token(create_access_token(subject=42))
+        connector_token_service.decode_state_token(
+            create_access_token(token_version=0, subject=42)
+        )
 
 
 async def test_state_token_missing_return_to_claim_falls_back_to_settings():

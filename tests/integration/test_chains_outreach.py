@@ -124,7 +124,9 @@ async def _viewer_token(db, carrier, admin_user) -> str:
     await assign_carrier_role(
         db, user=user, carrier_id=carrier.id, role_name="viewer", actor=admin_user
     )
-    return create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    return create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+    )
 
 
 def _auth(token: str) -> dict:
@@ -239,7 +241,9 @@ class TestStartRefusals:
             role_name="fleet_manager",
             actor=admin_user,
         )
-        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+        )
 
         resp, queued = await _start(client, carrier, token, json={})
 

@@ -342,7 +342,7 @@ class TestRefreshMvrAttachesPdf:
         from datetime import timedelta
 
         token = create_access_token(
-            subject=unprivileged.id, expires_delta=timedelta(hours=1)
+            token_version=0, subject=unprivileged.id, expires_delta=timedelta(hours=1)
         )
 
         resp = await client.post(

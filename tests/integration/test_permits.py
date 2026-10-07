@@ -87,7 +87,9 @@ async def _create_permit(
 def _token_for(user: User) -> str:
     from datetime import timedelta
 
-    return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    return create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=24)
+    )
 
 
 # ===========================================================================

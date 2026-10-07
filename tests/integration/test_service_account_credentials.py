@@ -261,7 +261,7 @@ class TestOtherCredentialRoutes:
 
         response = await client.post(
             "/api/v1/users/me/2fa/setup",
-            headers=_auth(create_access_token(subject=molly.id)),
+            headers=_auth(create_access_token(token_version=0, subject=molly.id)),
         )
 
         assert response.status_code == 403
@@ -286,7 +286,7 @@ class TestMollysOwnRunsStillAuthenticate:
 
         response = await client.get(
             "/api/v1/users/me/2fa",
-            headers=_auth(create_access_token(subject=molly.id)),
+            headers=_auth(create_access_token(token_version=0, subject=molly.id)),
         )
 
         assert response.status_code == 200

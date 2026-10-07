@@ -25,6 +25,7 @@ from fleetmule_core.services import client_service, user_service
 from sqlalchemy import distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core import sessions
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
 from src.utils.secret_compare import secrets_equal
@@ -184,7 +185,9 @@ async def get_current_user(
 
         user = await user_service.find_by_id(db, int(user_id))
 
-        if user is None:
+        # A token minted before its account's sessions were ended — by logout,
+        # a password change or a reset — is refused like any invalid one.
+        if user is None or not sessions.token_is_current(payload, user):
             raise credentials_exception
 
         structlog.contextvars.bind_contextvars(user_id=user.id, user_email=user.email)
@@ -404,9 +407,12 @@ async def get_current_user_id(token: TokenDep, settings: SettingsDep) -> int:
     For high-frequency endpoints that only need to know *who* is calling
     (e.g. the voice presence heartbeat, which touches nothing but Redis).
     Same JWT validation as ``get_current_user`` Path 1, but never opens a
-    pooled DB connection. Trade-off: no ``is_active`` re-check — a
-    deactivated user is cut off by any other endpoint's 401 within the
-    access-token TTL, so only use this where that window is acceptable.
+    pooled DB connection. Trade-off: no ``is_active`` re-check and no
+    ``token_version`` check — a deactivated user, or a session ended by logout
+    or a password change, is cut off by any other endpoint's 401 but keeps
+    passing here until the token expires. Only use this where that window is
+    acceptable: today the voice presence heartbeat and offline calls, and the
+    mint limiter that runs ahead of ``CurrentUser`` on the same route.
     """
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,

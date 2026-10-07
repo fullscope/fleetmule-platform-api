@@ -133,7 +133,7 @@ class TestScreeningBalanceAlert:
         await assign_carrier_role(
             db, test_user, carrier.id, "recruiter", actor=admin_user
         )
-        member_token = create_access_token(subject=test_user.id)
+        member_token = create_access_token(token_version=0, subject=test_user.id)
         candidate = await _make_candidate(db, carrier.id)
 
         p_psp, p_s3, p_notif = _patch_psp()
@@ -182,7 +182,7 @@ class TestNotifyOwnerEndpoint:
         await assign_carrier_role(
             db, test_user, carrier.id, "recruiter", actor=admin_user
         )
-        member_token = create_access_token(subject=test_user.id)
+        member_token = create_access_token(token_version=0, subject=test_user.id)
         # Drive the owner's balance negative.
         await balance_service.debit(
             db,
@@ -230,7 +230,7 @@ class TestNotifyOwnerEndpoint:
         await assign_carrier_role(
             db, test_user, carrier.id, "recruiter", actor=admin_user
         )
-        member_token = create_access_token(subject=test_user.id)
+        member_token = create_access_token(token_version=0, subject=test_user.id)
         # Owner has a positive balance — nothing to nudge about.
         await balance_service.credit(
             db, admin_user.id, 5000, description="seed", created_by=admin_user.id

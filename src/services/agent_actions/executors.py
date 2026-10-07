@@ -40,6 +40,7 @@ from fleetmule_core.services.agent_actions import service
 from fleetmule_core.services.agent_policy.taxonomy import AUTOPILOT_ACTION_MAP
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.core import sessions
 from src.core.security import create_access_token
 from src.services.autopilot.undo import reverse
 
@@ -111,7 +112,12 @@ class RestReplay:
         query = payload.get("query") or ""
         headers = {
             "Authorization": (
-                f"Bearer {create_access_token(actor.id, expires_delta=_TOKEN_TTL)}"
+                "Bearer "
+                + create_access_token(
+                    actor.id,
+                    token_version=sessions.token_version(actor),
+                    expires_delta=_TOKEN_TTL,
+                )
             )
         }
         if held.content_type:

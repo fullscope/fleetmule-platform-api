@@ -75,7 +75,9 @@ async def _make_user(
 
 
 def _token_for(user: User) -> str:
-    return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    return create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=24)
+    )
 
 
 async def _make_inbox(

@@ -453,7 +453,7 @@ class TestPermissions:
             db, actor=admin_user, carrier=carrier, email="cr-viewer@example.com"
         )
         await db.commit()
-        token = create_access_token(subject=str(viewer.id))
+        token = create_access_token(token_version=0, subject=str(viewer.id))
 
         read = await client.get(BASE.format(cid=carrier.id) + "/", headers=_auth(token))
         write = await client.put(

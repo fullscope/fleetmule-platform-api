@@ -9,6 +9,7 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from redis.asyncio import Redis
 from sqlmodel import select
 
+from src.core import sessions
 from src.events.types import AgentEventType, UcEventType
 from src.settings import get_settings
 
@@ -57,7 +58,13 @@ async def _resolve_ws_user(
     session_factory = websocket.app.state.unifiedchat_db_session
     async with session_factory() as db:
         user = await User.find(db, id=user_id)
-        if not user or not user.is_active:
+        # A socket opened with a token whose sessions were ended (logout, a
+        # password change or reset) is refused like an inactive user.
+        if (
+            not user
+            or not user.is_active
+            or not sessions.token_is_current(payload, user)
+        ):
             return None, set(), False
 
         include_null = user.role in (

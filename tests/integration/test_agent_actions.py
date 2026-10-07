@@ -58,7 +58,10 @@ from src.middleware import agent_policy  # noqa: E402
 from src.services.agent_actions import executors  # noqa: E402
 from src.settings import get_settings as _orig_get_settings  # noqa: E402
 from src.workers.tasks import agent_actions as agent_action_tasks  # noqa: E402
-from tests.conftest import requires_approval_surfaces_core  # noqa: E402
+from tests.conftest import (
+    requires_approval_surfaces_core,  # noqa: E402
+    requires_session_revocation_core,  # noqa: E402
+)
 
 TEST_BOT_KEY = "agent-actions-test-bot-key-32-bytes-minimum"
 
@@ -121,7 +124,9 @@ def enqueued(monkeypatch) -> list[int]:
 
 
 def _auth(user: User) -> dict[str, str]:
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    token = create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+    )
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -855,6 +860,25 @@ class TestCarryingItOut:
         assert entry.actor_name == audit_service.AGENT_ACTOR_NAME
         assert entry.metadata_["agent_action_id"] == action_id
         assert entry.metadata_["requested_by_user_id"] == recruiter.id
+
+    @requires_session_revocation_core
+    @pytest.mark.asyncio
+    async def test_the_replay_runs_after_the_approver_signed_out(
+        self, client: AsyncClient, db: AsyncSession, govern, enqueued
+    ):
+        """ENG-1020: the replay's token is minted at the approver's current
+        version, so a logout between approving and running costs nothing."""
+        carrier, owner, _recruiter, action_id = await self._approved(
+            client, db, govern, "AA300051", "Runs after a logout"
+        )
+        assert (
+            await client.post("/api/v1/auth/logout", headers=_auth(owner))
+        ).status_code == 204
+
+        action = await executors.run_action(db, action_id)
+
+        assert action.status is AgentActionStatus.executed
+        assert action.result["status_code"] == 201
 
     @pytest.mark.asyncio
     async def test_the_person_who_asked_cannot_undo_what_ran(

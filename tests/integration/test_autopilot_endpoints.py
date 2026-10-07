@@ -77,7 +77,7 @@ async def _user(db: AsyncSession, email: str) -> User:
 
 
 def _token(user: User) -> str:
-    return create_access_token(subject=user.id)
+    return create_access_token(token_version=0, subject=user.id)
 
 
 async def _assignee(db: AsyncSession, carrier: Client) -> User:

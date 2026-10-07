@@ -49,7 +49,9 @@ async def _make_user(
         is_active=True,
     )
     await user.save(db)
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    token = create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=24)
+    )
     return user, token
 
 

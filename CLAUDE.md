@@ -782,6 +782,24 @@ Three things here are load-bearing:
 Mounted behind `_PORTAL_LOGIN_IN_CORE` in `api.py`, the same pin-window shape as
 the agent policy above; `tests/conftest.py` carries `requires_portal_login_core`.
 
+**A session ends when its account's `token_version` moves** (ENG-1020).
+Every access token carries the version it was minted at (`ver`), and
+`core/sessions.py::token_is_current` refuses an older one in `get_current_user`
+and the inbox socket. `POST /auth/logout`, a password change, a reset and an
+admin's password reset call `sessions.revoke_sessions`, which ends every
+session the account has, on every device — logout is "sign out everywhere";
+there are no per-device sessions without refresh tokens. A new route that sets
+a password calls it too. `create_access_token` takes `token_version` with no
+default, from `sessions.token_version(user)`, because a token minted at the
+wrong version is refused the moment the account's moves.
+`get_current_user_id` cannot check it — it reads no row — so the voice
+heartbeat and offline calls keep passing a revoked token until it expires.
+Tokens last a day (`ACCESS_TOKEN_EXPIRE_MINUTES`). **None of the revocation is
+live at a `fleetmule-core` pin without `users.token_version`**: every account
+reads as version 0 and `revoke_sessions` does nothing, so sign-in behaves as
+before; `SESSIONS_REVOCABLE` says which, and the tests carry
+`requires_session_revocation_core`. Both go with the pin bump.
+
 Service accounts (`users.is_service`, today only Molly) are refused at **every
 route that issues a credential** — password login and its 2FA step, the Google
 callback, forgot-password and the reset link, the admin password reset, the

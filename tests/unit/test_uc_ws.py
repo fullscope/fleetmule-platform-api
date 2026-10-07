@@ -44,7 +44,7 @@ _ALGORITHM = "HS256"
 # ---------------------------------------------------------------------------
 
 
-def _make_token(user_id: int, expired: bool = False) -> str:
+def _make_token(user_id: int, expired: bool = False, ver: int | None = None) -> str:
     """Create a signed JWT for the given user_id."""
     from datetime import datetime, timezone
 
@@ -59,6 +59,8 @@ def _make_token(user_id: int, expired: bool = False) -> str:
         "exp": exp,
         "type": "access",
     }
+    if ver is not None:
+        payload["ver"] = ver
     return jwt.encode(payload, _TEST_SECRET, algorithm=_ALGORITHM)
 
 
@@ -74,12 +76,19 @@ def _mock_user(
     user_id: int = 1,
     role: SystemRoleEnum = SystemRoleEnum.user,
     is_active: bool = True,
+    token_version: int = 0,
 ) -> MagicMock:
-    """Build a minimal User mock."""
+    """Build a minimal User mock.
+
+    ``token_version`` is set explicitly: on a fleetmule-core carrying the column
+    a spec'd mock would otherwise answer with a MagicMock, which equals no
+    version, and every socket would be refused.
+    """
     user = MagicMock(spec=User)
     user.id = user_id
     user.role = role
     user.is_active = is_active
+    user.token_version = token_version
     return user
 
 
@@ -255,6 +264,36 @@ class TestResolveWsUser:
         assert user is None
         assert member_carrier_ids == set()
         assert include_null is False
+
+    @pytest.mark.parametrize(
+        ("token_ver", "account_ver", "admitted"),
+        [(None, 0, True), (0, 0, True), (1, 1, True), (0, 1, False), (None, 1, False)],
+        ids=[
+            "legacy-at-0",
+            "current",
+            "current-after-revoke",
+            "revoked",
+            "legacy-revoked",
+        ],
+    )
+    async def test_a_token_is_admitted_only_at_its_accounts_version(
+        self, token_ver, account_ver, admitted
+    ):
+        """ENG-1020: logout or a password change ends the socket's session too."""
+        mock_user = _mock_user(user_id=5, token_version=account_ver)
+        app = _build_app(session_factory=_session_factory_for_user(mock_user, [9]))
+        ws = _build_resolve_websocket(app)
+
+        with (
+            patch(f"{_MODULE}.get_settings", return_value=_mock_settings()),
+            patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
+        ):
+            user, member_carrier_ids, _ = await uc_ws._resolve_ws_user(
+                ws, _make_token(user_id=5, ver=token_ver)
+            )
+
+        assert (user is mock_user) is admitted
+        assert member_carrier_ids == ({9} if admitted else set())
 
     # ------------------------------------------------------------------
     # Admin / super-admin: include_null=True; member carrier set is still

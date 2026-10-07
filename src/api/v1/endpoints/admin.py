@@ -11,6 +11,7 @@ from sqlmodel import col, delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.core import sessions
 from src.core.security import (
     generate_password,
     get_password_hash,
@@ -370,6 +371,8 @@ async def reset_password(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     user.hashed_password = get_password_hash(data.new_password)
+    # Whoever held the old password, on whatever device, is signed out with it.
+    await sessions.revoke_sessions(db, user)
     db.add(user)
     await db.commit()
     return None

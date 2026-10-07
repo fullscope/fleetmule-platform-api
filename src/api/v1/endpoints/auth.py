@@ -6,14 +6,14 @@ import jwt
 import structlog
 from authlib.integrations.starlette_client import OAuth
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from fleetmule_core.models.user import User
 from slowapi import Limiter
 from sqlmodel import select
 
-from src.api.deps import AsyncSessionDep
-from src.core import security, two_factor
+from src.api.deps import AsyncSessionDep, CurrentUser
+from src.core import security, sessions, two_factor
 from src.db.crud.user import sync_user_with_db
 from src.deps.feature_flags import require_password_reset_enabled
 from src.schemas.password_reset import (
@@ -111,7 +111,9 @@ async def login(
         }
 
     # DP.7b: junction is the authoritative role source. No sync needed at login.
-    access_token = security.create_access_token(subject=user.id)
+    access_token = security.create_access_token(
+        subject=user.id, token_version=sessions.token_version(user)
+    )
 
     return {"access_token": access_token, "token_type": "bearer"}
 
@@ -167,8 +169,23 @@ async def login_verify(
             detail="Invalid authentication code",
         )
 
-    access_token = security.create_access_token(subject=user.id)
+    access_token = security.create_access_token(
+        subject=user.id, token_version=sessions.token_version(user)
+    )
     return {"access_token": access_token, "token_type": "bearer"}
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(current_user: CurrentUser, db: AsyncSessionDep) -> Response:
+    """Sign out everywhere: end every session this account has, on every device.
+
+    Clearing the browser's copy of a token never ended it — anyone holding a
+    copy kept the session until it expired (ENG-1020).
+    """
+    await sessions.revoke_sessions(db, current_user)
+    await db.commit()
+    logger.info("logout", user_id=current_user.id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/google/login")
@@ -224,7 +241,9 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
         )
         return RedirectResponse(url=frontend_url)
 
-    jwt_token = security.create_access_token(subject=user.id)
+    jwt_token = security.create_access_token(
+        subject=user.id, token_version=sessions.token_version(user)
+    )
 
     # Use URL fragment (#) instead of query parameter (?) to avoid leaking
     # the JWT in server logs, referrer headers, and browser history (issue #3).
@@ -376,6 +395,9 @@ async def reset_password(
         raise HTTPException(400, str(exc)) from exc
 
     user.hashed_password = security.get_password_hash(body.new_password)
+    # A reset is what someone does when they think the password is known to
+    # somebody else, so every device signed in with the old one is signed out.
+    await sessions.revoke_sessions(db, user)
     await user.save(db)
     logger.info("password_reset_completed", user_id=user.id)
 

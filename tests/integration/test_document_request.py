@@ -75,7 +75,7 @@ async def _make_user_with_carrier_owner(
     )
     await m.save(db)
     await auto_assign_carrier_owner(db, user=user, carrier=carrier)
-    token = create_access_token(subject=user.id)
+    token = create_access_token(token_version=0, subject=user.id)
     return user, token
 
 
@@ -94,7 +94,7 @@ async def _make_user_no_carrier_access(
         is_active=True,
     )
     await user.save(db)
-    token = create_access_token(subject=user.id)
+    token = create_access_token(token_version=0, subject=user.id)
     return user, token
 
 

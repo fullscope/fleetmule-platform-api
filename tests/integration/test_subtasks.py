@@ -97,7 +97,9 @@ async def _make_non_admin_member(
         actor=owner,
     )
 
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    token = create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=24)
+    )
     return user, token
 
 

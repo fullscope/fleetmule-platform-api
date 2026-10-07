@@ -82,7 +82,9 @@ async def unpermissioned_user(db: AsyncSession) -> User:
 def unpermissioned_token(unpermissioned_user: User) -> str:
     """Generate a JWT for the unpermissioned (user-role) user."""
     return create_access_token(
-        subject=unpermissioned_user.id, expires_delta=timedelta(hours=24)
+        token_version=0,
+        subject=unpermissioned_user.id,
+        expires_delta=timedelta(hours=24),
     )
 
 

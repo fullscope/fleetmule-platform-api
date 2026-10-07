@@ -79,7 +79,7 @@ class TestTokenCreation:
     def test_create_access_token_success(self):
         """Test creating a valid access token"""
         subject = "user_123"
-        token = create_access_token(subject)
+        token = create_access_token(subject, token_version=0)
 
         assert token is not None
         assert isinstance(token, str)
@@ -89,7 +89,9 @@ class TestTokenCreation:
         """Test creating token with custom expiry"""
         subject = "user_456"
         custom_delta = timedelta(hours=2)
-        token = create_access_token(subject, expires_delta=custom_delta)
+        token = create_access_token(
+            subject, token_version=0, expires_delta=custom_delta
+        )
 
         assert token is not None
         assert isinstance(token, str)
@@ -97,7 +99,7 @@ class TestTokenCreation:
     def test_create_access_token_integer_subject(self):
         """Test creating token with integer subject"""
         subject = 789
-        token = create_access_token(subject)
+        token = create_access_token(subject, token_version=0)
 
         assert token is not None
         assert isinstance(token, str)
@@ -107,9 +109,9 @@ class TestTokenCreation:
         import time
 
         subject = "user_default"
-        token1 = create_access_token(subject)
+        token1 = create_access_token(subject, token_version=0)
         time.sleep(0.01)  # Small delay to ensure different timestamps
-        token2 = create_access_token(subject)
+        token2 = create_access_token(subject, token_version=0)
 
         # Tokens might be identical if created too quickly, so just verify both are valid
         assert token1 is not None
@@ -117,7 +119,7 @@ class TestTokenCreation:
 
     def test_token_format(self):
         """Test token has valid JWT format (three parts separated by dots)"""
-        token = create_access_token("user_123")
+        token = create_access_token("user_123", token_version=0)
         parts = token.split(".")
 
         assert len(parts) == 3
@@ -134,7 +136,7 @@ class TestTokenValidation:
         from src.settings import get_settings
 
         subject = "user_test_123"
-        token = create_access_token(subject)
+        token = create_access_token(subject, token_version=0)
         settings = get_settings()
 
         secret = settings.SECRET_KEY
@@ -151,7 +153,7 @@ class TestTokenValidation:
 
         from src.settings import get_settings
 
-        token = create_access_token("user_123")
+        token = create_access_token("user_123", token_version=0)
         settings = get_settings()
 
         secret = settings.SECRET_KEY
@@ -169,7 +171,7 @@ class TestTokenValidation:
 
         from src.settings import get_settings
 
-        token = create_access_token("user_123")
+        token = create_access_token("user_123", token_version=0)
         settings = get_settings()
 
         secret = settings.SECRET_KEY

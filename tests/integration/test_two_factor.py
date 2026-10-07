@@ -282,7 +282,7 @@ class TestMfaTokenRejectedAsBearerToken:
         if hasattr(secret, "get_secret_value"):
             secret = secret.get_secret_value()
 
-        token = security.create_access_token(subject=test_user.id)
+        token = security.create_access_token(token_version=0, subject=test_user.id)
         payload = pyjwt.decode(token, secret, algorithms=[s.ALGORITHM])
         assert payload.get("type") == "access"
 

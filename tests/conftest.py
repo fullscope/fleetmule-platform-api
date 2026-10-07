@@ -50,6 +50,7 @@ def compile_jsonb_sqlite(type_, compiler, **kw):
 
 
 from src.core.security import get_password_hash
+from src.core.sessions import SESSIONS_REVOCABLE
 from src.db import get_db
 from src.db.models import (  # noqa: F401 — registers UC tables with SQLModel.metadata
     ChannelPhone,
@@ -80,6 +81,14 @@ AGENT_POLICY_IN_CORE = (
 requires_agent_policy_core = pytest.mark.skipif(
     not AGENT_POLICY_IN_CORE,
     reason="fleetmule-core pin predates the agent autonomy policy",
+)
+
+#: ``users.token_version`` and ``user_service.revoke_sessions`` (ENG-1020): at a
+#: core without them every session reads as current and nothing can be revoked.
+#: The app's own flag, so the tests skip exactly where the feature is off.
+requires_session_revocation_core = pytest.mark.skipif(
+    not SESSIONS_REVOCABLE,
+    reason="the installed fleetmule-core predates users.token_version (ENG-1020)",
 )
 
 #: Whether the pinned ``fleetmule-core`` carries ENG-677's release: the date
@@ -629,7 +638,9 @@ def test_token(test_user) -> str:
     """Generate a valid JWT token for test user"""
     from src.core.security import create_access_token
 
-    return create_access_token(subject=test_user.id, expires_delta=timedelta(hours=24))
+    return create_access_token(
+        token_version=0, subject=test_user.id, expires_delta=timedelta(hours=24)
+    )
 
 
 @pytest.fixture
@@ -637,7 +648,9 @@ def admin_token(admin_user) -> str:
     """Generate a valid JWT token for admin user"""
     from src.core.security import create_access_token
 
-    return create_access_token(subject=admin_user.id, expires_delta=timedelta(hours=24))
+    return create_access_token(
+        token_version=0, subject=admin_user.id, expires_delta=timedelta(hours=24)
+    )
 
 
 @pytest.fixture
@@ -646,7 +659,7 @@ def super_admin_token(super_admin_user) -> str:
     from src.core.security import create_access_token
 
     return create_access_token(
-        subject=super_admin_user.id, expires_delta=timedelta(hours=24)
+        token_version=0, subject=super_admin_user.id, expires_delta=timedelta(hours=24)
     )
 
 

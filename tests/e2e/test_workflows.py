@@ -54,8 +54,12 @@ class TestAuthenticationFlow:
 
         from src.core.security import create_access_token
 
-        user_token = create_access_token(test_user.id, timedelta(hours=1))
-        admin_token = create_access_token(admin_user.id, timedelta(hours=1))
+        user_token = create_access_token(
+            test_user.id, token_version=0, expires_delta=timedelta(hours=1)
+        )
+        admin_token = create_access_token(
+            admin_user.id, token_version=0, expires_delta=timedelta(hours=1)
+        )
 
         # Both tokens should work
         user_response = await client.get(

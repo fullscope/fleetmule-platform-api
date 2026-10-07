@@ -1108,7 +1108,9 @@ async def _member_token(
     await assign_carrier_role(
         db, user=user, carrier_id=carrier.id, role_name=role, actor=actor
     )
-    return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    return create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=24)
+    )
 
 
 class TestSafetyViewPermission:

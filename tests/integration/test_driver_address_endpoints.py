@@ -282,7 +282,7 @@ class TestWhoMayWriteTheAddress:
         )
         await driver.save(db)
         headers = {
-            "Authorization": f"Bearer {create_access_token(subject=operator.id)}"
+            "Authorization": f"Bearer {create_access_token(token_version=0, subject=operator.id)}"
         }
 
         response = await client.patch(
@@ -334,7 +334,7 @@ class TestWhoMayWriteTheAddress:
         )
         await driver.save(db)
         headers = {
-            "Authorization": f"Bearer {create_access_token(subject=operator.id)}"
+            "Authorization": f"Bearer {create_access_token(token_version=0, subject=operator.id)}"
         }
 
         response = await client.patch(

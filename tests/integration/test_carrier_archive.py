@@ -72,7 +72,7 @@ def _auth(user_or_token: User | str) -> dict[str, str]:
         user_or_token
         if isinstance(user_or_token, str)
         else create_access_token(
-            subject=user_or_token.id, expires_delta=timedelta(hours=1)
+            token_version=0, subject=user_or_token.id, expires_delta=timedelta(hours=1)
         )
     )
     return {"Authorization": f"Bearer {token}"}

@@ -4,6 +4,7 @@ from fleetmule_core.services import user_service
 from pydantic import BaseModel
 
 from src.api.deps import AsyncSessionDep
+from src.core import sessions
 from src.core.security import create_access_token
 from src.settings import get_settings
 
@@ -64,6 +65,8 @@ async def get_telegram_token(
             detail="User account is inactive",
         )
 
-    token = create_access_token(subject=str(user.id))
+    token = create_access_token(
+        subject=str(user.id), token_version=sessions.token_version(user)
+    )
     logger.info("telegram_token_issued", user_id=user.id)
     return TelegramTokenResponse(access_token=token)

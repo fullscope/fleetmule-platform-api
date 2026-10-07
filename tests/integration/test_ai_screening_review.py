@@ -131,7 +131,9 @@ async def _make_viewer_user(
         actor=admin_user,
     )
 
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    token = create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+    )
     return user, token
 
 

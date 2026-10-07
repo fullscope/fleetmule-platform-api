@@ -16,10 +16,12 @@ class SecuritySettings(BaseSettings):
     SECRET_KEY: SecretStr = ""
 
     ALGORITHM: str = "HS256"
-    # Default 7 days (10 080 min).  Override via APP_ACCESS_TOKEN_EXPIRE_MINUTES.
-    # .env.example recommends 30 min; the long default exists for mobile/driver
-    # app convenience but should be reduced once refresh-token rotation is added.
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7
+    # One day (ENG-1020). There is no refresh token, so this is how long a
+    # sign-in lasts: long enough that nobody signs in more than daily, short
+    # enough that a token copied off a device stops working by tomorrow.
+    # Logout and password changes end a session sooner (core/sessions.py).
+    # Override via APP_ACCESS_TOKEN_EXPIRE_MINUTES.
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24
 
     CORS_ORIGINS: str = ""
 

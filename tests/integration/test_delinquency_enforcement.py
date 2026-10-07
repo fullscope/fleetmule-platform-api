@@ -130,7 +130,7 @@ class TestMeDelinquencyIsPerCarrier:
         await _add_member(db, member, carrier_bad)
         await _add_member(db, member, carrier_good)
 
-        token = create_access_token(subject=member.id)
+        token = create_access_token(token_version=0, subject=member.id)
         resp = await client.get(
             "/api/v1/users/me", headers={"Authorization": f"Bearer {token}"}
         )

@@ -60,7 +60,7 @@ async def _user_with_no_role_on(db: AsyncSession, email: str) -> tuple[User, str
         is_active=True,
     )
     await user.save(db)
-    return user, create_access_token(subject=str(user.id))
+    return user, create_access_token(token_version=0, subject=str(user.id))
 
 
 async def _vehicle(db: AsyncSession, carrier: Client, unit: str = "1058") -> Vehicle:

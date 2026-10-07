@@ -59,7 +59,7 @@ async def _make_user(db: AsyncSession, email: str, first_name: str) -> User:
 
 
 def _token(user: User) -> str:
-    return create_access_token(subject=user.id)
+    return create_access_token(token_version=0, subject=user.id)
 
 
 async def _assign_role(

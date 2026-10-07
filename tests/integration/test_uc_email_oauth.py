@@ -209,7 +209,7 @@ class TestStartOAuth:
         inbox = await _make_inbox(db, carrier_id=carrier.id)
         outsider = await _make_user(db, email="outsider-oauth@example.com")
         token = create_access_token(
-            subject=outsider.id, expires_delta=timedelta(hours=1)
+            token_version=0, subject=outsider.id, expires_delta=timedelta(hours=1)
         )
 
         async def override_get_uc_db(request=None):
@@ -412,7 +412,7 @@ class TestDisconnect:
         inbox = await _make_inbox(db, carrier_id=carrier.id)
         outsider = await _make_user(db, email="outsider-disconnect@example.com")
         token = create_access_token(
-            subject=outsider.id, expires_delta=timedelta(hours=1)
+            token_version=0, subject=outsider.id, expires_delta=timedelta(hours=1)
         )
 
         async def override_get_uc_db(request=None):

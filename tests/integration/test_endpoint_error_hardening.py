@@ -60,7 +60,9 @@ async def _make_user(
 
 
 def _token(user: User) -> str:
-    return create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    return create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+    )
 
 
 async def _give_access(db: AsyncSession, user: User, carrier: Client) -> None:

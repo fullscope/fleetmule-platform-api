@@ -186,7 +186,7 @@ async def _user_with_role(
     await assign_carrier_role(
         db, user=user, carrier_id=carrier.id, role_name=role, actor=actor
     )
-    return user, create_access_token(subject=str(user.id))
+    return user, create_access_token(token_version=0, subject=str(user.id))
 
 
 # ---------------------------------------------------------------------------
@@ -2594,7 +2594,7 @@ class TestShareListsWithholdTheToken:
     ) -> tuple[Client, Vehicle, dict]:
         carrier = await _make_carrier(db, admin_user, usdot)
         tractor = await _make_vehicle(db, carrier.id, "7943")
-        owner_token = create_access_token(subject=str(admin_user.id))
+        owner_token = create_access_token(token_version=0, subject=str(admin_user.id))
         made = await client.post(
             f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/share",
             headers=_auth(owner_token),
@@ -2986,7 +2986,7 @@ class TestPublicBinderFileRoutes:
             entity_id=tractor.id,
             document_type="Lease agreement",
         )
-        owner_token = create_access_token(subject=str(admin_user.id))
+        owner_token = create_access_token(token_version=0, subject=str(admin_user.id))
         made = await client.post(
             f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/share",
             headers=_auth(owner_token),
@@ -3010,7 +3010,7 @@ class TestPublicBinderFileRoutes:
         assert "attachment" in r.headers["content-disposition"]
         assert r.headers["cache-control"] == "private, no-store"
 
-        owner_token = create_access_token(subject=str(admin_user.id))
+        owner_token = create_access_token(token_version=0, subject=str(admin_user.id))
         audit = await client.get(
             f"/api/v1/carriers/{carrier.id}/binder/shares/{share['id']}",
             headers=_auth(owner_token),
@@ -3023,7 +3023,7 @@ class TestPublicBinderFileRoutes:
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         carrier, _, share = await self._share(client, db, admin_user, "BD000181")
-        owner_token = create_access_token(subject=str(admin_user.id))
+        owner_token = create_access_token(token_version=0, subject=str(admin_user.id))
         killed = await client.delete(
             f"/api/v1/carriers/{carrier.id}/binder/shares/{share['id']}",
             headers=_auth(owner_token),
@@ -3041,7 +3041,7 @@ class TestPublicBinderFileRoutes:
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         carrier, _, share = await self._share(client, db, admin_user, "BD000182")
-        owner_token = create_access_token(subject=str(admin_user.id))
+        owner_token = create_access_token(token_version=0, subject=str(admin_user.id))
 
         # No logo configured: the cover falls back to the company name, and
         # this route says so rather than 500ing on a missing key.

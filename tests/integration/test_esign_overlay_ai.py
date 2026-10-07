@@ -699,7 +699,7 @@ class TestAIDetectOverlayEndpoint:
         await other.save(db)
         await give_carrier_access(db, other, carrier)
         other_token = create_access_token(
-            subject=other.id, expires_delta=timedelta(hours=1)
+            token_version=0, subject=other.id, expires_delta=timedelta(hours=1)
         )
 
         response = await client.get(

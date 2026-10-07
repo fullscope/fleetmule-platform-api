@@ -93,7 +93,9 @@ async def _create_fleet_manager(
     )
     from datetime import timedelta
 
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    token = create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=24)
+    )
     return user, token
 
 
@@ -124,7 +126,9 @@ async def _create_viewer(
     )
     from datetime import timedelta
 
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    token = create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=24)
+    )
     return user, token
 
 
@@ -297,7 +301,9 @@ class TestGetPortalCapabilitiesEndpoint:
         from datetime import timedelta
 
         no_access_token = create_access_token(
-            subject=no_access_user.id, expires_delta=timedelta(hours=24)
+            token_version=0,
+            subject=no_access_user.id,
+            expires_delta=timedelta(hours=24),
         )
 
         response = await client.get(
@@ -4737,7 +4743,9 @@ class TestListPermitRetriesEndpoint:
         )
         await no_access_user.save(db)
         no_access_token = create_access_token(
-            subject=no_access_user.id, expires_delta=timedelta(hours=24)
+            token_version=0,
+            subject=no_access_user.id,
+            expires_delta=timedelta(hours=24),
         )
 
         response = await client.get(

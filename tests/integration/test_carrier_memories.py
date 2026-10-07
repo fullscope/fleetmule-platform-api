@@ -76,7 +76,9 @@ async def _make_member_with_role(
     await assign_carrier_role(
         db, user=user, carrier_id=carrier.id, role_name=role_name, actor=owner
     )
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    token = create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=24)
+    )
     return user, token
 
 

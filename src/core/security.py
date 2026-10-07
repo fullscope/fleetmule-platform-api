@@ -79,13 +79,31 @@ def generate_password(length: int = 16) -> str:
     return "".join(combined)
 
 
-def create_access_token(subject: str | Any, expires_delta: timedelta | None = None):
+def create_access_token(
+    subject: str | Any,
+    *,
+    token_version: int,
+    expires_delta: timedelta | None = None,
+):
+    """Mint an access token for *subject* at its account's *token_version*.
+
+    No default for the version: a token minted at the wrong one is refused
+    the moment the account's version moves (``core/sessions.py``), so every
+    caller passes ``sessions.token_version(user)`` for the user it signs in.
+    """
     s = get_settings()
+    now = datetime.now(UTC)
     if expires_delta:
-        expire = datetime.now(UTC) + expires_delta
+        expire = now + expires_delta
     else:
-        expire = datetime.now(UTC) + timedelta(minutes=s.ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode = {"exp": expire, "sub": str(subject), "type": "access"}
+        expire = now + timedelta(minutes=s.ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode = {
+        "exp": expire,
+        "iat": now,
+        "sub": str(subject),
+        "type": "access",
+        "ver": token_version,
+    }
     secret = s.SECRET_KEY
     if hasattr(secret, "get_secret_value"):
         secret = secret.get_secret_value()

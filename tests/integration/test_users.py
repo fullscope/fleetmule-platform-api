@@ -352,7 +352,9 @@ async def _give_membership(db: AsyncSession, user: User, carrier: Client) -> Non
 
 
 def _token(user: User) -> str:
-    return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    return create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=24)
+    )
 
 
 # ---------------------------------------------------------------------------

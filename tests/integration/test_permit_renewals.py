@@ -116,7 +116,9 @@ async def _create_viewer_user(
         role_name="viewer",
         actor=actor,
     )
-    token = create_access_token(subject=viewer.id, expires_delta=timedelta(hours=24))
+    token = create_access_token(
+        token_version=0, subject=viewer.id, expires_delta=timedelta(hours=24)
+    )
     return viewer, token
 
 

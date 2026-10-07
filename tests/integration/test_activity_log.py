@@ -359,8 +359,7 @@ class TestActivityLogListEndpoint:
         from src.core.security import create_access_token
 
         recruiter_token = create_access_token(
-            subject=recruiter_user.id,
-            expires_delta=timedelta(hours=1),
+            token_version=0, subject=recruiter_user.id, expires_delta=timedelta(hours=1)
         )
 
         response = await client.get(
