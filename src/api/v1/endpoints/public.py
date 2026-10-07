@@ -2323,6 +2323,17 @@ def _signature_img_html(sig_data: str) -> str:
     return f'<img src="{safe_sig_data}" style="max-height: 50px; max-width: 200px;" />'
 
 
+# The markup the signature helpers above put into field_values before compiling:
+# an escaped data-URI image, optionally followed by an escaped signing date. Only
+# this exact shape is passed through raw. Field values also hold what a signer
+# typed, and an earlier signer's text reaches the next signer's page, so anything
+# else starting with "<img" is escaped like every other value (ENG-1000).
+_SERVER_SIGNATURE_HTML = re.compile(
+    r'<img src="data:image/[^"<>]*" style="max-height: 50px; max-width: 200px;" />'
+    r'(?:<div style="font-size: 9pt; margin-top: 2px;">[^<>]*</div>)?'
+)
+
+
 def _compile_esign_html_public(
     content_html: str,
     values: dict,
@@ -2401,7 +2412,7 @@ def _compile_esign_html_public(
         val_str = str(value)
         if key in sender_signature_ids and val_str.startswith("data:image/"):
             return _signature_img_html(val_str)
-        if val_str.startswith("<img"):
+        if _SERVER_SIGNATURE_HTML.fullmatch(val_str):
             return val_str
         return html_module.escape(val_str)
 
