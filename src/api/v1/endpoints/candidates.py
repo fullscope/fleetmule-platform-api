@@ -72,6 +72,7 @@ from fleetmule_core.services import (
     client_service,
     datatruck_sync_service,
     driver_archive,
+    driver_service,
     hiring_service,
 )
 from pydantic import ValidationError
@@ -1137,6 +1138,7 @@ async def get_candidate(
         db, candidate
     )
     detail.referral = await attribution_read.build_referral_read(db, candidate)
+    detail.ssn_on_file = await driver_service.ssn_on_file(db, candidate.id)
     return detail
 
 
@@ -1163,6 +1165,9 @@ async def update_candidate(
 
     An explicit null on any of those five clears the stored value, if one is
     stored; omitting the key leaves it alone.
+
+    ``ssn`` goes on the application too, write-only: a blank or null keeps the
+    one on file.
     """
     from src.services.unifiedchat_service.driver_contact_sync import (
         driver_contact_fields_changed,
