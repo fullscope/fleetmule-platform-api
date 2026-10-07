@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pytest
 from fastapi import HTTPException
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier_invite import CarrierInvite
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
@@ -82,21 +83,15 @@ async def _role_names(db: AsyncSession, user: User, carrier: Client) -> set[str]
 
 
 class TestInviteRefusesBeforeCreatingAnybody:
-    """Refusals that depend only on the request come before the route creates
-    the invitee and queues the invite email.
-
-    Nothing leaked while they sat below that — the error rolls the session back
-    and FastAPI drops the background task — but the route generated a password
-    and flushed a user for a request it always refused, and one later change to
-    where the commit happens turns that into a real account.
-    """
+    """A role nobody may be invited to is refused before anything is stored:
+    no invitation, so no link is ever emailed for it."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("role", "usdot"),
         [("carrier_owner", "PPL100001"), ("molly_agent", "PPL100002")],
     )
-    async def test_a_refused_role_creates_no_invitee_first(
+    async def test_a_refused_role_creates_no_invitation(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -108,36 +103,32 @@ class TestInviteRefusesBeforeCreatingAnybody:
         carrier = await _carrier(db, usdot=usdot)
         await give_carrier_access(db, admin_user, carrier)
 
-        with patch("src.api.v1.endpoints.carriers.generate_password") as generate:
-            response = await client.post(
-                f"/api/v1/carriers/{carrier.id}/members/invite",
-                headers=_auth(admin_token),
-                json={"email": "newcomer@example.com", "carrier_role_name": role},
-            )
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/members/invite",
+            headers=_auth(admin_token),
+            json={"email": "newcomer@example.com", "carrier_role_name": role},
+        )
 
         assert response.status_code == 400
-        generate.assert_not_called()
+        assert (await db.exec(select(CarrierInvite))).all() == []
 
     @pytest.mark.asyncio
-    async def test_an_allowed_role_still_creates_the_invitee(
+    async def test_an_allowed_role_still_creates_the_invitation(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
-        """The exempt side: moving the refusals up must not refuse this."""
+        """The exempt side: the refusals must not refuse this."""
         carrier = await _carrier(db, usdot="PPL100003")
         await give_carrier_access(db, admin_user, carrier)
 
-        with patch(
-            "src.api.v1.endpoints.carriers.generate_password",
-            return_value="Temp-Pass-123",
-        ) as generate:
-            response = await client.post(
-                f"/api/v1/carriers/{carrier.id}/members/invite",
-                headers=_auth(admin_token),
-                json={"email": "welcome@example.com", "carrier_role_name": "viewer"},
-            )
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/members/invite",
+            headers=_auth(admin_token),
+            json={"email": "welcome@example.com", "carrier_role_name": "viewer"},
+        )
 
-        assert response.status_code in (200, 201), response.text
-        generate.assert_called_once()
+        assert response.status_code == 201, response.text
+        invites = (await db.exec(select(CarrierInvite))).all()
+        assert [i.email for i in invites] == ["welcome@example.com"]
 
 
 @requires_agent_policy_core

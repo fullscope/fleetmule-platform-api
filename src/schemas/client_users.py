@@ -21,9 +21,7 @@ class ClientUserRead(SQLModel):
 
 
 class ClientUserInvite(SQLModel):
+    # No name: the invitee chooses their own when they accept (ENG-1024).
     email: str
-    first_name: str
-    last_name: str | None = None
     # RBAC v2: carrier-tier role key (e.g. "recruiter", "driver_ops").
-    # Only "recruiter" is currently supported for client-level invitations.
     carrier_role: str = "recruiter"

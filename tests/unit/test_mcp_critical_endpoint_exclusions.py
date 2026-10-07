@@ -54,6 +54,13 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         "revoke_member_role",
         # client_users — second entry point for user invite + role grant.
         "invite_carrier_member",
+        # invitations — resending re-grants under the caller's authority,
+        # withdrawing locks a person out of an offer, and accepting joins a
+        # carrier: each is the person's own decision (ENG-1024).
+        "list_member_invites",
+        "revoke_member_invite",
+        "resend_member_invite",
+        "accept_carrier_invite",
         # integrations — install/rotate/validate third-party API tokens.
         # validate is excluded because it decrypts + exercises the stored
         # token against the upstream provider (Samsara/Datatruck/etc.),

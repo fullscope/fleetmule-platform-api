@@ -53,6 +53,7 @@ from src.api.v1.endpoints import (
     integrations_hub,
     lead_prequal,
     mcp_connectors,
+    member_invites,
     molly_memories,
     motive_oauth,
     notification_automations,
@@ -65,6 +66,7 @@ from src.api.v1.endpoints import (
     pev,
     public,
     public_binder,
+    public_invites,
     public_uploads,
     research,
     safety_events,
@@ -306,6 +308,17 @@ api_router.include_router(
     carriers.router,
     prefix="/carriers",
     tags=["carriers"],
+)
+# Invitations to a carrier, and accepting one signed in (ENG-1024). Untagged:
+# granting access is a person's decision, and the agent acts as the signed-in
+# user, so the missing ``agent:*`` tag is what keeps it off these.
+api_router.include_router(
+    member_invites.router,
+    prefix="/carriers/{carrier_id}/members/invites",
+    tags=["carriers"],
+)
+api_router.include_router(
+    member_invites.accept_router, prefix="/invites", tags=["carriers"]
 )
 
 # Nested under Carrier
@@ -907,6 +920,12 @@ if _PORTAL_LOGIN_IN_CORE:
     api_router.include_router(
         public_portal_login.router, prefix="/public/portal-login", tags=["public"]
     )
+# An invitation link's page. Unauthenticated by design — the invite token IS
+# the credential, it works once and expires in seven days. No `agent:*` tag:
+# the accept-new body carries the password the invitee chose.
+api_router.include_router(
+    public_invites.router, prefix="/public/invites", tags=["public"]
+)
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
 # Motive webhooks — HMAC-SHA1, no agent tag (not an MCP tool).
 api_router.include_router(

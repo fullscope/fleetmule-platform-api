@@ -77,8 +77,8 @@ from src.api.deps import (
     CarrierDep,
     CurrentUser,
 )
+from src.api.v1.endpoints.member_invites import send_invite
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.core.security import generate_password, get_password_hash
 from src.deps.rbac import (
     MOLLY_SERVICE_ROLE,
     require_carrier_permission,
@@ -98,6 +98,7 @@ from src.schemas.carrier import (
     CarrierTransferOwnership,
     OwnerSummary,
 )
+from src.schemas.carrier_invite import CarrierInviteRead
 from src.schemas.client import (
     AssistantSettings,
     ClientSettingsRead,
@@ -1215,7 +1216,7 @@ async def list_members(
 
 @router.post(
     "/{carrier_id}/members/invite",
-    response_model=CarrierMemberRead,
+    response_model=CarrierInviteRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("members.invite"))],
     operation_id="invite_member",
@@ -1227,155 +1228,18 @@ async def invite_member(
     data: CarrierMemberInvite,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    """Invite a user to the carrier with the specified carrier role.
+    """Invite someone to the carrier with the specified carrier role.
 
-    If the user already exists, creates the membership and assigns the role.
-    If not, creates a new user, sends an invite email, and assigns the role.
+    Emails a single-use link and changes nobody's account until it is opened.
+    The answer is the same whether or not the address has an account.
     """
-    # Refusals that depend only on the request come before anything is looked
-    # up or created, as in ``client_users.invite_client_user``. Below them this
-    # route inserts the invitee and queues the invite email, and a check placed
-    # after that does all of it for a request it then refuses.
-    #
-    # Ownership is transfer-only (RBV2.9) — reject before calling the core
-    # service so the caller gets a clean 400 instead of a raw 403.
-    if data.carrier_role_name == _OWNER_ROLE_NAME:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=_OWNER_ROLE_ASSIGN_MESSAGE,
-        )
-    # Same shape for Molly's service role, and for the same reason: core
-    # refuses it too, but as a raw PermissionDenied rather than a clean 400.
-    if data.carrier_role_name == MOLLY_SERVICE_ROLE:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=_MOLLY_ROLE_ASSIGN_MESSAGE,
-        )
-
-    # Resolve or create the user.
-    result = await db.exec(select(User).where(User.email == data.email))
-    existing_user = result.one_or_none()
-
-    # A service account is never a member anyone invites. Its address is a
-    # fixed internal one, so refusing it by name leaks nothing — and letting
-    # it through would hand Molly's account whatever role the invite names,
-    # outside the identity service that is the only thing meant to grant one.
-    if existing_user is not None and getattr(existing_user, "is_service", False):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="That address belongs to a service account and cannot be invited.",
-        )
-
-    if existing_user:
-        target_user = existing_user
-        # Create legacy membership if not present.
-        membership_result = await db.exec(
-            select(UserClientMembership).where(
-                UserClientMembership.user_id == existing_user.id,
-                UserClientMembership.client_id == carrier.id,
-            )
-        )
-        if not membership_result.one_or_none():
-            membership = UserClientMembership(
-                user_id=existing_user.id,
-                client_id=carrier.id,
-                access_scope="full",
-            )
-            db.add(membership)
-    else:
-        raw_password = generate_password()
-        hashed_pwd = get_password_hash(raw_password)
-        new_user = User(
-            email=data.email,
-            first_name=data.email.split("@")[0],
-            hashed_password=hashed_pwd,
-            role=SystemRoleEnum.user,
-        )
-        db.add(new_user)
-        await db.flush()
-        await db.refresh(new_user)
-
-        membership = UserClientMembership(
-            user_id=new_user.id,
-            client_id=carrier.id,
-            access_scope="full",
-        )
-        db.add(membership)
-
-        target_user = new_user
-
-        captured_password = raw_password
-
-        # Never the password: this line ships to the log store in every
-        # environment, and the temporary password signs the new user in.
-        log.info(
-            "carrier_invite_user_created",
-            user_id=new_user.id,
-            carrier_id=carrier.id,
-            carrier_role=data.carrier_role_name,
-        )
-
-        async def _send_invite() -> None:
-            try:
-                from fleetmule_core.integrations.email import get_email_service
-
-                get_email_service().send_user_invite(
-                    to_email=target_user.email,
-                    first_name=target_user.first_name,
-                    temporary_password=captured_password,
-                    idempotency_key=(
-                        f"carrier:invite:{carrier.id}:user:{target_user.id}"
-                    ),
-                )
-            except Exception:
-                log.exception("carrier_invite_email_failed", user_id=target_user.id)
-
-        background_tasks.add_task(_send_invite)
-
-    # Assign the carrier role (idempotent).
-    try:
-        await assign_carrier_role(
-            db,
-            user=target_user,
-            carrier_id=carrier.id,  # service kwargs keep client_id name in RBV2.7
-            role_name=data.carrier_role_name,
-            actor=current_user,
-        )
-    except RoleNotFound as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
-    except PermissionDenied as exc:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=str(exc),
-        ) from exc
-
-    await db.commit()
-    await db.refresh(target_user)
-
-    # Build response.
-    members = await list_carrier_members(db, carrier.id)
-    for member_user, member_roles in members:
-        if member_user.id == target_user.id:
-            return CarrierMemberRead(
-                user_id=member_user.id,
-                email=member_user.email,
-                first_name=member_user.first_name,
-                last_name=member_user.last_name,
-                roles=[r.name for r in member_roles],
-                **telegram_link_fields(member_user),
-            )
-
-    # Fallback (role not yet in list_carrier_members due to flush timing)
-    return CarrierMemberRead(
-        user_id=target_user.id,
-        email=target_user.email,
-        first_name=target_user.first_name,
-        last_name=target_user.last_name,
-        roles=[data.carrier_role_name],
-        **telegram_link_fields(target_user),
+    return await send_invite(
+        db,
+        carrier=carrier,
+        email=data.email,
+        role_name=data.carrier_role_name,
+        inviter=current_user,
+        background_tasks=background_tasks,
     )
 
 

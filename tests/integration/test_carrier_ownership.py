@@ -529,9 +529,9 @@ class TestMollyServiceRoleAssignmentRejected:
             headers={"Authorization": f"Bearer {_token_for(test_user)}"},
         )
         assert resp.status_code == 400
-        # The pre-check's own message — not a RoleNotFound that happens to
+        # The refusal's own message — not a RoleNotFound that happens to
         # share the status code on a pin where the role is not seeded.
-        assert "service role" in resp.json()["detail"]
+        assert "assistant's own role" in resp.json()["detail"]
 
     async def test_assign_member_role_with_molly_agent_returns_400(
         self, client: AsyncClient, db: AsyncSession, test_user: User

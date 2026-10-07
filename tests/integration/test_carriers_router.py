@@ -12,12 +12,15 @@ NOTE (RBV2.7): TestDualMountDeprecationHeaders was removed because the BC
 is now the sole canonical mount.
 """
 
+import hashlib
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from fleetmule_core.integrations.email.base import BaseEmailService
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_invite import CarrierInvite
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import (
@@ -325,12 +328,14 @@ class TestMemberManagement:
     """Test the members endpoint happy path and error cases."""
 
     @pytest.mark.asyncio
-    async def test_invite_new_member_creates_user_and_assigns_role(
+    async def test_invite_emails_a_link_and_creates_nobody(
         self,
         client: AsyncClient,
         db: AsyncSession,
     ):
-        """POST /carriers/{id}/members/invite creates user + assigns carrier role."""
+        """POST /carriers/{id}/members/invite stores an invitation and emails a
+        single-use link; no account, role or password exists until it is
+        accepted (ENG-1024, ENG-1026)."""
         owner = await _make_user(
             db, email="owner1@example.com", role=SystemRoleEnum.user
         )
@@ -339,61 +344,45 @@ class TestMemberManagement:
         await _give_membership(db, owner, carrier)
         await db.commit()
         token = _token_for(owner)
+        sent = MagicMock(spec=BaseEmailService)
 
-        response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/members/invite",
-            json={
-                "email": "invited@example.com",
-                "carrier_role_name": "recruiter",
-            },
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert response.status_code == 201
-        data = response.json()
-        assert data["email"] == "invited@example.com"
-        assert "recruiter" in data["roles"]
-
-    @pytest.mark.asyncio
-    async def test_invite_never_logs_the_temporary_password(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        """The invite log line reached production with a working password on it."""
-        owner = await _make_user(
-            db, email="owner-log@example.com", role=SystemRoleEnum.user
-        )
-        carrier = await _make_carrier(db, name="Invite Log Carrier")
-        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
-        await _give_membership(db, owner, carrier)
-        await db.commit()
-        password = "Known-Temp-Password-1!"
-
-        with (
-            patch(
-                "src.api.v1.endpoints.carriers.generate_password",
-                return_value=password,
-            ),
-            capture_logs() as logs,
+        with patch(
+            "fleetmule_core.integrations.email.get_email_service",
+            return_value=sent,
         ):
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/members/invite",
-                json={"email": "logged@example.com", "carrier_role_name": "viewer"},
-                headers={"Authorization": f"Bearer {_token_for(owner)}"},
+                json={
+                    "email": "invited@example.com",
+                    "carrier_role_name": "recruiter",
+                },
+                headers={"Authorization": f"Bearer {token}"},
             )
 
         assert response.status_code == 201, response.text
-        created = [e for e in logs if e["event"] == "carrier_invite_user_created"]
-        assert len(created) == 1
-        # The mock email service logs the whole message, and the message is
-        # where the password belongs; it only runs with no email provider set.
-        leaked = [
-            e
-            for e in logs
-            if password in repr(e)
-            and e["event"] != "debug_skipped_email_sending_success_by_mock"
-        ]
-        assert leaked == []
+        data = response.json()
+        assert (data["email"], data["role"], data["status"]) == (
+            "invited@example.com",
+            "recruiter",
+            "pending",
+        )
+        assert (
+            await db.exec(select(User).where(User.email == "invited@example.com"))
+        ).one_or_none() is None
+        sent.send_carrier_invite.assert_called_once()
+        kwargs = sent.send_carrier_invite.call_args.kwargs
+        assert kwargs["to_email"] == "invited@example.com"
+        assert kwargs["carrier_name"] == "Invite Test Carrier"
+        assert kwargs["role_label"] == "Recruiter"
+        assert kwargs["valid_days"] == 7
+        assert kwargs["accept_url"].rsplit("/", 2)[-2] == "invite"
+        # The link carries the token whose digest is stored, and nothing else
+        # in the email is a credential.
+        link_token = kwargs["accept_url"].rsplit("/", 1)[-1]
+        stored = (
+            await db.exec(select(CarrierInvite).where(CarrierInvite.id == data["id"]))
+        ).one()
+        assert stored.token_hash == hashlib.sha256(link_token.encode()).hexdigest()
 
     @pytest.mark.asyncio
     async def test_assign_role_to_existing_member(

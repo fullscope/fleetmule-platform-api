@@ -15,6 +15,7 @@ from datetime import timedelta
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_invite import CarrierInvite
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
@@ -254,14 +255,15 @@ class TestInviteClientUserEndpoint:
     """POST /api/v1/carriers/{client_id}/users/invite"""
 
     @pytest.mark.asyncio
-    async def test_invite_user_creates_user_and_membership(
+    async def test_inviting_a_new_address_creates_no_account_until_accepted(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Inviting a brand-new email creates the user and a membership, returns 201."""
+        """An invitation is stored and emailed; the person's account is made
+        when they open the link and choose a password (ENG-1024)."""
         carrier = await _make_client_with_membership(
             db, admin_user, "8200001", carrier_role="carrier_admin"
         )
@@ -269,88 +271,83 @@ class TestInviteClientUserEndpoint:
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/users/invite",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={
-                "email": "newrecruiter@carrier.com",
-                "first_name": "New",
-                "last_name": "Recruiter",
-                "carrier_role": "recruiter",
-            },
+            json={"email": "NewRecruiter@carrier.com", "carrier_role": "recruiter"},
         )
 
-        assert response.status_code == 201
+        assert response.status_code == 201, response.text
         data = response.json()
         assert data["email"] == "newrecruiter@carrier.com"
-        assert data["first_name"] == "New"
-        assert data["id"] is not None
-
-        # Verify the membership was created in DB
-        membership_result = await db.exec(
-            select(UserClientMembership).where(
-                UserClientMembership.client_id == carrier.id,
-                UserClientMembership.user_id == data["id"],
+        assert (data["role"], data["status"]) == ("recruiter", "pending")
+        assert (
+            await db.exec(select(User).where(User.email == "newrecruiter@carrier.com"))
+        ).one_or_none() is None
+        invites = (
+            await db.exec(
+                select(CarrierInvite).where(CarrierInvite.carrier_id == carrier.id)
             )
-        )
-        assert membership_result.one_or_none() is not None
+        ).all()
+        assert [i.id for i in invites] == [data["id"]]
 
     @pytest.mark.asyncio
-    async def test_invite_existing_user_creates_membership_only(
+    async def test_inviting_an_existing_account_answers_the_same_and_grants_nothing(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Inviting an existing user (no membership yet) creates membership only, returns 201."""
+        """The answer names nobody, so inviting does not say who is registered;
+        and nothing is granted until they accept."""
         carrier = await _make_client_with_membership(
             db, admin_user, "8200002", carrier_role="carrier_admin"
         )
-
         existing = await _make_user(db, email="existing@carrier.com")
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/users/invite",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={
-                "email": "existing@carrier.com",
-                "first_name": "Existing",
-                "carrier_role": "recruiter",
-            },
+            json={"email": "existing@carrier.com", "carrier_role": "recruiter"},
         )
 
-        assert response.status_code == 201
-        data = response.json()
-        assert data["id"] == existing.id
-        assert data["email"] == "existing@carrier.com"
+        assert response.status_code == 201, response.text
+        assert set(response.json()) == {
+            "id",
+            "email",
+            "role",
+            "status",
+            "expires_at",
+            "created_at",
+        }
+        roles = (
+            await db.exec(
+                select(UserCarrierRole).where(UserCarrierRole.user_id == existing.id)
+            )
+        ).all()
+        assert roles == []
 
     @pytest.mark.asyncio
-    async def test_invite_duplicate_membership_returns_409(
+    async def test_inviting_a_member_returns_409(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Inviting a user who is already a member returns 409 Conflict."""
+        """Someone who already holds a role here changes role on the members
+        list; an email would only offer them a second one."""
         carrier = await _make_client_with_membership(
             db, admin_user, "8200003", carrier_role="carrier_admin"
         )
-
         existing = await _make_user(db, email="member@carrier.com")
-        await UserClientMembership(
-            user_id=existing.id, client_id=carrier.id, access_scope="full"
-        ).save(db)
+        await _assign_carrier_role(db, existing, carrier, "viewer")
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/users/invite",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={
-                "email": "member@carrier.com",
-                "first_name": "Member",
-                "carrier_role": "recruiter",
-            },
+            json={"email": "member@carrier.com", "carrier_role": "recruiter"},
         )
 
-        assert response.status_code == 409
+        assert response.status_code == 409, response.text
 
     @pytest.mark.asyncio
     async def test_user_without_carrier_invite_permission_cannot_invite(
@@ -383,7 +380,8 @@ class TestInviteClientUserEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Sending a carrier_role that is not seeded returns 400."""
+        """Sending a carrier_role that is not seeded returns 422, as the
+        other invite route always has."""
         carrier = await _make_client_with_membership(
             db, admin_user, "8200005", carrier_role="carrier_admin"
         )
@@ -398,7 +396,7 @@ class TestInviteClientUserEndpoint:
             },
         )
 
-        assert response.status_code == 400
+        assert response.status_code == 422
 
     @pytest.mark.asyncio
     async def test_carrier_admin_role_can_invite(
@@ -456,7 +454,7 @@ class TestInviteClientUserEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Missing email or first_name returns 422."""
+        """Missing email returns 422."""
         carrier = await _make_client_with_membership(
             db, admin_user, "8200008", carrier_role="carrier_admin"
         )
@@ -537,5 +535,5 @@ class TestInviteCannotWidenAuthority:
             },
         )
 
-        assert foreign.status_code == 400, foreign.text
+        assert foreign.status_code == 422, foreign.text
         assert own.status_code == 201, own.text

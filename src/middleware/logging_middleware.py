@@ -35,6 +35,8 @@ _REDACTED = "<redacted>"
 #: way: otherwise its literal segment is logged as though it were a token.
 _SECRET_PATH_SEGMENTS: tuple[tuple[tuple[str, ...], int | None], ...] = (
     (("api", "v1", "public", "binder"), 0),
+    (("api", "v1", "public", "invites"), 0),
+    (("api", "v1", "invites"), 0),
     (("api", "v1", "public", "apply", "start"), 0),
     (("api", "v1", "public", "apply", "config"), None),
     (("api", "v1", "public", "apply"), 0),

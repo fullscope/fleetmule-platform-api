@@ -804,6 +804,21 @@ spends a seat. A new query over `user_carrier_roles` that means "people" does
 the same. Nor is she invited like one: both invite routes refuse her address,
 and they and the member-role route refuse to give a person `molly_agent`.
 
+**Joining a carrier is an invitation the person accepts** (ENG-1024). Both
+invite routes — `POST /carriers/{carrier_id}/members/invite` and
+`POST /carriers/{client_id}/users/invite` — go through
+`member_invites.send_invite`, which stores a fleetmule-core `CarrierInvite` and
+emails a single-use link to `/invite/{token}` on the web app; nothing happens
+to any account until it is opened. The answer (`CarrierInviteRead`) is the same
+whether or not the address has an account, so inviting cannot be used to learn
+who is registered. A signed-in account accepts through
+`POST /invites/{token}/accept` as the invited address; an address with no
+account chooses its name and password on `POST /public/invites/{token}/accept-new`
+and then signs in through `/auth/login` like anyone else. Both token paths are
+in `_SECRET_PATH_SEGMENTS`. List, resend and withdraw live at
+`/carriers/{carrier_id}/members/invites`. Every route here is untagged and in
+`CRITICAL_OPERATION_IDS`: giving someone access is a person's decision.
+
 ### A sent message's attributes are its sender's
 
 The UnifiedChat send services store the `content_attributes` they are given, and
