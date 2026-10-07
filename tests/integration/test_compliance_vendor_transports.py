@@ -20,9 +20,11 @@ from fleetmule_core.models.insurance_notification import (
 )
 from fleetmule_core.models.pev import PevRequest, PevRequestStatus, PevResponse
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
+from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.services import compliance_sender, insurance_notification_service
+from fleetmule_core.services.agent_identity_service import MOLLY_DISPLAY_NAME
 from fleetmule_core.services.uc_inbox_defaults import ensure_carrier_default
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -241,6 +243,64 @@ class TestGmailApiCarrierInbox:
             )
         ).all()
         assert len(responses) == 1
+
+
+class TestComplianceMailNamesItsSender:
+    """The Inbox labels a compliance email with who sent it (ENG-1039).
+
+    The message used to be recorded without a name, and every viewer saw it as
+    sent by themselves.
+    """
+
+    async def _sent_message(
+        self, db: AsyncSession, admin_user: User, triggered_by_user_id: int | None
+    ) -> UcMessage:
+        carrier = await _make_carrier(db, admin_user)
+        driver = await _make_driver(db, carrier.id)
+        await _make_connected_inbox(db, carrier.id, "google")
+        contact = await _make_contact(db, carrier.id)
+
+        with (
+            patch(f"{_GMAIL}.ensure_access_token", return_value=("access-1", False)),
+            patch(f"{_GMAIL}._request", side_effect=_gmail_request),
+        ):
+            await insurance_notification_service.send_notices(
+                db,
+                carrier=carrier,
+                candidate=driver,
+                contacts=[contact],
+                ins_config={},
+                send_count=1,
+                triggered_by_user_id=triggered_by_user_id,
+            )
+
+        notification = await _notification(db, driver.id)
+        return (
+            await db.exec(
+                select(UcMessage).where(
+                    UcMessage.conversation_id == notification.uc_conversation_id
+                )
+            )
+        ).one()
+
+    @pytest.mark.asyncio
+    async def test_an_automatic_notice_is_sent_by_molly(
+        self, db: AsyncSession, admin_user: User, real_compliance_channel
+    ):
+        message = await self._sent_message(db, admin_user, None)
+
+        assert message.sender_id is None
+        assert message.sender_name == MOLLY_DISPLAY_NAME
+
+    @pytest.mark.asyncio
+    async def test_a_notice_someone_sent_carries_their_name(
+        self, db: AsyncSession, admin_user: User, real_compliance_channel
+    ):
+        message = await self._sent_message(db, admin_user, admin_user.id)
+
+        assert message.sender_id == admin_user.id
+        assert message.sender_name == "Admin User"
+        assert message.sender_email == admin_user.email
 
 
 class TestDeadMailboxGrant:
