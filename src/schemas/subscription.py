@@ -347,6 +347,16 @@ class ClientConfigUpdate(BaseModel):
     note: str | None = Field(default=None, max_length=512)
 
 
+class AdminCancelSubscriptionRequest(BaseModel):
+    """Options for a super-admin cancelling a client's subscription."""
+
+    # Refund the unused part of the current period to the card.  False cancels
+    # just as immediately but keeps the money — the client loses the rest of the
+    # period they paid for.  Defaults on so a body-less request refunds, as the
+    # endpoint always did.
+    refund: bool = True
+
+
 class AdminCancelSubscriptionResult(BaseModel):
     """Outcome of a super-admin cancelling a client's subscription."""
 
