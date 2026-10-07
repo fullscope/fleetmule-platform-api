@@ -818,6 +818,10 @@ and then signs in through `/auth/login` like anyone else. Both token paths are
 in `_SECRET_PATH_SEGMENTS`. List, resend and withdraw live at
 `/carriers/{carrier_id}/members/invites`. Every route here is untagged and in
 `CRITICAL_OPERATION_IDS`: giving someone access is a person's decision.
+**No email carries a password** (ENG-1026): an account an admin creates gets a
+seven-day set-password link (`services/account_links.py`, the reset flow's own
+token), and `scripts/disable_temporary_passwords.py` switches off the temporary
+passwords emailed before this and sends the same link.
 
 ### A sent message's attributes are its sender's
 

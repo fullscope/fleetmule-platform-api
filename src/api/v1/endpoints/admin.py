@@ -12,7 +12,6 @@ from sqlmodel import col, delete, select
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import (
-    generate_password,
     get_password_hash,
     validate_password_strength,
 )
@@ -24,6 +23,7 @@ from src.schemas.admin import (
     UserClientAssign,
     UserClientMembershipRead,
 )
+from src.services import account_links
 from src.utils.telegram_link import telegram_link_fields
 
 log = structlog.get_logger()
@@ -133,13 +133,17 @@ async def create_user(
             detail="Only super_admin can create super_admin users",
         )
 
-    raw_password = user_in.password or generate_password()
+    # No temporary password is created or emailed (ENG-1026): without one the
+    # account holds a password nobody knows until its owner sets theirs from
+    # the emailed link.
     if user_in.password:
         try:
-            validate_password_strength(raw_password)
+            validate_password_strength(user_in.password)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    hashed_pwd = get_password_hash(raw_password)
+        hashed_pwd = get_password_hash(user_in.password)
+    else:
+        hashed_pwd = account_links.unusable_password_hash()
     user = User(
         email=user_in.email,
         first_name=user_in.first_name,
@@ -168,20 +172,18 @@ async def create_user(
             updated_by=current_user.id,
         )
 
-    async def _send_invite() -> None:
-        try:
-            from fleetmule_core.integrations.email import get_email_service
+    url = account_links.set_password_url(user)
+    email, first_name, user_id = user.email, user.first_name, user.id
 
-            get_email_service().send_user_invite(
-                to_email=user.email,
-                first_name=user.first_name,
-                temporary_password=raw_password,
-                idempotency_key=f"admin:invite:{user.id}",
+    def _send_link() -> None:
+        try:
+            account_links.send_set_password_link(
+                email=email, first_name=first_name, url=url
             )
         except Exception:
-            log.exception("user_invite_email_failed", user_id=user.id)
+            log.exception("set_password_link_email_failed", user_id=user_id)
 
-    background_tasks.add_task(_send_invite)
+    background_tasks.add_task(_send_link)
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None

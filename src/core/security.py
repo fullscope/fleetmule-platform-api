@@ -145,10 +145,21 @@ def password_reset_fingerprint(hashed_password: str | None) -> str:
     return hashlib.sha256(hashed_password.encode("utf-8")).hexdigest()[:16]
 
 
-def create_password_reset_token(user_id: int, hashed_password: str | None) -> str:
+def create_password_reset_token(
+    user_id: int,
+    hashed_password: str | None,
+    *,
+    expires_delta: timedelta | None = None,
+) -> str:
+    """A reset link's token, single-use through the ``pwh`` fingerprint.
+
+    ``expires_delta`` is for a link nobody asked for — an account made for
+    someone, which waits in their inbox like an invitation (ENG-1026); a
+    forgot-password request keeps the short default.
+    """
     s = get_settings()
-    expire = datetime.now(UTC) + timedelta(
-        minutes=s.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES
+    expire = datetime.now(UTC) + (
+        expires_delta or timedelta(minutes=s.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES)
     )
     to_encode = {
         "exp": expire,
