@@ -54,6 +54,8 @@ from fleetmule_core.rbac.carrier_role_service import (
     revoke_carrier_role,
 )
 from fleetmule_core.rbac.errors import (
+    LastOwner,
+    OwnerOfRecord,
     PermissionDenied,
     RoleConflict,
     RoleInUse,
@@ -1497,7 +1499,8 @@ async def revoke_member_role(
 ) -> None:
     """Revoke a carrier role from a member.
 
-    Returns 204 on success, 409 if attempting to remove the last carrier_owner.
+    Returns 204 on success; 409 when it would remove the carrier's last active
+    owner, or the owner on record (who leaves only by an ownership transfer).
     """
     target_user = await db.get(User, user_id)
     if target_user is None:
@@ -1525,13 +1528,15 @@ async def revoke_member_role(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
+    except (LastOwner, OwnerOfRecord) as exc:
+        # The carrier would be left with nobody able to run it, or the owner on
+        # record would leave without a transfer: a conflict with the carrier's
+        # state, not a refusal of the caller.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     except PermissionDenied as exc:
-        # Last-owner guard translates to 409 Conflict.
-        if "owner" in str(exc).lower():
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
-            ) from exc
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=str(exc),
