@@ -243,6 +243,47 @@ class TestGmailApiCarrierInbox:
         assert len(responses) == 1
 
 
+class TestDeadMailboxGrant:
+    @pytest.mark.asyncio
+    async def test_failed_notice_says_the_mailbox_needs_reconnecting(
+        self, db: AsyncSession, admin_user: User, real_compliance_channel
+    ):
+        """ENG-1013: Gmail refusing the refresh token (``invalid_grant``) failed
+        every notice with "502: Failed to send email", which gave the recruiter
+        nothing to act on. The notice now records what will fix it."""
+        carrier = await _make_carrier(db, admin_user)
+        driver = await _make_driver(db, carrier.id)
+        inbox = await _make_connected_inbox(db, carrier.id, "google")
+        contact = await _make_contact(db, carrier.id)
+        # Access token lapsed, so the send has to renew it first.
+        email_oauth.store_tokens(
+            inbox,
+            provider_key="google",
+            tokens={"access_token": "access-1", "expires_in": 1},
+        )
+        await inbox.save(db)
+
+        refused = MagicMock(status_code=400)
+        refused.json.return_value = {
+            "error": "invalid_grant",
+            "error_description": "Token has been expired or revoked.",
+        }
+        with (
+            patch("src.services.unifiedchat_service.email_oauth.httpx.Client") as http,
+            patch(f"{_GMAIL}._request") as gmail_api,
+        ):
+            http.return_value.__enter__.return_value.post.return_value = refused
+            await _send_notice(db, carrier, driver, contact)
+
+        gmail_api.assert_not_called()
+        notification = await _notification(db, driver.id)
+        assert notification.success is False
+        assert (
+            f"The {CARRIER_ADDRESS} mailbox needs to be reconnected"
+            in notification.error_message
+        )
+
+
 class TestPevThreadCorrelation:
     @pytest.mark.asyncio
     async def test_employer_reply_correlates_on_the_mailbox_thread(
