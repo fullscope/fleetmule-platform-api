@@ -20,7 +20,10 @@ from fleetmule_core.models.insurance_notification import (
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
-from fleetmule_core.services import insurance_notification_service
+from fleetmule_core.services import (
+    insurance_notification_service,
+    insurance_reply_analysis,
+)
 from fleetmule_core.services.insurance_reply_address import (
     build_insurance_reply_address,
 )
@@ -29,6 +32,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 _usdot_counter = 9500
+
+
+@pytest.fixture(autouse=True)
+def _reply_analysis_unavailable(monkeypatch):
+    """Reply analysis answers "unavailable" unless a test patches it itself.
+
+    Unpatched, it makes a real model call whenever ``APP_GOOGLE_API_KEY`` is
+    set, as it is in a developer's ``.env``: a network call in the default suite
+    with no timeout, which hung the run until pytest-timeout fired. Tests that
+    need a verdict patch ``analyze_insurance_reply`` themselves, over this.
+    """
+
+    async def _unavailable(**_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        insurance_reply_analysis, "analyze_insurance_reply", _unavailable
+    )
 
 
 def _next_usdot() -> str:
