@@ -832,6 +832,39 @@ path is one forgotten check away from the same:
   (`conversation/voice_transcription.py`), for the recordings it fetches and
   for the transcription record it trusts.
 
+### Webhooks
+
+- **A Twilio webhook is validated against the token of the inbox it routes
+  to, and only that inbox** (`src/utils/twilio_sig.py`): the inbox owning `To`
+  for an inbound message or call; for a browser-SDK leg (`From` =
+  `client:operator-{user}-{inbox}-{hex}`) the transport inbox of the inbox the
+  identity names; for a recording callback, which carries no phone fields, the
+  inbox of the call's message. Choosing from any number in the payload let a
+  carrier sign with its own token an event addressed to the primary inbox
+  (ENG-1043).
+- **A browser leg's `MessageId` is the browser's word**: it is believed only
+  for an outgoing `voice_call` message of the identity's inbox not yet bound to
+  another call (`uc_webhook_calls._operator_call_message`). It picks the caller
+  ID and receives the CallSid every later callback follows.
+- **Parse a webhook body with `src/utils/webhook_body.json_object`**, and read
+  nested objects through `as_dict`. `json.loads` raises `UnicodeDecodeError`, not
+  `JSONDecodeError`, on bytes that are not UTF-8, and a JSON array or
+  `"data": null` raised out of the first `.get` — each a 500. Samsara is the
+  exception that acknowledges instead: past its signature check every answer is
+  2xx, or Samsara disables the webhook.
+- **Checkr, AccuSource and TazWorks deliveries are claimed once**
+  (`src/utils/webhook_replay.py`, a week in Redis, keyed on Checkr's event id
+  or the body's SHA-256); a repeat is acknowledged and does nothing. The
+  delivery is deduped rather than the record's state because the manual
+  refresh routes set the same fields without running the AI review. A delivery
+  that raises releases its claim, so the provider's retry runs; Redis down
+  processes it. The suite fakes the store (`webhook_replay_store`).
+- **Every webhook router carries `webhook_body_limit`** in `api.py`: 1 MiB, or
+  25 MiB for the two inbound-email routes. `test_every_webhook_router_is_capped`
+  fails on a new `/webhooks/` POST route without it.
+- **Samsara's signed timestamp must be within five minutes of now**; it was
+  folded into the HMAC and never compared, so a captured delivery stayed valid.
+
 ### MCP Server (src/mcp/)
 
 A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's tool-eligible routes as MCP tools via `FastMCP.from_fastapi`. Two auth paths:

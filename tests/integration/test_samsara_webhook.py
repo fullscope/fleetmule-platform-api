@@ -18,6 +18,7 @@ import base64
 import hashlib
 import hmac
 import json
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -152,7 +153,9 @@ class TestSamsaraWebhookSignature:
 
         payload = _harsh_event_style_payload(event_id="evt-valid-sig")
         body = json.dumps(payload).encode()
-        timestamp = "1700000000"
+        # Now, not a fixed date: the route refuses a timestamp outside its
+        # freshness window.
+        timestamp = str(int(time.time()))
         signature = _sign(body, timestamp, _SAMSARA_SECRET_B64)
 
         with patch("src.api.v1.endpoints.webhooks.get_settings") as mock_get_settings:
@@ -184,6 +187,49 @@ class TestSamsaraWebhookSignature:
         assert stored.external_event_id == "evt-valid-sig"
         assert stored.trigger_id == 5033
         assert stored.parse_error is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("offset", "scale", "code"),
+        [
+            (-600, 1, 401),  # ten minutes old: a captured delivery replayed
+            (600, 1, 401),  # ten minutes ahead
+            (-60, 1, 200),  # inside the window
+            (-60, 1000, 200),  # the same, in milliseconds
+        ],
+        ids=["stale", "future", "fresh", "fresh-ms"],
+    )
+    async def test_a_correctly_signed_stale_delivery_is_refused(
+        self, client: AsyncClient, db: AsyncSession, offset, scale, code
+    ):
+        carrier = await _make_carrier(db, usdot=f"29001{offset % 97:02d}{scale % 7}")
+        await _make_samsara_integration(
+            db, carrier, webhook_token=f"tok-fresh-{offset}-{scale}"
+        )
+        body = json.dumps(
+            _harsh_event_style_payload(event_id=f"evt-fresh-{offset}-{scale}")
+        ).encode()
+        timestamp = str(int((time.time() + offset) * scale))
+
+        with patch("src.api.v1.endpoints.webhooks.get_settings") as mock_get_settings:
+            mock_get_settings.return_value.WEBHOOK_RATE_LIMIT = "1000/minute"
+            mock_get_settings.return_value.ENV = "dev"
+            with patch(
+                "src.workers.tasks.safety_event_webhook.handle_samsara_webhook_event.delay"
+            ):
+                resp = await client.post(
+                    f"{_URL_PREFIX}/tok-fresh-{offset}-{scale}",
+                    content=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Samsara-Timestamp": timestamp,
+                        "X-Samsara-Signature": _sign(
+                            body, timestamp, _SAMSARA_SECRET_B64
+                        ),
+                    },
+                )
+
+        assert resp.status_code == code, resp.text
 
     @pytest.mark.asyncio
     async def test_invalid_signature_returns_401(
@@ -361,6 +407,57 @@ class TestSamsaraWebhookIdempotency:
             )
         )
         assert len(result.scalars().all()) == 1
+
+
+class TestSamsaraWebhookAlwaysAcknowledges:
+    """Past the signature check every answer is 2xx: Samsara disables a webhook
+    that keeps failing (ENG-1043)."""
+
+    async def _post(self, client, token, body):
+        with patch("src.api.v1.endpoints.webhooks.get_settings") as mock_get_settings:
+            mock_get_settings.return_value.WEBHOOK_RATE_LIMIT = "1000/minute"
+            mock_get_settings.return_value.ENV = "dev"
+            with patch(
+                "src.workers.tasks.safety_event_webhook.handle_samsara_webhook_event.delay"
+            ) as mock_delay:
+                resp = await client.post(
+                    f"{_URL_PREFIX}/{token}",
+                    content=body,
+                    headers={"Content-Type": "application/json"},
+                )
+        return resp, mock_delay
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [b"{not json", b"\xff\xfe", b"[1]"])
+    async def test_a_body_that_does_not_parse(
+        self, client: AsyncClient, db: AsyncSession, body
+    ):
+        carrier = await _make_carrier(db, usdot="2900091")
+        await _make_samsara_integration(
+            db, carrier, webhook_token="tok-unparseable", with_secret=False
+        )
+        resp, mock_delay = await self._post(client, "tok-unparseable", body)
+        assert resp.status_code == 200
+        mock_delay.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_raced_duplicate(self, client: AsyncClient, db: AsyncSession):
+        from sqlalchemy.exc import IntegrityError
+
+        carrier = await _make_carrier(db, usdot="2900092")
+        await _make_samsara_integration(
+            db, carrier, webhook_token="tok-raced", with_secret=False
+        )
+        body = json.dumps(_harsh_event_style_payload(event_id="evt-raced")).encode()
+        with patch.object(
+            SamsaraWebhookEvent,
+            "save",
+            side_effect=IntegrityError("insert", {}, Exception("unique")),
+        ):
+            resp, mock_delay = await self._post(client, "tok-raced", body)
+
+        assert resp.status_code == 200
+        mock_delay.assert_not_called()
 
 
 class TestSamsaraWebhookUnparseablePayload:

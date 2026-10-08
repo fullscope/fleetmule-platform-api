@@ -105,6 +105,7 @@ from src.deps.feature_flags import (
     require_subscription_enabled,
     require_unifiedchat_enabled,
 )
+from src.utils.webhook_body import webhook_body_limit
 
 #: Whether the pinned ``fleetmule-core`` carries the autonomy policy.
 #:
@@ -907,12 +908,23 @@ if _PORTAL_LOGIN_IN_CORE:
     api_router.include_router(
         public_portal_login.router, prefix="/public/portal-login", tags=["public"]
     )
-api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
+# Webhook routes read the whole body into memory, so each router caps it
+# (src/utils/webhook_body.py); inbound email carries the message itself.
+_webhook_body = [Depends(webhook_body_limit("WEBHOOK_MAX_BODY_BYTES"))]
+_email_webhook_body = [Depends(webhook_body_limit("WEBHOOK_EMAIL_MAX_BODY_BYTES"))]
+
+api_router.include_router(
+    webhooks.router,
+    prefix="/webhooks",
+    tags=["webhooks"],
+    dependencies=_webhook_body,
+)
 # Motive webhooks — HMAC-SHA1, no agent tag (not an MCP tool).
 api_router.include_router(
     webhook_motive.router,
     prefix="/webhooks/motive",
     tags=["webhooks"],
+    dependencies=_webhook_body,
 )
 api_router.include_router(research.router, prefix="/research", tags=["research"])
 
@@ -965,31 +977,31 @@ api_router.include_router(
     uc_webhook_telegram.router,
     prefix="/unifiedchat/webhooks/telegram",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 api_router.include_router(
     uc_webhook_agentmail.router,
     prefix="/unifiedchat/webhooks/agentmail",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_email_webhook_body],
 )
 api_router.include_router(
     uc_webhook_resend.router,
     prefix="/unifiedchat/webhooks/resend",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_email_webhook_body],
 )
 api_router.include_router(
     uc_webhook_sms.router,
     prefix="/unifiedchat/webhooks/sms",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 api_router.include_router(
     uc_webhook_calls.router,
     prefix="/unifiedchat/webhooks/calls",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 # RingCentral — single endpoint per inbox handles SMS, telephony, and
 # recording events. Validation handshake is performed on the same path.
@@ -997,7 +1009,7 @@ api_router.include_router(
     uc_webhook_ringcentral.router,
     prefix="/unifiedchat/webhooks/ringcentral",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 
 # UnifiedChat — Twilio Voice SDK browser access tokens (operator browsers

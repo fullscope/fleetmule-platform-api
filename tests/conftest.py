@@ -479,6 +479,35 @@ async def db(engine: AsyncEngine):
         await transaction.rollback()
 
 
+class _InMemoryReplayRedis:
+    """Just enough Redis for ``src.utils.webhook_replay``: SET NX and DELETE."""
+
+    def __init__(self) -> None:
+        self.keys: set[str] = set()
+
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.keys:
+            return None
+        self.keys.add(key)
+        return True
+
+    async def delete(self, key):
+        self.keys.discard(key)
+
+
+@pytest.fixture(autouse=True)
+def webhook_replay_store():
+    """Keep webhook delivery claims off any Redis the developer has running.
+
+    A claim lives a week, so a real key would make the next run's identical
+    test delivery a "repeat" and process nothing. Yields the store so a test
+    can read the claims.
+    """
+    store = _InMemoryReplayRedis()
+    with patch("src.utils.webhook_replay._redis", return_value=store):
+        yield store
+
+
 @pytest.fixture(autouse=True)
 def _no_real_portal_claims():
     """Keep the permit portal claims off any Redis the developer has running.
