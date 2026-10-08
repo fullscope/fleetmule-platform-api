@@ -174,6 +174,35 @@ class TestIncidentsExportCSV:
         assert rows[0]["Total Settlement"] == ""
 
 
+class TestIncidentsExportFormulaCells:
+    """Free text that a spreadsheet would run stays text (ENG-1042)."""
+
+    @pytest.mark.asyncio
+    async def test_a_formula_shaped_location_is_quoted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "EXPCSV09")
+        await _grant_owner(db, admin_user, carrier)
+        await _incident(
+            db,
+            carrier,
+            number="INC-FORMULA",
+            when=datetime(2026, 2, 1, tzinfo=UTC),
+            location='=HYPERLINK("https://evil/","x")',
+        )
+
+        resp = await client.get(_url(carrier.id), headers=_auth(admin_token))
+
+        assert resp.status_code == 200, resp.text
+        _, rows = _parse_csv(resp.text)
+        assert rows[0]["Location"] == '\'=HYPERLINK("https://evil/","x")'
+        assert rows[0]["Incident Number"] == "INC-FORMULA"
+
+
 # ---------------------------------------------------------------------------
 # PDF
 # ---------------------------------------------------------------------------
