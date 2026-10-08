@@ -20,12 +20,11 @@ from fleetmule_core.models.subscription import SubscriptionStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.services import audit_service
 from fleetmule_core.services.billing import subscription_service
-from sqlalchemy.exc import IntegrityError
-from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission, resolve_carrier_billing_owner
 from src.schemas.onboarding import OnboardingStateRead, OnboardingStepRequest
+from src.services.onboarding_state import get_or_create_state
 from src.settings import get_settings
 
 logger = structlog.get_logger()
@@ -95,55 +94,6 @@ def _next_step(completed: set[str], skipped: set[str]) -> str | None:
     return None
 
 
-async def _find_state(
-    db: AsyncSessionDep, client_id: int, *, lock: bool
-) -> CarrierOnboardingState | None:
-    stmt = select(CarrierOnboardingState).where(
-        CarrierOnboardingState.client_id == client_id
-    )
-    if lock:
-        # populate_existing: a row already in the session would otherwise be
-        # handed back as it was read, before whoever held the lock wrote to it.
-        stmt = stmt.with_for_update().execution_options(populate_existing=True)
-    return (await db.execute(stmt)).scalar_one_or_none()
-
-
-async def _get_or_create_state(
-    db: AsyncSessionDep,
-    client_id: int,
-    *,
-    lock: bool = False,
-) -> CarrierOnboardingState:
-    """Fetch the onboarding state for a carrier, creating a new one if absent.
-
-    Flushes and never commits: the caller's commit makes it real. Two first
-    reads at once both find no row; the second insert collides on
-    ``client_id`` and re-reads the row the first wrote rather than failing
-    (ENG-1033). ``lock`` holds the row until the caller's transaction ends, for
-    a write that reads the step lists and writes them back — without it a step
-    written by a concurrent request is lost.
-    """
-    state = await _find_state(db, client_id, lock=lock)
-    if state is not None:
-        return state
-    try:
-        async with db.begin_nested():
-            state = CarrierOnboardingState(
-                client_id=client_id,
-                completed_steps=[],
-                skipped_steps=[],
-                current_step=ONBOARDING_STEP_ORDER[0]
-                if ONBOARDING_STEP_ORDER
-                else None,
-            )
-            db.add(state)
-    except IntegrityError:
-        state = await _find_state(db, client_id, lock=lock)
-        if state is None:
-            raise
-    return state
-
-
 async def _reopen_select_plan_if_unsubscribed(
     db: AsyncSessionDep,
     current_user: User,
@@ -189,7 +139,7 @@ async def _reopen_select_plan_if_unsubscribed(
     # Not subscribed → reopen the step and mark onboarding incomplete again,
     # from the row as it stands under the lock: a step recorded since the read
     # above must survive.
-    state = await _get_or_create_state(db, carrier.id, lock=True)
+    state = await get_or_create_state(db, carrier.id, lock=True)
     completed = set(state.completed_steps or [])
     if OnboardingStep.select_plan not in completed:
         return
@@ -225,7 +175,7 @@ async def get_onboarding_state(
     client: ClientDep,
 ) -> Any:
     """Get the onboarding state for the carrier, creating it if it does not exist."""
-    state = await _get_or_create_state(db, client.id)
+    state = await get_or_create_state(db, client.id)
     # Reconcile a subscription step left completed by a since-fixed UI bug: if the
     # owner isn't actually subscribed, reopen it so they're prompted to subscribe.
     await _reopen_select_plan_if_unsubscribed(db, current_user, client, state)
@@ -261,7 +211,7 @@ async def complete_onboarding_step(
                 detail=f"Invalid step '{body.step}'. Valid steps: {sorted(_VALID_STEPS)}",
             )
 
-        state = await _get_or_create_state(db, client.id, lock=True)
+        state = await get_or_create_state(db, client.id, lock=True)
 
         completed = set(state.completed_steps or [])
         skipped = set(state.skipped_steps or [])
@@ -350,7 +300,7 @@ async def skip_onboarding_step(
                 detail=f"Invalid step '{body.step}'. Valid steps: {sorted(_VALID_STEPS)}",
             )
 
-        state = await _get_or_create_state(db, client.id, lock=True)
+        state = await get_or_create_state(db, client.id, lock=True)
 
         completed = set(state.completed_steps or [])
         skipped = set(state.skipped_steps or [])

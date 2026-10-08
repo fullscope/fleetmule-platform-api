@@ -769,7 +769,7 @@ class TestTwoFirstReadsAtOnce:
     ):
         """The other request's row exists by the time this one inserts: the
         insert collides, and the answer is that row rather than a 500."""
-        from src.api.v1.endpoints import onboarding as endpoint
+        from src.services import onboarding_state as endpoint
 
         db.add(
             CarrierOnboardingState(
@@ -779,7 +779,7 @@ class TestTwoFirstReadsAtOnce:
             )
         )
         await db.commit()
-        real = endpoint._find_state
+        real = endpoint.find_state
         calls: list[bool] = []
 
         async def first_misses(session, client_id, *, lock):
@@ -788,7 +788,7 @@ class TestTwoFirstReadsAtOnce:
                 return None
             return await real(session, client_id, lock=lock)
 
-        with patch.object(endpoint, "_find_state", first_misses):
+        with patch.object(endpoint, "find_state", first_misses):
             response = await client.get(
                 f"/api/v1/carriers/{carrier.id}/onboarding",
                 headers={"Authorization": f"Bearer {carrier_token}"},
@@ -852,16 +852,16 @@ class TestStepWritesHoldTheRow:
         """Two steps recorded at once each read the lists and wrote them back;
         the second write dropped the first step. SQLite cannot show the race,
         so this pins that the read the write is built on is the locked one."""
-        from src.api.v1.endpoints import onboarding as endpoint
+        from src.services import onboarding_state as endpoint
 
-        real = endpoint._find_state
+        real = endpoint.find_state
         locks: list[bool] = []
 
         async def spy(session, client_id, *, lock):
             locks.append(lock)
             return await real(session, client_id, lock=lock)
 
-        with patch.object(endpoint, "_find_state", spy):
+        with patch.object(endpoint, "find_state", spy):
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/onboarding/{action}",
                 json={"step": "connect_carrier"},
@@ -870,6 +870,131 @@ class TestStepWritesHoldTheRow:
 
         assert response.status_code == 200, response.text
         assert locks and all(locks)
+
+
+class TestWebhookStepWriteHoldsTheRow:
+    @pytest.mark.asyncio
+    async def test_the_lists_are_read_under_the_row_lock(
+        self, db: AsyncSession, carrier: Client
+    ):
+        """Same pin as the endpoints: the webhook's read is the locked one."""
+        from src.services import onboarding_state
+        from src.services.subscription_webhook import _complete_onboarding_step
+
+        real = onboarding_state.find_state
+        locks: list[bool] = []
+
+        async def spy(session, client_id, *, lock):
+            locks.append(lock)
+            return await real(session, client_id, lock=lock)
+
+        with patch.object(onboarding_state, "find_state", spy):
+            await _complete_onboarding_step(db, carrier.id, OnboardingStep.select_plan)
+
+        assert locks and all(locks)
+
+    @pytest.mark.asyncio
+    async def test_a_step_recorded_after_the_first_read_is_kept(
+        self, db: AsyncSession, carrier: Client
+    ):
+        """The webhook's session had read the row; another request then committed
+        connect_carrier. The write is built from the row as it stands, not from
+        the copy read earlier, so the step survives."""
+        from sqlalchemy import update
+
+        from src.services.subscription_webhook import _complete_onboarding_step
+
+        carrier_id = carrier.id
+        db.add(
+            CarrierOnboardingState(
+                client_id=carrier_id, completed_steps=[], skipped_steps=[]
+            )
+        )
+        await db.commit()
+        stale = (
+            await db.exec(
+                select(CarrierOnboardingState).where(
+                    CarrierOnboardingState.client_id == carrier_id
+                )
+            )
+        ).one()
+        assert stale.completed_steps == []
+        # The other request's committed write, behind this session's back.
+        await db.execute(
+            update(CarrierOnboardingState)
+            .where(CarrierOnboardingState.client_id == carrier_id)
+            .values(completed_steps=["connect_carrier"])
+            .execution_options(synchronize_session=False)
+        )
+
+        await _complete_onboarding_step(db, carrier_id, OnboardingStep.select_plan)
+
+        state = (
+            await db.exec(
+                select(CarrierOnboardingState).where(
+                    CarrierOnboardingState.client_id == carrier_id
+                )
+            )
+        ).one()
+        assert sorted(state.completed_steps) == ["connect_carrier", "select_plan"]
+
+    @pytest.mark.asyncio
+    async def test_the_first_insert_losing_the_race_reads_the_winners_row(
+        self, db: AsyncSession, carrier: Client
+    ):
+        """The other request's row exists by the time the webhook inserts: the
+        collision is absorbed, the winner's step is kept, and the session is
+        still usable."""
+        from src.services import onboarding_state
+        from src.services.subscription_webhook import _complete_onboarding_step
+
+        db.add(
+            CarrierOnboardingState(
+                client_id=carrier.id,
+                completed_steps=["connect_carrier"],
+                skipped_steps=[],
+            )
+        )
+        await db.commit()
+        real = onboarding_state.find_state
+        calls = 0
+
+        async def first_misses(session, client_id, *, lock):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return None
+            return await real(session, client_id, lock=lock)
+
+        with patch.object(onboarding_state, "find_state", first_misses):
+            await _complete_onboarding_step(db, carrier.id, OnboardingStep.select_plan)
+
+        assert calls == 2
+        state = (
+            await db.exec(
+                select(CarrierOnboardingState).where(
+                    CarrierOnboardingState.client_id == carrier.id
+                )
+            )
+        ).one()
+        assert sorted(state.completed_steps) == ["connect_carrier", "select_plan"]
+
+    @pytest.mark.asyncio
+    async def test_no_row_yet_creates_one_with_the_step(
+        self, db: AsyncSession, carrier: Client
+    ):
+        from src.services.subscription_webhook import _complete_onboarding_step
+
+        await _complete_onboarding_step(db, carrier.id, OnboardingStep.select_plan)
+
+        state = (
+            await db.exec(
+                select(CarrierOnboardingState).where(
+                    CarrierOnboardingState.client_id == carrier.id
+                )
+            )
+        ).one()
+        assert state.completed_steps == ["select_plan"]
 
 
 class TestCancellationReopensThePlanStep:
