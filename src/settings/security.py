@@ -74,15 +74,20 @@ class SecuritySettings(BaseSettings):
     LOGIN_FAILURE_WINDOW_SECONDS: int = Field(default=900, ge=60)
 
     # ── More counters on the same lock (ENG-1044) ───────────────────────────
-    # Reset emails sent per typed address: past the limit forgot-password still
-    # answers 202 and sends nothing. Wrong bot keys per client address on the
+    # Reset emails per typed address: past a limit forgot-password still
+    # answers 202 and sends nothing. The first limit is per client address, so
+    # a stranger asking for someone else's address cannot use up the owner's
+    # allowance; the second is the ceiling for that address from all callers
+    # together. Wrong bot keys per client address on the
     # Telegram token exchange: past the limit it answers 429, even to the right
     # key, until the window ends.
     #   APP_PASSWORD_RESET_EMAIL_LIMIT=3
+    #   APP_PASSWORD_RESET_EMAIL_ADDRESS_LIMIT=10
     #   APP_PASSWORD_RESET_EMAIL_WINDOW_SECONDS=3600
     #   APP_BOT_KEY_FAILURE_LIMIT=10
     #   APP_BOT_KEY_FAILURE_WINDOW_SECONDS=3600
     PASSWORD_RESET_EMAIL_LIMIT: int = Field(default=3, ge=1)
+    PASSWORD_RESET_EMAIL_ADDRESS_LIMIT: int = Field(default=10, ge=1)
     PASSWORD_RESET_EMAIL_WINDOW_SECONDS: int = Field(default=3600, ge=60)
     BOT_KEY_FAILURE_LIMIT: int = Field(default=10, ge=1)
     BOT_KEY_FAILURE_WINDOW_SECONDS: int = Field(default=3600, ge=60)
@@ -120,6 +125,14 @@ class SecuritySettings(BaseSettings):
     #   APP_WEBHOOK_RATE_LIMIT=30/minute        (Checkr, TazWorks, Resend)
     #   APP_WEBHOOK_RATE_LIMIT_SMS=60/minute    (AgentPhone SMS — higher volume)
     #   APP_WEBHOOK_RATE_LIMIT_TELEMATICS=300/minute
+    #   APP_WEBHOOK_RATE_LIMIT_TELEGRAM=150/minute
+    #
+    # Every limit here and below is counted once across all API tasks (the
+    # shared store), so it is the true per-IP total. Each task used to count
+    # alone, so a limit of N let a client through at up to N per task. The
+    # three that real traffic reaches were raised from the 14 days of access
+    # logs to ~2-4x the peak seen from one address; the rest peak far under
+    # their limit (checked 2026-10-08, see CLAUDE.md "Rate limits").
     WEBHOOK_RATE_LIMIT: str = "30/minute"
     WEBHOOK_RATE_LIMIT_SMS: str = "60/minute"
     # Telematics safety-event webhooks (Motive). A whole fleet's events land
@@ -127,6 +140,11 @@ class SecuritySettings(BaseSettings):
     # far too tight: a 429 is a 4xx, which puts Motive into a ~7-hour retry
     # ladder (1 min / 1 h / 6 h) and delays every event behind it.
     WEBHOOK_RATE_LIMIT_TELEMATICS: str = "300/minute"
+    # Telegram delivers every bot user's message from one address, so the
+    # general limit is one sender's budget for all of them: the peak seen was
+    # 41/minute against 30. A 429 makes Telegram hold back later updates, which
+    # arrive late for drivers.
+    WEBHOOK_RATE_LIMIT_TELEGRAM: str = "150/minute"
 
     # ── Public application rate limits ──────────────────────────────────────
     # Per-IP limit for driver application form auto-save (PATCH fields).
@@ -142,6 +160,13 @@ class SecuritySettings(BaseSettings):
     # Override via env var:
     #   APP_PUBLIC_RATE_LIMIT_SUBMIT=10/minute
     PUBLIC_RATE_LIMIT_SUBMIT: str = "10/minute"
+
+    # Per-IP limit for the e-sign "preview PDF" render. It is a POST but not a
+    # submission: a signer re-renders as they fill fields, and the peak seen from
+    # one address was 19/minute against SUBMIT's 10 (which only held because
+    # each task counted alone).
+    #   APP_PUBLIC_RATE_LIMIT_PREVIEW=40/minute
+    PUBLIC_RATE_LIMIT_PREVIEW: str = "40/minute"
 
     # Per-IP limit for creating a lead through a carrier's universal apply link
     # (POST /public/apply/start/{carrier_token}). Each call writes a driver row
@@ -164,7 +189,7 @@ class SecuritySettings(BaseSettings):
     PUBLIC_RATE_LIMIT_CARRIER_SEARCH: str = "20/minute"
 
     # Per-IP limit for the public truck-binder inspector page (index, per-doc
-    # view, merged PDF). Sized for how the page is actually used: one officer,
+    # view, merged PDF; peak seen 3/minute). Sized for how the page is actually used: one officer,
     # on one phone, paging through a dozen documents at a roadside stop — a
     # burst of a few dozen requests over a couple of minutes is normal.
     #
@@ -180,11 +205,12 @@ class SecuritySettings(BaseSettings):
     # to (``/public/uploads/{token}``). A client filing a folder sends one PUT
     # per file in quick succession, so this is sized like the binder's. Each
     # link is minted by an authenticated, already rate-limited tool call and
-    # works once, so this only caps how fast one address can probe tokens.
+    # works once, so this only caps how fast one address can probe tokens. The
+    # peak seen from one address was 65/minute, so it sits well above that.
     #
     # Override via env var:
-    #   APP_PUBLIC_RATE_LIMIT_UPLOAD=60/minute
-    PUBLIC_RATE_LIMIT_UPLOAD: str = "60/minute"
+    #   APP_PUBLIC_RATE_LIMIT_UPLOAD=180/minute
+    PUBLIC_RATE_LIMIT_UPLOAD: str = "180/minute"
 
     # When True, the legacy ``bot:<id>:<hmac>`` token format and the
     # ``X-Telegram-User-Id`` header are still accepted.  All callers

@@ -11,7 +11,7 @@ router = APIRouter()
 
 
 @router.post("")
-@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT_TELEGRAM)
 async def receive_update(
     request: Request,
     payload: dict,

@@ -808,7 +808,7 @@ person resets and must be able to sign in at once. Anyone can lock an address
 for a window by guessing at it; that is the price of a lock that ignores the
 caller's IP. The slowapi limit beside it is per IP, counted in the shared store
 (see "Rate limits and the client address"). The same lock also counts reset
-emails per typed address and wrong bot keys per client address (ENG-1044).
+emails (per typed address and caller, with a higher per-address ceiling) and wrong bot keys per client address (ENG-1044).
 Redis down lets sign-in through. The suite never reaches a real Redis:
 the autouse `login_throttle_store` fixture replaces it.
 
@@ -1014,8 +1014,21 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
   limits per test, and fakes the sign-in lock's Redis.
 - **The bot-key lock counts failures only.** The bot sends every user's
   `/auth/telegram-token` exchange from one address, so a count of every attempt
-  would lock the bot out; `login_throttle.peek` refuses before the comparison,
-  so past the limit a right guess is refused like a wrong one.
+  would lock the bot out. A wrong key is counted with one atomic
+  `login_throttle.admit` and answered from that count, so concurrent guesses
+  cannot all slip under the limit; a right key asks `peek`, so past the limit it
+  is refused like a wrong one.
+- **A shared count halves what each task used to allow.** Counted per task, a
+  limit of N let one address through at up to N per task; counted once it is N.
+  When a limit moves to (or is added in) the shared store, size it from the
+  access log (`http_request` spans, `client_ip` per minute, 14 days) rather than
+  the number it had. Checked 2026-10-08: the Telegram webhook (peak 41/min, one
+  sender for every bot user) has its own `WEBHOOK_RATE_LIMIT_TELEGRAM`, uploads
+  (peak 65) are `180/minute`, and the e-sign preview render (peak 19) has
+  `PUBLIC_RATE_LIMIT_PREVIEW` instead of the 10/minute submit limit. Every other
+  `limiter.limit` user peaks far under its limit (auth, screening test-login,
+  apply start, carrier search, binder, `WEBHOOK_RATE_LIMIT*`, autosave and
+  submit routes). The RingCentral webhook (162/min) has no limit.
 
 ### Comparing secrets
 

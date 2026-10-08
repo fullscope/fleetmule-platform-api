@@ -3051,7 +3051,7 @@ async def get_esign_document(
 
 
 @router.post("/sign/{agreement_uuid}/{signer_token}/preview-pdf")
-@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_PREVIEW)
 async def preview_esign_pdf(
     request: Request,
     db: AsyncSessionDep,

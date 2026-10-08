@@ -40,29 +40,34 @@ async def get_telegram_token(
 
     # Only wrong keys are counted, per client address: the bot sends every
     # user's exchange from one address, so a plain per-IP limit would throttle
-    # the bot itself. Past the limit even the right key is refused until the
-    # window ends, or the lock would only slow a guess down.
+    # the bot itself. A wrong key is counted first and answered from its own
+    # count (one atomic increment), so a burst of concurrent guesses cannot all
+    # slip under the limit. Past the limit even the right key is refused until
+    # the window ends, or the lock would only slow a guess down.
     throttle_key = login_throttle.bot_key_key(
         request.client.host if request.client else "unknown"
     )
-    if await login_throttle.peek(throttle_key, limit=settings.BOT_KEY_FAILURE_LIMIT):
-        logger.warning("telegram_token_bot_key_locked")
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many failed attempts. Try again later.",
-        )
+    locked = HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="Too many failed attempts. Try again later.",
+    )
 
     if not secrets_equal(x_bot_api_key, expected):
         logger.warning("telegram_token_invalid_bot_key")
-        await login_throttle.admit(
+        if await login_throttle.admit(
             throttle_key,
             limit=settings.BOT_KEY_FAILURE_LIMIT,
             window=settings.BOT_KEY_FAILURE_WINDOW_SECONDS,
-        )
+        ):
+            raise locked
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid bot API key",
         )
+
+    if await login_throttle.peek(throttle_key, limit=settings.BOT_KEY_FAILURE_LIMIT):
+        logger.warning("telegram_token_bot_key_locked")
+        raise locked
 
     # Resolved through the shared lookup: ``users.telegram_chat_id`` has no
     # unique constraint, so an account linked, deactivated and linked again

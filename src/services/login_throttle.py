@@ -26,14 +26,18 @@ reset lifts it, and every guess still costs the guesser.
 Two more counters use the same script, each with its own limit and window
 (ENG-1044):
 
-- Reset emails per typed address (``reset_key``): every request counts, real
-  address or not, and past the limit the request is acknowledged like any
-  other and sends nothing — so a script cannot fill somebody's inbox.
+- Reset emails per typed address and client address, and per typed address
+  alone as a higher ceiling (``reset_key``): every request counts, real address
+  or not, and past a limit the request is acknowledged like any other and sends
+  nothing — so a script cannot fill somebody's inbox. The per-caller count is
+  what keeps a stranger's requests from silencing the owner's reset mail; only
+  requests that count there reach the ceiling.
 - Wrong ``X-Bot-Api-Key`` values per client address (``bot_key_key``). Only
   failures are counted: the bot sends every user's token exchange from one
-  address, so counting every attempt would lock the bot out. The caller asks
-  ``peek`` before comparing, so past the limit even the right key is refused
-  and a refusal says nothing about a guess.
+  address, so counting every attempt would lock the bot out. A wrong key is
+  counted with ``admit`` and answered from that count, so concurrent guesses
+  each get their own number and the cap is exact; a right key asks ``peek``, so
+  past the limit it is refused too and a refusal says nothing about a guess.
 
 Redis being absent or broken admits the attempt: sign-in must not depend on
 the cache, and the per-IP limit still applies.
@@ -93,8 +97,15 @@ def mfa_key(user_id: int) -> str:
     return f"auth:login_fail:mfa:{user_id}"
 
 
-def reset_key(typed_email: str) -> str:
-    return f"auth:reset_sent:{email_fingerprint(typed_email)}"
+def reset_key(typed_email: str, client_ip: str | None = None) -> str:
+    """Reset-mail counter for an address as typed.
+
+    With *client_ip* it counts what one caller asked for; without, what anyone
+    did. The first stops one machine filling an inbox; the second is the ceiling
+    for many machines, and is counted only for requests the first let through.
+    """
+    key = f"auth:reset_sent:{email_fingerprint(typed_email)}"
+    return key if client_ip is None else f"{key}:{client_ip}"
 
 
 def bot_key_key(client_ip: str) -> str:

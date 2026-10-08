@@ -10,6 +10,7 @@ the autouse ``login_throttle_store``.
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -103,8 +104,14 @@ class TestClientAddress:
 # ---------------------------------------------------------------------------
 
 
+async def _forgot(client: AsyncClient, email: str, ip: str):
+    return await client.post(
+        "/api/v1/auth/forgot-password", json={"email": email}, headers=_from(ip)
+    )
+
+
 class TestPasswordReset:
-    async def test_sends_at_most_the_cap_per_address(
+    async def test_one_caller_gets_the_cap_for_an_address(
         self, client: AsyncClient, test_user: User
     ):
         cap = get_settings().PASSWORD_RESET_EMAIL_LIMIT
@@ -114,18 +121,60 @@ class TestPasswordReset:
             return_value=email_service,
         ):
             statuses = [
-                (
-                    await client.post(
-                        "/api/v1/auth/forgot-password",
-                        json={"email": test_user.email},
-                        headers=_from(f"198.51.100.{i}"),
-                    )
-                ).status_code
-                for i in range(cap + 2)
+                (await _forgot(client, test_user.email, "198.51.100.9")).status_code
+                for _ in range(cap + 2)
             ]
 
         assert statuses == [202] * (cap + 2)
         assert email_service.send_notification_email.call_count == cap
+
+    async def test_a_strangers_requests_do_not_silence_the_owner(
+        self, client: AsyncClient, test_user: User
+    ):
+        cap = get_settings().PASSWORD_RESET_EMAIL_LIMIT
+        email_service = MagicMock()
+        with patch(
+            "fleetmule_core.integrations.email.get_email_service",
+            return_value=email_service,
+        ):
+            for _ in range(cap + 3):
+                await _forgot(client, test_user.email, "198.51.100.9")
+            sent_to_attacker = email_service.send_notification_email.call_count
+            resp = await _forgot(client, test_user.email, "203.0.113.4")
+
+        assert resp.status_code == 202
+        assert sent_to_attacker == cap
+        assert email_service.send_notification_email.call_count == cap + 1
+
+    async def test_many_callers_hit_the_per_address_ceiling(
+        self, client: AsyncClient, test_user: User
+    ):
+        ceiling = get_settings().PASSWORD_RESET_EMAIL_ADDRESS_LIMIT
+        email_service = MagicMock()
+        with patch(
+            "fleetmule_core.integrations.email.get_email_service",
+            return_value=email_service,
+        ):
+            for i in range(ceiling + 3):
+                await _forgot(client, test_user.email, f"198.51.100.{i}")
+
+        assert email_service.send_notification_email.call_count == ceiling
+
+    async def test_requests_a_caller_cap_refused_do_not_use_the_ceiling(
+        self, client: AsyncClient, test_user: User
+    ):
+        cap = get_settings().PASSWORD_RESET_EMAIL_LIMIT
+        ceiling = get_settings().PASSWORD_RESET_EMAIL_ADDRESS_LIMIT
+        email_service = MagicMock()
+        with patch(
+            "fleetmule_core.integrations.email.get_email_service",
+            return_value=email_service,
+        ):
+            for _ in range(ceiling + 5):
+                await _forgot(client, test_user.email, "198.51.100.9")
+            await _forgot(client, test_user.email, "203.0.113.4")
+
+        assert email_service.send_notification_email.call_count == cap + 1
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +213,27 @@ class TestTelegramToken:
         # ... and the bot, elsewhere, is not affected (404: no such chat linked).
         assert (await _exchange(client, bot_key, "10.0.2.15")).status_code == 404
 
+    async def test_concurrent_wrong_keys_are_capped_exactly(
+        self, client: AsyncClient, bot_key: str, login_throttle_store, monkeypatch
+    ):
+        # Each store call yields, as a network round trip does, so concurrent
+        # requests interleave between a read and the count that follows it.
+        for name in ("get", "eval"):
+            real = getattr(login_throttle_store, name)
+
+            async def yielding(*a, _real=real, **kw):
+                await asyncio.sleep(0)
+                return await _real(*a, **kw)
+
+            monkeypatch.setattr(login_throttle_store, name, yielding)
+        limit = get_settings().BOT_KEY_FAILURE_LIMIT
+        responses = await asyncio.gather(
+            *(_exchange(client, f"wrong-{i}", "203.0.113.60") for i in range(limit + 6))
+        )
+
+        statuses = sorted(r.status_code for r in responses)
+        assert statuses == [403] * limit + [429] * 6
+
     async def test_the_right_key_is_never_counted(
         self, client: AsyncClient, bot_key: str
     ):
@@ -180,6 +250,81 @@ class TestTelegramToken:
             headers={"X-Bot-Api-Key": "clé".encode()},
         )
         assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Limits sized for the shared count
+# ---------------------------------------------------------------------------
+
+# Peak requests per minute from one client address over the 14 days to
+# 2026-10-08 (access log, answered 200). The limit is now one count across all
+# tasks, so it must clear these.
+_TELEGRAM_PEAK = 41
+_UPLOAD_PEAK = 65
+_PREVIEW_PEAK = 19
+
+
+def _per_minute(limit: str) -> int:
+    count, per = limit.split(";")[0].split("/")
+    assert per == "minute"
+    return int(count)
+
+
+class TestLimitsClearObservedTraffic:
+    def test_settings_clear_the_observed_peaks(self):
+        s = get_settings()
+        assert _per_minute(s.WEBHOOK_RATE_LIMIT_TELEGRAM) > _TELEGRAM_PEAK
+        assert _per_minute(s.PUBLIC_RATE_LIMIT_UPLOAD) > _UPLOAD_PEAK
+        assert _per_minute(s.PUBLIC_RATE_LIMIT_PREVIEW) > _PREVIEW_PEAK
+
+    async def test_the_telegram_webhook_takes_a_peak_minute(self, client: AsyncClient):
+        with patch("src.api.v1.endpoints.uc_webhook_telegram.celery_app"):
+            statuses = [
+                (
+                    await client.post(
+                        "/api/v1/unifiedchat/webhooks/telegram",
+                        json={},
+                        headers=_from("91.108.5.74"),
+                    )
+                ).status_code
+                for _ in range(_TELEGRAM_PEAK + 5)
+            ]
+
+        assert 429 not in statuses
+        assert set(statuses) == {200}
+
+    async def test_uploads_take_a_peak_minute(self, client: AsyncClient):
+        statuses = [
+            (
+                await client.put(
+                    "/api/v1/public/uploads/no-such-link",
+                    content=b"x",
+                    headers=_from("203.0.113.90"),
+                )
+            ).status_code
+            for _ in range(_UPLOAD_PEAK + 5)
+        ]
+
+        assert 429 not in statuses
+
+    async def test_the_preview_render_takes_a_peak_minute(self, client: AsyncClient):
+        statuses = [
+            (
+                await client.post(
+                    "/api/v1/public/sign/"
+                    "00000000-0000-0000-0000-000000000000/no-such-token/preview-pdf",
+                    json={},
+                    headers=_from("203.0.113.91"),
+                )
+            ).status_code
+            for _ in range(_PREVIEW_PEAK + 3)
+        ]
+
+        assert 429 not in statuses
+
+    async def test_the_submit_limit_is_left_where_it_was(self):
+        assert get_settings().PUBLIC_RATE_LIMIT_SUBMIT == "10/minute"
+        assert get_settings().WEBHOOK_RATE_LIMIT == "30/minute"
 
 
 # ---------------------------------------------------------------------------

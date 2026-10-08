@@ -395,12 +395,22 @@ async def forgot_password(
     """
     # Counted per typed address whether or not an account has it, before
     # anything is looked up: a cap on real accounts alone would answer
-    # differently for them. Past it the request is acknowledged like any other
-    # and sends nothing, so a script cannot fill somebody's inbox.
+    # differently for them. Past a cap the request is acknowledged like any
+    # other and sends nothing, so a script cannot fill somebody's inbox. The
+    # first count is per caller, so someone else's requests for this address
+    # use up their own allowance and not the owner's; the second, higher one is
+    # the ceiling for many callers, and only requests the first let through
+    # reach it.
+    caller = request.client.host if request.client else "unknown"
+    window = settings.PASSWORD_RESET_EMAIL_WINDOW_SECONDS
     if await login_throttle.admit(
-        login_throttle.reset_key(body.email),
+        login_throttle.reset_key(body.email, caller),
         limit=settings.PASSWORD_RESET_EMAIL_LIMIT,
-        window=settings.PASSWORD_RESET_EMAIL_WINDOW_SECONDS,
+        window=window,
+    ) or await login_throttle.admit(
+        login_throttle.reset_key(body.email),
+        limit=settings.PASSWORD_RESET_EMAIL_ADDRESS_LIMIT,
+        window=window,
     ):
         logger.info(
             "password_reset_throttled",
