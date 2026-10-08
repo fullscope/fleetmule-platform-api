@@ -166,7 +166,10 @@ async def find_repairs(
             ) not in (None, "completed"):
                 submitted[driver.id] = submitted.get(driver.id, 0) + 1
             continue
-        if not query_id:
+        # Only full queries are counted against full consent requests. The
+        # portal-cancel activity is written for limited queries too, and a
+        # limited id counted here would hide an untracked full query.
+        if not query_id or meta.get("query_type") == "limited":
             continue
         named.setdefault(driver.id, set()).add(query_id)
         if activity.type == _SWEPT:

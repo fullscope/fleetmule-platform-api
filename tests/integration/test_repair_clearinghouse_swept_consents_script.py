@@ -207,6 +207,34 @@ class TestFindRepairs:
         assert [o.query_id for o in plan.orphans] == ["q-1"]
         assert plan.unrecorded == {driver.id: 1}
 
+    async def test_a_limited_cancel_does_not_hide_an_unrecorded_full_query(self, db):
+        """The portal-cancel activity is written for limited queries too; its id
+        is not one of the driver's full queries."""
+        carrier = await _carrier(db, "RPR0011")
+        driver = await _driver(
+            db, carrier, status="consent_requested", result="pending", query_id="q-2"
+        )
+        for _ in range(2):  # two full consent requests; q-2 is current
+            await CandidateActivity(
+                driver_id=driver.id,
+                type="clearinghouse_queried",
+                description="FMCSA Clearinghouse full check completed",
+                metadata_={
+                    "query_type": "full",
+                    "submission_status": "consent_requested",
+                },
+            ).save(db)
+        await CandidateActivity(
+            driver_id=driver.id,
+            type="clearinghouse_query_cancelled",
+            description="FMCSA Clearinghouse limited query cancelled on the portal",
+            metadata_={"query_type": "limited", "query_id": "L-1", "success": True},
+        ).save(db)
+
+        plan = await find_repairs(db, driver_id=driver.id)
+
+        assert plan.unrecorded == {driver.id: 1}
+
 
 class TestApplyRepairs:
     async def test_resumes_tracking_and_notes_it(self, db):
