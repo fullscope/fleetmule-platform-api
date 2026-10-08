@@ -10,6 +10,8 @@ Also covers Bug #6 fix: activity log entries for onboarding steps record the
 actual step name (e.g. "connect_carrier") not the row ID of the state record.
 """
 
+from unittest.mock import patch
+
 import pytest
 from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.carrier import Carrier as Client
@@ -689,3 +691,269 @@ class TestOnboardingActivityLog:
         assert recorded_ids == {"connect_carrier", "setup_paperwork"}, (
             f"Expected step names as target_ids, got: {recorded_ids}"
         )
+
+
+# ---------------------------------------------------------------------------
+# ENG-1033: who may write steps, collisions, and one commit per change
+# ---------------------------------------------------------------------------
+
+
+async def _member_token(db: AsyncSession, carrier: Client, role_name: str) -> str:
+    """A token for a new user holding only *role_name* at *carrier*."""
+    from datetime import timedelta
+
+    from fleetmule_core.models.carrier_role import CarrierRole
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+    from src.core.security import create_access_token
+
+    user = User(email=f"{role_name}-onboarding@example.com", first_name="M")
+    db.add(user)
+    await db.flush()
+    role = (
+        await db.exec(
+            select(CarrierRole).where(
+                CarrierRole.name == role_name, CarrierRole.carrier_id.is_(None)
+            )
+        )
+    ).one()
+    db.add(
+        UserCarrierRole(user_id=user.id, carrier_id=carrier.id, carrier_role_id=role.id)
+    )
+    await db.commit()
+    return create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+
+
+class TestOnlyManagersRecordSteps:
+    """Onboarding steps are the carrier's setup; recording one takes
+    ``settings.manage``, which viewer and recruiter do not hold."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role_name", ["viewer", "recruiter"])
+    @pytest.mark.parametrize("action", ["complete-step", "skip-step"])
+    async def test_a_member_without_settings_manage_is_refused(
+        self,
+        client: AsyncClient,
+        carrier: Client,
+        db: AsyncSession,
+        role_name: str,
+        action: str,
+    ):
+        token = await _member_token(db, carrier, role_name)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/onboarding/{action}",
+            json={"step": "connect_carrier"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 403, response.text
+        rows = (
+            await db.exec(
+                select(CarrierOnboardingState).where(
+                    CarrierOnboardingState.client_id == carrier.id
+                )
+            )
+        ).all()
+        assert rows == []
+
+
+class TestTwoFirstReadsAtOnce:
+    @pytest.mark.asyncio
+    async def test_the_second_reads_the_row_the_first_wrote(
+        self,
+        client: AsyncClient,
+        carrier: Client,
+        carrier_token: str,
+        db: AsyncSession,
+    ):
+        """The other request's row exists by the time this one inserts: the
+        insert collides, and the answer is that row rather than a 500."""
+        from src.api.v1.endpoints import onboarding as endpoint
+
+        db.add(
+            CarrierOnboardingState(
+                client_id=carrier.id,
+                completed_steps=["connect_carrier"],
+                skipped_steps=[],
+            )
+        )
+        await db.commit()
+        real = endpoint._find_state
+        calls: list[bool] = []
+
+        async def first_misses(session, client_id, *, lock):
+            calls.append(lock)
+            if len(calls) == 1:
+                return None
+            return await real(session, client_id, lock=lock)
+
+        with patch.object(endpoint, "_find_state", first_misses):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/onboarding",
+                headers={"Authorization": f"Bearer {carrier_token}"},
+            )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["completed_steps"] == ["connect_carrier"]
+        assert len(calls) == 2
+
+
+class TestAStepAndItsAuditCommitTogether:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["complete-step", "skip-step"])
+    async def test_one_commit_carries_both(
+        self,
+        client: AsyncClient,
+        carrier: Client,
+        carrier_token: str,
+        db: AsyncSession,
+        action: str,
+    ):
+        """A step committed before its audit row reached the caller as a 500
+        over a saved change when the audit write failed."""
+        await client.get(
+            f"/api/v1/carriers/{carrier.id}/onboarding",
+            headers={"Authorization": f"Bearer {carrier_token}"},
+        )
+        real_commit = db.commit
+        commits = 0
+
+        async def counting_commit():
+            nonlocal commits
+            commits += 1
+            await real_commit()
+
+        with patch.object(db, "commit", counting_commit):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/onboarding/{action}",
+                json={"step": "connect_carrier"},
+                headers={"Authorization": f"Bearer {carrier_token}"},
+            )
+
+        assert response.status_code == 200, response.text
+        assert commits == 1
+        audit = (
+            await db.exec(select(AuditLog).where(AuditLog.client_id == carrier.id))
+        ).all()
+        assert len(audit) == 1
+
+
+class TestStepWritesHoldTheRow:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["complete-step", "skip-step"])
+    async def test_the_lists_are_read_under_the_row_lock(
+        self,
+        client: AsyncClient,
+        carrier: Client,
+        carrier_token: str,
+        action: str,
+    ):
+        """Two steps recorded at once each read the lists and wrote them back;
+        the second write dropped the first step. SQLite cannot show the race,
+        so this pins that the read the write is built on is the locked one."""
+        from src.api.v1.endpoints import onboarding as endpoint
+
+        real = endpoint._find_state
+        locks: list[bool] = []
+
+        async def spy(session, client_id, *, lock):
+            locks.append(lock)
+            return await real(session, client_id, lock=lock)
+
+        with patch.object(endpoint, "_find_state", spy):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/onboarding/{action}",
+                json={"step": "connect_carrier"},
+                headers={"Authorization": f"Bearer {carrier_token}"},
+            )
+
+        assert response.status_code == 200, response.text
+        assert locks and all(locks)
+
+
+class TestCancellationReopensThePlanStep:
+    @pytest.mark.asyncio
+    async def test_reopens_select_plan_and_keeps_the_other_steps(
+        self, db: AsyncSession, test_user: User, carrier: Client
+    ):
+        from src.services.subscription_billing import _reopen_select_plan_onboarding
+
+        await give_carrier_access(db, test_user, carrier)
+        db.add(
+            CarrierOnboardingState(
+                client_id=carrier.id,
+                completed_steps=["connect_carrier", "select_plan"],
+                skipped_steps=[],
+            )
+        )
+        await db.commit()
+
+        await _reopen_select_plan_onboarding(db, test_user.id)
+
+        state = (
+            await db.exec(
+                select(CarrierOnboardingState).where(
+                    CarrierOnboardingState.client_id == carrier.id
+                )
+            )
+        ).one()
+        assert state.completed_steps == ["connect_carrier"]
+        assert state.completed_at is None
+
+    @pytest.mark.asyncio
+    async def test_a_failed_reopen_leaves_the_cancellation_whole(
+        self, db: AsyncSession, test_user: User, carrier: Client
+    ):
+        """A database error in the reopen used to poison the session: the
+        refund row after it failed, and both admin cancel routes read the
+        subscription after the cancel. Now only the reopen is undone."""
+        from unittest.mock import MagicMock
+
+        from src.services import subscription_billing
+
+        await give_carrier_access(db, test_user, carrier)
+        sub = CarrierSubscription(
+            user_id=test_user.id, status=SubscriptionStatus.active
+        )
+        db.add(sub)
+        db.add(
+            CarrierOnboardingState(
+                client_id=carrier.id, completed_steps=["select_plan"], skipped_steps=[]
+            )
+        )
+        await db.commit()
+
+        async def owner_lookup_fails(session, user_id):
+            # A statement failing in the database, not a Python error: a second
+            # onboarding row for the same carrier breaks its unique key.
+            session.add(
+                CarrierOnboardingState(
+                    client_id=carrier.id, completed_steps=[], skipped_steps=[]
+                )
+            )
+            await session.flush()
+
+        with (
+            patch.object(subscription_billing, "get_stripe_service", MagicMock()),
+            patch.object(
+                subscription_billing.balance_service,
+                "list_owned_carrier_ids",
+                owner_lookup_fails,
+            ),
+        ):
+            result = await subscription_billing.cancel_immediately(
+                db, sub, refund=False
+            )
+
+        assert result["refund_issued"] is False
+        assert sub.status == SubscriptionStatus.canceled
+        assert sub.is_custom_price is False
+        state = (
+            await db.exec(
+                select(CarrierOnboardingState).where(
+                    CarrierOnboardingState.client_id == carrier.id
+                )
+            )
+        ).one()
+        assert state.completed_steps == ["select_plan"]

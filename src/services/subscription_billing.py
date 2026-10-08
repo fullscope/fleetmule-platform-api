@@ -269,40 +269,49 @@ async def _reopen_select_plan_onboarding(db: AsyncSession, user_id: int) -> None
     "Subscribe to a plan" onboarding step is re-opened (removed from
     completed/skipped) on every carrier they own.  Their next carrier-page visit
     then chases them to re-subscribe.  Best-effort — never raises.
+
+    Leaves the commit to the caller.  The rows are locked in id order before
+    they are read, so a step someone records on the onboarding page at the same
+    moment is kept (ENG-1033).  Everything runs in a savepoint: a failure undoes
+    only the reopen, and the cancellation's session and the subscription it
+    holds stay usable.
     """
     step = OnboardingStep.select_plan.value
     try:
-        carrier_ids = await balance_service.list_owned_carrier_ids(db, user_id)
-        if not carrier_ids:
-            return
-        states = (
-            await db.exec(
-                select(CarrierOnboardingState).where(
-                    CarrierOnboardingState.client_id.in_(carrier_ids)
+        async with db.begin_nested():
+            carrier_ids = await balance_service.list_owned_carrier_ids(db, user_id)
+            if not carrier_ids:
+                return
+            states = (
+                await db.exec(
+                    select(CarrierOnboardingState)
+                    .where(CarrierOnboardingState.client_id.in_(carrier_ids))
+                    .order_by(CarrierOnboardingState.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
-            )
-        ).all()
-        for state in states:
-            completed = list(state.completed_steps or [])
-            skipped = list(state.skipped_steps or [])
-            if step not in completed and step not in skipped:
-                continue
-            completed = [s for s in completed if s != step]
-            skipped = [s for s in skipped if s != step]
-            state.completed_steps = completed
-            state.skipped_steps = skipped
-            # Onboarding is no longer fully done now that a step re-opened.
-            state.completed_at = None
-            done = set(completed) | set(skipped)
-            state.current_step = next(
-                (s for s in ONBOARDING_STEP_ORDER if s not in done), None
-            )
-            await state.save(db)
-            logger.info(
-                "select_plan_onboarding_reopened",
-                user_id=user_id,
-                carrier_id=state.client_id,
-            )
+            ).all()
+            for state in states:
+                completed = list(state.completed_steps or [])
+                skipped = list(state.skipped_steps or [])
+                if step not in completed and step not in skipped:
+                    continue
+                completed = [s for s in completed if s != step]
+                skipped = [s for s in skipped if s != step]
+                state.completed_steps = completed
+                state.skipped_steps = skipped
+                # Onboarding is no longer fully done now that a step re-opened.
+                state.completed_at = None
+                done = set(completed) | set(skipped)
+                state.current_step = next(
+                    (s for s in ONBOARDING_STEP_ORDER if s not in done), None
+                )
+                db.add(state)
+                logger.info(
+                    "select_plan_onboarding_reopened",
+                    user_id=user_id,
+                    carrier_id=state.client_id,
+                )
     except Exception:  # noqa: BLE001
         logger.warning("reopen_select_plan_onboarding_failed", user_id=user_id)
 
@@ -390,6 +399,9 @@ async def cancel_immediately(
     # Chase the owner to re-subscribe: re-open the plan step so onboarding
     # resurfaces on their next carrier-page visit.
     await _reopen_select_plan_onboarding(db, sub.user_id)
+    # Committed here, not by whoever commits next: the reopen holds the
+    # carriers' onboarding rows locked until then.
+    await db.commit()
 
     # Record the refund in payment history (idempotent by the synthetic invoice
     # id built from the Stripe refund id).
