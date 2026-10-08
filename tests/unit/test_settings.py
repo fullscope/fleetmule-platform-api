@@ -243,7 +243,7 @@ class TestSecuritySettingsDeduplication:
           MCP_STRICT_JTI       = True        (fail-closed JTI replay enforcement)
           MCP_VALIDATE_ORIGIN  = "log_only"  (safe observation rollout default)
           MCP_ORIGIN_ALLOWLIST = []           (empty — log all; block none)
-          MCP_RATE_LIMIT_MODE  = "log_only"  (safe observation rollout default)
+          MCP_RATE_LIMIT_MODE  = "enforce"   (observation window closed, ENG-1044)
           MCP_RATE_LIMIT       = "100/minute" (conservative initial limit)
         """
         s = SecuritySettings()
@@ -256,8 +256,8 @@ class TestSecuritySettingsDeduplication:
         assert s.MCP_ORIGIN_ALLOWLIST == [], (
             f"Expected MCP_ORIGIN_ALLOWLIST=[], got {s.MCP_ORIGIN_ALLOWLIST!r}"
         )
-        assert s.MCP_RATE_LIMIT_MODE == "log_only", (
-            f"Expected MCP_RATE_LIMIT_MODE='log_only', got {s.MCP_RATE_LIMIT_MODE!r}"
+        assert s.MCP_RATE_LIMIT_MODE == "enforce", (
+            f"Expected MCP_RATE_LIMIT_MODE='enforce', got {s.MCP_RATE_LIMIT_MODE!r}"
         )
         assert s.MCP_RATE_LIMIT == "100/minute", (
             f"Expected MCP_RATE_LIMIT='100/minute', got {s.MCP_RATE_LIMIT!r}"

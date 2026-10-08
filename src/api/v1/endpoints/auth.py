@@ -40,12 +40,28 @@ logger = structlog.get_logger(__name__)
 settings = get_settings()
 router = APIRouter()
 
-# Rate limiter keyed on the client IP, per process. ProxyHeadersMiddleware
-# (main.py) sets ``request.client.host`` from X-Forwarded-For — and while
-# PROXY_TRUSTED_HOSTS is "*" that is the leftmost entry, which the client
-# writes itself. So this slows a careless script; the per-account lock in
-# ``services/login_throttle`` is what stops guessing at one account.
-limiter = Limiter(key_func=lambda request: request.client.host)
+# Rate limiter keyed on the client IP: the address ProxyHeadersMiddleware
+# (main.py) resolves from X-Forwarded-For past the trusted proxies, i.e. the one
+# the ALB saw. It stops one address; the per-account lock in
+# ``services/login_throttle`` is what stops guessing at one account from many.
+#
+# Counted in the shared store (``rate_limit_storage_uri``) so every API task
+# sees one count; in process memory each task allowed the limit again. If that
+# store stops answering, slowapi counts in memory until it recovers, and an
+# error it cannot fall back from lets the request through rather than failing
+# it.
+_storage_uri = settings.rate_limit_storage_uri
+limiter = Limiter(
+    key_func=lambda request: request.client.host,
+    storage_uri=_storage_uri,
+    storage_options=(
+        {}
+        if _storage_uri.startswith("memory://")
+        else {"socket_timeout": 0.5, "socket_connect_timeout": 0.5}
+    ),
+    in_memory_fallback_enabled=True,
+    swallow_errors=True,
+)
 
 
 oauth = OAuth()
@@ -377,6 +393,21 @@ async def forgot_password(
     """Always returns 202 with a generic acknowledgement so the caller cannot
     enumerate registered accounts.
     """
+    # Counted per typed address whether or not an account has it, before
+    # anything is looked up: a cap on real accounts alone would answer
+    # differently for them. Past it the request is acknowledged like any other
+    # and sends nothing, so a script cannot fill somebody's inbox.
+    if await login_throttle.admit(
+        login_throttle.reset_key(body.email),
+        limit=settings.PASSWORD_RESET_EMAIL_LIMIT,
+        window=settings.PASSWORD_RESET_EMAIL_WINDOW_SECONDS,
+    ):
+        logger.info(
+            "password_reset_throttled",
+            email_hash=security.email_fingerprint(body.email),
+        )
+        return ForgotPasswordResponse(detail=_FORGOT_ACK)
+
     result = await db.exec(select(User).where(User.email == body.email))
     user = result.one_or_none()
 

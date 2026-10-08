@@ -1,11 +1,13 @@
 import structlog
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, Request, status
 from fleetmule_core.services import user_service
 from pydantic import BaseModel
 
 from src.api.deps import AsyncSessionDep
 from src.core.security import create_access_token
+from src.services import login_throttle
 from src.settings import get_settings
+from src.utils.secret_compare import secrets_equal
 
 logger = structlog.get_logger()
 
@@ -23,6 +25,7 @@ class TelegramTokenResponse(BaseModel):
 
 @router.post("/telegram-token", response_model=TelegramTokenResponse)
 async def get_telegram_token(
+    request: Request,
     body: TelegramTokenRequest,
     db: AsyncSessionDep,
     x_bot_api_key: str | None = Header(default=None, alias="X-Bot-Api-Key"),
@@ -35,8 +38,27 @@ async def get_telegram_token(
     settings = get_settings()
     expected = settings.BOT_API_KEY.get_secret_value()
 
-    if not x_bot_api_key or not expected or x_bot_api_key != expected:
+    # Only wrong keys are counted, per client address: the bot sends every
+    # user's exchange from one address, so a plain per-IP limit would throttle
+    # the bot itself. Past the limit even the right key is refused until the
+    # window ends, or the lock would only slow a guess down.
+    throttle_key = login_throttle.bot_key_key(
+        request.client.host if request.client else "unknown"
+    )
+    if await login_throttle.peek(throttle_key, limit=settings.BOT_KEY_FAILURE_LIMIT):
+        logger.warning("telegram_token_bot_key_locked")
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed attempts. Try again later.",
+        )
+
+    if not secrets_equal(x_bot_api_key, expected):
         logger.warning("telegram_token_invalid_bot_key")
+        await login_throttle.admit(
+            throttle_key,
+            limit=settings.BOT_KEY_FAILURE_LIMIT,
+            window=settings.BOT_KEY_FAILURE_WINDOW_SECONDS,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid bot API key",

@@ -231,7 +231,7 @@ async def get_universal_application_landing(
 
 
 @router.post("/apply/start/{carrier_token}", status_code=status.HTTP_201_CREATED)
-@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_APPLY_START)
 async def start_universal_application(
     request: Request,
     db: AsyncSessionDep,

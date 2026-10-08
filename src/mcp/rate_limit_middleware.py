@@ -10,23 +10,23 @@ Three operating modes controlled by ``MCP_RATE_LIMIT_MODE``:
 ``off``
     Middleware is a transparent pass-through — no counting, no blocking.
 
-``log_only``  *(default)*
+``log_only``
     Requests are always allowed through. When a request *would have* exceeded
     the limit a structured log event ``mcp.rate_limit.hit`` is emitted with
     ``user_id``, ``limit``, ``endpoint``, and ``would_block=True``.  Use this
     for an observation window before flipping to ``enforce``.
 
-``enforce``
+``enforce``  *(default)*
     Requests that exceed the configured limit are rejected immediately with
     ``429 Too Many Requests`` and a ``Retry-After`` header.  Requests within
     the limit are still logged at DEBUG level.
 
 Storage
 -------
-The underlying ``limits`` library is used for counting.  In production the
-Redis-backed storage is used (via ``REDIS_URL`` from settings); during tests
-or when Redis is unavailable the middleware falls back to an in-process
-``MemoryStorage`` and emits a warning log.
+The underlying ``limits`` library is used for counting, in the store
+``settings.rate_limit_storage_uri`` names — Redis in production. When it is
+``memory://`` (the test suite) or Redis does not answer, the middleware counts
+in an in-process ``MemoryStorage``, logging a warning for the latter.
 
 Usage in main.py::
 
@@ -55,6 +55,7 @@ from limits.aio.storage import Storage
 from limits.aio.strategies import MovingWindowRateLimiter
 
 from src.core.rate_limit_storage import build_async_storage
+from src.utils.client_ip import scope_client_ip
 
 logger = structlog.get_logger(__name__)
 
@@ -101,24 +102,12 @@ def _extract_bearer_sub(scope: dict[str, Any]) -> str | None:
 
 
 def _get_client_ip(scope: dict[str, Any]) -> str:
-    """Extract the best-effort client IP from an ASGI HTTP scope.
+    """The proxy-resolved client address, or ``"unknown"``.
 
-    Tries ``X-Forwarded-For`` first (set by ProxyHeadersMiddleware in prod),
-    then falls back to the raw ``client`` tuple in the ASGI scope.
+    Never the raw ``X-Forwarded-For`` header: its first entry is the client's
+    own claim, which made this limit's per-IP budget the caller's to pick.
     """
-    headers: list[tuple[bytes, bytes]] = scope.get("headers", [])
-    for name, value in headers:
-        if name.lower() == b"x-forwarded-for":
-            # X-Forwarded-For may contain a comma-separated list; take the first.
-            first_ip = value.decode("latin-1").split(",")[0].strip()
-            if first_ip:
-                return first_ip
-
-    client = scope.get("client")
-    if client and isinstance(client, (list, tuple)) and len(client) >= 1:
-        return str(client[0])
-
-    return "unknown"
+    return scope_client_ip(scope) or "unknown"
 
 
 def _build_rate_limit_key(scope: dict[str, Any]) -> tuple[str, bool]:

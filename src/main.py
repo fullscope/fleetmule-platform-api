@@ -363,6 +363,13 @@ _trusted_hosts: str | list[str] = (
     if _raw_trusted == "*"
     else [h.strip() for h in _raw_trusted.split(",") if h.strip()]
 )
+if _trusted_hosts == "*":
+    # uvicorn then takes the leftmost X-Forwarded-For entry, which the client
+    # writes: every per-IP limit and logged address is whatever it claims.
+    logger.warning(
+        "proxy_trusts_every_host",
+        remedy="set APP_PROXY_TRUSTED_HOSTS to the load balancer's network",
+    )
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=_trusted_hosts)
 # RBV2.4: Per-request RBAC permission-cache lifecycle middleware.
 # Must be added AFTER the other middleware so it wraps them correctly
@@ -692,7 +699,7 @@ _mcp_http_app_with_rate_limit = MCPRateLimitMiddleware(
     _mcp_http_app_with_origin,
     mode=settings.MCP_RATE_LIMIT_MODE,
     limit_string=settings.MCP_RATE_LIMIT,
-    redis_url=settings.REDIS_URL,
+    redis_url=settings.rate_limit_storage_uri,
 )
 
 # Issue #308 — MCP usage tracking (outermost, so it observes 429s from

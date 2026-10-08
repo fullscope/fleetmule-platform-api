@@ -62,10 +62,9 @@ class SecuritySettings(BaseSettings):
     AUTH_RATE_LIMIT_OAUTH: str = "10/minute"
 
     # ── Per-account sign-in lock (ENG-1021) ──────────────────────────────────
-    # The IP limit above is only as good as X-Forwarded-For, which a client
-    # controls while PROXY_TRUSTED_HOSTS is "*", and is counted per process.
-    # This one counts sign-in attempts per typed address, and 2FA attempts per
-    # user, in Redis; a success clears the count. After LOGIN_FAILURE_LIMIT
+    # The IP limit above stops one address; it does nothing against guesses at
+    # one account spread over many. This one counts sign-in attempts per typed
+    # address, and 2FA attempts per user, in Redis; a success clears the count. After LOGIN_FAILURE_LIMIT
     # attempts without a success inside LOGIN_FAILURE_WINDOW_SECONDS (from the
     # first), the next answers 429 until the window ends or the password is
     # reset. See services/login_throttle.py.
@@ -73,6 +72,20 @@ class SecuritySettings(BaseSettings):
     #   APP_LOGIN_FAILURE_WINDOW_SECONDS=900
     LOGIN_FAILURE_LIMIT: int = Field(default=10, ge=1)
     LOGIN_FAILURE_WINDOW_SECONDS: int = Field(default=900, ge=60)
+
+    # ── More counters on the same lock (ENG-1044) ───────────────────────────
+    # Reset emails sent per typed address: past the limit forgot-password still
+    # answers 202 and sends nothing. Wrong bot keys per client address on the
+    # Telegram token exchange: past the limit it answers 429, even to the right
+    # key, until the window ends.
+    #   APP_PASSWORD_RESET_EMAIL_LIMIT=3
+    #   APP_PASSWORD_RESET_EMAIL_WINDOW_SECONDS=3600
+    #   APP_BOT_KEY_FAILURE_LIMIT=10
+    #   APP_BOT_KEY_FAILURE_WINDOW_SECONDS=3600
+    PASSWORD_RESET_EMAIL_LIMIT: int = Field(default=3, ge=1)
+    PASSWORD_RESET_EMAIL_WINDOW_SECONDS: int = Field(default=3600, ge=60)
+    BOT_KEY_FAILURE_LIMIT: int = Field(default=10, ge=1)
+    BOT_KEY_FAILURE_WINDOW_SECONDS: int = Field(default=3600, ge=60)
 
     # ── Screening-account live test-login (StarPoint, ticket 4) ─────────────
     # POST .../screening-accounts/{provider}/test-login is the only route that
@@ -129,6 +142,14 @@ class SecuritySettings(BaseSettings):
     # Override via env var:
     #   APP_PUBLIC_RATE_LIMIT_SUBMIT=10/minute
     PUBLIC_RATE_LIMIT_SUBMIT: str = "10/minute"
+
+    # Per-IP limit for creating a lead through a carrier's universal apply link
+    # (POST /public/apply/start/{carrier_token}). Each call writes a driver row
+    # and notifies the carrier's hiring roles, so it is tighter than a submit:
+    # a real applicant starts once. The hourly ceiling is what stops a script
+    # that paces itself under the per-minute one.
+    #   APP_PUBLIC_RATE_LIMIT_APPLY_START=5/minute;20/hour
+    PUBLIC_RATE_LIMIT_APPLY_START: str = "5/minute;20/hour"
 
     # Per-IP limit for the FMCSA carrier name-search autocomplete endpoint.
     # This is intentionally tighter than PUBLIC_RATE_LIMIT_AUTOSAVE: the
@@ -235,15 +256,18 @@ class SecuritySettings(BaseSettings):
     #
     # Modes:
     #   off        — middleware is a no-op; requests are never counted.
-    #   log_only   — (DEFAULT) every request is counted; hits that *would*
-    #                exceed the limit emit a structured log event
-    #                ``mcp.rate_limit.hit`` with ``would_block=True`` but the
-    #                request is allowed through.  Use during observation window.
-    #   enforce    — requests that exceed the limit are rejected with 429
-    #                Too Many Requests and a ``Retry-After`` header.
+    #   log_only   — every request is counted; hits that *would* exceed the
+    #                limit emit a structured log event ``mcp.rate_limit.hit``
+    #                with ``would_block=True`` but the request is allowed
+    #                through.  Use during an observation window.
+    #   enforce    — (DEFAULT) requests that exceed the limit are rejected
+    #                with 429 Too Many Requests and a ``Retry-After`` header.
+    #                Over the two weeks before the switch the busiest caller
+    #                made 15 MCP requests in a minute (the access log, across
+    #                every task) against the 100 allowed.
     #
-    # Env var: APP_MCP_RATE_LIMIT_MODE=enforce
-    MCP_RATE_LIMIT_MODE: Literal["off", "log_only", "enforce"] = "log_only"
+    # Env var: APP_MCP_RATE_LIMIT_MODE=log_only
+    MCP_RATE_LIMIT_MODE: Literal["off", "log_only", "enforce"] = "enforce"
 
     # Rate limit string in ``limits`` library format, e.g. ``"100/minute"`` or
     # ``"10/second"``.  Applied per authenticated user (JWT sub) or per IP when

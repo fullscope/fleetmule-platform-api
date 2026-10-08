@@ -56,9 +56,14 @@ def _build_scope(
     auth_header: str | None = None,
     path: str = "/mcp/",
 ) -> dict:
-    """Build a minimal ASGI HTTP scope."""
+    """Build a minimal ASGI HTTP scope, as ``ProxyHeadersMiddleware`` leaves it.
+
+    The resolved address is in ``client``; the raw header is left behind with a
+    different, client-written first entry, so a key built from the header
+    instead of ``client`` fails these tests.
+    """
     headers: list[tuple[bytes, bytes]] = [
-        (b"x-forwarded-for", client_ip.encode()),
+        (b"x-forwarded-for", f"6.6.6.6, {client_ip}".encode()),
     ]
     if auth_header:
         headers.append((b"authorization", auth_header.encode()))
@@ -66,7 +71,7 @@ def _build_scope(
         "type": "http",
         "path": path,
         "headers": headers,
-        "client": ("127.0.0.1", 12345),
+        "client": (client_ip, 12345),
     }
 
 
@@ -177,13 +182,15 @@ class TestExtractBearerSub:
 
 
 class TestGetClientIp:
-    def test_returns_x_forwarded_for_first(self):
+    def test_ignores_a_raw_x_forwarded_for(self):
+        # The header's first entry is the client's own claim; the proxy-resolved
+        # address is what ProxyHeadersMiddleware left in ``client``.
         scope = {
             "type": "http",
             "headers": [(b"x-forwarded-for", b"1.2.3.4, 5.6.7.8")],
-            "client": ("127.0.0.1", 9000),
+            "client": ("5.6.7.8", 9000),
         }
-        assert _get_client_ip(scope) == "1.2.3.4"
+        assert _get_client_ip(scope) == "5.6.7.8"
 
     def test_falls_back_to_client_tuple(self):
         scope = {

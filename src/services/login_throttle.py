@@ -1,10 +1,8 @@
 """Per-account sign-in attempt counter (ENG-1021).
 
-The slowapi limit on the auth routes is per client IP and per process: the IP
-comes from ``X-Forwarded-For``, which a client can vary when
-``PROXY_TRUSTED_HOSTS`` is ``"*"``, and each ECS task keeps its own count. So
-it slows a careless script and stops nothing aimed at one account. This counts
-per *account* in Redis, shared by every task, whatever the IP.
+The slowapi limit on the auth routes is per client IP, so it stops one address
+and nothing aimed at one account from many. This counts per *account* in
+Redis, shared by every task, whatever the IP.
 
 - Password login is keyed on a fingerprint of the address as typed, whether
   or not it is registered — a lock that only registered addresses could hit
@@ -24,6 +22,18 @@ is reset — which is what a locked-out person does next.
 The price of a lock that does not depend on the caller's IP is that anyone can
 lock an address for one window by guessing at it. A window is minutes, a
 reset lifts it, and every guess still costs the guesser.
+
+Two more counters use the same script, each with its own limit and window
+(ENG-1044):
+
+- Reset emails per typed address (``reset_key``): every request counts, real
+  address or not, and past the limit the request is acknowledged like any
+  other and sends nothing — so a script cannot fill somebody's inbox.
+- Wrong ``X-Bot-Api-Key`` values per client address (``bot_key_key``). Only
+  failures are counted: the bot sends every user's token exchange from one
+  address, so counting every attempt would lock the bot out. The caller asks
+  ``peek`` before comparing, so past the limit even the right key is refused
+  and a refusal says nothing about a guess.
 
 Redis being absent or broken admits the attempt: sign-in must not depend on
 the cache, and the per-IP limit still applies.
@@ -64,8 +74,10 @@ return {n, redis.call('TTL', KEYS[1])}
 def _redis() -> Redis | None:
     global _client  # noqa: PLW0603
     if _client is None:
-        url = get_settings().REDIS_URL
-        if not url:
+        # The store every rate limiter counts in (Redis unless overridden);
+        # a process-memory store has no Redis to give this module.
+        url = get_settings().rate_limit_storage_uri
+        if not url or url.startswith("memory://"):
             return None
         # Short timeouts: this sits in front of every sign-in, and an
         # unreachable Redis must cost a moment, not the request.
@@ -81,26 +93,50 @@ def mfa_key(user_id: int) -> str:
     return f"auth:login_fail:mfa:{user_id}"
 
 
-async def admit(key: str) -> int | None:
+def reset_key(typed_email: str) -> str:
+    return f"auth:reset_sent:{email_fingerprint(typed_email)}"
+
+
+def bot_key_key(client_ip: str) -> str:
+    return f"auth:bot_key_fail:{client_ip}"
+
+
+async def admit(
+    key: str, *, limit: int | None = None, window: int | None = None
+) -> int | None:
     """Count one attempt on *key*.
 
     Returns ``None`` to let it through, or the seconds until *key* may try
-    again when it has used up ``LOGIN_FAILURE_LIMIT`` attempts in the window.
+    again when it has used up *limit* attempts in the *window* — by default
+    ``LOGIN_FAILURE_LIMIT`` in ``LOGIN_FAILURE_WINDOW_SECONDS``.
     """
     redis = _redis()
     if redis is None:
         return None
     s = get_settings()
+    limit = s.LOGIN_FAILURE_LIMIT if limit is None else limit
+    window = s.LOGIN_FAILURE_WINDOW_SECONDS if window is None else window
     try:
-        count, ttl = await redis.eval(
-            _COUNT_ATTEMPT, 1, key, s.LOGIN_FAILURE_WINDOW_SECONDS
-        )
+        count, ttl = await redis.eval(_COUNT_ATTEMPT, 1, key, window)
     except _REDIS_ERRORS:
         logger.warning("login_throttle_unavailable", op="admit")
         return None
-    if int(count) <= s.LOGIN_FAILURE_LIMIT:
+    if int(count) <= limit:
         return None
-    return int(ttl) if int(ttl) > 0 else s.LOGIN_FAILURE_WINDOW_SECONDS
+    return int(ttl) if int(ttl) > 0 else window
+
+
+async def peek(key: str, *, limit: int) -> bool:
+    """Whether *key* has already used up *limit*, without counting anything."""
+    redis = _redis()
+    if redis is None:
+        return False
+    try:
+        count = await redis.get(key)
+    except _REDIS_ERRORS:
+        logger.warning("login_throttle_unavailable", op="peek")
+        return False
+    return count is not None and int(count) >= limit
 
 
 async def clear(key: str) -> None:

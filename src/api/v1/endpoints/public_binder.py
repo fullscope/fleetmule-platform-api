@@ -125,9 +125,9 @@ async def _resolve_or_404(db: AsyncSessionDep, token: str):
 
 
 def _client_ip(request: Request) -> str | None:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded
+    # The proxy-resolved address, never the raw X-Forwarded-For header: that
+    # whole header was stored as the viewer's IP, and its first entry is
+    # whatever the viewer wrote.
     return request.client.host if request.client else None
 
 

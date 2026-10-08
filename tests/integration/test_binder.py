@@ -2184,6 +2184,33 @@ class TestCoverPageAndQrCard:
         assert body["unit_number"] == "U-501"
 
     @pytest.mark.asyncio
+    async def test_a_view_records_the_proxy_resolved_address(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The viewer's address is the one the ALB saw, not the header's first
+        entry, which the viewer writes (ENG-1044)."""
+        from unittest.mock import AsyncMock, patch
+
+        carrier = await _make_carrier(db, admin_user, "BD000119")
+        tractor = await _make_vehicle(db, carrier.id, "U-519")
+        made = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/share",
+            headers=_auth(admin_token),
+        )
+        token = made.json()["token"]
+
+        with patch(
+            "src.api.v1.endpoints.public_binder.record_view", AsyncMock()
+        ) as record_view:
+            r = await client.get(
+                f"/api/v1/public/binder/{token}/cover",
+                headers={"X-Forwarded-For": "6.6.6.6, 203.0.113.9"},
+            )
+
+        assert r.status_code == 200
+        assert record_view.await_args.kwargs["viewer_ip"] == "203.0.113.9"
+
+    @pytest.mark.asyncio
     async def test_cover_overrides_win_and_are_live(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):

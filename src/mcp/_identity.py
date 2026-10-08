@@ -24,6 +24,8 @@ from typing import Any
 import structlog
 from starlette.requests import Request
 
+from src.utils.client_ip import scope_client_ip
+
 logger = structlog.get_logger(__name__)
 
 
@@ -68,24 +70,14 @@ def peek_bearer_claims(scope: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def get_client_ip(scope: dict[str, Any]) -> str | None:
-    """Best-effort client IP from an ASGI HTTP scope.
+    """The proxy-resolved client IP of an ASGI HTTP scope.
 
-    Prefers ``X-Forwarded-For`` (set by ``ProxyHeadersMiddleware``) over
-    the raw ASGI ``client`` tuple.  ``None`` when neither is present —
-    keeps the ``ip`` column semantically clean (NULL = "no data") rather
-    than storing a magic ``"unknown"`` string.
+    Never the raw ``X-Forwarded-For`` header, whose first entry the client
+    writes (see :mod:`src.utils.client_ip`). ``None`` when the scope has no
+    client — keeps the ``ip`` column semantically clean (NULL = "no data")
+    rather than storing a magic ``"unknown"`` string.
     """
-    for name, value in scope.get("headers", []):
-        if name.lower() == b"x-forwarded-for":
-            first_ip = value.decode("latin-1").split(",")[0].strip()
-            if first_ip:
-                return first_ip
-
-    client = scope.get("client")
-    if client and isinstance(client, (list, tuple)) and len(client) >= 1:
-        return str(client[0])
-
-    return None
+    return scope_client_ip(scope)
 
 
 def get_origin(scope: dict[str, Any]) -> str | None:

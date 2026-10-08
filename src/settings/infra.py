@@ -74,6 +74,19 @@ class LoggingSettings(BaseSettings):
 class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     REDIS_URL: str | None = "redis://localhost:6379/0"
 
+    # Where every rate limiter counts: the per-IP route limits, the MCP limit
+    # and the sign-in lock (services/login_throttle.py). Unset means REDIS_URL,
+    # so each API task sees one shared count; "memory://" keeps counts in the
+    # process, which is what the test suite pins so a developer's Redis never
+    # carries one run's counts into the next.
+    # Env var: APP_RATE_LIMIT_STORAGE_URI
+    RATE_LIMIT_STORAGE_URI: str | None = None
+
+    @property
+    def rate_limit_storage_uri(self) -> str:
+        """The store the rate limiters count in; see ``RATE_LIMIT_STORAGE_URI``."""
+        return self.RATE_LIMIT_STORAGE_URI or self.REDIS_URL or "memory://"
+
     # Celery queue for the long-running agent tasks (Molly orchestrator runs,
     # background agent jobs, Autopilot). A cron_agent run is allowed 1800s;
     # the default queue is served at concurrency=2 and also carries the 60s
@@ -139,9 +152,10 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     # With "*" uvicorn takes the *leftmost* X-Forwarded-For entry as the client,
     # and the client writes that entry itself — an ALB appends to whatever the
     # client sent — so every per-IP limit and logged IP can be chosen by the
-    # caller. Behind the ALB, name its subnets (the ALB IP moves within them) so
+    # caller. The default names the private ranges, which hold the ALB (it
+    # connects from inside the VPC, 10.0.0.0/16, and its IP moves within it), so
     # the client is the address the ALB saw. Env var: APP_PROXY_TRUSTED_HOSTS
-    PROXY_TRUSTED_HOSTS: str = "*"
+    PROXY_TRUSTED_HOSTS: str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1,::1"
 
     @field_validator("PROXY_TRUSTED_HOSTS")
     @classmethod
@@ -153,7 +167,7 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
         if not v.strip():
             raise ValueError(
                 "PROXY_TRUSTED_HOSTS must not be blank. "
-                'Use "*" to trust all proxies, or provide specific IPs/CIDRs.'
+                "Provide the proxy addresses or CIDRs."
             )
         return v
 

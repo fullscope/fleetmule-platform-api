@@ -19,6 +19,12 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 import importlib.util  # noqa: E402
 import inspect  # noqa: E402
 import os  # noqa: E402
+
+# Every rate limiter counts in the store ``rate_limit_storage_uri`` names, which
+# defaults to REDIS_URL. Pinned to process memory here, before the app is
+# imported (the auth limiter is built at import), so a developer's local Redis
+# never carries one run's counts into the next.
+os.environ["APP_RATE_LIMIT_STORAGE_URI"] = "memory://"
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
@@ -500,6 +506,24 @@ class _InMemoryLoginThrottleRedis:
     async def delete(self, key):
         self.counts.pop(key, None)
         self.ttls.pop(key, None)
+
+    async def get(self, key):
+        count = self.counts.get(key)
+        return None if count is None else str(count).encode()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_ip_limits():
+    """Start every test with nothing counted against a per-IP route limit.
+
+    Every request in the suite comes from the test client's one address, so
+    requests elsewhere in the run would otherwise add up to a 429 here.
+    """
+    from src.api.v1.endpoints.auth import limiter
+
+    limiter.reset()
+    yield
+    limiter.reset()
 
 
 @pytest.fixture(autouse=True)

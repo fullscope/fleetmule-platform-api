@@ -255,6 +255,7 @@ class TestRedisUnavailable:
         monkeypatch.setattr(login_throttle, "_client", None)
         monkeypatch.setattr(login_throttle, "_redis", _real_redis_lookup)
         monkeypatch.setattr(test_settings, "REDIS_URL", None)
+        monkeypatch.setattr(test_settings, "RATE_LIMIT_STORAGE_URI", None)
         key = login_throttle.password_key("a@example.com")
 
         with patch(

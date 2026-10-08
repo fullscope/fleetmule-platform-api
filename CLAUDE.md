@@ -806,10 +806,10 @@ answer 429 with `Retry-After` without checking anything. A success clears the
 count, and so does either password reset (self-service or admin): a locked-out
 person resets and must be able to sign in at once. Anyone can lock an address
 for a window by guessing at it; that is the price of a lock that ignores the
-caller's IP. The slowapi limit beside it is per IP and per process, and the IP
-is only as good as `X-Forwarded-For`, which a client controls while
-`PROXY_TRUSTED_HOSTS` is `"*"`; production should set it to the load balancer's
-subnets. Redis down lets sign-in through. The suite never reaches a real Redis:
+caller's IP. The slowapi limit beside it is per IP, counted in the shared store
+(see "Rate limits and the client address"). The same lock also counts reset
+emails per typed address and wrong bot keys per client address (ENG-1044).
+Redis down lets sign-in through. The suite never reaches a real Redis:
 the autouse `login_throttle_store` fixture replaces it.
 
 People *counted* rather than authenticated need the same care: the members
@@ -993,6 +993,29 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 - A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. Logfire does not catch what this misses: `agents_setup.py` exempts `path` from its scrubber (ENG-1034), so sign-in routes are readable there, and a bare path reaches it exactly as redacted here. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
 - That list has a second reader. `tests/unit/test_public_routes_are_keyed.py` treats a path `redact_path` redacts as a path carrying a credential, and so as proof that the public route holding it is reachable only by someone who has one. Every `/api/v1/public/` route must be either that or named in `_KEYED_ON_NOTHING` because it reads no stored record — `apply/config` and `process-media` are the two. Deleting a `_SECRET_PATH_SEGMENTS` entry therefore reds two tests, and the second one is the one that matters: `GET /public/telegram/session/{telegram_chat_id}` was keyed on a Telegram chat id and returned the driver's `application_token` to anyone who could name one (ENG-840).
 - uvicorn's access line and slowapi's rate-limit warning log the path through loggers of their own. `RedactLoggedPaths`, installed by `setup_global_logging`, redacts them the same way and withholds the query string; a library found logging a request path joins `_PATH_LOGGING_LIBRARIES`.
+
+### Rate limits and the client address
+
+- **The client address is `request.client.host` / `src/utils/client_ip.py`,
+  never the `X-Forwarded-For` header.** `ProxyHeadersMiddleware` resolves it by
+  walking the header from the right past `APP_PROXY_TRUSTED_HOSTS` (default: the
+  private ranges, which hold the ALB); the header's *first* entry is whatever the
+  client wrote. Three readers took it — the MCP limit key, the MCP usage `ip`
+  and the binder audit — and the old `"*"` default made uvicorn take it too, so
+  every per-IP limit was the caller's to reset (ENG-1044). `main.py` logs
+  `proxy_trusts_every_host` at start-up if `"*"` comes back.
+- **Every limiter counts in one store**, `settings.rate_limit_storage_uri`:
+  `APP_RATE_LIMIT_STORAGE_URI`, else `REDIS_URL`. That is the slowapi route
+  limits (`auth.limiter`), the MCP limit and `services/login_throttle.py`.
+  Async `limits` storage is built by `src/core/rate_limit_storage.py` on
+  redis-py — `limits`' default async client, `coredis`, is not installed, and
+  until that builder existed the MCP limit fell back to per-task memory on every
+  start. The suite pins `memory://` in `tests/conftest.py`, resets the route
+  limits per test, and fakes the sign-in lock's Redis.
+- **The bot-key lock counts failures only.** The bot sends every user's
+  `/auth/telegram-token` exchange from one address, so a count of every attempt
+  would lock the bot out; `login_throttle.peek` refuses before the comparison,
+  so past the limit a right guess is refused like a wrong one.
 
 ### Comparing secrets
 

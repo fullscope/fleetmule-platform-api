@@ -134,12 +134,12 @@ class TestPeekBearer:
 
 
 class TestScopeHeaderHelpers:
-    def test_get_client_ip_prefers_xff(self) -> None:
+    def test_get_client_ip_ignores_a_raw_xff(self) -> None:
         scope = {
-            "headers": [(b"x-forwarded-for", b"10.0.0.1, 192.168.1.1")],
-            "client": ("127.0.0.1", 12345),
+            "headers": [(b"x-forwarded-for", b"6.6.6.6, 203.0.113.9")],
+            "client": ("203.0.113.9", 12345),
         }
-        assert get_client_ip(scope) == "10.0.0.1"
+        assert get_client_ip(scope) == "203.0.113.9"
 
     def test_get_client_ip_falls_back_to_client(self) -> None:
         scope = {"headers": [], "client": ("127.0.0.1", 12345)}
