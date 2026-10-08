@@ -312,16 +312,30 @@ class TestIncomingEmailAppliesSenderRules:
     ):
         carrier = await _carrier(db, "9450016")
         inbox = await _inbox(db, carrier)
-        service, _ = _service(db, inbox)
+        service, dispatcher = _service(db, inbox)
         await service.process(_email("deals@promo.com", "<1@promo>"))
+        conversation = (await db.exec(select(UcConversation))).one()
+        conversation.status = ConversationStatus.open  # someone is working it
+        await conversation.save(db)
         await _rule(db, carrier, "deals@promo.com", SenderRuleAction.block)
+        dispatcher.dispatch.reset_mock()
 
         await service.process(_email("deals@promo.com", "<2@promo>"))
 
-        conversation = (await db.exec(select(UcConversation))).one()
+        await db.refresh(conversation)
         # Not archived under someone who may be working it — only the AI is off.
+        # The reply moves it to pending, as any reply does.
         assert conversation.status == ConversationStatus.pending
         assert conversation.ai_task_creation_enabled is False
+        # Published, so the open thread shows the reply and its new status, but
+        # flagged so triage leaves it alone.
+        assert _events(dispatcher) == [
+            UcEventType.MESSAGE_CREATED,
+            UcEventType.INBOX_UPDATED,
+        ]
+        message_event = dispatcher.dispatch.call_args_list[0].args[1]
+        assert message_event["sender_filtered"] is True
+        assert message_event["conversation_id"] == conversation.id
 
     async def test_a_driver_is_never_filtered(self, db: AsyncSession):
         carrier = await _carrier(db, "9450017")

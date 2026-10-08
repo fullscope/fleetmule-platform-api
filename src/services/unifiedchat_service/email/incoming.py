@@ -96,6 +96,11 @@ class IncomingEmailService:
         else:
             conversation, created = await builder.find_or_create()
 
+        # A blocked sender who already has a live thread is not archived under
+        # whoever may be working it: the reply lands there like any other, and
+        # only the AI stays off.
+        filed_away = ignored and conversation.status == ConversationStatus.archived
+
         # Step 3: create message
         content = body_text or body_html or ""
         msg_builder = MessageBuilder(
@@ -136,9 +141,7 @@ class IncomingEmailService:
             contact_id=contact.id,
             content_attributes=content_attributes,
             channel_type=ChannelType.email,
-            update_conversation_status=not (
-                ignored and conversation.status == ConversationStatus.archived
-            ),
+            update_conversation_status=not filed_away,
         )
 
         await track_email_incoming(
@@ -149,9 +152,9 @@ class IncomingEmailService:
         )
 
         # Step 4: dispatch events
-        if ignored:
-            # A filtered sender must not notify, be triaged or be summarised —
-            # only the inbox list needs to learn the archive grew.
+        if filed_away:
+            # Mail filed in the archive must not notify, be triaged or be
+            # summarised — only the inbox list needs to learn the archive grew.
             await self.dispatcher.dispatch(
                 UcEventType.INBOX_UPDATED,
                 {
@@ -190,6 +193,12 @@ class IncomingEmailService:
             "content_preview": content_preview,
             "event": UcEventType.MESSAGE_CREATED.value,
         }
+        if ignored:
+            # A blocked sender's reply on a live thread: published, so whoever
+            # has the thread open sees it arrive, but flagged so triage leaves
+            # it alone. Analysis needs no flag — it already skips a thread with
+            # AI task creation off, as this one now is.
+            event_payload["sender_filtered"] = True
         await self.dispatcher.dispatch(UcEventType.MESSAGE_CREATED, event_payload)
 
         if created:
