@@ -9,7 +9,7 @@ session needs ``users.token_version`` and carries
 ``requires_session_revocation_core``.
 """
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import jwt
@@ -96,7 +96,7 @@ class TestTheRule:
 
 
 class TestTheToken:
-    def test_it_carries_the_version_and_when_it_was_minted(self):
+    def test_it_carries_the_version_and_an_expiry_but_no_iat(self):
         settings = get_settings()
         token = create_access_token(subject=7, token_version=4)
 
@@ -108,9 +108,8 @@ class TestTheToken:
 
         assert claims["ver"] == 4
         assert claims["type"] == "access"
-        assert (
-            claims["exp"] - claims["iat"] == settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
-        )
+        assert "iat" not in claims
+        assert claims["exp"] > datetime.now(UTC).timestamp()
 
     def test_the_version_has_no_default(self):
         """A forgotten version would mint tokens refused once the account's moves."""

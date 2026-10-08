@@ -90,6 +90,10 @@ def create_access_token(
     No default for the version: a token minted at the wrong one is refused
     the moment the account's version moves (``core/sessions.py``), so every
     caller passes ``sessions.token_version(user)`` for the user it signs in.
+
+    No ``iat``: nothing reads it, and PyJWT refuses a token whose ``iat`` is
+    ahead of the checking server's clock, so on a clock-skewed task a fresh
+    token could 401 with no benefit.
     """
     s = get_settings()
     now = datetime.now(UTC)
@@ -99,7 +103,6 @@ def create_access_token(
         expire = now + timedelta(minutes=s.ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode = {
         "exp": expire,
-        "iat": now,
         "sub": str(subject),
         "type": "access",
         "ver": token_version,
