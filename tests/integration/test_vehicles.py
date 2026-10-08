@@ -163,6 +163,35 @@ class TestVehiclesListEndpoint:
         assert "T-002" in unit_numbers
 
     @pytest.mark.asyncio
+    async def test_list_vehicles_carries_the_license_plate(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The list's Plate column needs the plate and its state on each row."""
+        tc = await _make_client(db, "VL111112", "List Vehicles Plate")
+        await _add_membership(db, admin_user, tc)
+        plated = await _make_vehicle(db, tc.id, "T-001")
+        plated.license_plate = "ABC1234"
+        plated.license_plate_state = "CA"
+        await plated.save(db)
+        await _make_vehicle(db, tc.id, "T-002")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        by_unit = {v["unit_number"]: v for v in response.json()["items"]}
+        assert by_unit["T-001"]["license_plate"] == "ABC1234"
+        assert by_unit["T-001"]["license_plate_state"] == "CA"
+        assert by_unit["T-002"]["license_plate"] is None
+        assert by_unit["T-002"]["license_plate_state"] is None
+
+    @pytest.mark.asyncio
     async def test_list_vehicles_pagination(
         self,
         client: AsyncClient,

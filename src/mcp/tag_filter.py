@@ -22,7 +22,7 @@ from fastmcp.server.transforms import Transform, Visibility
 logger = structlog.get_logger(__name__)
 
 
-def _list_tools_sync(server: FastMCP) -> list:
+def list_tools_sync(server: FastMCP) -> list:
     """Return ``server.list_tools()`` synchronously.
 
     Always drives the coroutine on a fresh loop inside a worker thread so
@@ -95,7 +95,7 @@ class TagFilter(Transform):
         an empty set so callers do not crash at import time.
         """
         try:
-            tools = _list_tools_sync(server)
+            tools = list_tools_sync(server)
         except Exception:
             logger.warning(
                 "mcp.tagfilter.provider_introspection_failed",

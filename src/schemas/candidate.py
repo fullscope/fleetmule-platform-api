@@ -812,6 +812,9 @@ class CandidateDetailRead(DriverRead):
     # Where they came from — the apply link's UTM tags and the referring
     # driver, resolved to a name. Null when nothing was captured.
     referral: CandidateReferralRead | None = None
+    # Whether an SSN is on file — never the number, which is write-only
+    # (``ssn`` on the update). The edit form shows this in its place.
+    ssn_on_file: bool = False
 
 
 class CdlDocumentItem(SQLModel):
