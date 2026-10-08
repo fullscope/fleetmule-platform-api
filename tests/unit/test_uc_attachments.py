@@ -100,7 +100,13 @@ def _build_app(db: AsyncMock) -> FastAPI:
         yield db
 
     async def _override_main_db():
-        yield AsyncMock()
+        # No carrier memberships: only the platform inbox is in scope.
+        no_rows = MagicMock()
+        no_rows.all = MagicMock(return_value=[])
+        no_rows.first = MagicMock(return_value=None)
+        main_db = AsyncMock()
+        main_db.exec = AsyncMock(return_value=no_rows)
+        yield main_db
 
     app.dependency_overrides[get_uc_db] = _override_db
     app.dependency_overrides[get_db] = _override_main_db
@@ -1080,7 +1086,7 @@ class TestTelegramFileIsScopedToTheCaller:
         app = _build_app(db)
 
         membership = MagicMock()
-        membership.first = MagicMock(return_value=7 if member else None)
+        membership.all = MagicMock(return_value=[7] if member else [])
 
         async def _main_db():
             main_db = AsyncMock()

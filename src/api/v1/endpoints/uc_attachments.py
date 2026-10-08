@@ -9,7 +9,12 @@ from fleetmule_core.utils.html_documents import safe_browser_response_headers
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import authenticate_request, get_uc_db
+from src.api.deps import (
+    UcScope,
+    authenticate_request,
+    get_uc_db,
+    uc_scope_filter,
+)
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -71,11 +76,6 @@ async def _resolve_file_path(
         ) from None
 
 
-#: Messages sharing one Telegram file id that are checked for one the caller
-#: may read — the same file forwarded into several chats.
-_FILE_HOLDERS_CHECKED = 50
-
-
 @router.get("/telegram/{file_id:path}")
 async def proxy_telegram_file(
     file_id: str,
@@ -92,17 +92,25 @@ async def proxy_telegram_file(
     to resolve it and persists the result for future requests.
     """
     current_user = await authenticate_request(request)
-    holders = await db.exec(
-        select(UcMessage)
-        .where(UcMessage.content_attributes["telegram_file_id"].as_string() == file_id)
-        .limit(_FILE_HOLDERS_CHECKED)
-    )
-    visible = [
-        msg
-        for msg in holders.all()
-        if await _message_visible(main_db, current_user, msg)
-    ]
-    if not visible:
+    # The caller's scope goes into the query, so the first row back is one
+    # they may read however many chats the same file was forwarded into.
+    scope = await _caller_scope(main_db, current_user)
+    in_scope = uc_scope_filter(UcMessage.carrier_id, scope)
+    message = None
+    if in_scope is not None:
+        message = (
+            await db.exec(
+                select(UcMessage)
+                .where(
+                    UcMessage.content_attributes["telegram_file_id"].as_string()
+                    == file_id,
+                    in_scope,
+                )
+                .order_by(UcMessage.id)
+                .limit(1)
+            )
+        ).first()
+    if message is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
         )
@@ -116,7 +124,7 @@ async def proxy_telegram_file(
 
     # Try the DB cache first — on a message the caller may read, so the stored
     # name and type are never another carrier's.
-    attrs = visible[0].content_attributes or {}
+    attrs = message.content_attributes or {}
     file_path = attrs.get("telegram_file_path")
     stored_mime = attrs.get("mime_type")
     stored_name = attrs.get("file_name")
@@ -125,7 +133,7 @@ async def proxy_telegram_file(
         if not file_path:
             # Cache miss — call getFile and persist the result
             file_path = await _resolve_file_path(http, bot_token, file_id)
-            await _persist_file_path(db, file_id, file_path)
+            await _persist_file_path(db, message, file_path)
 
         # Download the file from Telegram using the cached file_path
         download_url = f"{_TELEGRAM_API_BASE}/file/bot{bot_token}/{file_path}"
@@ -145,7 +153,7 @@ async def proxy_telegram_file(
         # If the cached file_path is stale, re-resolve and retry once
         if file_resp.status_code != 200:
             file_path = await _resolve_file_path(http, bot_token, file_id)
-            await _persist_file_path(db, file_id, file_path)
+            await _persist_file_path(db, message, file_path)
             download_url = f"{_TELEGRAM_API_BASE}/file/bot{bot_token}/{file_path}"
             try:
                 file_resp = await http.get(download_url)
@@ -415,6 +423,26 @@ async def proxy_email_attachment(
         )
 
 
+async def _caller_scope(main_db: AsyncSession, current_user) -> UcScope:
+    """The carriers ``current_user`` is a member of, and whether they may read
+    the platform inbox — the rule ``_message_visible`` applies to one message,
+    as a filter for a query."""
+    from fleetmule_core.models.user import SystemRoleEnum
+
+    carrier_ids = (
+        await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id
+            )
+        )
+    ).all()
+    return UcScope(
+        carrier_ids=list(carrier_ids),
+        include_null=current_user.role
+        in (SystemRoleEnum.super_admin, SystemRoleEnum.admin),
+    )
+
+
 async def _message_visible(main_db: AsyncSession, current_user, msg: UcMessage) -> bool:
     """Whether ``current_user`` may read ``msg``'s attachments.
 
@@ -519,16 +547,9 @@ async def proxy_sms_attachment(
     )
 
 
-async def _persist_file_path(db: AsyncSession, file_id: str, file_path: str) -> None:
-    """Update the cached telegram_file_path in the message content_attributes."""
-    result = await db.exec(
-        select(UcMessage).where(
-            UcMessage.content_attributes["telegram_file_id"].as_string() == file_id
-        )
-    )
-    msg = result.first()
-    if msg:
-        attrs = dict(msg.content_attributes or {})
-        attrs["telegram_file_path"] = file_path
-        msg.content_attributes = attrs
-        await msg.save(db)
+async def _persist_file_path(db: AsyncSession, msg: UcMessage, file_path: str) -> None:
+    """Cache the resolved ``telegram_file_path`` on the message just served."""
+    attrs = dict(msg.content_attributes or {})
+    attrs["telegram_file_path"] = file_path
+    msg.content_attributes = attrs
+    await msg.save(db)
