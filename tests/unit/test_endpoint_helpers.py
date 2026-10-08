@@ -19,9 +19,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import time
 from datetime import UTC, datetime, timedelta, timezone
 from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -34,6 +36,7 @@ from src.api.v1.endpoints.esign import (
 from src.api.v1.endpoints.pev import _as_aware_utc
 from src.api.v1.endpoints.public import (
     _compile_esign_html_public,
+    _inject_signature_field_values,
     _signature_img_html,
     _strip_sender_filled_values,
     _token_is_expired,
@@ -634,10 +637,11 @@ _PNG_DATA_URI = "data:image/png;base64,iVBORw0KGgo="
 
 
 class TestCompileEsignHtmlPublicRawImages:
-    """Only the server's own signature markup is passed through unescaped.
+    """Only markup the server built, in a signature/initials field, is unescaped.
 
     An earlier signer's typed value is compiled into the next signer's page,
-    which renders it as HTML (ENG-1000).
+    which renders it as HTML (ENG-1042). Looking like the server's markup is
+    not enough: a typed copy is a plain string and stays text.
     """
 
     @pytest.mark.parametrize(
@@ -659,6 +663,31 @@ class TestCompileEsignHtmlPublicRawImages:
         assert "<img" not in result
         assert "&lt;img" in result
 
+    def test_the_exact_server_markup_typed_into_a_text_field_is_escaped(self):
+        typed = str(_signature_img_html(_PNG_DATA_URI))
+        result = _compile_esign_html_public(
+            "<p>{{note}}</p>", {"note": typed}, _RAW_IMAGE_FIELDS_DEF
+        )
+        assert "<img" not in result
+        assert result == f"<p>{html.escape(typed)}</p>"
+
+    def test_the_exact_server_markup_typed_into_a_signature_field_is_escaped(self):
+        # JSON/DB/request values are plain str, so a typed copy is not trusted
+        # even in the field type that renders images.
+        typed = str(_signature_img_html(_PNG_DATA_URI))
+        result = _compile_esign_html_public(
+            "<p>{{signature}}</p>", {"signature": typed}, _RAW_IMAGE_FIELDS_DEF
+        )
+        assert "<img" not in result
+
+    def test_server_markup_placed_in_a_text_field_is_escaped(self):
+        result = _compile_esign_html_public(
+            "<p>{{note}}</p>",
+            {"note": _signature_img_html(_PNG_DATA_URI)},
+            _RAW_IMAGE_FIELDS_DEF,
+        )
+        assert "<img" not in result
+
     def test_a_wrapped_signature_renders_as_an_image(self):
         values = {"signature": _PNG_DATA_URI}
         _wrap_signature_image_values(values, _RAW_IMAGE_FIELDS_DEF)
@@ -666,16 +695,21 @@ class TestCompileEsignHtmlPublicRawImages:
             "<p>{{signature}}</p>", values, _RAW_IMAGE_FIELDS_DEF
         )
         assert f"<p>{_signature_img_html(_PNG_DATA_URI)}</p>" == result
+        assert result.startswith('<p><img src="data:image/png')
 
-    def test_a_signature_with_its_date_renders_as_markup(self):
-        value = (
-            _signature_img_html(_PNG_DATA_URI)
-            + '<div style="font-size: 9pt; margin-top: 2px;">10/07/2026</div>'
+    def test_an_injected_signature_with_its_date_renders_as_markup(self):
+        values: dict = {}
+        _inject_signature_field_values(
+            values,
+            [SimpleNamespace(signature_data=_PNG_DATA_URI, role="signer")],
+            _RAW_IMAGE_FIELDS_DEF,
+            fallback_dates={"signature": "10/07/2026"},
         )
         result = _compile_esign_html_public(
-            "<p>{{signature}}</p>", {"signature": value}, _RAW_IMAGE_FIELDS_DEF
+            "<p>{{signature}}</p>", values, _RAW_IMAGE_FIELDS_DEF
         )
-        assert result == f"<p>{value}</p>"
+        assert result.startswith('<p><img src="data:image/png')
+        assert result.endswith(">10/07/2026</div></p>")
 
 
 class TestCompileEsignHtmlPublicEmptyFields:

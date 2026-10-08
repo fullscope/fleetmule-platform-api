@@ -2317,21 +2317,24 @@ def _filter_sections_for_signer(
     return filtered
 
 
-def _signature_img_html(sig_data: str) -> str:
+class _SignatureHtml(str):
+    """Signature markup built by this module, as opposed to a stored value.
+
+    Field values hold what signers typed and an earlier signer's text reaches the
+    next signer's page, so no value is trusted for what it looks like. Only a
+    ``_SignatureHtml`` (never produced by JSON, the database or a request body)
+    is passed through unescaped, and only in a signature/initials field.
+    """
+
+    __slots__ = ()
+
+
+def _signature_img_html(sig_data: str) -> _SignatureHtml:
     """Inline ``<img>`` for a ``data:image/`` signature (caller checks prefix)."""
     safe_sig_data = html_module.escape(sig_data, quote=True)
-    return f'<img src="{safe_sig_data}" style="max-height: 50px; max-width: 200px;" />'
-
-
-# The markup the signature helpers above put into field_values before compiling:
-# an escaped data-URI image, optionally followed by an escaped signing date. Only
-# this exact shape is passed through raw. Field values also hold what a signer
-# typed, and an earlier signer's text reaches the next signer's page, so anything
-# else starting with "<img" is escaped like every other value (ENG-1000).
-_SERVER_SIGNATURE_HTML = re.compile(
-    r'<img src="data:image/[^"<>]*" style="max-height: 50px; max-width: 200px;" />'
-    r'(?:<div style="font-size: 9pt; margin-top: 2px;">[^<>]*</div>)?'
-)
+    return _SignatureHtml(
+        f'<img src="{safe_sig_data}" style="max-height: 50px; max-width: 200px;" />'
+    )
 
 
 def _compile_esign_html_public(
@@ -2412,16 +2415,14 @@ def _compile_esign_html_public(
         val_str = str(value)
         if key in sender_signature_ids and val_str.startswith("data:image/"):
             return _signature_img_html(val_str)
-        if _SERVER_SIGNATURE_HTML.fullmatch(val_str):
+        if isinstance(value, _SignatureHtml) and field_type in (
+            "signature",
+            "initials",
+        ):
             return val_str
         return html_module.escape(val_str)
 
     return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
-
-
-def _signature_img_html(data_url: str) -> str:
-    safe = html_module.escape(data_url, quote=True)
-    return f'<img src="{safe}" style="max-height: 50px; max-width: 200px;" />'
 
 
 def _wrap_signature_image_values(
@@ -2502,9 +2503,10 @@ def _inject_signature_field_values(
                 img_html = _signature_img_html(sig_data)
                 date_str = dates.get(fid)
                 if date_str and field.get("type") != "initials":
-                    img_html += (
-                        f'<div style="font-size: 9pt; margin-top: 2px;">'
-                        f"{html_module.escape(date_str)}</div>"
+                    img_html = _SignatureHtml(
+                        img_html
+                        + '<div style="font-size: 9pt; margin-top: 2px;">'
+                        + f"{html_module.escape(date_str)}</div>"
                     )
                 field_values[fid] = img_html
 
