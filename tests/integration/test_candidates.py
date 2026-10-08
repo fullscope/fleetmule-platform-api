@@ -1490,6 +1490,41 @@ class TestClearinghouseCheckEndpoints:
         )
         assert detail.json()["clearinghouse_status"] == "cancelling"
 
+    @pytest.mark.asyncio
+    async def test_candidate_read_carries_the_stored_reason(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """B3-02: the reason was stored but never serialised, so every error
+        banner fell back to generic driver-data advice."""
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100104")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        candidate.clearinghouse_error_message = "No remaining query tokens."
+        await candidate.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["clearinghouse_error_message"] == (
+            "No remaining query tokens."
+        )
+
+        # The drivers read is the same schema family — 8379 was reported on both.
+        driver_resp = await client.get(
+            f"/api/v1/carriers/{c.id}/drivers/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert driver_resp.status_code == 200
+        assert driver_resp.json()["clearinghouse_error_message"] == (
+            "No remaining query tokens."
+        )
+
     # -----------------------------------------------------------------------
     # B. GET /{candidate_id}/run-clearinghouse-check/{task_id}/status
     # -----------------------------------------------------------------------
