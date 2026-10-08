@@ -21945,6 +21945,7 @@
           "postal_code": {
             "anyOf": [
               {
+                "maxLength": 20,
                 "type": "string"
               },
               {
@@ -21957,6 +21958,7 @@
           "q": {
             "anyOf": [
               {
+                "maxLength": 200,
                 "type": "string"
               },
               {
@@ -21969,6 +21971,7 @@
           "state": {
             "anyOf": [
               {
+                "maxLength": 64,
                 "type": "string"
               },
               {
@@ -22903,6 +22906,8 @@
           },
           "limit": {
             "default": 5,
+            "maximum": 100,
+            "minimum": 1,
             "title": "Limit",
             "type": "integer",
             "x-param-in": "query"
@@ -27665,6 +27670,7 @@
             "x-param-in": "query"
           },
           "name": {
+            "maxLength": 120,
             "title": "Name",
             "type": "string",
             "x-param-in": "path"

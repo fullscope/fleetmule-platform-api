@@ -148,7 +148,7 @@ async def record_odometer(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to record odometer event: {exc}",
+            detail="Failed to record odometer event",
         ) from exc
 
 
@@ -222,7 +222,7 @@ async def create_service_type(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create service type: {exc}",
+            detail="Failed to create service type",
         ) from exc
 
 
@@ -280,7 +280,7 @@ async def create_pm_schedule(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create PM schedule: {exc}",
+            detail="Failed to create PM schedule",
         ) from exc
 
 
@@ -317,7 +317,7 @@ async def update_pm_schedule(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update PM schedule: {exc}",
+            detail="Failed to update PM schedule",
         ) from exc
 
 
@@ -343,7 +343,7 @@ async def delete_pm_schedule(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete PM schedule: {exc}",
+            detail="Failed to delete PM schedule",
         ) from exc
 
 
@@ -399,7 +399,7 @@ async def create_maintenance_record(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create maintenance record: {exc}",
+            detail="Failed to create maintenance record",
         ) from exc
 
 
@@ -553,7 +553,7 @@ async def create_work_order(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create work order: {exc}",
+            detail="Failed to create work order",
         ) from exc
 
 
@@ -606,7 +606,7 @@ async def update_work_order(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update work order: {exc}",
+            detail="Failed to update work order",
         ) from exc
 
 
@@ -643,7 +643,7 @@ async def change_work_order_status(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to change work order status: {exc}",
+            detail="Failed to change work order status",
         ) from exc
 
 
@@ -682,7 +682,7 @@ async def complete_work_order(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to complete work order: {exc}",
+            detail="Failed to complete work order",
         ) from exc
 
 
@@ -727,7 +727,7 @@ async def delete_work_order(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete work order: {exc}",
+            detail="Failed to delete work order",
         ) from exc
 
 
@@ -791,7 +791,7 @@ async def update_maintenance_alert(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update maintenance alert: {exc}",
+            detail="Failed to update maintenance alert",
         ) from exc
 
 
@@ -822,7 +822,7 @@ async def recompute_maintenance_alerts(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to recompute maintenance alerts: {exc}",
+            detail="Failed to recompute maintenance alerts",
         ) from exc
 
 
@@ -978,7 +978,7 @@ async def create_dvir_report(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create DVIR report: {exc}",
+            detail="Failed to create DVIR report",
         ) from exc
 
 
@@ -1048,7 +1048,7 @@ async def update_dvir_report(
         logger.exception("update_dvir_report_failed", dvir_id=dvir.id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update DVIR report: {exc}",
+            detail="Failed to update DVIR report",
         ) from exc
 
 
@@ -1182,7 +1182,7 @@ async def update_dvir_defect(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update DVIR defect: {exc}",
+            detail="Failed to update DVIR defect",
         ) from exc
 
 
@@ -1246,7 +1246,7 @@ async def create_work_order_from_defect(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create work order from defect: {exc}",
+            detail="Failed to create work order from defect",
         ) from exc
 
 
@@ -1259,7 +1259,7 @@ async def create_work_order_from_defect(
 async def list_vehicle_dvir_defects(
     vehicle: VehicleDep,
     db: AsyncSessionDep,
-    limit: int = 5,
+    limit: int = Query(5, ge=1, le=100),
 ):
     stmt = (
         select(DVIRDefect)

@@ -5067,7 +5067,10 @@ async def get_quest_drug_ui_url(
             reference_test_id=reference_test_id,
         )
     except QuestEspError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.warning("quest_esp_request_failed", exc_info=True)
+        raise HTTPException(
+            status_code=502, detail="The Quest service returned an error"
+        ) from exc
 
     display_url = (resp.parsed.get("DisplayURL") or "").strip()
     if not display_url:
@@ -5135,6 +5138,7 @@ async def get_quest_drug_document(
     except QuestEspCredentialsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except QuestEspError as exc:
+        logger.warning("quest_esp_request_failed", exc_info=True)
         raise HTTPException(
             status_code=502,
             detail="Document is not available",
@@ -5210,7 +5214,10 @@ async def cancel_quest_drug_test(
     except QuestEspCredentialsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except QuestEspError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.warning("quest_esp_request_failed", exc_info=True)
+        raise HTTPException(
+            status_code=502, detail="The Quest service returned an error"
+        ) from exc
 
     notes["quest_status"] = "CANCELLED"
     notes["terminal_no_result"] = True
@@ -5236,9 +5243,9 @@ async def list_quest_collection_sites(
     client: ClientDep,
     candidate: CandidateDep,
     is_dot: bool = True,
-    state: str | None = None,
-    q: str | None = None,
-    postal_code: str | None = None,
+    state: str | None = Query(None, max_length=64),
+    q: str | None = Query(None, max_length=200),
+    postal_code: str | None = Query(None, max_length=20),
     limit: int = 50,
 ) -> Any:
     """List cached Quest collection sites for the admin site picker.

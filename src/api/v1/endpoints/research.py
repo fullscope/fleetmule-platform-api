@@ -2,7 +2,7 @@ from typing import Any
 
 import httpx
 import structlog
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Path
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 
 from src.api.deps import CurrentUser
@@ -76,7 +76,9 @@ async def get_carrier(
     tags=["agent:compliance"],
     operation_id="research_carriers_by_name",
 )
-async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
+async def get_carriers_by_name(
+    current_user: CurrentUser, name: str = Path(max_length=120)
+) -> Any:
     """
     Search for carriers by name.
     """

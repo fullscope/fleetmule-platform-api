@@ -820,7 +820,7 @@ async def trigger_sync(
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Sync failed: {exc}",
+            detail="Sync failed",
         ) from exc
 
 

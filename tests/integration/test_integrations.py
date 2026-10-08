@@ -1130,7 +1130,8 @@ class TestIntegrationsSyncEndpoint:
         assert response.status_code == 502
         data = response.json()
         assert "detail" in data
-        assert "Samsara API unreachable" in data["detail"]
+        assert data["detail"] == "Sync failed"
+        assert "unreachable" not in data["detail"]
 
     @pytest.mark.asyncio
     async def test_sync_integration_datatruck_missing_company_name_returns_502(
@@ -1167,7 +1168,9 @@ class TestIntegrationsSyncEndpoint:
         assert response.status_code == 502
         data = response.json()
         assert "detail" in data
-        assert "company_name" in data["detail"]
+        # Fixed wording: the exception names an internal settings key.
+        assert data["detail"] == "Sync failed"
+        assert "company_name" not in data["detail"]
 
     @pytest.mark.asyncio
     async def test_sync_integration_without_permission_returns_403(

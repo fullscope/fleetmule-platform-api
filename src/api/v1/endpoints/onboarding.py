@@ -277,7 +277,7 @@ async def complete_onboarding_step(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to complete onboarding step: {exc}",
+            detail="Failed to complete onboarding step",
         ) from exc
 
 
@@ -358,5 +358,5 @@ async def skip_onboarding_step(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to skip onboarding step: {exc}",
+            detail="Failed to skip onboarding step",
         ) from exc

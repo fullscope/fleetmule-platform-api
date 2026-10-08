@@ -932,6 +932,25 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
   with an error before any request is sent, so
   `generate_agent_tool_manifest.py` refuses to build. `{client_id}` is exempt:
   `fleetmule-agents` fills it from the run's carrier.
+- **A 5xx `detail` is fixed wording, never the caught exception's text.** Log
+  the exception (`exc_info=True`) and answer with what failed: a driver error's
+  message carries the SQL statement and its parameters, and a provider SDK's
+  carries its response. `tests/unit/test_no_exception_text_in_5xx.py` walks
+  `src/` and fails on an f-string, `str()`/`repr()` or bare name of an
+  `except ... as` variable in a 5xx `HTTPException` detail.
+- **What a request that cannot be served answers lives in `src/api/errors.py`**,
+  wired in `main.py`: an integer path id outside int4 is a 422 before any
+  route dependency runs (the carrier gate included, which reads `client_id`
+  from the raw path); a value the database refuses (NUL byte, overflow,
+  malformed number) is a 400 — under asyncpg that arrives as a plain
+  `DBAPIError` with SQLSTATE class `22`, never as `sqlalchemy.exc.DataError`,
+  so the handler classifies by SQLSTATE; anything unhandled is logged through structlog,
+  so its traceback reaches Logfire, and answers `{"detail": "Internal server
+  error", "request_id": ...}`. A new `BIGINT` key taken from a path would need
+  the bound widened for that route.
+- **Bound every free-text query or path parameter and every `limit`**
+  (`max_length`, `ge`/`le`) — an unbounded one reaches an `ILIKE` or a provider
+  call at whatever size the caller sends.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`

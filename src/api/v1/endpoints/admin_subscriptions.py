@@ -183,7 +183,9 @@ def _client_filters(
 async def list_subscription_clients(
     db: AsyncSessionDep,
     current_user: SuperAdminUser,
-    q: str | None = Query(default=None, description="Search name/email."),
+    q: str | None = Query(
+        default=None, max_length=200, description="Search name/email."
+    ),
     status_filter: str | None = Query(
         default=None,
         alias="status",

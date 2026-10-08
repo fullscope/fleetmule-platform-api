@@ -34,6 +34,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.agent_action import agent_action
 from src.api.deps import AsyncSessionDep, CurrentUser
+from src.api.errors import MAX_RECORD_ID
 from src.schemas.agent_digest import (
     AgentDigestRead,
     DigestPreferenceRead,
@@ -45,10 +46,6 @@ logger = structlog.get_logger(__name__)
 
 preferences_router = APIRouter()
 me_router = APIRouter()
-
-#: The largest id the digest route accepts: past INTEGER, PostgreSQL fails the
-#: query rather than finding nothing.
-_MAX_DIGEST_ID = 2**31 - 1
 
 
 def _preference_read(preference: UserDigestPreference | None) -> DigestPreferenceRead:
@@ -147,7 +144,7 @@ async def _still_at_the_carrier(db: AsyncSession, user: User, carrier_id: int) -
 async def get_agent_digest(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    digest_id: int = Path(..., ge=1, le=_MAX_DIGEST_ID),
+    digest_id: int = Path(..., ge=1, le=MAX_RECORD_ID),
 ) -> Any:
     """One of the caller's own Molly digests, each item linking to its record.
 
