@@ -458,7 +458,7 @@ async def reset_password(
     await user.save(db)
     # Someone locked out by failed sign-ins who resets their password must be
     # able to use it now, not when the window ends.
-    await login_throttle.clear(login_throttle.password_key(user.email))
+    await login_throttle.clear_account(user.id, user.email)
     logger.info("password_reset_completed", user_id=user.id)
 
     return ResetPasswordResponse(detail="Your password has been reset.")

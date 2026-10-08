@@ -164,6 +164,118 @@ class TestPasswordResetLiftsTheLock:
         ).status_code == 200
 
 
+class TestPasswordResetLiftsTheMfaLock:
+    """A user locked out on the 2FA step resets their password; the code step
+    must open again too, not stay shut until the window ends."""
+
+    NEW_PASSWORD = "Brand-new-Passw0rd"
+
+    @pytest.fixture
+    async def locked_mfa_user(self, db: AsyncSession, test_user: User) -> User:
+        test_user.totp_secret = pyotp.random_base32()
+        test_user.totp_enabled = True
+        await test_user.save(db)
+        return test_user
+
+    async def _lock_code_step(self, client: AsyncClient, user: User, limit: int):
+        for _ in range(limit):
+            token = (await _login(client, user.email, GOOD_PASSWORD)).json()[
+                "mfa_token"
+            ]
+            await client.post(VERIFY_URL, json={"mfa_token": token, "code": "000000"})
+
+    async def _right_code_status(self, client: AsyncClient, user: User) -> int:
+        login = await _login(client, user.email, GOOD_PASSWORD)
+        assert login.status_code == 200, login.text
+        response = await client.post(
+            VERIFY_URL,
+            json={
+                "mfa_token": login.json()["mfa_token"],
+                "code": pyotp.TOTP(user.totp_secret).now(),
+            },
+        )
+        return response.status_code
+
+    async def test_self_service_reset(
+        self, client: AsyncClient, locked_mfa_user: User, test_settings
+    ):
+        user = locked_mfa_user
+        await self._lock_code_step(client, user, test_settings.LOGIN_FAILURE_LIMIT)
+        assert await self._right_code_status(client, user) == 429
+        token = security.create_password_reset_token(
+            user_id=user.id, hashed_password=user.hashed_password
+        )
+
+        reset = await client.post(
+            "/api/v1/auth/reset-password",
+            json={"token": token, "new_password": self.NEW_PASSWORD},
+        )
+
+        assert reset.status_code == 200
+        login = await _login(client, user.email, self.NEW_PASSWORD)
+        verify = await client.post(
+            VERIFY_URL,
+            json={
+                "mfa_token": login.json()["mfa_token"],
+                "code": pyotp.TOTP(user.totp_secret).now(),
+            },
+        )
+        assert verify.status_code == 200
+
+    async def test_admin_reset(
+        self,
+        client: AsyncClient,
+        locked_mfa_user: User,
+        admin_token: str,
+        test_settings,
+    ):
+        user = locked_mfa_user
+        await self._lock_code_step(client, user, test_settings.LOGIN_FAILURE_LIMIT)
+        assert await self._right_code_status(client, user) == 429
+
+        reset = await client.post(
+            f"/api/v1/admin/users/{user.id}/reset-password",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"new_password": self.NEW_PASSWORD},
+        )
+
+        assert reset.status_code == 204
+        login = await _login(client, user.email, self.NEW_PASSWORD)
+        verify = await client.post(
+            VERIFY_URL,
+            json={
+                "mfa_token": login.json()["mfa_token"],
+                "code": pyotp.TOTP(user.totp_secret).now(),
+            },
+        )
+        assert verify.status_code == 200
+
+    async def test_a_reset_leaves_other_accounts_locks_alone(
+        self,
+        client: AsyncClient,
+        locked_mfa_user: User,
+        admin_token: str,
+        login_throttle_store,
+    ):
+        other_mfa = login_throttle.mfa_key(locked_mfa_user.id + 1000)
+        other_pw = login_throttle.password_key("other-user@example.com")
+        await login_throttle.admit(other_mfa)
+        await login_throttle.admit(other_pw)
+        await login_throttle.admit(login_throttle.mfa_key(locked_mfa_user.id))
+
+        await client.post(
+            f"/api/v1/admin/users/{locked_mfa_user.id}/reset-password",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"new_password": self.NEW_PASSWORD},
+        )
+
+        assert login_throttle.mfa_key(locked_mfa_user.id) not in (
+            login_throttle_store.counts
+        )
+        assert other_mfa in login_throttle_store.counts
+        assert other_pw in login_throttle_store.counts
+
+
 class TestParallelGuesses:
     async def test_a_burst_cannot_get_past_the_limit(
         self, client: AsyncClient, test_user: User, test_settings

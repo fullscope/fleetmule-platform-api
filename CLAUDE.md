@@ -803,8 +803,9 @@ counted by one atomic `INCR` *before* it is checked, so a parallel burst cannot
 slip past the limit. After `LOGIN_FAILURE_LIMIT` attempts without a success
 inside `LOGIN_FAILURE_WINDOW_SECONDS`, `/auth/login` and `/auth/login/verify`
 answer 429 with `Retry-After` without checking anything. A success clears the
-count, and so does either password reset (self-service or admin): a locked-out
-person resets and must be able to sign in at once. Anyone can lock an address
+count, and so does either password reset (self-service or admin), for both the
+password and the 2FA lock (`clear_account`): a locked-out person resets and must
+be able to sign in at once. Anyone can lock an address
 for a window by guessing at it; that is the price of a lock that ignores the
 caller's IP. The slowapi limit beside it is per IP and per process, and the IP
 is only as good as `X-Forwarded-For`, which a client controls while
