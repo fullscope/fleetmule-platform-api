@@ -1088,3 +1088,82 @@ class TestCustomRolesCannotExceedTheActor:
 
         assert resp.status_code == 403, resp.text
         assert "usage.view" in resp.json()["detail"]
+
+    async def _owner_made_role_edited_by_admin(
+        self, client: AsyncClient, db: AsyncSession, tag: str, keys: list[str]
+    ):
+        carrier = await _make_carrier(db, name=f"Delta Carrier {tag}")
+        owner, owner_token = await _setup_owner(
+            db, email=f"delta-owner-{tag}@example.com", carrier=carrier
+        )
+        _, admin_token = await _setup_member_with_role(
+            db,
+            email=f"delta-admin-{tag}@example.com",
+            carrier=carrier,
+            role_name="carrier_admin",
+            actor=owner,
+        )
+        created = await client.post(
+            f"/api/v1/carriers/{carrier.id}/roles",
+            json={"name": f"Owner made {tag}", "permission_keys": keys},
+            headers={"Authorization": f"Bearer {owner_token}"},
+        )
+        assert created.status_code == 201, created.text
+        url = f"/api/v1/carriers/{carrier.id}/roles/{created.json()['id']}"
+        return url, {"Authorization": f"Bearer {admin_token}"}
+
+    @pytest.mark.asyncio
+    async def test_update_keeps_keys_the_role_already_holds(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A carrier_admin may edit the description of an owner-made role that
+        carries a key they lack: the key is not being added."""
+        keys = ["drivers.view", "billing.view"]
+        url, headers = await self._owner_made_role_edited_by_admin(
+            client, db, "keep", keys
+        )
+
+        resp = await client.put(
+            url,
+            json={"description": "Now described", "permission_keys": keys},
+            headers=headers,
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert sorted(resp.json()["permissions"]) == sorted(keys)
+
+    @pytest.mark.asyncio
+    async def test_update_may_drop_a_key_the_actor_lacks(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        url, headers = await self._owner_made_role_edited_by_admin(
+            client, db, "drop", ["drivers.view", "billing.view"]
+        )
+
+        resp = await client.put(
+            url, json={"permission_keys": ["drivers.view"]}, headers=headers
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["permissions"] == ["drivers.view"]
+
+    @pytest.mark.asyncio
+    async def test_update_names_only_the_keys_being_added(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """Keeping billing.view is fine; adding usage.view is not, and the
+        refusal names only the one added."""
+        url, headers = await self._owner_made_role_edited_by_admin(
+            client, db, "add", ["drivers.view", "billing.view"]
+        )
+
+        resp = await client.put(
+            url,
+            json={"permission_keys": ["drivers.view", "billing.view", "usage.view"]},
+            headers=headers,
+        )
+
+        assert resp.status_code == 403, resp.text
+        detail = resp.json()["detail"]
+        assert "usage.view" in detail
+        assert "billing.view" not in detail

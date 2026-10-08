@@ -1848,10 +1848,24 @@ async def update_role(
     """Update the description and/or permission set of a custom role.
 
     Returns 403 if the role is built-in or belongs to a different carrier, or
-    a key is one the caller does not hold themselves; 404 if the role does
-    not exist; 422 on unknown permission keys.
+    a key being *added* is one the caller does not hold themselves (keys the
+    role already carries stay, so a description edit is never refused); 404 if
+    the role does not exist; 422 on unknown permission keys.
     """
-    await _refuse_keys_beyond_actor(db, current_user, carrier_id, data.permission_keys)
+    existing = next(
+        (
+            set(keys)
+            for r, keys in await list_carrier_roles(db, carrier_id)
+            if r.id == role_id
+        ),
+        set(),
+    )
+    await _refuse_keys_beyond_actor(
+        db,
+        current_user,
+        carrier_id,
+        [k for k in data.permission_keys if k not in existing],
+    )
     try:
         role = await update_custom_carrier_role(
             db,
