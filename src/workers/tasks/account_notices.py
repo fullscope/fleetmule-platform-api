@@ -65,6 +65,9 @@ async def _send(user_id: int, linked_at: str) -> dict:
             linked_at=_as_utc(stored),
         ),
         idempotency_key=f"tglink:{user_id}:{linked_at}",
+        # Security mail: an owner who unsubscribed from notifications still
+        # gets told their account was linked.
+        unsubscribable=False,
     )
     logger.info("telegram_linked_notice_sent", user_id=user_id)
     return {"status": "sent"}

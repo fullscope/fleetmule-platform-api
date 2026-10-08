@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -66,6 +67,24 @@ async def test_the_owner_is_told_who_linked_and_how_to_undo_it():
     assert "@fleet_owner" in kwargs["html"]
     assert "October 7, 2026 at 14:05 UTC" in kwargs["html"]
     assert "/settings/integrations" in kwargs["html"]
+
+
+@pytest.mark.asyncio
+async def test_the_notice_carries_no_unsubscribe_headers():
+    """An owner who opted out of notifications must still get a security notice."""
+    _, send = await _run(_user())
+
+    assert send.call_args.kwargs["unsubscribable"] is False
+
+
+def test_the_pinned_mailer_accepts_the_opt_out():
+    """The keyword reaches the real method: a mock would take any argument."""
+    from fleetmule_core.integrations.email.base import BaseEmailService
+
+    assert (
+        "unsubscribable"
+        in inspect.signature(BaseEmailService.send_notification_email).parameters
+    )
 
 
 @pytest.mark.asyncio
