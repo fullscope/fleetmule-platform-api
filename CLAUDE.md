@@ -859,6 +859,11 @@ The Quest drug-test webhook is authenticated by its path:
 puts it in every order's ResponseURL, and prod and staging refuse the bare
 default. Quest signs nothing, and a result names its candidate by
 `{client_id}:{driver_id}`.
+An order keeps the ResponseURL it was placed with, and the bare path is not
+accepted as a second form (it is a public constant, so accepting it would undo
+the token). Orders placed before the variable was set therefore get 404 from
+the token path when their result arrives — and nothing here polls Quest for
+them — so set it once those orders are drained, or record their results by hand.
 
 ### MCP Server (src/mcp/)
 
