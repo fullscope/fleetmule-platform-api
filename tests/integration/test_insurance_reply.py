@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.insurance_notification import (
     InsuranceNotification,
@@ -61,7 +61,7 @@ async def _make_driver(
         client_id=client_id,
         first_name="Jane",
         last_name="Hire",
-        lifecycle_stage=LifecycleStage.onboarding,
+        status=DriverStatus.onboarding,
         recruiter_user_id=recruiter_user_id,
     )
     await driver.save(db)

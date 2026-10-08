@@ -749,6 +749,122 @@ class TestFormBasedSigning:
         assert signer.filled_fields.get("driver_name") == "John Doe"
 
     @pytest.mark.asyncio
+    async def test_signer_cannot_overwrite_sender_filled_values(
+        self, client: AsyncClient, db
+    ):
+        """Sender-filled values (incl. a captured signature) survive a signer's POST."""
+        test_client = Client(
+            name="Sender Values Co",
+            usdot_number="5533391",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        fields_def = {
+            "sections": [
+                {
+                    "id": "s1",
+                    "title": "S1",
+                    "fields": [
+                        {
+                            "id": "rep_sig",
+                            "label": "Company Representative Signature",
+                            "type": "signature",
+                            "filled_by": "sender",
+                        },
+                        {
+                            "id": "opt_sig",
+                            "label": "Witness Signature",
+                            "type": "signature",
+                            "filled_by": "sender",
+                        },
+                        {
+                            "id": "pay_rate",
+                            "label": "Pay Rate",
+                            "type": "text",
+                            "filled_by": "sender",
+                        },
+                        {
+                            "id": "driver_name",
+                            "label": "Driver Name",
+                            "type": "text",
+                            "filled_by": "signer",
+                        },
+                    ],
+                }
+            ]
+        }
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Sender Values Agreement",
+            content_html="<p>{{rep_sig}} {{opt_sig}} {{pay_rate}} {{driver_name}}</p>",
+            fields_definition=fields_def,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        sender_sig = "data:image/png;base64,U0VOREVS"
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            field_values={"rep_sig": sender_sig, "pay_rate": "25.00"},
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Forging Signer",
+            email="forger@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        forged = "data:image/png;base64,Rk9SR0VE"
+        payload = {
+            "signer_name": "Forging Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "rep_sig": forged,
+                "opt_sig": forged,
+                "pay_rate": "99.00",
+                "driver_name": "John Doe",
+            },
+        }
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        await db.refresh(agreement)
+        await db.refresh(signer)
+        assert agreement.field_values["rep_sig"] == sender_sig
+        assert agreement.field_values["pay_rate"] == "25.00"
+        assert "opt_sig" not in agreement.field_values
+        assert agreement.field_values["driver_name"] == "John Doe"
+        assert set(signer.filled_fields) == {"driver_name"}
+
+    @pytest.mark.asyncio
     async def test_required_field_validation(self, client: AsyncClient, db):
         """POST without a required field returns 400 with descriptive error."""
         test_client = Client(

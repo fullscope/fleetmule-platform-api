@@ -30,7 +30,7 @@ from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.rbac.seed import seed_rbac_v2
-from fleetmule_core.schemas.driver import CDLScanResult
+from fleetmule_core.schemas.driver import CDLScanResult, DriverCreate
 from httpx import ASGITransport, AsyncClient
 from moto import mock_aws
 from sqlalchemy import JSON
@@ -148,6 +148,17 @@ ENG912_IN_CORE = "street_address" in CDLScanResult.model_fields
 requires_eng912_core = pytest.mark.skipif(
     not ENG912_IN_CORE,
     reason="fleetmule-core pin predates ENG-912's release",
+)
+
+#: Whether the pinned ``fleetmule-core`` carries ENG-907's release: a driver or
+#: candidate created with a phone number and no email. Keyed on the behaviour —
+#: email no longer required on ``DriverCreate`` — rather than on a symbol, so
+#: it cannot be re-armed by a rename. Delete it in the commit that moves the
+#: pin past that release.
+ENG907_IN_CORE = not DriverCreate.model_fields["email"].is_required()
+requires_eng907_core = pytest.mark.skipif(
+    not ENG907_IN_CORE,
+    reason="fleetmule-core pin predates ENG-907's release",
 )
 
 #: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which

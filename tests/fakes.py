@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+from redis.exceptions import RedisError
+
 
 class FakeRedis:
     """Async stand-in covering the Redis surface the job store uses.
@@ -23,16 +29,24 @@ class FakeRedis:
     async def mget(self, keys):
         return [self.kv.get(k) for k in keys]
 
-    async def set(self, key, value, ex=None, nx=False):
-        if nx and key in self.kv:
+    async def set(self, key, value, ex=None, nx=False, xx=False, keepttl=False):
+        exists = key in self.kv
+        if (nx and exists) or (xx and not exists):
             return None
         self.kv[key] = value
+        # As Redis does: a plain SET clears the expiry unless asked to keep it.
         if ex is not None:
             self.ttls[key] = ex
+        elif not keepttl:
+            self.ttls.pop(key, None)
         return True
 
-    async def delete(self, key):
-        self.kv.pop(key, None)
+    async def delete(self, *keys):
+        removed = 0
+        for key in keys:
+            removed += self.kv.pop(key, None) is not None
+            self.ttls.pop(key, None)
+        return removed
 
     async def sadd(self, key, member):
         self.sets.setdefault(key, set()).add(member)
@@ -49,3 +63,66 @@ class FakeRedis:
 
     async def aclose(self):
         pass
+
+
+class FakeS3:
+    """The ``S3Service`` calls the MCP file bridge and the upload routes make.
+
+    Same parameter names as the real service, because the routes call it by
+    keyword.
+    """
+
+    bucket_name = "test-bucket"
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.fail_uploads = False
+        self.s3_client = _FakeS3Client(self)
+
+    def upload_file(
+        self, file_content, object_name, content_type, content_disposition=None
+    ):
+        if self.fail_uploads:
+            return False
+        self.objects[object_name] = file_content
+        return True
+
+    def download_file(self, object_name):
+        return self.objects.get(object_name)
+
+
+class _FakeS3Client:
+    def __init__(self, owner: FakeS3) -> None:
+        self.owner = owner
+
+    def delete_object(self, Bucket, Key):  # noqa: N803 — boto3's spelling
+        self.owner.objects.pop(Key, None)
+
+
+class FailingRedis(FakeRedis):
+    """Fails the way redis-py does: naming the host it could not reach."""
+
+    async def get(self, key):
+        raise RedisError("Error 111 connecting to redis.internal:6379.")
+
+    async def set(self, *args, **kwargs):
+        raise RedisError("Error 111 connecting to redis.internal:6379.")
+
+
+@contextmanager
+def signed_in_to_mcp(claims: dict[str, Any]) -> Iterator[None]:
+    """Run MCP tool calls as the caller a verified token with ``claims`` names.
+
+    Sets the context var FastMCP's ``get_access_token`` falls back to outside an
+    HTTP request, which is what an in-memory ``fastmcp.Client`` call is.
+    """
+    from fastmcp.server.dependencies import AccessToken
+    from mcp.server.auth.middleware.auth_context import auth_context_var
+    from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+
+    token = AccessToken(token="t", client_id="claude", scopes=["openid"], claims=claims)
+    reset = auth_context_var.set(AuthenticatedUser(token))
+    try:
+        yield
+    finally:
+        auth_context_var.reset(reset)

@@ -326,7 +326,8 @@ class BinderSlotDocumentRead(BaseModel):
     days_to_expiry: int | None = None
     is_expiring_soon: bool = False
     is_pending_review: bool = False
-    #: The newest of the slot's documents — the one the row's summary reads.
+    #: The newest of the slot's live documents — the one the row's summary
+    #: reads. Always false on an expired copy.
     is_current: bool = True
     files: list[BinderFileRead] = Field(default_factory=list)
 
@@ -355,6 +356,15 @@ class BinderVehicleDocumentRead(BaseModel):
     #: Every live document of this type, newest first. Empty when the slot is a
     #: gap.
     documents: list[BinderSlotDocumentRead] = Field(default_factory=list)
+    #: Copies of this type still on file that no longer count because they
+    #: expired, newest first and only the newest few — listed whether or not
+    #: the slot is filled. On a gap, the first is the document ``expiry_date``
+    #: below comes from. ``None`` where this deploy cannot list them, which is
+    #: not the same answer as ``[]``, none on file.
+    expired_documents: list[BinderSlotDocumentRead] | None = None
+    #: How many expired copies there are in all, listed or not; ``None``
+    #: alongside ``expired_documents``.
+    expired_document_count: int | None = None
     #: The newest document in the slot, flattened. Absent when the slot is empty.
     document_id: int | None = None
     status: str | None = None

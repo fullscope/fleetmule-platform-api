@@ -21,10 +21,22 @@ import hashlib
 import hmac
 import time
 from datetime import UTC, datetime, timedelta, timezone
+from io import BytesIO
+
+import pytest
+from PIL import Image
 
 from src.api.v1.endpoints.candidates import _ssn_last_four
+from src.api.v1.endpoints.esign import (
+    _drop_non_sender_signature_values,
+    _prepare_sender_signature,
+)
 from src.api.v1.endpoints.pev import _as_aware_utc
-from src.api.v1.endpoints.public import _compile_esign_html_public, _token_is_expired
+from src.api.v1.endpoints.public import (
+    _compile_esign_html_public,
+    _strip_sender_filled_values,
+    _token_is_expired,
+)
 from src.api.v1.endpoints.uc_twilio_voice import _identity_belongs_to, _identity_for
 from src.api.v1.endpoints.webhooks import _verify_checkr_signature
 from src.mcp.session_binding import _extract_user_id
@@ -657,3 +669,175 @@ class TestCompileEsignHtmlPublicEmptyFields:
             html, {}, _EMPTY_FIELD_TYPES_DEF, use_label_fallback=True
         )
         assert "No safety performance history to report" in result
+
+
+_SIGNATURE_FIELDS_DEF = {
+    "sections": [
+        {
+            "id": "s1",
+            "fields": [
+                {"id": "rep_sig", "type": "signature", "filled_by": "sender"},
+                {"id": "rep_init", "type": "initials", "filled_by": "sender"},
+                {"id": "driver_sig", "type": "signature", "filled_by": "signer"},
+                {"id": "note", "type": "text", "filled_by": "sender"},
+            ],
+        }
+    ]
+}
+_SIG_URI = "data:image/png;base64,iVBORw0KGgo="
+
+
+class TestCompileEsignHtmlPublicSenderSignature:
+    """Sender-captured signature images render as <img>; nothing else does."""
+
+    def test_sender_signature_renders_as_image(self):
+        result = _compile_esign_html_public(
+            "<p>{{rep_sig}}</p>", {"rep_sig": _SIG_URI}, _SIGNATURE_FIELDS_DEF
+        )
+        assert f'<img src="{_SIG_URI}"' in result
+
+    def test_sender_initials_render_as_image(self):
+        result = _compile_esign_html_public(
+            "<p>{{rep_init}}</p>", {"rep_init": _SIG_URI}, _SIGNATURE_FIELDS_DEF
+        )
+        assert f'<img src="{_SIG_URI}"' in result
+
+    def test_signer_signature_data_uri_stays_text(self):
+        """A data URI posted for a signer-filled signature is not drawn."""
+        result = _compile_esign_html_public(
+            "<p>{{driver_sig}}</p>", {"driver_sig": _SIG_URI}, _SIGNATURE_FIELDS_DEF
+        )
+        assert "<img" not in result
+
+    def test_text_field_data_uri_stays_text(self):
+        result = _compile_esign_html_public(
+            "<p>{{note}}</p>", {"note": _SIG_URI}, _SIGNATURE_FIELDS_DEF
+        )
+        assert "<img" not in result
+
+    def test_sender_signature_attribute_breakout_is_escaped(self):
+        value = 'data:image/png;base64,x" onerror="alert(1)'
+        result = _compile_esign_html_public(
+            "<p>{{rep_sig}}</p>", {"rep_sig": value}, _SIGNATURE_FIELDS_DEF
+        )
+        assert 'onerror="' not in result
+        assert "&quot; onerror=&quot;" in result
+
+
+def _image_data_uri(fmt: str, size: tuple[int, int] = (4, 2)) -> str:
+    buf = BytesIO()
+    Image.new("RGB", size, (0, 0, 0)).save(buf, format=fmt)
+    mime = "jpeg" if fmt == "JPEG" else fmt.lower()
+    return f"data:image/{mime};base64,{base64.b64encode(buf.getvalue()).decode()}"
+
+
+class TestPrepareSenderSignature:
+    """normalize_signature_image never raises, so decodability is checked first."""
+
+    def test_png_is_normalized(self):
+        result = _prepare_sender_signature(_image_data_uri("PNG"))
+        assert result is not None
+        assert result.startswith("data:image/png;base64,")
+
+    def test_jpeg_is_normalized_to_png(self):
+        result = _prepare_sender_signature(_image_data_uri("JPEG"))
+        assert result is not None
+        assert result.startswith("data:image/png;base64,")
+
+    def test_already_normalized_png_is_accepted(self):
+        """Re-submitting a normalized image must not look like a failed normalize."""
+        once = _prepare_sender_signature(_image_data_uri("PNG"))
+        assert once is not None
+        assert _prepare_sender_signature(once) is not None
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "data:image/png;base64,Z2FyYmFnZQ==",  # decodes, but not an image
+            "data:image/png;base64,***",  # not base64
+            "data:image/png,rawbytes",  # not base64-encoded
+            "data:image/svg+xml;base64,PHN2Zy8+",
+            "image/png;base64,iVBORw0KGgo=",  # no data: prefix
+        ],
+    )
+    def test_non_image_is_rejected(self, value: str):
+        assert _prepare_sender_signature(value) is None
+
+    def test_gif_is_rejected(self):
+        assert _prepare_sender_signature(_image_data_uri("GIF")) is None
+
+    def test_oversized_dimensions_are_rejected(self):
+        """Above the normalizer's bound it would return the raw image unchanged."""
+        assert _prepare_sender_signature(_image_data_uri("PNG", (8001, 1))) is None
+
+
+class TestStripSenderFilledValues:
+    """A signer's payload never carries values for sender-filled fields."""
+
+    _FIELDS = {
+        "sections": [
+            {
+                "fields": [
+                    {"id": "rep_sig", "type": "signature", "filled_by": "sender"},
+                    {"id": "pay_rate", "type": "text", "filled_by": "sender"},
+                    {"id": "refs", "type": "repeatable_group", "filled_by": "sender"},
+                    {"id": "driver_name", "type": "text", "filled_by": "signer"},
+                    {"id": "notes", "type": "text"},
+                ]
+            }
+        ]
+    }
+
+    def test_sender_keys_dropped_signer_keys_kept(self):
+        values = {
+            "rep_sig": "data:image/png;base64,AAAA",
+            "pay_rate": "99",
+            "refs": "x",
+            "refs__count": "1",
+            "refs__0__name": "Forged",
+            "refsextra": "kept",
+            "driver_name": "John",
+            "notes": "n",
+        }
+        _strip_sender_filled_values(values, self._FIELDS)
+        assert values == {"refsextra": "kept", "driver_name": "John", "notes": "n"}
+
+    def test_no_fields_definition_is_noop(self):
+        values = {"rep_sig": "x"}
+        _strip_sender_filled_values(values, None)
+        assert values == {"rep_sig": "x"}
+
+
+class TestDropNonSenderSignatureValues:
+    """Sender-supplied values never land in a signer's signature slot."""
+
+    _FIELDS = {
+        "sections": [
+            {
+                "fields": [
+                    {"id": "rep_sig", "type": "signature", "filled_by": "sender"},
+                    {"id": "driver_sig", "type": "signature", "filled_by": "signer"},
+                    {"id": "driver_init", "type": "initials"},
+                    {"id": "pay_rate", "type": "text", "filled_by": "signer"},
+                ]
+            }
+        ]
+    }
+
+    def test_only_signer_signature_slots_are_dropped(self):
+        values = {
+            "rep_sig": "a",
+            "driver_sig": "b",
+            "driver_init": "c",
+            "pay_rate": "25",
+            "unknown": "d",
+        }
+        assert _drop_non_sender_signature_values(self._FIELDS, values) == {
+            "rep_sig": "a",
+            "pay_rate": "25",
+            "unknown": "d",
+        }
+
+    def test_no_fields_definition_keeps_values(self):
+        values = {"driver_sig": "b"}
+        assert _drop_non_sender_signature_values(None, values) == values

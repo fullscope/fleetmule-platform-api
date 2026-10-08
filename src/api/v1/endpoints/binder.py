@@ -130,6 +130,7 @@ from src.schemas.binder import (
     ShareLinkRead,
 )
 from src.services import binder_service
+from src.services.compliance_rescan import dispatch_compliance_rescan
 from src.utils.filenames import (
     resolve_content_type,
     sanitize_filename,
@@ -980,7 +981,9 @@ async def list_vehicle_binder_documents(
     client: ClientDep,
     vehicle: VehicleDep,
 ) -> Any:
-    """Every slot in this truck's binder — filled, empty, on, and off.
+    """Every slot in this truck's binder — filled, empty, on, and off — with
+    the newest expired copies of each type still on file listed apart, under
+    ``expired_documents``: an old document's id is there, not in ``documents``.
 
     Deliberately not ``get_vehicle_binder``.  That route answers what an
     inspector sees, and a type switched off is simply absent from its answer,
@@ -1016,6 +1019,14 @@ def _slot_payload(slot) -> dict:
         "enabled": slot.enabled,
         "is_overridden": slot.is_overridden,
         "documents": [_slot_document_payload(d) for d in slot.documents],
+        # Both arrive with a fleetmule-core release after the pinned one. Until
+        # then they are null, not empty: an empty list says "no old copy on
+        # file", which is the misreading these fields exist to prevent. Drop
+        # the getattr fallbacks, and the skipif on test_binder.py's
+        # expired-copy test, with the pin bump: while they stand, a rename in
+        # core reads as "not shipped yet".
+        "expired_documents": _expired_payload(getattr(slot, "expired_documents", None)),
+        "expired_document_count": getattr(slot, "expired_document_count", None),
         # The newest document, flattened onto the row. Kept beside the list so
         # the row's own status line — and any client that never learned about
         # multiplicity — reads one document without picking through it.
@@ -1037,6 +1048,10 @@ def _slot_payload(slot) -> dict:
         "files": [_binder_file_payload(f) for f in (newest.files if newest else ())],
         "gap_reason": slot.gap.reason.value if slot.gap else None,
     }
+
+
+def _expired_payload(documents) -> list[dict] | None:
+    return None if documents is None else [_slot_document_payload(d) for d in documents]
 
 
 def _slot_document_payload(document) -> dict:
@@ -1151,6 +1166,15 @@ async def set_binder_documents_enabled_bulk(
     return {"updated": updated}
 
 
+# Multipart, like every other upload here, and that is what makes it reachable
+# from Molly: the agent transport resolves a file field through the surface's
+# own file store, so the bytes travel surface → API without passing through a
+# model. It briefly took base64 in a JSON body instead, on the belief that the
+# agent transport could not drive multipart; it can, and the JSON shape cost
+# more than it bought — a model cannot produce the base64 of a photo it was
+# shown, so the one request this route exists for ("here's a photo of the new
+# cab card for 7943") could not actually be made. ``layer`` is resolved by
+# ``_resolve_binder_target``.
 @router.post(
     "/vehicles/{vehicle_id}/documents",
     response_model=BinderDocumentUploadResult,
@@ -1177,18 +1201,9 @@ async def upload_vehicle_binder_document(
 ) -> Any:
     """Upload one document into this truck's binder.
 
-    Multipart, like every other upload here, and that is what makes it reachable
-    from Molly: the agent transport resolves a file field through the surface's
-    own file store, so the bytes travel surface → API without passing through a
-    model.  It briefly took base64 in a JSON body instead, on the belief that
-    the agent transport could not drive multipart; it can, and the JSON shape
-    cost more than it bought — a model cannot produce the base64 of a photo it
-    was shown, so the one request this route exists for ("here's a photo of the
-    new cab card for 7943") could not actually be made.
-
-    ``layer`` decides which entity the file is filed against — see
-    ``_resolve_binder_target``.  A caller that omits it means the tractor, which
-    is what every caller predating the other three layers meant.
+    ``layer`` decides which entity the file is filed against.  A caller that
+    omits it means the tractor, which is what every caller predating the other
+    three layers meant.
     """
     _require_tractor(vehicle)
     raw = await file.read()
@@ -1216,6 +1231,9 @@ async def upload_vehicle_binder_document(
         notes=notes,
         uploaded_by_id=current_user.id,
     )
+    # A filed document can close the slot's "missing" alert, like any other
+    # document write.
+    dispatch_compliance_rescan(client.id)
     return {
         "document_id": document.id,
         "document_type": document.document_type,
@@ -1230,6 +1248,13 @@ async def upload_vehicle_binder_document(
     }
 
 
+# On the agent surface, because "the shop sent the annual inspections for the
+# whole batch" is the same request whether it is typed into Fleet > Binders or
+# said to Molly, and the per-truck route called forty times is forty chances to
+# stop halfway. The multipart body is no obstacle: the agent transport resolves
+# file fields through the surface's file store. The caller still names every
+# unit, so this widens no scope by itself — see the confirmation rule in the
+# fleet prompt.
 @router.post(
     "/documents/upload",
     response_model=BinderBulkUploadResult,
@@ -1262,21 +1287,13 @@ async def upload_binder_document_bulk(
     The fleet-wide case this exists for is a document that is genuinely the same
     paper on every unit — an annual inspection sheet a shop issued for a batch,
     a carrier-issued lease addendum.  Each truck gets its **own** document row
-    pointing at its own S3 object rather than a shared one, because a binder
+    and its own copy of the file rather than a shared one, because a binder
     document is an artifact of that unit's compliance record and deleting the
     original must not empty forty binders.
 
     Partial success is the normal outcome, not an error: a manager's selection
     may include a unit archived this morning.  Every truck gets a row saying
     what happened to it.
-
-    On the agent surface, because "the shop sent the annual inspections for the
-    whole batch" is the same request whether it is typed into Fleet > Binders or
-    said to Molly, and the per-truck route called forty times is forty chances
-    to stop halfway.  The multipart body is no obstacle: the agent transport
-    resolves file fields through the surface's file store.  The caller still
-    names every unit, so this widens no scope by itself — see the confirmation
-    rule in the fleet prompt.
     """
     parsed = _parse_id_list(vehicle_ids)
     tractors = await _carrier_tractors(db, client=client, vehicle_ids=parsed)
@@ -1390,6 +1407,10 @@ async def upload_binder_document_bulk(
                 "detail": None,
             }
         )
+
+    if uploaded:
+        # One scan covers the carrier, however many trucks were filed.
+        dispatch_compliance_rescan(client.id)
 
     failed = sum(1 for r in results if r["status"] in ("failed", "skipped"))
     logger.info(

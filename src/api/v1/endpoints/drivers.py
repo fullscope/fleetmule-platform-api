@@ -17,8 +17,9 @@ from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
 from fleetmule_core.models.driver import Driver
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
-from fleetmule_core.services import driver_service, fleet_service
+from fleetmule_core.services import driver_archive, driver_service, fleet_service
 from sqlalchemy import func
 from sqlmodel import select
 
@@ -57,6 +58,7 @@ from src.schemas.driver_list import (
 from src.schemas.safety_event import EvaluationResetCreate, EvaluationResetRead
 from src.schemas.vehicle import VehicleAssignmentRead
 from src.services import attribution_read, duplicate_read
+from src.services.archive_fields import fill_archive_fields
 from src.services.termination_followup_service import (
     create_termination_followup_tasks,
 )
@@ -81,7 +83,7 @@ _DRIVER_SORT_COLUMNS: dict[str, Any] = {
     ),
     "first_name": Driver.first_name,
     "last_name": Driver.last_name,
-    "lifecycle_stage": Driver.lifecycle_stage,
+    "status": Driver.status,
     "license_number": Driver.license_number,
     "license_state": Driver.license_state,
     "license_expiry": Driver.license_expiry,
@@ -91,11 +93,10 @@ _DRIVER_SORT_COLUMNS: dict[str, Any] = {
         else {}
     ),
     "date_of_birth": Driver.date_of_birth,
-    "status": Driver.status,
     "driver_type": Driver.driver_type,
     "source": Driver.source,
     "date_of_hire": Driver.date_of_hire,
-    "archived_at": Driver.archived_at,
+    "archived_at": driver_archive.latest_archive_at(),
 }
 _DRIVER_DATE_SORTS = frozenset(
     {"license_expiry", "license_issue_date", "date_of_birth", "date_of_hire"}
@@ -117,8 +118,9 @@ async def list_drivers(
     search: str | None = Query(
         None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
     ),
-    lifecycle_stage: str | None = None,
-    driver_status: str | None = None,
+    # ``status`` on the wire; named apart from fastapi's ``status`` module,
+    # which the error branches below use.
+    driver_status: str | None = Query(None, alias="status"),
     include_archived: bool = False,
     archived_only: bool = False,
     driver_type: str | None = None,
@@ -139,18 +141,16 @@ async def list_drivers(
     - ``clearinghouse_status`` — FMCSA Clearinghouse query status
     - ``mvr_status`` — provider-agnostic MVR screening status
     """
-    from fleetmule_core.models.driver import DriverStatus, LifecycleStage
+    from fleetmule_core.models.driver import DriverStatus
 
     date_filters = dates.service_kwargs()
-    stage_enum = LifecycleStage(lifecycle_stage) if lifecycle_stage else None
     status_enum = DriverStatus(driver_status) if driver_status else None
 
     stmt = await driver_service.list_for_client(
         db,
         client_id=client.id,
         search=search,
-        lifecycle_stage=stage_enum,
-        driver_status=status_enum,
+        status=status_enum,
         include_archived=include_archived,
         archived_only=archived_only,
         driver_type=driver_type,
@@ -211,6 +211,7 @@ async def list_drivers(
             expiry = medical_map.get(d["id"])
             d["dot_medical_expiration"] = expiry
             d["medical_card_status"] = _derive_medical_card_status(expiry)
+        await fill_archive_fields(db, enriched)
         return [DriverListItemExtended.model_validate(d) for d in enriched]
 
     try:
@@ -301,12 +302,14 @@ async def get_driver(
     response_data["current_vehicle_id"] = vehicle_id
     response_data["current_vehicle_unit_number"] = unit_number
     response_data["current_vehicle_role"] = role
+    await fill_archive_fields(db, [response_data])
     detail = DriverDetailRead.model_validate(response_data)
     # Where they came from and what they answered to the carrier's own
     # questions — the same two blocks the candidate profile shows, because a
     # candidate becomes a driver without either changing.
     detail.question_answers = await attribution_read.load_question_answers(db, driver)
     detail.referral = await attribution_read.build_referral_read(db, driver)
+    detail.ssn_on_file = await driver_service.ssn_on_file(db, driver.id)
     return detail
 
 
@@ -438,7 +441,24 @@ async def update_driver(
 
     An explicit null on any of those five clears the stored value, if one is
     stored; omitting the key leaves it alone.
+
+    ``ssn`` goes on the application too, write-only: a blank or null keeps the
+    one on file. Sending one needs hiring permission (403 without it), the
+    same as ordering the MVR it is for.
     """
+    if (driver_in.ssn or "").strip() and not await has_carrier_permission(
+        db, current_user, driver.client_id, "hiring.manage"
+    ):
+        # ``drivers.edit`` is held by driver_ops and molly_agent, neither of
+        # which may write an SSN through the application's own route; this
+        # route must not be the way around that (ENG-1048).
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Entering an SSN needs hiring permission, the same as "
+                "ordering an MVR. Nothing was saved."
+            ),
+        )
     try:
         from fleetmule_core.services.driver_service import CDL_FIELDS, COMPLIANCE_FIELDS
 
@@ -660,7 +680,7 @@ async def archive_driver_post(
     current_user: CurrentUser,
     driver: DriverDep,
 ) -> None:
-    """Soft-delete via POST: sets ``archived_at = utcnow()``."""
+    """Archive via POST: status ``archived``, recorded as an activity."""
     await driver_service.archive_driver(db, actor=current_user, driver=driver)
 
 
@@ -676,7 +696,7 @@ async def archive_driver(
     current_user: CurrentUser,
     driver: DriverDep,
 ) -> None:
-    """Soft-delete via DELETE: sets ``archived_at = utcnow()``."""
+    """Archive via DELETE: status ``archived``, recorded as an activity."""
     await driver_service.archive_driver(db, actor=current_user, driver=driver)
 
 
@@ -693,7 +713,7 @@ async def restore_driver(
     client: ClientDep,
     driver_id: int,
 ) -> Any:
-    """Restore an archived driver by clearing ``archived_at`` and ``archived_reason``."""
+    """Restore an archived driver: back to inactive, or terminated if they were."""
     try:
         driver = await driver_service.find_by_id_for_client(db, driver_id, client.id)
         return await driver_service.restore_driver(
@@ -723,9 +743,9 @@ async def terminate_driver(
     driver: DriverDep,
     terminate_in: DriverTerminateRequest,
 ) -> Any:
-    """Terminate a driver: update status/lifecycle, end active vehicle assignments,
-    optionally send insurance emails and/or a driver-facing termination email, and
-    log activity.
+    """Terminate a driver: set status to terminated, end active vehicle
+    assignments, optionally send insurance emails and/or a driver-facing
+    termination email, and log activity.
 
     Also opens the two closeout tasks a termination always needs — AP/final pay
     and insurance removal. Both are idempotent, so terminating twice does not

@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignSigner,

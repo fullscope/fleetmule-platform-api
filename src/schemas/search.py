@@ -11,7 +11,6 @@ class SearchResultItem(BaseModel):
     title: str
     subtitle: str | None = None
     status: str | None = None
-    lifecycle_stage: str | None = None
     url: str
     archived: bool
     carrier_id: int | None = None

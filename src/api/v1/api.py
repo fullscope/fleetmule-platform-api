@@ -34,6 +34,7 @@ from src.api.v1.endpoints import (
     carrier_billing,
     carrier_memories,
     carriers,
+    chains_outreach,
     claim_pipeline,
     client_users,
     compliance,
@@ -50,6 +51,7 @@ from src.api.v1.endpoints import (
     insurance_contacts,
     integrations,
     integrations_hub,
+    lead_prequal,
     mcp_connectors,
     molly_memories,
     motive_oauth,
@@ -63,6 +65,7 @@ from src.api.v1.endpoints import (
     pev,
     public,
     public_binder,
+    public_uploads,
     research,
     safety_events,
     scheduled_tasks,
@@ -90,6 +93,7 @@ from src.api.v1.endpoints import (
     user_connections,
     user_onboarding,
     users,
+    vehicle_equipment,
     vehicles,
     webhook_motive,
     webhooks,
@@ -366,6 +370,16 @@ api_router.include_router(
     prefix="/carriers/{client_id}/application-questions",
     tags=["candidates"],
 )
+# lead pre-qualification: a carrier's yes/no questions for drivers applying,
+# each with the answer it wants. Untagged for the same reason as the
+# application questions above: the wording every applicant is asked is a
+# recruiter's editorial decision, and the delete is destructive. What an agent
+# needs — how a candidate answered — is on the candidate and driver reads.
+api_router.include_router(
+    lead_prequal.router,
+    prefix="/carriers/{client_id}/lead-prequal",
+    tags=["candidates"],
+)
 # pev: candidate-scoped concern, owned by hiring
 api_router.include_router(
     pev.router,
@@ -408,9 +422,10 @@ api_router.include_router(
     prefix="/esign",
     tags=["esign"],
 )
-# Designer PDF page insert/delete: same prefix as esign.router but no agent:*
-# tag. Overlay remapping is browser-only; exposing this as a Molly tool would
-# let a model rewrite s3_key and silently shift every later placement.
+# Same prefix as esign.router but no agent:* tag. Designer PDF page
+# insert/delete: overlay remapping is browser-only; exposing this as a Molly
+# tool would let a model rewrite s3_key and silently shift every later
+# placement. Package "Download All": a zip, which a tool would read as text.
 api_router.include_router(
     esign_pages_router,
     prefix="/carriers/{client_id}/esign",
@@ -421,6 +436,16 @@ api_router.include_router(
     esign.router,
     prefix="/carriers/{client_id}/esign",
     tags=["esign", "agent:docs_esign"],
+)
+# chains outreach: ahead of vehicles.router, whose ``/{vehicle_id}`` would
+# otherwise take ``/chains-outreach`` and answer 422. Fleet only, unlike the
+# vehicles router: the fleet agent is the one whose prompt teaches these tools,
+# and a sub-agent holding a messaging tool it was never taught is how drivers
+# get texted without anyone meaning to.
+api_router.include_router(
+    chains_outreach.router,
+    prefix="/carriers/{client_id}/vehicles/chains-outreach",
+    tags=["vehicles", "agent:fleet"],
 )
 # vehicles scan: untagged on purpose (see vehicles.scan_router), and mounted
 # ahead of vehicles.router so a POST /{vehicle_id} added there later cannot
@@ -435,6 +460,14 @@ api_router.include_router(
     vehicles.router,
     prefix="/carriers/{client_id}/vehicles",
     tags=["vehicles", "agent:fleet", "agent:driver_ops"],
+)
+# vehicle equipment: a truck's tablets and toll transponders. ``agent:fleet``
+# only, like the binder: fleet already owns the vehicle, and driver_ops reaches
+# vehicles for assignments, which devices have nothing to do with.
+api_router.include_router(
+    vehicle_equipment.router,
+    prefix="/carriers/{client_id}/equipment",
+    tags=["vehicle-equipment", "agent:fleet"],
 )
 # truck binder: the per-truck digital permit book.
 #
@@ -859,6 +892,12 @@ api_router.include_router(public.router, prefix="/public", tags=["public"])
 # that the carrier-scoped binder router does not already expose.
 api_router.include_router(
     public_binder.router, prefix="/public/binder", tags=["public"]
+)
+# Where an MCP client PUTs a file for an upload tool. Unauthenticated by
+# design — the single-use link IS the credential, minted by the MCP
+# ``create_upload_link`` tool. No `agent:*` tag: a model cannot send bytes.
+api_router.include_router(
+    public_uploads.router, prefix="/public/uploads", tags=["public"]
 )
 # The single-use page a state permit portal sign-in is typed into.
 # Unauthenticated by design — the setup token IS the credential, it works once

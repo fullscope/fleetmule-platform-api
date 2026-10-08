@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import pytest
 import pytest_asyncio
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.task import Task, TaskStatus
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel, select
@@ -35,7 +35,7 @@ async def _candidate(db: AsyncSession, carrier_id: int) -> Driver:
         client_id=carrier_id,
         first_name="Dana",
         last_name="Reyes",
-        lifecycle_stage=LifecycleStage.lead,
+        status=DriverStatus.lead,
     )
     await candidate.save(db)
     return candidate
@@ -182,7 +182,7 @@ class TestCandidatesWhoLeaveThePipeline:
         carrier = await _carrier(db, usdot="SW100020")
         candidate = await self._blocked(db, carrier.id)
 
-        candidate.lifecycle_stage = LifecycleStage.active
+        candidate.status = DriverStatus.active
         await candidate.save(db)
         await agent_work_sweep.sync_one_carrier(db, carrier.id)
 
@@ -197,7 +197,7 @@ class TestCandidatesWhoLeaveThePipeline:
         carrier = await _carrier(db, usdot="SW100021")
         candidate = await self._blocked(db, carrier.id)
 
-        candidate.archived_at = datetime.now(UTC)
+        candidate.status = DriverStatus.archived
         await candidate.save(db)
         await agent_work_sweep.sync_one_carrier(db, carrier.id)
 
@@ -218,7 +218,7 @@ class TestCandidatesWhoLeaveThePipeline:
         carrier = await _carrier(db, usdot="SW100022")
         candidate = await self._blocked(db, carrier.id)
 
-        candidate.archived_at = datetime.now(UTC)
+        candidate.status = DriverStatus.archived
         await candidate.save(db)
         await agent_work_sweep.sync_one_carrier(db, carrier.id)
 
@@ -236,7 +236,7 @@ class TestCandidatesWhoLeaveThePipeline:
         carrier = await _carrier(db, usdot="SW100023")
         candidate = await self._blocked(db, carrier.id)
 
-        candidate.archived_at = datetime.now(UTC)
+        candidate.status = DriverStatus.archived
         await candidate.save(db)
         await agent_work_sweep.sync_one_carrier(db, carrier.id, driver_id=candidate.id)
 
@@ -261,7 +261,7 @@ class TestCandidatesWhoLeaveThePipeline:
             task.status = TaskStatus.done
             await task.save(db)
 
-        candidate.archived_at = datetime.now(UTC)
+        candidate.status = DriverStatus.archived
         await candidate.save(db)
         await agent_work_sweep.sync_one_carrier(db, carrier.id, driver_id=candidate.id)
 
@@ -283,7 +283,7 @@ class TestCandidatesWhoLeaveThePipeline:
         leaves = await _candidate(db, carrier.id)
         await agent_work_sweep.sync_one_carrier(db, carrier.id)
 
-        leaves.archived_at = datetime.now(UTC)
+        leaves.status = DriverStatus.archived
         await leaves.save(db)
         await agent_work_sweep.sync_one_carrier(db, carrier.id, driver_id=leaves.id)
 

@@ -8,7 +8,7 @@ rest of the test suite.
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import (
     DriverApplication,
     EmploymentHistory,
@@ -68,7 +68,7 @@ async def _make_driver(db: AsyncSession, client_id: int) -> Driver:
         client_id=client_id,
         first_name="Cleanup",
         last_name="Driver",
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
     )
     await driver.save(db)
     app = DriverApplication(

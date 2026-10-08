@@ -1,0 +1,261 @@
+"""The paid screening routes refuse a licence number the CDL on file contradicts.
+
+ENG-952: a candidate was created with a CDL number typed one digit wrong while
+the CDL image sat on file unread, and a PSP and an MVR were bought on the
+wrong number. fleetmule-core's ``verify_license_against_cdl`` makes the
+refusal; these tests pin what the routes do with it — a 409 naming both
+numbers, nothing ordered, and ``confirm_license_number=true`` as the way
+through.
+
+Skipped whole-module while the pinned fleetmule-core predates the check.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+pytest.importorskip("fleetmule_core.services.screening_license_check")
+
+from fleetmule_core.models.carrier import Carrier as Client  # noqa: E402
+from fleetmule_core.models.document import EntityDocument, EntityType  # noqa: E402
+from fleetmule_core.models.driver import Driver, DriverStatus  # noqa: E402
+from fleetmule_core.models.driver_application import DriverApplication  # noqa: E402
+from fleetmule_core.models.user import User  # noqa: E402
+from fleetmule_core.services.psp_service.base import PspOrderResult  # noqa: E402
+from httpx import AsyncClient  # noqa: E402
+from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
+
+from tests.conftest import give_carrier_access  # noqa: E402
+
+RECORD = "C2615706"  # typed on the record
+ON_CDL = "C2515706"  # read off the CDL image
+
+
+async def _setup(
+    db: AsyncSession, owner: User, *, usdot: str, cdl_number: str | None
+) -> tuple[Client, Driver]:
+    carrier = Client(
+        name="Licence Check Carrier",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+        settings={"default_providers": {"mvr": "starpoint"}},
+    )
+    await carrier.save(db)
+    await give_carrier_access(db, owner, carrier)
+    driver = Driver(
+        client_id=carrier.id,
+        first_name="Kevin",
+        last_name="Erhart",
+        license_number=RECORD,
+        license_state="CA",
+        date_of_birth=date(1963, 7, 7),
+        status=DriverStatus.screening,
+    )
+    await driver.save(db)
+    await DriverApplication(
+        driver_id=driver.id,
+        first_name="Kevin",
+        last_name="Erhart",
+        fcra_consent=True,
+        psp_consent=True,
+        street_address="1 Main St",
+        city="Los Angeles",
+        state_province="CA",
+        zip_postal="90001",
+    ).save(db)
+    if cdl_number is not None:
+        await EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.candidate,
+            entity_id=driver.id,
+            document_type="CDL Front",
+            extracted_data={"license_number": cdl_number},
+        ).save(db)
+    return carrier, driver
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _assert_mismatch(resp, purpose: str) -> None:
+    assert resp.status_code == 409, resp.text
+    detail = resp.json()["detail"]
+    assert detail["code"] == "license_mismatch"
+    assert detail["ordered_license_number"] == RECORD
+    assert detail["from_record"] is True
+    assert detail["cdl_license_number"] == ON_CDL
+    assert isinstance(detail["cdl_document_id"], int)
+    assert purpose in detail["message"]
+
+
+# ---------------------------------------------------------------------------
+# PSP — the route orders straight from the provider, so it asks for the check
+# ---------------------------------------------------------------------------
+
+_PSP_ORDER = PspOrderResult(
+    order_id="T1",
+    status="clear",
+    report_url=None,
+    auth_code=None,
+    inspection_count=0,
+    violation_count=0,
+    crash_count=0,
+    oos_rate=0.0,
+    raw={},
+)
+
+
+def _psp_patches(mock_psp):
+    return (
+        patch(
+            "fleetmule_core.services.psp_service.get_psp_service",
+            return_value=mock_psp,
+        ),
+        patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=MagicMock(upload_file=MagicMock(return_value=True)),
+        ),
+        patch(
+            "fleetmule_core.services.notification_service.notify_screening_complete",
+            new_callable=AsyncMock,
+        ),
+    )
+
+
+class TestRunPspLicenseCheck:
+    @pytest.mark.asyncio
+    async def test_mismatch_is_refused_and_orders_nothing(
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token
+    ):
+        carrier, driver = await _setup(
+            db, admin_user, usdot="LIC952001", cdl_number=ON_CDL
+        )
+        mock_psp = MagicMock(order_psp=AsyncMock(return_value=_PSP_ORDER))
+        p1, p2, p3 = _psp_patches(mock_psp)
+        with p1, p2, p3:
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/run-psp",
+                headers=_auth(admin_token),
+            )
+
+        _assert_mismatch(resp, "PSP report")
+        mock_psp.order_psp.assert_not_called()
+        await db.refresh(driver)
+        assert driver.psp_ordered_at is None
+
+    @pytest.mark.asyncio
+    async def test_confirmed_mismatch_orders(
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token
+    ):
+        carrier, driver = await _setup(
+            db, admin_user, usdot="LIC952002", cdl_number=ON_CDL
+        )
+        mock_psp = MagicMock(order_psp=AsyncMock(return_value=_PSP_ORDER))
+        mock_psp.download_report_pdf = AsyncMock(return_value=None)
+        p1, p2, p3 = _psp_patches(mock_psp)
+        with p1, p2, p3:
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/run-psp",
+                params={"confirm_license_number": "true"},
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 200, resp.text
+        mock_psp.order_psp.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_matching_cdl_orders_without_confirmation(
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token
+    ):
+        carrier, driver = await _setup(
+            db, admin_user, usdot="LIC952003", cdl_number=RECORD
+        )
+        mock_psp = MagicMock(order_psp=AsyncMock(return_value=_PSP_ORDER))
+        mock_psp.download_report_pdf = AsyncMock(return_value=None)
+        p1, p2, p3 = _psp_patches(mock_psp)
+        with p1, p2, p3:
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/run-psp",
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 200, resp.text
+        mock_psp.order_psp.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# MVR — core refuses inside the shared order path; the routes map it
+# ---------------------------------------------------------------------------
+
+
+class _FakeMvrService:
+    def __init__(self):
+        self.order_calls = 0
+
+    def is_configured(self):
+        return True
+
+    async def order_mvr(self, driver, ssn=None, options=None):
+        self.order_calls += 1
+        return SimpleNamespace(applicant_id="A1", order_id="O1")
+
+
+@pytest.fixture()
+def fake_mvr(monkeypatch):
+    service = _FakeMvrService()
+
+    async def _build(db_arg, client_id_arg, **kwargs):
+        return service
+
+    monkeypatch.setattr(
+        "fleetmule_core.services.mvr_service.starpoint_provider"
+        ".build_starpoint_mvr_service",
+        _build,
+    )
+    return service
+
+
+#: Each route with a USDOT number of its own, since every test makes a carrier.
+_MVR_ROUTES = {"mvr/starpoint/order": "LIC952100", "run-mvr": "LIC952200"}
+
+
+@pytest.mark.parametrize("route", list(_MVR_ROUTES), ids=["starpoint", "run-mvr"])
+class TestMvrLicenseCheck:
+    @pytest.mark.asyncio
+    async def test_mismatch_is_refused_and_orders_nothing(
+        self, client, db, admin_user, admin_token, fake_mvr, route
+    ):
+        carrier, driver = await _setup(
+            db, admin_user, usdot=_MVR_ROUTES[route], cdl_number=ON_CDL
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/{route}",
+            headers=_auth(admin_token),
+        )
+
+        _assert_mismatch(resp, "MVR")
+        assert fake_mvr.order_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_confirmation_reaches_the_order(
+        self, client, db, admin_user, admin_token, fake_mvr, route
+    ):
+        carrier, driver = await _setup(
+            db, admin_user, usdot=_MVR_ROUTES[route] + "1", cdl_number=ON_CDL
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/{route}",
+            params={"confirm_license_number": "true"},
+            headers=_auth(admin_token),
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert fake_mvr.order_calls == 1

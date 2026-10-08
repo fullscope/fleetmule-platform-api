@@ -1,9 +1,9 @@
-"""A record route resolves its id whatever lifecycle stage the row is in.
+"""A record route resolves its id whatever status the row is in.
 
 Candidates and drivers are one ``drivers`` table reached through two route
 families, and each family's dependency names only the id its own path carries
 (``src/api/deps.py``). That split is of parameter names alone: neither
-dependency reads ``lifecycle_stage``, so the hiring routes still reach someone
+dependency reads ``status``, so the hiring routes still reach someone
 who has already been hired, and the driver routes still reach a lead.
 
 It is the premise the rest of ENG-848's fix rests on. One dependency used to
@@ -22,7 +22,7 @@ somebody added — so the rule is pinned here rather than left to the comment in
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.services.hiring_service import PIPELINE_STAGES
@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 #: Everyone out the other side of hiring — hired, gone quiet, or gone. Derived
 #: from the stages the hiring module itself calls the pipeline, so a stage added
 #: later lands in one group or the other instead of going unexamined.
-PAST_PIPELINE_STAGES = tuple(s for s in LifecycleStage if s not in PIPELINE_STAGES)
+PAST_PIPELINE_STAGES = tuple(s for s in DriverStatus if s not in PIPELINE_STAGES)
 
 
 async def _carrier(db: AsyncSession, *, usdot: str, user: User | None = None) -> Client:
@@ -52,12 +52,12 @@ async def _carrier(db: AsyncSession, *, usdot: str, user: User | None = None) ->
     return carrier
 
 
-async def _person(db: AsyncSession, carrier: Client, stage: LifecycleStage) -> Driver:
+async def _person(db: AsyncSession, carrier: Client, stage: DriverStatus) -> Driver:
     person = Driver(
         client_id=carrier.id,
         first_name="Stage",
         last_name=stage.value.title(),
-        lifecycle_stage=stage,
+        status=stage,
     )
     await person.save(db)
     return person
@@ -76,7 +76,7 @@ class TestARecordRouteResolvesEitherSideOfHiring:
     @pytest.mark.parametrize("stage", PAST_PIPELINE_STAGES, ids=lambda s: s.value)
     async def test_a_candidate_route_resolves_someone_past_the_pipeline(
         self,
-        stage: LifecycleStage,
+        stage: DriverStatus,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
@@ -100,7 +100,7 @@ class TestARecordRouteResolvesEitherSideOfHiring:
     @pytest.mark.parametrize("stage", PIPELINE_STAGES, ids=lambda s: s.value)
     async def test_a_driver_route_resolves_someone_still_in_the_pipeline(
         self,
-        stage: LifecycleStage,
+        stage: DriverStatus,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
@@ -138,7 +138,7 @@ class TestARecordRouteResolvesEitherSideOfHiring:
         from src.api.v1.endpoints import candidates as candidates_endpoint
 
         carrier = await _carrier(db, usdot="LS5-hired", user=admin_user)
-        hired = await _person(db, carrier, LifecycleStage.active)
+        hired = await _person(db, carrier, DriverStatus.active)
         hired.email = "hired@example.com"
         await hired.save(db)
 
@@ -179,7 +179,7 @@ class TestARecordRouteResolvesEitherSideOfHiring:
         over a dependency that had stopped scoping to the carrier at all."""
         mine = await _carrier(db, usdot=f"LS3-{family}"[:20], user=admin_user)
         theirs = await _carrier(db, usdot=f"LS4-{family}"[:20])
-        outsider = await _person(db, theirs, LifecycleStage.active)
+        outsider = await _person(db, theirs, DriverStatus.active)
 
         resp = await client.get(
             f"/api/v1/carriers/{mine.id}/{family}/{outsider.id}",

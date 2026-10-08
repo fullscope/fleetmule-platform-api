@@ -785,6 +785,39 @@ class DrivingExperienceRead(DrivingExperienceCreate):
     id: int
 
 
+class PortalProgressRead(BaseModel):
+    """How far a driver portal applicant has got, before they apply (ENG-924).
+
+    Which questions they have answered — never the answers, which stay on
+    the driver's own profile until they sign and submit. ``fields`` uses this
+    schema's field names (``ssn_last_four`` for the SSN). A question asked
+    only after a "yes" is never listed: its gate question stands for it, and
+    counts as answered once it is answered and, if "yes", followed up.
+    Violations and accidents are not reported at all.
+    """
+
+    progress: int = Field(
+        description="The percentage the driver portal shows the driver (0-100)."
+    )
+    fields: dict[str, bool] = Field(
+        default_factory=dict,
+        description="Application field -> whether the driver has answered it.",
+    )
+    employment_history: bool = Field(
+        default=False, description="Whether the employment history is complete."
+    )
+    address_history: bool = Field(
+        default=False,
+        description="Whether the address history is complete or not required.",
+    )
+    started_at: datetime | None = Field(
+        default=None, description="When the driver first opened the apply link."
+    )
+    updated_at: datetime | None = Field(
+        default=None, description="When the progress last changed."
+    )
+
+
 class DriverApplicationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -962,6 +995,9 @@ class DriverApplicationRead(BaseModel):
     accidents: list[AccidentRead] = []
     unemployment_periods: list[UnemploymentPeriodRead] = []
     driving_experience: list[DrivingExperienceRead] = []
+
+    # Filled in on the driver portal but not yet submitted; None otherwise.
+    portal_progress: PortalProgressRead | None = None
 
 
 class DriverApplicationUpdate(BaseModel):

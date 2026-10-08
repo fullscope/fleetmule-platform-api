@@ -526,7 +526,7 @@ class TestAutoAdvanceSettingsRoundTrip:
         admin_user: User,
         admin_token: str,
     ):
-        """PATCH with a rules value that is not a valid LifecycleStage returns 422."""
+        """PATCH with a rules value that is not a valid DriverStatus returns 422."""
         carrier = await _make_carrier(db, usdot="7900003")
         await _give_carrier_access(db, admin_user, carrier)
 

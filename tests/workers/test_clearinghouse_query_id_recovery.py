@@ -182,7 +182,7 @@ class TestConsentPollBackfillsMissingQueryId:
         driver.last_name = "Gastelum"
         driver.license_number = "B-1234567"
         driver.clearinghouse_query_id = query_id
-        driver.lifecycle_stage = None
+        driver.status = None
         driver.save = AsyncMock()
         return driver
 

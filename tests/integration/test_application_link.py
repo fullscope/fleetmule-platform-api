@@ -18,7 +18,7 @@ import pytest
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, HiringSource, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus, HiringSource
 from fleetmule_core.models.driver_profile import DriverAccount
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -136,7 +136,7 @@ class TestInviteUsesTheCarrierApplyLink:
             last_name="Lovelace",
             email="ada@example.com",
             phone="+12025550111",
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
             application_token="per-candidate-token-that-must-not-be-used",
         )
         await candidate.save(db)
@@ -190,7 +190,7 @@ class TestInviteUsesTheCarrierApplyLink:
             first_name="Grace",
             last_name="Hopper",
             email="grace@example.com",
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
         )
         await candidate.save(db)
 
@@ -237,7 +237,7 @@ class TestInviteUsesTheCarrierApplyLink:
             first_name="Alan",
             last_name="Turing",
             email="alan@example.com",
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
         )
         await candidate.save(db)
 
@@ -607,7 +607,7 @@ class TestPublicStartUniversalApplication:
         assert driver.last_name == "Doe"
         assert driver.email == "john.doe@example.com"
         assert driver.phone == "+15551234567"
-        assert driver.lifecycle_stage == LifecycleStage.lead
+        assert driver.status == DriverStatus.lead
         assert driver.source == HiringSource.universal_link
         assert driver.client_id == carrier.id
         assert driver.application_link_last_sent_at is not None
@@ -717,7 +717,7 @@ class TestPublicStartUniversalApplication:
             first_name="Existing",
             last_name="Candidate",
             email="dup@example.com",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await existing.save(db)
 

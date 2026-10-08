@@ -77,6 +77,19 @@ class TestRunComplianceScanTask:
             == "src.workers.tasks.driver_post_save.run_compliance_scan"
         )
 
+    def test_task_name_is_the_one_fleetmule_core_enqueues(self):
+        """fleetmule-core enqueues this scan by name from the chat tools that
+        file documents (ENG-928). A name that drifts here is accepted by the
+        broker and never run, with nothing raised on either side."""
+        from fleetmule_core.workers import dispatch
+
+        from src.workers.tasks.driver_post_save import run_compliance_scan
+
+        enqueued = getattr(dispatch, "COMPLIANCE_SCAN_TASK_NAME", None)
+        if enqueued is None:
+            pytest.skip("the pinned fleetmule-core enqueues no compliance scan")
+        assert run_compliance_scan.name == enqueued
+
     def test_task_max_retries(self):
         """Task must be configured with max_retries=2."""
         from src.workers.tasks.driver_post_save import run_compliance_scan

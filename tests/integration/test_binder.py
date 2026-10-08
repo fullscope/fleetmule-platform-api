@@ -39,6 +39,7 @@ from fleetmule_core.rbac.carrier_role_service import (
     auto_assign_carrier_owner,
 )
 from fleetmule_core.schemas.truck_binder import SETTINGS_KEY
+from fleetmule_core.services.binder import BinderSlot
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -1458,6 +1459,99 @@ class TestBinderDocumentConfiguration:
         assert row["gap_reason"] is None
 
     @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not hasattr(BinderSlot, "expired_documents"),
+        reason="the pinned fleetmule-core lists no expired copies on a slot",
+    )
+    async def test_vehicle_documents_row_lists_the_expired_copy_apart(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """ENG-928: asked to retire the old cab card, the agent retyped the new
+        one — the only id the row showed it."""
+        carrier = await _make_carrier(db, admin_user, "BD000128")
+        tractor = await _make_vehicle(db, carrier.id, "0070")
+        irp = "IRP apportioned registration cab card"
+        old = await _make_doc(
+            db,
+            client_id=carrier.id,
+            entity_type=EntityType.vehicle,
+            entity_id=tractor.id,
+            document_type=irp,
+            expiry=datetime.now(UTC) - timedelta(days=1),
+            status=DocumentStatus.expired,
+        )
+        new = await _make_doc(
+            db,
+            client_id=carrier.id,
+            entity_type=EntityType.vehicle,
+            entity_id=tractor.id,
+            document_type=irp,
+            expiry=datetime.now(UTC) + timedelta(days=364),
+            status=DocumentStatus.pending_review,
+        )
+
+        r = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200
+        row = next(d for d in r.json()["documents"] if d["document_type"] == irp)
+        assert [d["document_id"] for d in row["documents"]] == [new.id]
+        assert [d["document_id"] for d in row["expired_documents"]] == [old.id]
+        assert row["expired_document_count"] == 1
+        assert row["expired_documents"][0]["is_current"] is False
+        assert row["expired_documents"][0]["files"][0]["filename"] == f"{irp}.pdf"
+
+    def test_a_slot_payload_serializes_its_expired_copies(self):
+        """This repo's half, run at any core pin against a stand-in slot."""
+        from types import SimpleNamespace
+
+        from fleetmule_core.services.binder import BinderLayer
+        from fleetmule_core.services.binder.composition import BinderDocument
+
+        from src.api.v1.endpoints.binder import _slot_payload
+
+        expired = BinderDocument(
+            document_id=70375,
+            document_type="IRP apportioned registration cab card",
+            display_name="IRP apportioned registration cab card",
+            layer=BinderLayer.truck,
+            status=DocumentStatus.expired,
+            issue_date=None,
+            expiry_date=datetime(2026, 9, 30, tzinfo=UTC),
+            is_pending_review=False,
+            files=(),
+            is_current=False,
+        )
+        slot = SimpleNamespace(
+            document_type=expired.document_type,
+            display_name=expired.display_name,
+            layer=BinderLayer.truck,
+            enabled=True,
+            is_overridden=False,
+            documents=(),
+            document=None,
+            gap=None,
+            expired_documents=(expired,),
+            expired_document_count=9,
+        )
+        payload = _slot_payload(slot)
+        assert [d["document_id"] for d in payload["expired_documents"]] == [70375]
+        assert payload["expired_document_count"] == 9
+        assert payload["expired_documents"][0]["status"] == "expired"
+
+        # A slot with nothing expired lists nothing, and says so.
+        slot.expired_documents, slot.expired_document_count = (), 0
+        assert _slot_payload(slot)["expired_documents"] == []
+        assert _slot_payload(slot)["expired_document_count"] == 0
+
+        # A core without the fields answers "unknown", never "none on file",
+        # and does not fail the route.
+        del slot.expired_documents, slot.expired_document_count
+        assert _slot_payload(slot)["expired_documents"] is None
+        assert _slot_payload(slot)["expired_document_count"] is None
+
+    @pytest.mark.asyncio
     async def test_every_document_of_a_type_is_downloadable(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
@@ -1917,6 +2011,70 @@ class TestBinderUploadLayers:
         assert body["failed"] == 0
         ids = {o["document_id"] for o in body["results"]}
         assert len(ids) == 2
+
+    @pytest.mark.asyncio
+    async def test_filing_into_a_binder_rescans_the_carriers_alerts(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A binder upload is a document write like any other: the slot's
+        "missing" alert has to be re-evaluated once the file lands (ENG-928)."""
+        carrier = await _make_carrier(db, admin_user, "BD000194")
+        tractor = await _make_vehicle(db, carrier.id, "9094")
+
+        with (
+            patch(
+                "src.api.v1.endpoints.binder.get_s3_service",
+                return_value=self._s3(),
+            ),
+            patch("src.workers.tasks.driver_post_save.run_compliance_scan") as scan,
+        ):
+            r = await client.post(
+                f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+                headers=_auth(admin_token),
+                files={"file": ("cab.pdf", b"fakepdf", "application/pdf")},
+                data={"document_type": "IRP apportioned registration cab card"},
+            )
+
+        assert r.status_code == 201, r.text
+        scan.delay.assert_called_once_with(carrier.id)
+
+    @pytest.mark.asyncio
+    async def test_a_bulk_filing_rescans_once_and_only_when_something_landed(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, "BD000195")
+        first = await _make_vehicle(db, carrier.id, "9095")
+        second = await _make_vehicle(db, carrier.id, "9096")
+
+        async def _bulk(vehicle_ids: str):
+            with (
+                patch(
+                    "src.api.v1.endpoints.binder.get_s3_service",
+                    return_value=self._s3(),
+                ),
+                patch("src.workers.tasks.driver_post_save.run_compliance_scan") as scan,
+            ):
+                r = await client.post(
+                    f"/api/v1/carriers/{carrier.id}/binder/documents/upload",
+                    headers=_auth(admin_token),
+                    files={"file": ("lease.pdf", b"fakepdf", "application/pdf")},
+                    data={
+                        "document_type": "Lease agreement",
+                        "vehicle_ids": vehicle_ids,
+                    },
+                )
+            assert r.status_code == 201, r.text
+            return r.json(), scan
+
+        body, scan = await _bulk(f"{first.id},{second.id}")
+        assert body["uploaded"] == 2
+        scan.delay.assert_called_once_with(carrier.id)
+
+        # Nothing filed — an id that is not this carrier's tractor — nothing
+        # changed, so nothing to rescan.
+        body, scan = await _bulk("999999")
+        assert body["uploaded"] == 0
+        scan.delay.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_driver_layer_without_an_assigned_driver_is_refused(

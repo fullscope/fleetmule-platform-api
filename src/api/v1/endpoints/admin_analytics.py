@@ -2,7 +2,7 @@
 
 Mounted at:
 - ``/api/v1/admin/analytics/overview``       — enhanced platform-wide metrics
-- ``/api/v1/admin/analytics/driver-pipeline`` — driver counts by lifecycle stage
+- ``/api/v1/admin/analytics/driver-pipeline`` — driver counts by status
 - ``/api/v1/admin/analytics/compliance-summary`` — FMCSA aggregate metrics
 - ``/api/v1/admin/analytics/growth``          — monthly time-series growth data
 - ``/api/v1/admin/analytics/recent-activity`` — last 20 audit log entries
@@ -19,7 +19,7 @@ import structlog
 from fastapi import APIRouter, Query
 from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
 from fleetmule_core.models.fmcsa import FmcsaCrash, FmcsaInspection, FmcsaViolation
 from fleetmule_core.models.user import User
 from sqlalchemy import distinct, extract, func
@@ -40,16 +40,16 @@ log = structlog.get_logger()
 
 router = APIRouter()
 
-# Canonical ordering for lifecycle stages in the pipeline view
+# Canonical ordering for statuses in the pipeline view
 _STAGE_ORDER: list[str] = [
-    LifecycleStage.lead,
-    LifecycleStage.screening,
-    LifecycleStage.background_check,
-    LifecycleStage.offer,
-    LifecycleStage.onboarding,
-    LifecycleStage.active,
-    LifecycleStage.inactive,
-    LifecycleStage.terminated,
+    DriverStatus.lead,
+    DriverStatus.screening,
+    DriverStatus.background_check,
+    DriverStatus.offer,
+    DriverStatus.onboarding,
+    DriverStatus.active,
+    DriverStatus.inactive,
+    DriverStatus.terminated,
 ]
 
 
@@ -75,8 +75,7 @@ async def get_analytics_overview(
         select(func.count())
         .select_from(Driver)
         .where(
-            Driver.lifecycle_stage == LifecycleStage.active,
-            Driver.archived_at.is_(None),
+            Driver.status == DriverStatus.active,
         )
     )
     active_vehicles_stmt = (
@@ -143,16 +142,16 @@ async def get_driver_pipeline(
     db: AsyncSessionDep,
     current_user: SuperAdminUser,
 ) -> Any:
-    """Return non-archived driver counts grouped by lifecycle stage (super_admin only).
+    """Return non-archived driver counts grouped by status (super_admin only).
 
     Stages are returned in canonical hiring-pipeline order:
     lead → screening → background_check → offer → onboarding →
     active → inactive → terminated
     """
     stmt = (
-        select(Driver.lifecycle_stage, func.count().label("cnt"))
-        .where(Driver.archived_at.is_(None))
-        .group_by(Driver.lifecycle_stage)
+        select(Driver.status, func.count().label("cnt"))
+        .where(Driver.status != DriverStatus.archived)
+        .group_by(Driver.status)
     )
     rows = (await db.execute(stmt)).all()
 

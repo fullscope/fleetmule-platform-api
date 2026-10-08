@@ -20,13 +20,13 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import (
     Driver,
     DriverStatus,
-    LifecycleStage,
     Vehicle,
     VehicleStatus,
     VehicleType,
 )
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.services import driver_archive
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,15 +61,14 @@ async def _make_active_driver(
         first_name=f"MoM{suffix}",
         last_name="Driver",
         email=f"mom{suffix}@example.com",
-        status=status,
         driver_type="company",
-        lifecycle_stage=LifecycleStage.active
-        if status == DriverStatus.active
-        else LifecycleStage.terminated,
         moved_to_active_at=moved_to_active_at,
-        archived_at=archived_at,
+        status=status,
     )
     await driver.save(db)
+    if archived_at is not None:
+        await driver_archive.archive(db, driver=driver, actor=None, now=archived_at)
+        await driver.save(db)
     return driver
 
 
@@ -348,7 +347,7 @@ class TestCountsMoMResponse:
         admin_user: User,
         admin_token: str,
     ):
-        """A candidate is ``status == active`` from creation; it is not a driver."""
+        """A candidate is not a driver, whatever stage of hiring it is in."""
         carrier = await _make_carrier(db, usdot="7720018")
         await _give_access(db, admin_user, carrier)
         await _make_active_driver(db, carrier, suffix="d1")
@@ -356,8 +355,7 @@ class TestCountsMoMResponse:
             client_id=carrier.id,
             first_name="MoMlead",
             last_name="Candidate",
-            status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
         )
         await candidate.save(db)
 
@@ -387,13 +385,12 @@ class TestCountsMoMResponse:
         await _make_active_driver(
             db, carrier, suffix="m4", archived_at=datetime.now(UTC)
         )
-        for stage in (LifecycleStage.lead, LifecycleStage.screening):
+        for stage in (DriverStatus.lead, DriverStatus.screening):
             await Driver(
                 client_id=carrier.id,
                 first_name=f"MoM{stage}",
                 last_name="Candidate",
-                status=DriverStatus.active,
-                lifecycle_stage=stage,
+                status=stage,
             ).save(db)
         headers = {"Authorization": f"Bearer {admin_token}"}
 

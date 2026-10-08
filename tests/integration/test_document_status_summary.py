@@ -8,7 +8,6 @@ from fleetmule_core.models.document import DocumentStatus, EntityDocument
 from fleetmule_core.models.driver import (
     Driver,
     DriverStatus,
-    LifecycleStage,
     Vehicle,
     VehicleStatus,
     VehicleType,
@@ -86,7 +85,6 @@ class TestDocumentStatusSummaryEndpoint:
             first_name="Ana",
             last_name="Reyes",
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)
         await EntityDocument(

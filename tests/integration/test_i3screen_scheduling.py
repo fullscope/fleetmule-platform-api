@@ -21,7 +21,7 @@ from fleetmule_core.integrations.i3screen.scheduling import (
 )
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
@@ -84,7 +84,7 @@ async def _make_candidate(
         license_number="DL999888",
         license_state="CO",
         date_of_birth=date(1990, 4, 1),
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
         drug_test_status="pending" if notes else None,
         drug_test_notes=notes,
     )

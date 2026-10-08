@@ -44,6 +44,9 @@ class DriverDetailRead(DriverRead):
     question_answers: list[CandidateQuestionAnswerRead] = Field(default_factory=list)
     #: Where they came from. Null when the apply link carried no tags.
     referral: CandidateReferralRead | None = None
+    #: Whether an SSN is on file — never the number, which is write-only
+    #: (``ssn`` on the update). The edit form shows this in its place.
+    ssn_on_file: bool = False
 
 
 class PossibleDuplicateRead(BaseModel):
@@ -60,7 +63,6 @@ class PossibleDuplicateRead(BaseModel):
     last_name: str
     email: str | None = None
     license_number: str | None = None
-    lifecycle_stage: str | None = None
     status: str | None = None
     created_at: datetime | None = None
     #: Stable keys explaining the match: ``driver_account``, ``email``,

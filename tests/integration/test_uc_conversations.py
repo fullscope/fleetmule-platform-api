@@ -398,6 +398,105 @@ class TestListConversations:
         assert phone_resp.status_code == 200
         assert len(phone_resp.json()) == 1
 
+    async def test_list_conversations_filter_by_message_channel(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """?channel_type= also takes a single message channel — what the list's
+        SMS and Calls chips send — so "sms" no longer includes calls."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        sms_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, sms_conv.id, inbox.id, channel_type="sms")
+        call_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, call_conv.id, inbox.id, channel_type="phone_call")
+        headers = {"Authorization": f"Bearer {token}"}
+
+        for channel_type, expected in (
+            ("sms", sms_conv.id),
+            ("phone_call", call_conv.id),
+        ):
+            params = {"channel_type": channel_type}
+            resp = await ac.get(BASE + "/", params=params, headers=headers)
+            assert resp.status_code == 200
+            assert [row["id"] for row in resp.json()] == [expected]
+
+            counts = await ac.get(BASE + "/counts", params=params, headers=headers)
+            assert counts.status_code == 200
+            assert counts.json()["all"] == 1
+
+    async def test_archived_filter_splits_archive_from_the_open_views(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """?archived=true is the Archive view (archived + legacy resolved);
+        ?archived=false is every other view; omitted lists every status."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        convs = {
+            status: await _make_conversation(db, inbox.id, contact.id, status=status)
+            for status in ("open", "pending", "archived", "resolved")
+        }
+        headers = {"Authorization": f"Bearer {token}"}
+
+        for archived, statuses in (
+            ("true", {"archived", "resolved"}),
+            ("false", {"open", "pending"}),
+            (None, {"open", "pending", "archived", "resolved"}),
+        ):
+            params = {"archived": archived} if archived else {}
+            resp = await ac.get(BASE + "/", params=params, headers=headers)
+            assert resp.status_code == 200
+            assert {row["id"] for row in resp.json()} == {convs[s].id for s in statuses}
+
+            counts = await ac.get(BASE + "/counts", params=params, headers=headers)
+            assert counts.status_code == 200
+            assert counts.json()["all"] == len(statuses)
+
+    async def test_unread_only_lists_conversations_with_unseen_messages(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User, test_user: User
+    ):
+        """?unread_only=true keeps exactly the conversations whose unread_count
+        is above zero for the caller — another user's read state is ignored."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        # SQLite has no tz support; store naive UTC like the read endpoint tests.
+        now = datetime.now(UTC).replace(tzinfo=None)
+
+        async def conv_with_message(seen_at: datetime | None, user: User = admin_user):
+            conv = await _make_conversation(db, inbox.id, contact.id)
+            await _make_message(db, conv.id, inbox.id)
+            if seen_at is not None:
+                await UcConversationParticipant(
+                    user_id=user.id, conversation_id=conv.id, last_seen_at=seen_at
+                ).save(db)
+            return conv
+
+        never_opened = await conv_with_message(None)
+        newer_message = await conv_with_message(now - timedelta(hours=1))
+        await conv_with_message(now + timedelta(hours=1))  # seen
+        seen_by_someone_else = await conv_with_message(
+            now + timedelta(hours=1), user=test_user
+        )
+        await _make_conversation(db, inbox.id, contact.id)  # no messages
+        headers = {"Authorization": f"Bearer {token}"}
+        params = {"unread_only": "true"}
+
+        resp = await ac.get(BASE + "/", params=params, headers=headers)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert {row["id"] for row in data} == {
+            never_opened.id,
+            newer_message.id,
+            seen_by_someone_else.id,
+        }
+        assert all(row["unread_count"] > 0 for row in data)
+
+        counts = await ac.get(BASE + "/counts", params=params, headers=headers)
+        assert counts.status_code == 200
+        assert counts.json()["all"] == 3
+
     async def test_search_matches_contact_name_email_and_phone(
         self, uc_client: tuple, db: AsyncSession
     ):

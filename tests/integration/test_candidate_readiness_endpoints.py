@@ -10,7 +10,7 @@ import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -64,7 +64,7 @@ async def _make_candidate(db: AsyncSession, carrier_id: int, **overrides) -> Dri
         "client_id": carrier_id,
         "first_name": "Ready",
         "last_name": "Candidate",
-        "lifecycle_stage": LifecycleStage.lead,
+        "status": DriverStatus.lead,
     }
     fields.update(overrides)
     candidate = Driver(**fields)
@@ -356,10 +356,10 @@ class TestListing:
         await _join_as_owner(db, admin_user, carrier)
         live = await _make_candidate(db, carrier.id, first_name="Live")
         archived = await _make_candidate(db, carrier.id, first_name="Archived")
-        archived.archived_at = datetime.now(UTC)
+        archived.status = DriverStatus.archived
         await archived.save(db)
         hired = await _make_candidate(
-            db, carrier.id, first_name="Hired", lifecycle_stage=LifecycleStage.active
+            db, carrier.id, first_name="Hired", status=DriverStatus.active
         )
 
         resp = await client.get(

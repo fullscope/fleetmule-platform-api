@@ -25,7 +25,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.fmcsa import FmcsaInspection
 from fleetmule_core.models.user import User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -98,9 +98,8 @@ async def _make_driver(
         client_id=client_id,
         first_name="Road",
         last_name="Driver",
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.archived if archived else DriverStatus.screening,
         safety_score_roadside_inspection=score,
-        archived_at=datetime.now(UTC) if archived else None,
     )
     await driver.save(db)
     return driver

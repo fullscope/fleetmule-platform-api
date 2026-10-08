@@ -99,6 +99,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.permit_retry.process_permit_retries",
         "schedule": 120.0,
     },
+    "sweep-mcp-uploads": {
+        # Delete files MCP clients staged for an upload tool and never filed,
+        # once their one-hour link has expired. Hourly, so a deploy resetting
+        # the countdown delays the cleanup by one pass.
+        "task": "src.workers.tasks.mcp_uploads.sweep_mcp_uploads",
+        "schedule": 3600.0,
+    },
     "sweep-document-exports": {
         # Delete export zips past their download window. Hourly against a 24h
         # retention, so a deploy resetting the countdown costs one pass.
@@ -326,6 +333,7 @@ app.conf.include = [
     "src.workers.tasks.clearinghouse_browser",
     "src.workers.tasks.permit_automation",
     "src.workers.tasks.irp_extraction",
+    "src.workers.tasks.cdl_extraction",
     "src.workers.tasks.permit_renewal",
     "src.workers.tasks.permit_sync",
     "src.workers.tasks.permit_poll",
@@ -345,6 +353,8 @@ app.conf.include = [
     "src.workers.tasks.notification_dispatch",
     # Carrier document export zips (built on request, swept hourly)
     "src.workers.tasks.document_export",
+    # Files staged by MCP clients for upload tools (swept hourly)
+    "src.workers.tasks.mcp_uploads",
     # Deferred post-save work triggered by driver updates
     "src.workers.tasks.agent_work_sweep",
     "src.workers.tasks.driver_post_save",
@@ -385,6 +395,8 @@ app.conf.include = [
     "src.workers.tasks.quest_sites",
     # Fleet — daily seasonal winter-chain chase (team summary + driver nudge)
     "src.workers.tasks.chains_chase",
+    # Fleet — read a driver's reply to an on-demand winter-chain question
+    "src.workers.tasks.chains_outreach",
     # Prompt evolution — daily telemetry analysis + proposal drafting
     "src.workers.tasks.prompt_evolution_pass",
     # StarPoint MVR polling — pure httpx, no browser, so it stays on the
@@ -533,6 +545,11 @@ def init_worker_compliance_channel(**_kwargs):
     if not settings.UNIFIEDCHAT_ENABLED:
         return
 
-    from src.services.unifiedchat_service import compliance_channel
+    from src.services.unifiedchat_service import (
+        compliance_channel,
+        driver_outreach_channel,
+    )
 
     compliance_channel.register()
+    # Molly's scheduled runs execute here, and they can start a chain outreach.
+    driver_outreach_channel.register()

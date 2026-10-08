@@ -99,6 +99,21 @@ class EmailOAuthError(Exception):
     """Raised when a provider is unconfigured, or a grant/refresh fails."""
 
 
+class EmailOAuthReconnectRequired(EmailOAuthError):
+    """The mailbox's grant is gone; only a fresh consent brings it back.
+
+    Raised when the provider refuses the stored refresh token (revoked at the
+    account, expired, password changed, consent withdrawn) or none is stored.
+    Retrying can't help, so senders report it as "reconnect the mailbox"
+    rather than as a generic delivery failure.
+    """
+
+
+# OAuth ``error`` codes that mean the stored grant itself is dead, as opposed
+# to a misconfigured OAuth app (``invalid_client``) or a provider outage.
+_RECONNECT_ERROR_CODES = frozenset({"invalid_grant", "consent_required"})
+
+
 @dataclass(frozen=True)
 class EmailOAuthProvider:
     """Static description of a supported mail provider's OAuth endpoints.
@@ -370,7 +385,12 @@ def _parse_token_response(response: httpx.Response) -> dict[str, Any]:
         except ValueError:
             code = ""
         detail = f" — {code}" if code else ""
-        raise EmailOAuthError(
+        error_cls = (
+            EmailOAuthReconnectRequired
+            if code in _RECONNECT_ERROR_CODES
+            else EmailOAuthError
+        )
+        raise error_cls(
             f"Mail provider rejected the token request ({response.status_code}){detail}"
         )
     payload = response.json()
@@ -523,7 +543,7 @@ def ensure_access_token(inbox: UcInbox) -> tuple[str, bool]:
 
     refresh_token = decrypt_secret(cfg.get("oauth_refresh_token_encrypted"))
     if not refresh_token:
-        raise EmailOAuthError(
+        raise EmailOAuthReconnectRequired(
             "Mailbox connection has no refresh token — reconnect the mailbox"
         )
 
@@ -568,6 +588,7 @@ __all__ = [
     "PROVIDER_MICROSOFT",
     "EmailOAuthError",
     "EmailOAuthProvider",
+    "EmailOAuthReconnectRequired",
     "account_email_from_tokens",
     "available_providers",
     "build_authorization_url",

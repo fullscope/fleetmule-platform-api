@@ -48,7 +48,7 @@ async def entity_names(
         # would protect nothing while making the rollup less useful. If that
         # route ever grows a gate, this is the second place that has to know.
         #
-        # Candidates are Driver rows in an earlier lifecycle stage — the same
+        # Candidates are Driver rows in an earlier status — the same
         # table, so the same lookup answers both.
         rows = await db.exec(
             select(Driver.id, Driver.first_name, Driver.last_name).where(

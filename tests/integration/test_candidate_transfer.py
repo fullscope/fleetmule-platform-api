@@ -12,13 +12,14 @@ from fleetmule_core.models.document import (
     EntityDocumentFile,
     EntityType,
 )
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
 )
+from fleetmule_core.services import driver_archive
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -51,7 +52,7 @@ async def _make_candidate_with_data(db: AsyncSession, client_id: int) -> Driver:
         last_name="Khan",
         email="ali@example.com",
         license_number="D7654321",
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
     )
     await candidate.save(db)
     await DriverApplication(
@@ -112,7 +113,7 @@ class TestTransferCandidate:
         assert resp.status_code == 201, resp.text
         data = resp.json()
         assert data["client_id"] == target.id
-        assert data["lifecycle_stage"] == "lead"
+        assert data["status"] == "lead"
         assert data["first_name"] == "Ali"
         assert data["email"] == "ali@example.com"
         new_id = data["id"]
@@ -120,8 +121,9 @@ class TestTransferCandidate:
 
         # Source is archived with a reason naming the destination.
         await db.refresh(candidate)
-        assert candidate.archived_at is not None
-        assert "Loadmode" in candidate.archived_reason
+        assert candidate.status == DriverStatus.archived
+        details = await driver_archive.archive_details(db, [candidate.id])
+        assert "Loadmode" in details[candidate.id].reason
         assert candidate.application_token_expires_at is not None
 
         # Application copied with consents reset.
@@ -285,7 +287,7 @@ class TestTransferCandidate:
             client_id=source.id,
             first_name="Hired",
             last_name="Driver",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 

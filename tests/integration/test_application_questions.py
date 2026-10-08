@@ -18,7 +18,7 @@ from fleetmule_core.models.carrier_application_question import (
     MAX_QUESTIONS_PER_CARRIER,
     DriverQuestionAnswer,
 )
-from fleetmule_core.models.driver import Driver, HiringSource, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus, HiringSource
 from fleetmule_core.models.driver_profile import DriverAccount
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -468,7 +468,7 @@ class TestCandidateAnswersAndReferral:
             first_name="Jo",
             last_name="Driver",
             driver_account_id=account.id,
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
             source=HiringSource.referral,
             utm_source="driver_referral",
             referrer_driver_account_id=referrer.id,
@@ -509,7 +509,7 @@ class TestCandidateAnswersAndReferral:
             client_id=carrier.id,
             first_name="Pat",
             last_name="Walkin",
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
         )
         await candidate.save(db)
 
