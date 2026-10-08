@@ -435,3 +435,40 @@ class TestSendSmsTwilioErrors:
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
         assert exc.value.status_code == 502
+
+
+class TestSendMmsTypesFromBytes:
+    """The stored type is what the attachment proxy serves (ENG-1041)."""
+
+    async def test_markup_labelled_as_an_image_is_stored_as_html(self):
+        svc = _service()
+        contact = MagicMock()
+        contact.phone_number = "+15551234567"
+        twilio_svc = _twilio_service(send_sms_return=MagicMock(sid="MMhtml"))
+        upload_mock = MagicMock(
+            return_value=({"attachment_id": "a", "s3_key": "k"}, "https://s3/x")
+        )
+
+        with (
+            patch.object(
+                UcContact, "find", new_callable=AsyncMock, return_value=contact
+            ),
+            patch.object(
+                send_module, "get_twilio_service_for_inbox", return_value=twilio_svc
+            ),
+            patch.object(send_module, "upload_outbound_mms_file", upload_mock),
+            patch.object(
+                MessageBuilder, "create", AsyncMock(return_value=make_message())
+            ),
+        ):
+            await svc.send_media(
+                files=[
+                    mock_upload_file(
+                        "pic.jpg", "image/jpeg", b"<!DOCTYPE html><html>x</html>"
+                    )
+                ],
+                caption="",
+                sender_id=1,
+            )
+
+        assert upload_mock.call_args.kwargs["content_type"] == "text/html"

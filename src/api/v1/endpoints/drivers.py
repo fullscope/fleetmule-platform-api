@@ -62,6 +62,7 @@ from src.services.termination_followup_service import (
     create_termination_followup_tasks,
 )
 from src.utils.recruiter import resolve_recruiter_assignment
+from src.utils.uploads import read_upload, require_scannable
 
 logger = structlog.get_logger()
 
@@ -788,11 +789,12 @@ async def scan_cdl(
         preprocess_image,
     )
 
-    front_bytes = await front.read()
-    if len(front_bytes) > MAX_CDL_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
-    if not front_bytes:
-        raise HTTPException(status_code=400, detail="Front image file is empty")
+    front_bytes = await read_upload(
+        front,
+        max_bytes=MAX_CDL_FILE_SIZE,
+        too_large_detail="File too large (max 10 MB)",
+    )
+    require_scannable(front_bytes, front.content_type)
 
     processed_front = preprocess_image(front_bytes)
 
@@ -805,10 +807,14 @@ async def scan_cdl(
 
     # If back is provided, extract and merge supplemental data
     if back:
-        back_bytes = await back.read()
-        if len(back_bytes) > MAX_CDL_FILE_SIZE:
-            raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+        back_bytes = await read_upload(
+            back,
+            max_bytes=MAX_CDL_FILE_SIZE,
+            too_large_detail="File too large (max 10 MB)",
+            allow_empty=True,
+        )
         if back_bytes:
+            require_scannable(back_bytes, back.content_type)
             processed_back = preprocess_image(back_bytes)
             back_validation = await detect_document_type(processed_back)
             quality_issues.extend(back_validation.quality_issues)

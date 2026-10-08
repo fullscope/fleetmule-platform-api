@@ -10,6 +10,7 @@ dedicated ``/attachments`` route after the parent exists.
 
 import csv
 import io
+import uuid
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from typing import Any
@@ -81,8 +82,10 @@ from src.utils.filenames import (
     is_inline_unsafe,
     resolve_content_type,
     sanitize_filename,
+    storable_mime_type,
     storage_headers,
 )
+from src.utils.uploads import read_upload
 
 logger = structlog.get_logger()
 
@@ -1305,11 +1308,11 @@ async def scan_incident_document(
 
     from src.services.incident_scan import extract_incident_data
 
-    file_bytes = await file.read()
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
-    if len(file_bytes) > MAX_SCAN_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+    file_bytes = await read_upload(
+        file,
+        max_bytes=MAX_SCAN_FILE_SIZE,
+        too_large_detail="File too large (max 10 MB)",
+    )
 
     processed = preprocess_image(file_bytes)
 
@@ -1685,9 +1688,13 @@ def _build_attachment_s3_key(
     scope: IncidentAttachmentScope = IncidentAttachmentScope.incident,
 ) -> str:
     safe_name = sanitize_filename(filename)
+    # The ``uid`` segment keeps two uploads with one name from sharing a key:
+    # ``s3_key`` is unique, so the second insert used to fail with a 500 after
+    # its bytes had already overwritten the first attachment's object.
+    uid = uuid.uuid4().hex[:12]
     return (
         f"clients/{client_id}/incidents/{incident_id}"
-        f"/attachments/{scope.value}/{safe_name}"
+        f"/attachments/{scope.value}/{uid}/{safe_name}"
     )
 
 
@@ -1708,9 +1715,16 @@ async def presign_incident_attachment_upload(
     incident = await _get_incident(db, client.id, incident_id)
     s3 = get_s3_service()
     s3_key = _build_attachment_s3_key(client.id, incident.id, request.filename, scope)
+    # The type is the client's word, so markup is signed as inert text with an
+    # ``attachment`` disposition pinned in the policy, as the direct upload
+    # stores it. Media types pass unchanged: dashcam video belongs here.
+    storage_type, storage_disposition = storage_headers(
+        storable_mime_type(request.content_type or "application/octet-stream")
+    )
     response = s3.generate_presigned_url(
         object_name=s3_key,
-        content_type=request.content_type,
+        content_type=storage_type,
+        content_disposition=storage_disposition,
     )
     if not response:
         raise HTTPException(
@@ -1750,17 +1764,20 @@ async def upload_incident_attachment(
         if (await db.exec(note_stmt)).one_or_none() is None:
             raise HTTPException(status_code=404, detail="Note not found")
 
-    file_content = await file.read()
+    file_content = await read_upload(
+        file,
+        max_bytes=MAX_ATTACHMENT_FILE_SIZE,
+        too_large_detail=(
+            f"File size exceeds {MAX_ATTACHMENT_FILE_SIZE // (1024 * 1024)}MB"
+        ),
+    )
     file_size = len(file_content)
-    if file_size > MAX_ATTACHMENT_FILE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File size exceeds {MAX_ATTACHMENT_FILE_SIZE // (1024 * 1024)}MB",
-        )
 
     filename = sanitize_filename(file.filename or "")
-    content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream"
+    content_type = storable_mime_type(
+        resolve_content_type(
+            file_content, file.content_type or "application/octet-stream"
+        )
     )
     s3_key = _build_attachment_s3_key(client.id, incident.id, filename, scope)
 

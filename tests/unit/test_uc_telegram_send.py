@@ -493,3 +493,39 @@ class TestSendMediaGroup:
                 )
 
         assert exc.value.status_code == 502
+
+
+class TestSendFileTypesFromBytes:
+    """The stored type is what the attachment proxy serves (ENG-1041)."""
+
+    async def test_markup_labelled_as_an_image_is_recorded_as_html(self):
+        svc = _service()
+        share_service = MagicMock()
+        share_service.send_media = AsyncMock(
+            return_value={
+                "message_id": 78,
+                "document": {"file_id": "d2", "file_unique_id": "du2"},
+            }
+        )
+        create_mock = AsyncMock(return_value=make_message())
+
+        with (
+            patch.object(
+                send_module.settings.unifiedchat.telegram, "bot_token", _BOT_TOKEN
+            ),
+            patch.object(
+                send_module, "TelegramShareService", return_value=share_service
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+        ):
+            await svc.send_file(
+                file=_upload_file(
+                    "pic.png", "image/png", b"<!DOCTYPE html><html>x</html>"
+                ),
+                caption="",
+                sender_id=1,
+            )
+
+        assert share_service.send_media.await_args.kwargs["mime_type"] == "text/html"
+        attrs = create_mock.call_args[1]["content_attributes"]
+        assert attrs["mime_type"] == "text/html"

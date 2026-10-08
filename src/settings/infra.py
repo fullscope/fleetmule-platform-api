@@ -142,6 +142,11 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     # Env var: APP_PROXY_TRUSTED_HOSTS
     PROXY_TRUSTED_HOSTS: str = "*"
 
+    # Largest request body the API accepts, in bytes. Above every route's own
+    # limit (incident attachments take 100 MB) plus multipart overhead; routes
+    # keep their smaller limits. Env var: APP_MAX_REQUEST_BODY_BYTES
+    MAX_REQUEST_BODY_BYTES: int = 110 * 1024 * 1024
+
     @field_validator("PROXY_TRUSTED_HOSTS")
     @classmethod
     def _proxy_trusted_hosts_not_blank(cls, v: str) -> str:

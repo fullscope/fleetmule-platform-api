@@ -25,6 +25,7 @@ from src.services.unifiedchat_service.providers.twilio_provider import (
 )
 from src.services.unifiedchat_service.sms.media import upload_outbound_mms_file
 from src.services.unifiedchat_service.usage_tracking import track_sms_outgoing
+from src.utils.filenames import resolve_content_type, storable_mime_type
 
 logger = structlog.get_logger(__name__)
 
@@ -152,7 +153,15 @@ class SendSmsService:
                 inbox_id=self.inbox.id,
                 filename=f.filename or "attachment",
                 content=content,
-                content_type=f.content_type or "application/octet-stream",
+                # Typed from the bytes: stored with the object and served by
+                # the attachment proxy under this type.
+                content_type=storable_mime_type(
+                    resolve_content_type(
+                        content,
+                        f.content_type or "application/octet-stream",
+                        f.filename,
+                    )
+                ),
             )
             if result is None:
                 raise HTTPException(

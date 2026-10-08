@@ -107,7 +107,9 @@ from src.schemas.esign import (
 from src.schemas.research import CarrierSuggestion
 from src.settings import get_settings
 from src.utils.address import build_client_full_address
-from src.utils.filenames import sanitize_filename
+from src.utils.filenames import HTML_CONTENT_TYPE, sanitize_filename
+from src.utils.s3_keys import is_esign_template_key
+from src.utils.uploads import SCAN_MEDIA_TYPES, read_upload, require_scannable
 
 if TYPE_CHECKING:
     from fleetmule_core.services.docs.documents import (
@@ -2972,7 +2974,13 @@ async def get_esign_document(
     s3_service = get_s3_service()
     download_url = None
     preview_url = None
-    if template.s3_key and s3_service.object_exists(template.s3_key):
+    # A key outside the agreement's carrier is never signed for a signer: rows
+    # written before the template write check may hold one (ENG-1041).
+    if (
+        template.s3_key
+        and is_esign_template_key(template.s3_key, agreement.client_id)
+        and s3_service.object_exists(template.s3_key)
+    ):
         download_url = s3_service.get_presigned_download_url(
             object_name=template.s3_key,
             expiration=3600,
@@ -4223,9 +4231,11 @@ async def process_media_endpoint(
     )
 
     try:
-        file_bytes = await file.read()
-        if len(file_bytes) > MAX_MEDIA_SIZE:
-            raise HTTPException(status_code=413, detail="File too large (max 25 MB)")
+        file_bytes = await read_upload(
+            file,
+            max_bytes=MAX_MEDIA_SIZE,
+            too_large_detail="File too large (max 25 MB)",
+        )
 
         # Sniff magic bytes for audio
         header = file_bytes[:12]
@@ -4388,12 +4398,11 @@ async def chat_with_agent(
     if files:
         for f in files:
             filename = sanitize_filename(f.filename or "", fallback="document")
-            file_bytes = await f.read()
-            if len(file_bytes) > MAX_CHAT_FILE_SIZE:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"File '{filename}' too large (max 10 MB)",
-                )
+            file_bytes = await read_upload(
+                f,
+                max_bytes=MAX_CHAT_FILE_SIZE,
+                too_large_detail=f"File '{filename}' too large (max 10 MB)",
+            )
             res = await process_document(file_bytes)
 
             extracted_data = {}
@@ -4836,6 +4845,10 @@ async def _store_application_document(
     return doc
 
 
+# The applicant scan also takes an HTML print-out, which it renders to PDF.
+_APPLICANT_SCAN_TYPES = SCAN_MEDIA_TYPES | {HTML_CONTENT_TYPE}
+
+
 @router.post("/apply/{token}/documents", status_code=201)
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def upload_application_document(
@@ -4843,23 +4856,22 @@ async def upload_application_document(
     token: str,
     db: AsyncSessionDep,
     file: UploadFile = File(...),
-    document_type: str = Form("other"),
+    # ``entity_documents.document_type`` is VARCHAR(50).
+    document_type: str = Form("other", max_length=50),
 ) -> dict:
     """Upload a document for an application."""
     driver = await _get_driver_by_token(db, token)
 
-    MAX_BYTES = 25 * 1024 * 1024  # 25 MB
-    file_content = await file.read()
-    if len(file_content) > MAX_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="File too large (max 25 MB)",
+    file_content = await read_upload(
+        file, max_bytes=25 * 1024 * 1024, too_large_detail="File too large (max 25 MB)"
+    )
+
+    from src.utils.filenames import resolve_content_type, storable_mime_type
+
+    content_type = storable_mime_type(
+        resolve_content_type(
+            file_content, file.content_type or "application/octet-stream", file.filename
         )
-
-    from src.utils.filenames import resolve_content_type
-
-    content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream", file.filename
     )
 
     doc = await _store_application_document(
@@ -4979,17 +4991,14 @@ async def scan_application_document(
     from src.utils.filenames import resolve_content_type
 
     MAX_SCAN_BYTES = 10 * 1024 * 1024  # 10 MB
-    front_bytes = await file.read()
-    if not front_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
-    if len(front_bytes) > MAX_SCAN_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="File too large (max 10 MB)",
-        )
+    front_bytes = await read_upload(
+        file, max_bytes=MAX_SCAN_BYTES, too_large_detail="File too large (max 10 MB)"
+    )
     content_type = resolve_content_type(
         front_bytes, file.content_type or "application/octet-stream", file.filename
     )
+    # HTML is rendered to PDF below, so it is scannable here too.
+    require_scannable(front_bytes, content_type, allowed=_APPLICANT_SCAN_TYPES)
 
     # Vision extraction reads PDFs and images only, so an HTML upload (a state
     # portal print-out saved as ``.html``) is sanitized and rendered to PDF
@@ -5010,18 +5019,21 @@ async def scan_application_document(
         front_doc_type = "CDL Front"
         extracted = await extract_cdl_data(processed_front)
         if back is not None:
-            raw_back = await back.read()
-            if len(raw_back) > MAX_SCAN_BYTES:
-                raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail="File too large (max 10 MB)",
-                )
+            raw_back = await read_upload(
+                back,
+                max_bytes=MAX_SCAN_BYTES,
+                too_large_detail="File too large (max 10 MB)",
+                allow_empty=True,
+            )
             if raw_back:
                 back_bytes = raw_back
                 back_content_type = resolve_content_type(
                     raw_back,
                     back.content_type or "application/octet-stream",
                     back.filename,
+                )
+                require_scannable(
+                    raw_back, back_content_type, allowed=_APPLICANT_SCAN_TYPES
                 )
                 processed_back = preprocess_image(
                     await coerce_html_to_pdf(raw_back, back_content_type)

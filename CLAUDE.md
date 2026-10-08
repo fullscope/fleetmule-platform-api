@@ -933,6 +933,23 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
   `generate_agent_tool_manifest.py` refuses to build. `{client_id}` is exempt:
   `fleetmule-agents` fills it from the run's carrier.
 
+- **An upload route reads its file through `src/utils/uploads.read_upload`**,
+  never `await file.read()`: it refuses on the declared size before reading,
+  reads one byte past the limit and no further, and refuses an empty file. The
+  vision model 500s on bytes that are not an image or PDF, so a scan route
+  either checks them first (the CDL and applicant scans through
+  `require_scannable`, the registration scan with its own allowlist) or maps
+  the model's failure to a 502 (the incident scan). Every request body is
+  capped at `APP_MAX_REQUEST_BODY_BYTES` (110 MiB) by
+  `middleware/body_size.py`; routes keep their own smaller limits (ENG-1041).
+- **A stored file's key carries a `uuid` segment**, so a second upload with the
+  same name cannot overwrite the object an earlier row points at, and its name
+  and type go through `sanitize_filename` / `storable_mime_type`, which fit the
+  `filename` (255) and `mime_type` (100) columns. **An `s3_key` taken from a
+  request is checked before it is stored and again before it is presigned** —
+  `is_carrier_s3_key` for carrier files, `is_esign_template_key` for eSign
+  templates and their attachments (`src/utils/s3_keys.py`).
+
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`
 - Update schemas use `ConfigDict(extra="ignore")` to silently drop unknown fields

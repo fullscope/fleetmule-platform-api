@@ -137,6 +137,7 @@ from src.utils.filenames import (
     sanitize_s3_segment,
     storage_headers,
 )
+from src.utils.uploads import read_upload
 
 router = APIRouter()
 #: Off the agent tool surface — see the module docstring.
@@ -788,19 +789,19 @@ async def upload_binder_cover_logo(
     keeping the previous one would only produce a settings screen that shows one
     image while the cards coming off the printer show another.
     """
-    payload = await file.read()
+    payload = await read_upload(
+        file,
+        max_bytes=_MAX_LOGO_BYTES,
+        too_large_detail=(
+            f"Logo must be {_MAX_LOGO_BYTES // 1024}KB or smaller. "
+            "It is scaled down on every card it appears on."
+        ),
+        allow_empty=True,
+    )
     if not payload:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="The uploaded file is empty.",
-        )
-    if len(payload) > _MAX_LOGO_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=(
-                f"Logo must be {_MAX_LOGO_BYTES // 1024}KB or smaller. "
-                "It is scaled down on every card it appears on."
-            ),
         )
 
     content_type = resolve_content_type(
@@ -1206,18 +1207,16 @@ async def upload_vehicle_binder_document(
     three layers meant.
     """
     _require_tractor(vehicle)
-    raw = await file.read()
+    raw = await read_upload(
+        file,
+        max_bytes=_MAX_DOCUMENT_BYTES,
+        too_large_detail=f"File exceeds the {_MAX_DOCUMENT_BYTES // (1024 * 1024)}MB limit.",
+        allow_empty=True,
+    )
     if not raw:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="The uploaded file is empty.",
-        )
-    if len(raw) > _MAX_DOCUMENT_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=(
-                f"File exceeds the {_MAX_DOCUMENT_BYTES // (1024 * 1024)}MB limit."
-            ),
         )
     document = await _store_binder_document(
         db,
@@ -1299,18 +1298,16 @@ async def upload_binder_document_bulk(
     tractors = await _carrier_tractors(db, client=client, vehicle_ids=parsed)
     found = {v.id for v in tractors}
 
-    payload = await file.read()
+    payload = await read_upload(
+        file,
+        max_bytes=_MAX_DOCUMENT_BYTES,
+        too_large_detail=f"File exceeds the {_MAX_DOCUMENT_BYTES // (1024 * 1024)}MB limit.",
+        allow_empty=True,
+    )
     if not payload:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="The uploaded file is empty.",
-        )
-    if len(payload) > _MAX_DOCUMENT_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=(
-                f"File exceeds the {_MAX_DOCUMENT_BYTES // (1024 * 1024)}MB limit."
-            ),
         )
 
     results: list[dict] = []

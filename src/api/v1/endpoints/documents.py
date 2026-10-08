@@ -1,5 +1,6 @@
 import html
 import secrets
+import uuid
 from datetime import timedelta
 from typing import Any
 
@@ -77,8 +78,10 @@ from src.services.document_names import entity_names
 from src.settings import get_settings
 from src.utils.filenames import (
     is_inline_unsafe,
+    resolve_content_type,
     sanitize_filename,
     sanitize_s3_segment,
+    storable_mime_type,
     storage_headers,
 )
 from src.utils.s3_keys import is_carrier_s3_key
@@ -86,6 +89,7 @@ from src.utils.telegram_link import (
     telegram_delivery_target,
     telegram_link_is_dead,
 )
+from src.utils.uploads import read_upload
 
 logger = structlog.get_logger(__name__)
 
@@ -483,7 +487,13 @@ async def generate_presigned_url(
     """Generate a presigned S3 URL for upload."""
     _reject_global_type_for_entity_upload(request.entity_type, request.document_type)
 
-    s3_key = f"clients/{client.id}/{request.entity_type.value}/{request.entity_id}/{sanitize_s3_segment(request.document_type)}/{request.filename}"
+    # A ``uid`` segment, as on direct uploads: two presigned uploads with one
+    # name would otherwise write the same object.
+    s3_key = (
+        f"clients/{client.id}/{request.entity_type.value}/{request.entity_id}"
+        f"/{sanitize_s3_segment(request.document_type)}/{uuid.uuid4().hex[:12]}"
+        f"/{request.filename}"
+    )
 
     # Markup is signed with an inert content type and an attachment
     # disposition, both pinned as policy conditions — a client-driven upload
@@ -666,28 +676,23 @@ async def upload_document(
 
     _reject_global_type_for_entity_upload(et, document_type)
 
-    # Read file content
-    file_content = await file.read()
+    file_content = await read_upload(file, max_bytes=25 * 1024 * 1024)
     file_size = len(file_content)
-
-    MAX_FILE_SIZE = 25 * 1024 * 1024  # 25MB
-    if file_size > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=f"File size exceeds maximum allowed size of {MAX_FILE_SIZE // (1024 * 1024)}MB",
-        )
 
     filename = sanitize_filename(file.filename or "")
     safe_doc_type_segment = sanitize_s3_segment(document_type, fallback="Other")
-    from src.utils.filenames import resolve_content_type
-
-    content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream", file.filename
+    content_type = storable_mime_type(
+        resolve_content_type(
+            file_content, file.content_type or "application/octet-stream", file.filename
+        )
     )
 
-    # Build S3 key
+    # Build S3 key.  The ``uid`` segment keeps a second upload with the same
+    # name from overwriting the object an earlier row still points at.
+    uid = uuid.uuid4().hex[:12]
     s3_key = (
-        f"clients/{client.id}/{et.value}/{entity_id}/{safe_doc_type_segment}/{filename}"
+        f"clients/{client.id}/{et.value}/{entity_id}/{safe_doc_type_segment}"
+        f"/{uid}/{filename}"
     )
 
     # Upload to S3.  Markup is stored as inert text with an attachment
@@ -1862,19 +1867,20 @@ async def bulk_document_intake(
     MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
     file_data: list[tuple[str, bytes, str]] = []
     for f in files:
-        content = await f.read()
-        if len(content) > MAX_FILE_SIZE:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"File '{f.filename}' exceeds 10MB limit",
-            )
-        file_data.append(
-            (
-                sanitize_filename(f.filename or ""),
-                content,
-                f.content_type or "application/octet-stream",
-            )
+        # An empty file fails on its own inside the batch, not the whole batch.
+        content = await read_upload(
+            f,
+            max_bytes=MAX_FILE_SIZE,
+            too_large_detail=f"File '{f.filename}' exceeds 10MB limit",
+            allow_empty=True,
         )
+        # Typed from the bytes, and markup reduced to inert text: bulk intake
+        # stores the object with this type, and the header is the client's.
+        sniffed = resolve_content_type(
+            content, f.content_type or "application/octet-stream", f.filename
+        )
+        storage_type, _ = storage_headers(storable_mime_type(sniffed))
+        file_data.append((sanitize_filename(f.filename or ""), content, storage_type))
 
     from fleetmule_core.services.bulk_intake import process_bulk_intake
 

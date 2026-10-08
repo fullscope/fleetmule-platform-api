@@ -34,6 +34,7 @@ from src.schemas.document_template import (
     GenerateDocumentRequest,
 )
 from src.utils.filenames import sanitize_filename
+from src.utils.uploads import read_upload
 
 logger = structlog.get_logger()
 
@@ -112,19 +113,7 @@ async def upload_template(
             detail="Only .docx files are supported",
         )
 
-    file_bytes = await file.read()
-    if not file_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded file is empty",
-        )
-
-    MAX_TEMPLATE_SIZE = 10 * 1024 * 1024  # 10MB
-    if len(file_bytes) > MAX_TEMPLATE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=f"File size exceeds maximum allowed size of {MAX_TEMPLATE_SIZE // (1024 * 1024)}MB",
-        )
+    file_bytes = await read_upload(file, max_bytes=10 * 1024 * 1024)
 
     s3_service = get_s3_service()
     try:

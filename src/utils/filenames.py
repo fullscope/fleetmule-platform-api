@@ -142,4 +142,43 @@ def sanitize_filename(filename: str, *, fallback: str = "untitled") -> str:
     # Strip leading/trailing dots and whitespace (prevent hidden files)
     filename = filename.strip(". _")
 
+    filename = _truncate_keeping_extension(filename, MAX_FILENAME_BYTES)
     return filename if filename else fallback
+
+
+# What a stored name has to fit: every attachment table's ``filename`` column is
+# VARCHAR(255) and ``mime_type`` VARCHAR(100) (fleetmule-core models), and the
+# whole S3 key is at most 1024 bytes, prefix included. A longer value used to
+# fail the INSERT after the object was already written: an unhandled 500 and an
+# orphaned object (ENG-1041). Bytes rather than characters, because one emoji is
+# four of them in a key.
+MAX_FILENAME_BYTES = 200
+MAX_MIME_TYPE_LENGTH = 100
+
+# An extension longer than this is treated as part of the name when truncating.
+_MAX_EXTENSION_BYTES = 16
+
+
+def _truncate_keeping_extension(name: str, max_bytes: int) -> str:
+    """*name* cut to *max_bytes* of UTF-8, keeping a short extension whole."""
+    if len(name.encode()) <= max_bytes:
+        return name
+    stem, ext = os.path.splitext(name)
+    if len(ext.encode()) > _MAX_EXTENSION_BYTES:
+        stem, ext = name, ""
+    budget = max_bytes - len(ext.encode())
+    # ``ignore`` drops a multi-byte character the cut landed inside.
+    stem = stem.encode()[:budget].decode(errors="ignore").rstrip(". _")
+    return f"{stem}{ext}"
+
+
+def storable_mime_type(content_type: str | None) -> str:
+    """*content_type* if it fits the ``mime_type`` column, else a generic type.
+
+    Only a client's header can be this long; every type detected from bytes is
+    short. The generic type is never served inline, so nothing that relied on
+    the header is lost.
+    """
+    if content_type and len(content_type) <= MAX_MIME_TYPE_LENGTH:
+        return content_type
+    return "application/octet-stream"

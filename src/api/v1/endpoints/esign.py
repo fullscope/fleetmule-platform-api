@@ -113,6 +113,8 @@ from src.utils.filenames import (
     sanitize_filename,
     sanitize_s3_segment,
 )
+from src.utils.s3_keys import is_esign_template_key
+from src.utils.uploads import read_upload
 
 # Content types an e-sign attachment may actually be, checked against the
 # bytes rather than the client-supplied header.
@@ -480,14 +482,7 @@ async def upload_global_template_pdf(
         )
 
     s3_service = get_s3_service()
-    file_bytes = await file.read()
-
-    MAX_TEMPLATE_FILE_SIZE = 50 * 1024 * 1024  # 50MB
-    if len(file_bytes) > MAX_TEMPLATE_FILE_SIZE:
-        raise HTTPException(
-            status_code=413,
-            detail=f"File size exceeds maximum allowed size of {MAX_TEMPLATE_FILE_SIZE // (1024 * 1024)}MB",
-        )
+    file_bytes = await read_upload(file, max_bytes=50 * 1024 * 1024)
 
     safe_name = sanitize_filename(file.filename or "template.pdf")
     s3_key = f"esign/templates/global/{uuid4()}/{safe_name}"
@@ -1134,13 +1129,13 @@ async def upload_esign_attachment(
 
         from fleetmule_core.integrations.s3 import get_s3_service
 
-        max_size = 10 * 1024 * 1024  # 10MB
-        content = await file.read()
-        if len(content) > max_size:
-            raise HTTPException(
-                status_code=413,
-                detail="File too large. Maximum size is 10MB.",
-            )
+        # An empty file is refused by the magic-byte check below.
+        content = await read_upload(
+            file,
+            max_bytes=10 * 1024 * 1024,
+            too_large_detail="File too large. Maximum size is 10MB.",
+            allow_empty=True,
+        )
 
         # Validate file magic bytes — Content-Type header is client-controlled and
         # cannot be trusted for security enforcement.
@@ -1412,6 +1407,10 @@ async def create_template(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Either s3_key (PDF upload), content_html (form-based), or overlay_config (PDF overlay) is required",
             )
+        if template_in.s3_key:
+            _require_template_key(template_in.s3_key, client.id)
+        for att in template_in.attachments or []:
+            _require_template_key(att.s3_key, client.id)
         template = EsignTemplate(
             client_id=client.id,
             is_global=False,
@@ -1429,6 +1428,14 @@ async def create_template(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to create template: {exc}",
         ) from exc
+
+
+def _require_template_key(s3_key: str, client_id: int) -> None:
+    """Refuse a template or template-attachment key the carrier did not upload."""
+    if not is_esign_template_key(s3_key, client_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid file reference."
+        )
 
 
 @router.patch(
@@ -1457,7 +1464,19 @@ async def update_template(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Template is locked and cannot be modified. Copy it first to make changes.",
             )
-        for key, value in template_in.model_dump(exclude_unset=True).items():
+        changes = template_in.model_dump(exclude_unset=True)
+        # The key the template already has stays valid whatever its prefix: an
+        # imported global template keeps the global one.
+        new_key = changes.get("s3_key")
+        if new_key and new_key != template.s3_key:
+            _require_template_key(new_key, client.id)
+        # Attachments are presigned for every signer, so a new one is held to
+        # the same rule; one the template already carries is left alone.
+        held = {a.get("s3_key") for a in template.attachments or []}
+        for att in template_in.attachments or []:
+            if att.s3_key not in held:
+                _require_template_key(att.s3_key, client.id)
+        for key, value in changes.items():
             setattr(template, key, value)
         await template.save(db)
         return template
@@ -1493,7 +1512,9 @@ async def download_template(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
         )
 
-    if not template.s3_key:
+    # A stored key outside the carrier's prefixes is not handed out: rows
+    # written before the write-side check may hold one.
+    if not template.s3_key or not is_esign_template_key(template.s3_key, client.id):
         raise HTTPException(
             status_code=404, detail="Template has no downloadable PDF file"
         )

@@ -204,6 +204,7 @@ from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
 from src.utils.recruiter import resolve_recruiter_assignment
+from src.utils.uploads import read_upload, require_scannable
 
 # Pin-window guard (see api.py's _SCREENING_ACCOUNTS_IN_CORE): the StarPoint
 # package arrives with a later fleetmule-core release. Importing it
@@ -6595,11 +6596,12 @@ async def scan_cdl(
         preprocess_image,
     )
 
-    front_bytes = await front.read()
-    if len(front_bytes) > MAX_CDL_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
-    if not front_bytes:
-        raise HTTPException(status_code=400, detail="Front image file is empty")
+    front_bytes = await read_upload(
+        front,
+        max_bytes=MAX_CDL_FILE_SIZE,
+        too_large_detail="File too large (max 10 MB)",
+    )
+    require_scannable(front_bytes, front.content_type)
 
     processed_front = preprocess_image(front_bytes)
 
@@ -6609,10 +6611,14 @@ async def scan_cdl(
     cdl_data = await extract_cdl_data(processed_front)
 
     if back:
-        back_bytes = await back.read()
-        if len(back_bytes) > MAX_CDL_FILE_SIZE:
-            raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+        back_bytes = await read_upload(
+            back,
+            max_bytes=MAX_CDL_FILE_SIZE,
+            too_large_detail="File too large (max 10 MB)",
+            allow_empty=True,
+        )
         if back_bytes:
+            require_scannable(back_bytes, back.content_type)
             processed_back = preprocess_image(back_bytes)
             back_validation = await detect_document_type(processed_back)
             quality_issues.extend(back_validation.quality_issues)
