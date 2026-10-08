@@ -3,7 +3,7 @@ passwords nobody used and send a link instead (ENG-1026)."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,7 +11,10 @@ from fleetmule_core.integrations.email.base import BaseEmailService
 from fleetmule_core.models.user import SystemRoleEnum, User
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from scripts.disable_temporary_passwords import disable_temporary_passwords
+from scripts.disable_temporary_passwords import (
+    ACTIVITY_TRACKED_SINCE,
+    disable_temporary_passwords,
+)
 from src.core.security import get_password_hash, verify_password
 
 _EMAIL = "fleetmule_core.integrations.email.get_email_service"
@@ -38,6 +41,7 @@ async def test_only_untouched_password_accounts_are_selected(db: AsyncSession):
     await _user(db, "used@example.com", last_active_at=datetime.now(UTC))
     await _user(db, "google@example.com", google_id="g-1")
     await _user(db, "telegram@example.com", telegram_chat_id="555")
+    await _user(db, "totp@example.com", totp_enabled=True)
     await _user(db, "inactive@example.com", is_active=False)
     await _user(db, "molly@agents.fleetmule.internal", is_service=True)
     await _user(db, "nopassword@example.com", hashed_password=None)
@@ -45,6 +49,30 @@ async def test_only_untouched_password_accounts_are_selected(db: AsyncSession):
     outcome = await disable_temporary_passwords(db, execute=False)
 
     assert outcome.selected == [untouched.id]
+
+
+@pytest.mark.asyncio
+async def test_accounts_older_than_activity_tracking_are_left_for_review(
+    db: AsyncSession,
+):
+    old = await _user(db, "old@example.com")
+    old.created_at = ACTIVITY_TRACKED_SINCE - timedelta(days=1)
+    db.add(old)
+    await db.commit()
+    new = await _user(db, "new@example.com")
+    sent = MagicMock(spec=BaseEmailService)
+
+    with patch(_EMAIL, return_value=sent):
+        outcome = await disable_temporary_passwords(db, execute=True)
+
+    await db.refresh(old)
+    assert outcome.selected == [new.id]
+    assert outcome.not_checked == [old.id]
+    assert verify_password(_TEMP, old.hashed_password)  # untouched
+
+    with patch(_EMAIL, return_value=sent):
+        forced = await disable_temporary_passwords(db, execute=True, user_ids=[old.id])
+    assert forced.selected == []  # --user-id cannot widen the filter
 
 
 @pytest.mark.asyncio

@@ -10,9 +10,14 @@ a link to choose their own (valid seven days; forgot-password works after).
 An account is selected when it is active, a person (not a service account),
 holds a password, and shows no sign of anyone having signed in: never opened
 the web app (``last_active_at``, written by ``GET /users/me`` on every load),
-no Google login, no Telegram link. No account gets a password any other way —
-there is no self-registration — so a password on such an account is one
-somebody else chose for it.
+no Google login, no Telegram link, no two-factor setup. No account gets a
+password any other way — there is no self-registration — so a password on such
+an account is one somebody else chose for it.
+
+``last_active_at`` only exists from 2026-03-10, so an account created before
+then with it empty may simply have been used earlier. Those are not changed;
+the run prints their ids as "not checked" for a person to review and pass to
+``--user-id``.
 
 By default the script runs in **dry-run** mode and prints only how many
 accounts it would change and their ids. Pass ``--execute`` to change them.
@@ -33,6 +38,7 @@ import argparse
 import asyncio
 import sys
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 _repo_root = Path(__file__).resolve().parents[1]
@@ -44,9 +50,19 @@ from sqlmodel import col, select  # noqa: E402
 
 from src.services import account_links  # noqa: E402
 
+#: When ``users.last_active_at`` was added. Before it, "never active" says nothing.
+ACTIVITY_TRACKED_SINCE = datetime(2026, 3, 10, tzinfo=UTC)
 
-def untouched_password_accounts_stmt(user_ids: list[int] | None = None):
-    """Accounts holding a password somebody else chose and never used."""
+
+def untouched_password_accounts_stmt(
+    user_ids: list[int] | None = None, *, tracked: bool = True
+):
+    """Accounts holding a password somebody else chose and never used.
+
+    ``tracked`` picks the accounts created since activity was recorded (the
+    ones that can be changed); ``False`` picks the older ones that otherwise
+    match, which only a person can judge.
+    """
     stmt = (
         select(User)
         .where(
@@ -56,6 +72,12 @@ def untouched_password_accounts_stmt(user_ids: list[int] | None = None):
             col(User.last_active_at).is_(None),
             col(User.google_id).is_(None),
             col(User.telegram_chat_id).is_(None),
+            User.totp_enabled == False,  # noqa: E712
+            (
+                col(User.created_at) >= ACTIVITY_TRACKED_SINCE
+                if tracked
+                else col(User.created_at) < ACTIVITY_TRACKED_SINCE
+            ),
         )
         .order_by(User.id)
     )
@@ -67,6 +89,7 @@ def untouched_password_accounts_stmt(user_ids: list[int] | None = None):
 @dataclass
 class Outcome:
     selected: list[int] = field(default_factory=list)
+    not_checked: list[int] = field(default_factory=list)
     sent: list[int] = field(default_factory=list)
     send_failed: list[int] = field(default_factory=list)
 
@@ -77,6 +100,12 @@ async def disable_temporary_passwords(
     outcome = Outcome()
     users = (await db.exec(untouched_password_accounts_stmt(user_ids))).all()
     outcome.selected = [u.id for u in users]
+    outcome.not_checked = [
+        u.id
+        for u in (
+            await db.exec(untouched_password_accounts_stmt(user_ids, tracked=False))
+        ).all()
+    ]
     if not execute:
         return outcome
 
@@ -126,6 +155,10 @@ async def main(*, execute: bool, user_ids: list[int] | None) -> None:
     # Ids only: an address is personal data and this output lands in the
     # task's log.
     print(f"selected: {len(outcome.selected)} {outcome.selected}")
+    print(
+        f"not checked (created before activity was recorded): "
+        f"{len(outcome.not_checked)} {outcome.not_checked}"
+    )
     if not execute:
         print("dry run — nothing changed. Pass --execute to apply.")
         return
