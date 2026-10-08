@@ -105,6 +105,12 @@ from src.schemas.esign import (
     PublicPreviewPdfRequest,
 )
 from src.schemas.research import CarrierSuggestion
+from src.services.esign_package_turns import (
+    package_signing_url,
+    recipient_documents,
+    recipient_for_token,
+    recipients_now_due,
+)
 from src.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import sanitize_filename
@@ -3289,60 +3295,47 @@ async def get_esign_package(
     if not package:
         raise HTTPException(status_code=404, detail="Package not found")
 
-    # 3. Validate signer_token (use generic message to avoid leaking UUID existence)
-    if package.signer_token != signer_token_parsed:
+    # 3. Resolve which recipient the link belongs to. The first recipient's
+    #    link carries the package token; later recipients' carry their own
+    #    signer token (see services/esign_package_turns). Generic message so a
+    #    wrong token does not confirm the package exists.
+    agreements_sorted = sorted(
+        package.agreements or [], key=lambda a: a.package_order or 0
+    )
+    recipient = recipient_for_token(package, agreements_sorted, signer_token_parsed)
+    if recipient is None:
         raise HTTPException(status_code=404, detail="Package not found")
 
     # 4. Check package is not voided
     if package.status == EsignPackageStatus.voided:
         raise HTTPException(status_code=400, detail="Package has been voided")
 
-    # 5. Load agreements ordered by package_order
-    agreements_sorted = sorted(
-        package.agreements or [], key=lambda a: a.package_order or 0
-    )
-
-    # 6. Build document info list; determine current document index
+    # 5. Build this recipient's document list; determine current document index
     documents: list[EsignPackageDocumentInfo] = []
-    current_document_index = len(agreements_sorted)  # default: all done
+    recipient_docs = recipient_documents(agreements_sorted, recipient)
+    current_document_index = len(recipient_docs)  # default: all done
     completed_documents = 0
 
-    for idx, agreement in enumerate(agreements_sorted):
-        # Find the signer matching the package's signer_email
-        matching_signer = next(
-            (s for s in (agreement.signers or []) if s.email == package.signer_email),
-            None,
-        )
-        if not matching_signer:
-            logger.warning(
-                "esign_package_signer_not_found",
-                package_id=package.id,
-                agreement_id=agreement.id,
-                signer_email=package.signer_email,
-            )
-            continue
-
-        signer_status = matching_signer.status.value
-        signer_token_str = str(matching_signer.token)
-
+    for idx, (agreement, matching_signer) in enumerate(recipient_docs):
         # Use already-loaded template (lazy="selectin" on EsignAgreement.template)
         template_name = agreement.template.name if agreement.template else "Document"
 
-        doc_info = EsignPackageDocumentInfo(
-            agreement_uuid=str(agreement.uuid),
-            signer_token=signer_token_str,
-            template_name=template_name,
-            order=agreement.package_order or (idx + 1),
-            status=signer_status,
+        documents.append(
+            EsignPackageDocumentInfo(
+                agreement_uuid=str(agreement.uuid),
+                signer_token=str(matching_signer.token),
+                template_name=template_name,
+                order=agreement.package_order or (idx + 1),
+                status=matching_signer.status.value,
+            )
         )
-        documents.append(doc_info)
 
         # Count by signer status to handle multi-signer agreements correctly.
         # agreement.status stays "pending" until ALL signers sign, so checking
         # it would treat already-signed documents as incomplete for this signer.
         if matching_signer.status == EsignSignerStatus.signed:
             completed_documents += 1
-        elif current_document_index == len(agreements_sorted):
+        elif current_document_index == len(recipient_docs):
             # First document this signer has not yet signed
             current_document_index = idx
 
@@ -3353,14 +3346,94 @@ async def get_esign_package(
 
     return EsignPackagePublicRead(
         package_name=package.name,
-        signer_name=package.signer_name,
-        signer_email=package.signer_email,
+        signer_name=recipient.name,
+        signer_email=recipient.email,
         status=package.status.value,
         documents=documents,
         current_document_index=current_document_index,
-        total_documents=len(agreements_sorted),
+        total_documents=len(recipient_docs),
         completed_documents=completed_documents,
     )
+
+
+async def _queue_package_turn_emails(
+    db: AsyncSessionDep,
+    *,
+    agreement: EsignAgreement,
+    signed_by: EsignSigner,
+    ip_address: str | None,
+) -> list[dict[str, Any]]:
+    """Record the package handovers *signed_by*'s signature makes due.
+
+    Returns ``send_esign_package_request`` kwargs, one per recipient whose
+    turn has just started, for the caller to send after it commits. Nothing
+    while *signed_by* still has documents left in the package.
+    """
+    from fleetmule_core.models.esign import EsignPackage
+
+    package = (
+        await db.exec(
+            select(EsignPackage).where(EsignPackage.id == agreement.package_id)
+        )
+    ).one_or_none()
+    if package is None:
+        return []
+
+    agreements = (
+        await db.exec(
+            select(EsignAgreement)
+            .where(EsignAgreement.package_id == package.id)
+            .options(
+                selectinload(EsignAgreement.signers),
+                selectinload(EsignAgreement.template),
+            )
+        )
+    ).all()
+    due = recipients_now_due(package, agreements, signed_by)
+    if not due:
+        return []
+
+    carrier = await Carrier.find(db, package.client_id)
+    frontend_base_url = get_settings().FRONTEND_BASE_URL
+    emails: list[dict[str, Any]] = []
+    for recipient in due:
+        open_docs = [
+            doc
+            for doc, doc_signer in recipient_documents(agreements, recipient)
+            if doc.status != EsignAgreementStatus.voided
+            and doc_signer.status != EsignSignerStatus.signed
+        ]
+        for doc in open_docs:
+            db.add(
+                EsignEvent(
+                    agreement_id=doc.id,
+                    type=EsignEventType.email_sent,
+                    description=(
+                        "Package signing request emailed to "
+                        f"{recipient.name} ({recipient.email})"
+                    ),
+                    ip_address=ip_address,
+                )
+            )
+        emails.append(
+            {
+                "signer_name": recipient.name,
+                "signer_email": recipient.email,
+                "package_name": package.name,
+                "document_count": len(open_docs),
+                "document_names": [
+                    doc.template.name if doc.template else (doc.name or "Document")
+                    for doc in open_docs
+                ],
+                "signing_url": package_signing_url(
+                    frontend_base_url, package, recipient
+                ),
+                "client_name": carrier.name if carrier else None,
+                "idempotency_key": f"esign:pkg:{package.id}:turn:{recipient.token}",
+            }
+        )
+    await db.flush()
+    return emails
 
 
 @router.post("/sign/{agreement_uuid}/{signer_token}")
@@ -4161,8 +4234,19 @@ async def sign_esign_document(
         await db.flush()
 
         is_parallel_agreement = agreement.signer_order_mode == "parallel"
+        # A sequential package hands over one recipient at a time, with one
+        # email carrying their package link — not one email per document.
+        is_package_agreement = agreement.package_id is not None
+        package_turn_emails: list[dict[str, Any]] = []
 
-        if not is_parallel_agreement:
+        if not is_parallel_agreement and is_package_agreement:
+            package_turn_emails = await _queue_package_turn_emails(
+                db,
+                agreement=agreement,
+                signed_by=signer,
+                ip_address=request.client.host if request.client else None,
+            )
+        elif not is_parallel_agreement:
             next_signer = remaining_signers[0]
             template = await EsignTemplate.find(db, agreement.template_id)
             agreement_title = template.name if template else "Document"
@@ -4188,7 +4272,20 @@ async def sign_esign_document(
         # === ATOMIC COMMIT ===
         await db.commit()
 
-        if not is_parallel_agreement:
+        for email_kwargs in package_turn_emails:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    partial(email_service.send_esign_package_request, **email_kwargs),
+                )
+            except Exception:
+                logger.exception(
+                    "send_package_turn_email_failed",
+                    agreement_id=agreement.id,
+                    package_id=agreement.package_id,
+                )
+
+        if not is_parallel_agreement and not is_package_agreement:
             # Send next-signer email (non-blocking). Wrap in try/except so that
             # an email failure after commit does not return a 500 to the signer.
             try:

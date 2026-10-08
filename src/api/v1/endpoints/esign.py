@@ -107,12 +107,18 @@ from src.schemas.esign import (
     TemplatePdfPagesRequest,
     TemplatePdfPagesResponse,
 )
+from src.services.esign_package_turns import (
+    package_signing_url,
+    recipient_documents,
+    waiting_recipients,
+)
 from src.settings import settings
 from src.utils.filenames import (
     detect_content_type,
     sanitize_filename,
     sanitize_s3_segment,
 )
+from src.utils.search_terms import match_all_terms
 
 # Content types an e-sign attachment may actually be, checked against the
 # bytes rather than the client-supplied header.
@@ -4247,8 +4253,15 @@ async def get_package_signing_link(
             status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
         )
 
+    # A sequential package's link is for whoever it is waiting on, so a link
+    # copied after the first recipient finished does not reach them again.
+    agreements = package.agreements or []
+    is_parallel = any(a.signer_order_mode == "parallel" for a in agreements)
+    waiting = [] if is_parallel else waiting_recipients(package, agreements)
+    signer_token = waiting[0].token if waiting else package.signer_token
+
     base = settings.FRONTEND_BASE_URL.rstrip("/")
-    signing_url = f"{base}/sign/package/{package.uuid}/{package.signer_token}"
+    signing_url = f"{base}/sign/package/{package.uuid}/{signer_token}"
 
     logger.info(
         "esign.signing_link.fetched",
@@ -4259,7 +4272,7 @@ async def get_package_signing_link(
 
     return EsignSigningLinkResponse(
         package_uuid=package.uuid,
-        signer_token=package.signer_token,
+        signer_token=signer_token,
         signing_url=signing_url,
     )
 
@@ -4280,9 +4293,9 @@ async def notify_esign_package(
     """Re-send the signing email(s) for a pending/in-progress package.
 
     Rate-limited to once per NOTIFY_RATE_LIMIT via ``last_notified_at``.
-    Sequential packages re-send a single package-level email to
-    ``package.signer_email``; parallel packages re-send an individual
-    email per pending signer of each non-completed/voided child agreement.
+    Sequential packages re-send one package-level email to the recipient
+    whose turn it is; parallel packages re-send an individual email per
+    pending signer of each non-completed/voided child agreement.
     """
     try:
         from fleetmule_core.integrations.email import get_email_service
@@ -4409,7 +4422,10 @@ async def notify_esign_package(
                 db.add(email_event)
                 notified_count += 1
         else:
-            if not package.signer_email:
+            # Remind whoever the package is waiting on now — after the first
+            # recipient has signed everything, that is the next one, not them.
+            waiting = waiting_recipients(package, pkg_agreements)
+            if not waiting:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="No pending signers to notify",
@@ -4417,53 +4433,62 @@ async def notify_esign_package(
 
             _enforce_notify_rate_limit(package.last_notified_at)
 
-            signing_url = (
-                f"{settings.FRONTEND_BASE_URL}/sign/package"
-                f"/{package.uuid}/{package.signer_token}"
-            )
-            document_names = [
-                a.template.name if a.template else a.name for a in pkg_agreements
-            ]
             ts = int(datetime.now(UTC).timestamp())
-            try:
-                email_service.send_esign_package_request(
-                    signer_name=package.signer_name,
-                    signer_email=package.signer_email,
-                    package_name=package.name,
-                    document_count=len(pkg_agreements),
-                    document_names=document_names,
-                    signing_url=signing_url,
-                    client_name=client.name,
-                    idempotency_key=f"esign:pkg:{package.id}:notify:{ts}",
-                )
-            except MessageRejectedError as exc:
-                logger.warning(
-                    "esign_notify_package_email_bounced",
-                    signer_email=package.signer_email,
-                    error_body=str(exc.body),
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"Email could not be delivered to {package.signer_email} — recipient "
-                        "address has bounced. Please update the driver's email address."
-                    ),
-                ) from exc
+            for recipient in waiting:
+                open_docs = [
+                    agr
+                    for agr, signer in recipient_documents(pkg_agreements, recipient)
+                    if agr.status != EsignAgreementStatus.voided
+                    and signer.status != EsignSignerStatus.signed
+                ]
+                try:
+                    email_service.send_esign_package_request(
+                        signer_name=recipient.name,
+                        signer_email=recipient.email,
+                        package_name=package.name,
+                        document_count=len(open_docs),
+                        document_names=[
+                            a.template.name if a.template else a.name for a in open_docs
+                        ],
+                        signing_url=package_signing_url(
+                            settings.FRONTEND_BASE_URL, package, recipient
+                        ),
+                        client_name=client.name,
+                        idempotency_key=(
+                            f"esign:pkg:{package.id}:notify:{recipient.token}:{ts}"
+                        ),
+                    )
+                except MessageRejectedError as exc:
+                    logger.warning(
+                        "esign_notify_package_email_bounced",
+                        signer_email=recipient.email,
+                        error_body=str(exc.body),
+                    )
+                    # Keep reminders already sent in this batch, and the
+                    # rate-limit stamp with them (see the parallel branch).
+                    if notified_count > 0:
+                        await db.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"Email could not be delivered to {recipient.email} — recipient "
+                            "address has bounced. Please update the driver's email address."
+                        ),
+                    ) from exc
 
-            # Single email covers the whole package; stamp the rate limit
-            # and log one event per child agreement now that the send has
-            # actually succeeded.
-            package.last_notified_at = datetime.now(UTC)
-            db.add(package)
-            for agr in pkg_agreements:
-                email_event = EsignEvent(
-                    agreement_id=agr.id,
-                    type=EsignEventType.email_sent,
-                    description=f"Reminder sent to {package.signer_name} ({package.signer_email}) by {current_user.email}",
-                    ip_address=request.client.host if request.client else None,
-                )
-                db.add(email_event)
-            notified_count = 1
+                if notified_count == 0:
+                    package.last_notified_at = datetime.now(UTC)
+                    db.add(package)
+                for agr in open_docs:
+                    db.add(
+                        EsignEvent(
+                            agreement_id=agr.id,
+                            type=EsignEventType.email_sent,
+                            description=f"Reminder sent to {recipient.name} ({recipient.email}) by {current_user.email}",
+                            ip_address=request.client.host if request.client else None,
+                        )
+                    )
+                notified_count += 1
 
         await db.commit()
         await db.refresh(package)
@@ -4818,8 +4843,17 @@ def _my_agreements_where(
         else EsignAgreement.archived_at.is_(None),
     ]
 
-    if search:
-        pattern = f"%{escape_ilike(search)}%"
+    search_clause = match_all_terms(
+        search,
+        [
+            EsignAgreement.name,
+            EsignTemplate.name,
+            Carrier.name,
+            EsignSigner.name,
+            EsignSigner.email,
+        ],
+    )
+    if search_clause is not None:
         matching_ids = (
             select(EsignAgreement.id)
             .outerjoin(
@@ -4834,16 +4868,7 @@ def _my_agreements_where(
                 Carrier,
                 Carrier.id == EsignAgreement.client_id,
             )
-            .where(
-                EsignAgreement.client_id.in_(carrier_ids),
-                or_(
-                    EsignAgreement.name.ilike(pattern),
-                    EsignTemplate.name.ilike(pattern),
-                    Carrier.name.ilike(pattern),
-                    EsignSigner.name.ilike(pattern),
-                    EsignSigner.email.ilike(pattern),
-                ),
-            )
+            .where(EsignAgreement.client_id.in_(carrier_ids), search_clause)
             .distinct()
         )
         clauses.append(EsignAgreement.id.in_(matching_ids))
@@ -5086,15 +5111,12 @@ async def list_my_packages(
     else:
         stmt = stmt.where(EsignPackage.archived_at.is_(None))
 
-    if search:
-        pattern = f"%{escape_ilike(search)}%"
-        stmt = stmt.where(
-            or_(
-                EsignPackage.name.ilike(pattern),
-                EsignPackage.signer_name.ilike(pattern),
-                EsignPackage.signer_email.ilike(pattern),
-            )
-        )
+    search_clause = match_all_terms(
+        search,
+        [EsignPackage.name, EsignPackage.signer_name, EsignPackage.signer_email],
+    )
+    if search_clause is not None:
+        stmt = stmt.where(search_clause)
 
     stmt = apply_sorting(
         stmt,
