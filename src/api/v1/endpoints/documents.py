@@ -29,6 +29,7 @@ from fleetmule_core.models.document import (
     EntityDocument,
     EntityDocumentFile,
     EntityType,
+    normalize_entity_type,
 )
 from fleetmule_core.models.document_request import (
     DocumentRequest,
@@ -36,7 +37,6 @@ from fleetmule_core.models.document_request import (
 )
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
-from fleetmule_core.services import driver_archive
 from fleetmule_core.services.telegram_share_service import TelegramShareService
 from sqlalchemy import distinct, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -98,22 +98,18 @@ def _entity_type_str(entity_type: Any) -> str:
 
 def _reject_global_type_for_entity_upload(entity_type: Any, document_type: str) -> None:
     """Block uploading a global-prefixed document type directly on a
-    driver/candidate/vehicle entity (ENG-310).
+    driver/vehicle entity (ENG-310).
 
     Global documents are uploaded exactly once, from the Carrier Documents
     tab (``entity_type == "carrier"``); the same file is then surfaced
-    read-only on every matching driver/vehicle/candidate listing (see
+    read-only on every matching driver/vehicle listing (see
     ``_fetch_global_documents_for_entity`` below). Allowing a second,
     per-entity upload of a global type would create an out-of-band copy
     that never gets surfaced anywhere else, so it's rejected here.
     """
     et = _entity_type_str(entity_type)
     normalized_doc_type = document_type.strip() if document_type else document_type
-    if is_global_doc_type(normalized_doc_type) and et in (
-        "driver",
-        "vehicle",
-        "candidate",
-    ):
+    if is_global_doc_type(normalized_doc_type) and et in ("driver", "vehicle"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Global documents must be uploaded from the Carrier Documents tab",
@@ -127,7 +123,7 @@ async def _fetch_global_documents_for_entity(
     entity_id: int,
 ) -> list[EntityDocumentRead]:
     """Return the carrier's global-typed documents that apply to the given
-    driver/candidate/vehicle (ENG-310), pre-serialized to ``EntityDocumentRead``
+    driver/vehicle (ENG-310), pre-serialized to ``EntityDocumentRead``
     with ``is_global=True`` / ``global_source_entity_type`` set.
 
     Global documents are stored once at the carrier level
@@ -138,7 +134,7 @@ async def _fetch_global_documents_for_entity(
     because ``is_global``/``global_source_entity_type`` are read-schema-only
     fields — SQLModel table models reject assignment of undeclared attributes.
     """
-    if entity_type not in ("driver", "candidate", "vehicle"):
+    if entity_type not in ("driver", "vehicle"):
         return []
 
     vehicle_type: str | None = None
@@ -204,7 +200,7 @@ async def _resolve_entity_display_name(
 ) -> str:
     """Resolve a human-readable name for a document's parent entity."""
     try:
-        if entity_type in ("driver", "candidate"):
+        if normalize_entity_type(entity_type) == "driver":
             from fleetmule_core.models.driver import Driver
 
             drv = await Driver.find(db, entity_id)
@@ -270,7 +266,12 @@ async def list_documents(
     """List documents for a specific entity or all client documents. Pass
     ``document_type`` to list one type's copies only — current and expired —
     rather than paging through an entity's whole history.
+
+    A candidate's documents are listed under ``entity_type=driver``, the same
+    as a hired driver's; ``candidate`` is accepted as a deprecated alias.
     """
+    if entity_type:
+        entity_type = normalize_entity_type(entity_type)
     stmt = (
         select(EntityDocument)
         .where(EntityDocument.client_id == client.id)
@@ -302,7 +303,7 @@ async def list_documents(
     page = await paginate(db, stmt)
 
     # ENG-310: surface the carrier's matching "global" documents (uploaded
-    # once at the carrier level) onto this driver/candidate/vehicle listing,
+    # once at the carrier level) onto this driver/vehicle listing,
     # read-only. Only applies when listing a specific entity — not the
     # unscoped/carrier listing, which already sees its own rows normally.
     # Only prepend on the first page: with >50 entity-owned docs, prepending
@@ -1429,7 +1430,7 @@ async def link_document(
     document_id: int,
     body: DocumentLinkRequest,
 ) -> Any:
-    """Link an unlinked document to a specific entity (driver, vehicle, candidate, carrier)."""
+    """Link an unlinked document to an entity: a driver (candidates included), vehicle or carrier."""
     # Fetch document and verify it belongs to this client
     document = await EntityDocument.find(db, document_id)
     if document is None:
@@ -1458,7 +1459,6 @@ async def link_document(
         entity_model_map: dict[EntityType, type] = {
             EntityType.driver: Driver,
             EntityType.vehicle: Vehicle,
-            EntityType.candidate: Driver,  # candidates stored in drivers table
             EntityType.carrier: Client,
         }
         model_cls = entity_model_map.get(body.entity_type)
@@ -1488,22 +1488,6 @@ async def link_document(
                     detail=f"{body.entity_type.value} with id {body.entity_id} not found for this client",
                 )
 
-    # Validate entity_type matches the driver's status to prevent
-    # documents being filed under the wrong type (which breaks migration and
-    # frontend filtering).
-    if body.entity_type in (EntityType.driver, EntityType.candidate):
-        is_candidate = await driver_archive.filed_as(db, entity) == "candidate"
-        if body.entity_type == EntityType.candidate and not is_candidate:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot link as candidate: driver is not in a hiring pipeline stage",
-            )
-        if body.entity_type == EntityType.driver and is_candidate:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot link as driver: driver is still in the hiring pipeline. Use entity_type 'candidate' instead",
-            )
-
     # Update the document
     document.entity_type = body.entity_type
     document.entity_id = body.entity_id
@@ -1511,7 +1495,7 @@ async def link_document(
     await document.save(db)
 
     # Opportunistic compliance rescan: reassigning an unlinked document to a
-    # driver/vehicle/candidate/carrier can resolve a "missing document" alert
+    # driver/vehicle/carrier can resolve a "missing document" alert
     # for that entity (SUP-55).
     dispatch_compliance_rescan(document.client_id)
 
@@ -1643,10 +1627,9 @@ async def send_driver_documents_to_telegram(
     """Send all documents for a specific driver to the current user's Telegram chat.
 
     Fetches every EntityDocumentFile whose parent EntityDocument has
-    entity_type 'driver' or 'candidate' and entity_id matching the given
-    driver, scoped to the current client. Both entity types are included
-    because candidates share the drivers table and may have documents filed
-    under either type. Each file is downloaded from S3 and forwarded to the
+    entity_type 'driver' (a candidate's included) and entity_id matching the
+    given driver, scoped to the current client. Each file is downloaded from
+    S3 and forwarded to the
     Telegram chat associated with the authenticated user's account.
 
     Requires:
@@ -1667,7 +1650,7 @@ async def send_driver_documents_to_telegram(
         .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
         .where(
             EntityDocument.client_id == client.id,
-            EntityDocument.entity_type.in_([EntityType.driver, EntityType.candidate]),
+            EntityDocument.entity_type == EntityType.driver,
             EntityDocument.entity_id == driver.id,
         )
     )

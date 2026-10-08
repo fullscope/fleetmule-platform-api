@@ -88,10 +88,9 @@ class ExportCategory(StrEnum):
 #: Every ``EntityType`` lands in exactly one category — a type missing here
 #: would silently drop its files from "everything".
 ENTITY_TYPE_CATEGORY: dict[EntityType, ExportCategory] = {
+    # Candidates included: they are drivers earlier in the pipeline, and their
+    # application paperwork is DQ file material.
     EntityType.driver: ExportCategory.dq,
-    # Candidates are drivers earlier in the pipeline; their application
-    # paperwork is DQ file material.
-    EntityType.candidate: ExportCategory.dq,
     # No maintenance store holds files (work orders and DVIRs carry none), so
     # a vehicle's documents are the fleet's maintenance paperwork.
     EntityType.vehicle: ExportCategory.vehicle,
@@ -529,9 +528,7 @@ async def _collect_entity_documents(
         elif doc.entity_id is None:
             entity_label = "Unassigned"
         else:
-            # Candidates are driver rows, so both fall back to the same folder
-            # name and a person's files stay together across the hire.
-            kind = "Driver" if et == EntityType.candidate else _humanize(et.value)
+            kind = _humanize(et.value)
             entity_label = _label(
                 labels.get(et, {}).get(doc.entity_id), kind, doc.entity_id
             )
@@ -653,16 +650,12 @@ async def _collect_signed_agreements(
     people = {
         ag.entity_id
         for ag, _ in rows
-        if ag.entity_type
-        in (EsignAgreementEntityType.driver, EsignAgreementEntityType.candidate)
+        if ag.entity_type == EsignAgreementEntityType.driver
     }
     names = await _driver_names(db, client, user, people)
     items = []
     for ag, art in rows:
-        if ag.entity_type in (
-            EsignAgreementEntityType.driver,
-            EsignAgreementEntityType.candidate,
-        ):
+        if ag.entity_type == EsignAgreementEntityType.driver:
             label = _label(names.get(ag.entity_id), "Driver", ag.entity_id)
         else:
             et = getattr(ag.entity_type, "value", ag.entity_type)

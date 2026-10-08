@@ -92,7 +92,7 @@ async def _make_cdl(db: AsyncSession, carrier_id: int, candidate_id: int):
         client_id=carrier_id,
         # Filed under ``candidate``, which is what the product actually writes;
         # readiness has to match it there as well as under ``driver``.
-        entity_type=EntityType.candidate,
+        entity_type=EntityType.driver,
         entity_id=candidate_id,
         document_type="CDL Front",
         status=DocumentStatus.valid,

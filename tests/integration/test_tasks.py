@@ -2386,36 +2386,49 @@ class TestLinkedEntityLabel:
         assert item["linked_entity_label"] == "James Smith"
 
     @pytest.mark.asyncio
-    async def test_candidate_link_resolves_against_drivers(
+    async def test_a_candidate_is_linked_and_labelled_as_a_driver(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """A candidate id is a driver id — candidates are drivers in a hiring
-        stage, so the label comes from the same table."""
+        """A candidate is a driver in a hiring stage (ENG-947): a link sent with
+        the deprecated ``candidate`` spelling is stored as ``driver``, found by
+        either spelling, and labelled from ``drivers``."""
         from fleetmule_core.models.driver import Driver
 
         carrier = await _make_carrier(db, "9993002")
         await _add_membership(db, admin_user, carrier)
         candidate = Driver(client_id=carrier.id, first_name="Donna", last_name="Brown")
         await candidate.save(db)
-        await _make_task(
-            db,
-            carrier.id,
-            title="Onboard candidate",
-            linked_entity_type="candidate",
-            linked_entity_id=candidate.id,
-        )
+        headers = {"Authorization": f"Bearer {admin_token}"}
 
-        response = await client.get(
+        created = await client.post(
             f"/api/v1/carriers/{carrier.id}/tasks/",
-            headers={"Authorization": f"Bearer {admin_token}"},
+            headers=headers,
+            json={
+                "title": "Onboard candidate",
+                "linked_entity_type": "candidate",
+                "linked_entity_id": candidate.id,
+            },
         )
+        assert created.status_code == 201
+        assert created.json()["linked_entity_type"] == "driver"
 
-        assert response.status_code == 200
-        assert response.json()["items"][0]["linked_entity_label"] == "Donna Brown"
+        for asked_as in ("driver", "candidate"):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/tasks/",
+                headers=headers,
+                params={
+                    "linked_entity_type": asked_as,
+                    "linked_entity_id": candidate.id,
+                },
+            )
+
+            assert response.status_code == 200, asked_as
+            [item] = response.json()["items"]
+            assert item["linked_entity_label"] == "Donna Brown", asked_as
 
     @pytest.mark.asyncio
     async def test_foreign_carriers_driver_is_never_named(

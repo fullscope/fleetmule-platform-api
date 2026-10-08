@@ -46,6 +46,7 @@ from typing import Literal
 import structlog
 from fleetmule_core.models.carrier_memory import CarrierMemoryCategory
 from fleetmule_core.models.task import TaskPriority
+from fleetmule_core.schemas.task import LinkedEntityType
 from fleetmule_core.settings import get_settings
 from pydantic import BaseModel, Field, ValidationError
 from pydantic_ai import Agent, AgentRunResult, ModelRetry, RunContext, Tool
@@ -170,11 +171,12 @@ class ProposedTask(BaseModel):
         ),
     )
     priority: TaskPriority = Field(default=TaskPriority.normal)
-    linked_entity_type: str | None = Field(
+    linked_entity_type: LinkedEntityType = Field(
         default=None,
         description=(
-            "One of 'driver', 'candidate', 'carrier' — the kind of platform "
-            "entity this task is about. Null if no entity could be resolved."
+            "One of 'driver' (a hiring candidate is a driver too), 'carrier' — "
+            "the kind of platform entity this task is about. Null if no entity "
+            "could be resolved."
         ),
     )
     linked_entity_id: int | None = Field(
@@ -475,9 +477,10 @@ _SYSTEM_PROMPT = (
     "no tasks at all), do not call the tools. To link a task, find the person "
     "in the returned roster — match on the name (and email/phone when the "
     "message gives one) — then copy that entry's id, using "
-    "linked_entity_type='driver' for a roster driver, 'candidate' for a roster "
-    "candidate, and 'carrier' for carrier-level work. When the message just "
-    "refers to the contact generically, use the linked default entity. If the "
+    "linked_entity_type='driver' for a roster driver or candidate (a candidate "
+    "is a driver still being hired), and 'carrier' for carrier-level work. When "
+    "the message just refers to the contact generically, use the linked default "
+    "entity. If the "
     "named person is NOT in the roster, or several entries match and you "
     "cannot tell which, leave linked_entity_id null (still create the task and "
     "name the person in the description) — NEVER guess an id.\n"
@@ -592,8 +595,8 @@ async def _list_carrier_candidates(ctx: RunContext[AnalysisDeps]) -> str:
     """List the carrier's hiring-pipeline candidates for entity linking.
 
     Returns one line per candidate with id, name, email, phone, and status. Use
-    a returned id as linked_entity_id (with linked_entity_type='candidate') when
-    a task is about that candidate. Call this together with list_carrier_drivers
+    a returned id as linked_entity_id (with linked_entity_type='driver' — a
+    candidate is a driver still being hired) when a task is about that candidate. Call this together with list_carrier_drivers
     in your single tool-calling step if you need to look anyone up — you cannot
     call tools again after that step.
     """
