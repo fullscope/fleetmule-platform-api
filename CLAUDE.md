@@ -948,7 +948,11 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
   `filename` (255) and `mime_type` (100) columns. **An `s3_key` taken from a
   request is checked before it is stored and again before it is presigned** —
   `is_carrier_s3_key` for carrier files, `is_esign_template_key` for eSign
-  templates and their attachments (`src/utils/s3_keys.py`).
+  templates and their attachments (`src/utils/s3_keys.py`). A document file's
+  download also admits what the server itself files: `documents/generated/{id}/`,
+  `permits/{id}/` and `esign/agreements/{uuid}/…` (owned by the agreement's
+  `client_id`); a new server-side writer of `EntityDocumentFile` under another
+  prefix must be added to `may_download_document_key`.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`

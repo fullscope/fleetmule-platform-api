@@ -84,7 +84,7 @@ from src.utils.filenames import (
     storable_mime_type,
     storage_headers,
 )
-from src.utils.s3_keys import is_carrier_s3_key
+from src.utils.s3_keys import is_carrier_s3_key, may_download_document_key
 from src.utils.telegram_link import (
     telegram_delivery_target,
     telegram_link_is_dead,
@@ -1293,13 +1293,16 @@ async def download_document_file(
         )
 
     file_record = await EntityDocumentFile.find(db, file_id)
-    # A row pointing outside the carrier's prefix answers like a missing one,
-    # and before the existence check, which would otherwise say whether
-    # another carrier's object exists.
+    # A row pointing at another carrier's object answers like a missing one,
+    # and before the existence check, which would otherwise say whether that
+    # object exists. Rows the server files itself (generated documents, permit
+    # documents, linked eSign agreements) sit outside ``clients/{id}/``.
     if (
         file_record is None
         or file_record.document_id != document.id
-        or not is_carrier_s3_key(file_record.s3_key, document.client_id)
+        or not await may_download_document_key(
+            db, file_record.s3_key, document.client_id
+        )
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="File not found"

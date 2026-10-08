@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import zipfile
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -166,6 +167,29 @@ class TestXlsxExpansionGuard:
         with pytest.raises(ValueError, match="ratio"):
             XlsxExtractor().extract(bomb, "bomb.xlsx")
 
+    def test_a_renamed_shared_strings_part_is_still_capped(self):
+        """openpyxl finds the part through [Content_Types].xml, not by name."""
+        import random
+
+        noise = random.Random(1).randbytes(25 * 1024 * 1024)  # incompressible
+        types = (
+            b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
+            b'content-types"><Override PartName="/xl/strings1.xml" ContentType='
+            b'"application/vnd.openxmlformats-officedocument.spreadsheetml.'
+            b'sharedStrings+xml"/></Types>'
+        )
+        renamed = _zip({"[Content_Types].xml": types, "xl/strings1.xml": noise})
+        with pytest.raises(ValueError, match="shared strings"):
+            XlsxExtractor().extract(renamed, "renamed.xlsx")
+
+    def test_a_large_part_that_is_not_shared_strings_is_not_capped_by_name(self):
+        import random
+
+        from src.utils.extractors.xlsx import _check_expansion
+
+        noise = random.Random(1).randbytes(25 * 1024 * 1024)
+        _check_expansion(_zip({"xl/media/blob.bin": noise}))
+
     def test_too_many_parts_is_refused(self):
         many = _zip({f"p{i}.xml": b"x" for i in range(10_001)})
         with pytest.raises(ValueError, match="too many parts"):
@@ -243,6 +267,59 @@ class TestBodySizeLimit:
                 headers={"content-type": "multipart/form-data; boundary=b"},
             )
         assert resp.status_code == 413
+
+    @pytest.mark.asyncio
+    async def test_a_streamed_body_on_an_agent_governed_route_is_a_413(self):
+        """The policy middleware drains the body itself, outside FastAPI's
+        exception handling; the refusal must still be a 413, not a 500."""
+        pytest.importorskip("fleetmule_core.services.agent_actions")
+        from src.api.agent_action import agent_action
+        from src.middleware import agent_policy
+
+        inner = FastAPI()
+        reached: list[int] = []
+
+        @inner.post(
+            "/carriers/{carrier_id}/things",
+            openapi_extra=agent_action("file_document"),
+        )
+        async def things(carrier_id: int) -> dict:
+            reached.append(carrier_id)
+            return {}
+
+        inner.add_middleware(agent_policy.AgentPolicyMiddleware)
+        inner.add_middleware(BodySizeLimitMiddleware, max_bytes=10)
+
+        async def chunks():
+            for _ in range(5):
+                yield b"x" * 5
+
+        drained: list[bool] = []
+        real_read_body = agent_policy._read_body
+
+        async def spy(receive):
+            drained.append(True)
+            return await real_read_body(receive)
+
+        with (
+            patch.object(agent_policy, "governed_carriers", return_value={1}),
+            patch.object(agent_policy, "secrets_equal", return_value=True),
+            patch.object(agent_policy, "_read_body", spy),
+        ):
+            async with AsyncClient(
+                transport=ASGITransport(app=inner), base_url="http://t"
+            ) as c:
+                resp = await c.post(
+                    "/carriers/1/things",
+                    content=chunks(),
+                    headers={"x-bot-api-key": "k"},
+                )
+
+        # The gate was the reader, so this is the path the finding names.
+        assert drained == [True]
+        assert resp.status_code == 413, resp.text
+        assert resp.json() == {"detail": "Request body too large"}
+        assert reached == []
 
     def test_the_app_registers_the_limit_from_settings(self):
         from src.main import app

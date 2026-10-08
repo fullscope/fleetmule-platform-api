@@ -10,6 +10,7 @@ import io
 import zipfile
 from itertools import islice
 from typing import ClassVar
+from xml.etree import ElementTree
 
 import structlog
 
@@ -33,10 +34,36 @@ _MAX_ROWS_PER_SHEET: int = 5000
 # (ENG-1041). ``zipfile`` stops each entry at its declared size, so checking
 # the declared sizes bounds what is really inflated. Real workbooks compress
 # XML around 10-20x; bombs run to 1000x and more.
-_MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
+_MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+_MAX_SHARED_STRINGS_BYTES = 24 * 1024 * 1024
 _MAX_ENTRIES = 10_000
 _MAX_ENTRY_RATIO = 150
 _RATIO_CHECKED_ABOVE_BYTES = 1024 * 1024
+
+
+_SHARED_STRINGS_TYPE = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"
+)
+
+
+def _shared_strings_parts(archive: zipfile.ZipFile) -> set[str]:
+    """Names of the shared-strings parts, as openpyxl finds them.
+
+    openpyxl resolves the part through ``[Content_Types].xml``, not by the
+    conventional ``xl/sharedStrings.xml``, so a renamed part is still read whole.
+    """
+    parts = {"xl/sharedStrings.xml"}
+    try:
+        info = archive.getinfo("[Content_Types].xml")
+        if info.file_size > 1024 * 1024:
+            raise ValueError("workbook content types are too large")
+        root = ElementTree.fromstring(archive.read(info))
+    except (KeyError, ElementTree.ParseError):
+        return parts
+    for node in root:
+        if node.get("ContentType") == _SHARED_STRINGS_TYPE and node.get("PartName"):
+            parts.add(node.get("PartName", "").lstrip("/"))
+    return parts
 
 
 def _check_expansion(data: bytes) -> None:
@@ -47,7 +74,10 @@ def _check_expansion(data: bytes) -> None:
             raise ValueError("workbook has too many parts")
         if sum(e.file_size for e in entries) > _MAX_UNCOMPRESSED_BYTES:
             raise ValueError("workbook expands past the size limit")
+        shared = _shared_strings_parts(archive)
         for entry in entries:
+            if entry.filename in shared and entry.file_size > _MAX_SHARED_STRINGS_BYTES:
+                raise ValueError("workbook shared strings exceed the size limit")
             if (
                 entry.file_size > _RATIO_CHECKED_ABOVE_BYTES
                 and entry.file_size > _MAX_ENTRY_RATIO * max(entry.compress_size, 1)

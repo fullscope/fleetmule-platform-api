@@ -17,13 +17,27 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 _DETAIL = "Request body too large"
 
 
+class _BodyTooLarge(HTTPException):
+    """Raised out of ``receive`` by the read that crosses the limit.
+
+    An ``HTTPException`` so FastAPI's body parsing re-raises it as is (any other
+    exception there becomes a 400) and, inside a route, its handler answers 413.
+    Outside FastAPI's handling it unwinds to ``BodySizeLimitMiddleware``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(status_code=413, detail=_DETAIL)
+
+
 class BodySizeLimitMiddleware:
     """413 for a body over *max_bytes*, declared or streamed.
 
     A declared ``Content-Length`` over the limit is answered before the app
     runs. A body sent without one (chunked) is counted as it is read, and the
-    read that crosses the limit raises a 413 inside the request, where
-    FastAPI's exception handling turns it into the response.
+    read that crosses the limit raises out of ``receive``. Whatever reads the
+    body (a route, or the agent-policy middleware, which drains it outside
+    FastAPI's exception handling), the exception unwinds to here and the 413 is
+    sent directly, unless the response has already started.
     """
 
     def __init__(self, app: ASGIApp, max_bytes: int) -> None:
@@ -46,14 +60,34 @@ class BodySizeLimitMiddleware:
             return
 
         received = 0
+        exceeded = False
+        started = False
 
         async def counting_receive() -> Message:
-            nonlocal received
+            nonlocal received, exceeded
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > self.max_bytes:
-                    raise HTTPException(status_code=413, detail=_DETAIL)
+                    exceeded = True
+                    raise _BodyTooLarge
             return message
 
-        await self.app(scope, counting_receive, send)
+        async def tracking_send(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, tracking_send)
+        except _BodyTooLarge:
+            pass
+        except Exception:
+            # A route that caught the read error and failed some other way
+            # still answers 413: the request was refused for its size.
+            if not exceeded or started:
+                raise
+        if exceeded and not started:
+            response = JSONResponse({"detail": _DETAIL}, status_code=413)
+            await response(scope, receive, send)
