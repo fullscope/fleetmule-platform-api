@@ -49,7 +49,7 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
     RendererType,
 )
-from fleetmule_core.services import referral_service
+from fleetmule_core.services import driver_archive, referral_service
 from fleetmule_core.services.docs.esign import (
     apply_signed_dates,
     is_signature_date_field,
@@ -511,6 +511,18 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     return driver
+
+
+def _application_documents_open(driver: Driver) -> bool:
+    """Whether an application link reaches the record's documents: only while
+    the record is a candidate.
+
+    A candidate's documents are filed under ``driver`` with everything else
+    about the person (ENG-947), so after hire the same rows are the driver's
+    compliance file, which a link that never expires on hire must not reach —
+    the old ``candidate`` filter kept it out the same way.
+    """
+    return driver.status in driver_archive.HIRING_STATUSES
 
 
 async def _get_app_by_token(db: AsyncSessionDep, token):
@@ -1050,7 +1062,7 @@ async def patch_consents(
                 await upload_system_document(
                     db,
                     client_id=driver.client_id,
-                    entity_type=DocEntityType.candidate,
+                    entity_type=DocEntityType.driver,
                     entity_id=driver.id,
                     document_type="MVR consent form",
                     pdf_bytes=mvr_pdf,
@@ -1073,7 +1085,7 @@ async def patch_consents(
                 await upload_system_document(
                     db,
                     client_id=driver.client_id,
-                    entity_type=DocEntityType.candidate,
+                    entity_type=DocEntityType.driver,
                     entity_id=driver.id,
                     document_type="PSP consent form",
                     pdf_bytes=psp_pdf,
@@ -2118,7 +2130,7 @@ async def sign_application(
             await upload_system_document(
                 db,
                 client_id=driver.client_id,
-                entity_type=DocEntityType.candidate,
+                entity_type=DocEntityType.driver,
                 entity_id=driver.id,
                 document_type="Driver application for employment",
                 pdf_bytes=pdf_bytes,
@@ -3989,7 +4001,7 @@ async def sign_esign_document(
                     await upload_system_document(
                         db,
                         client_id=agreement.client_id,
-                        entity_type=DocEntityType.candidate,
+                        entity_type=DocEntityType.driver,
                         entity_id=pev_req.driver_id,
                         document_type="Pre-employment verification",
                         pdf_bytes=signed_pdf_bytes,
@@ -4036,10 +4048,7 @@ async def sign_esign_document(
             _candidate_name = None
             from fleetmule_core.models.esign import EsignAgreementEntityType
 
-            if agreement.entity_type in (
-                EsignAgreementEntityType.candidate,
-                EsignAgreementEntityType.driver,
-            ):
+            if agreement.entity_type == EsignAgreementEntityType.driver:
                 _candidate_id = agreement.entity_id
                 _drv = await Driver.find(db, agreement.entity_id)
                 if _drv:
@@ -4092,11 +4101,7 @@ async def sign_esign_document(
             from fleetmule_core.models.esign import EsignAgreementEntityType
 
             if (
-                agreement.entity_type
-                in (
-                    EsignAgreementEntityType.candidate,
-                    EsignAgreementEntityType.driver,
-                )
+                agreement.entity_type == EsignAgreementEntityType.driver
                 and agreement.entity_id
             ):
                 _contract_driver = await Driver.find(db, agreement.entity_id)
@@ -4741,11 +4746,13 @@ async def list_application_documents(
 ) -> list[dict]:
     """List documents attached to an application."""
     driver = await _get_driver_by_token(db, token)
+    if not _application_documents_open(driver):
+        return []
     result = await db.execute(
         select(EntityDocument)
         .where(
             EntityDocument.client_id == driver.client_id,
-            EntityDocument.entity_type == EntityType.candidate,
+            EntityDocument.entity_type == EntityType.driver,
             EntityDocument.entity_id == driver.id,
         )
         .options(selectinload(EntityDocument.files))
@@ -4780,7 +4787,7 @@ async def _store_application_document(
 
     # Translate the application form's short codes (mvr/psp/clearinghouse_query)
     # into the canonical required-document type names so the file lands in its
-    # proper tab on the driver/candidate profile instead of "Other". Unknown
+    # proper tab on the driver profile instead of "Other". Unknown
     # values (e.g. "other") pass through unchanged.
     document_type = APPLICATION_DOC_TYPE_MAP.get(document_type, document_type)
 
@@ -4790,7 +4797,7 @@ async def _store_application_document(
     # overwrite a prior applicant document's S3 object — each call inserts a
     # new EntityDocument row, so a shared key would corrupt the earlier row.
     s3_key = (
-        f"clients/{driver.client_id}/candidate/{driver.id}"
+        f"clients/{driver.client_id}/driver/{driver.id}"
         f"/{safe_doc_type}/{uuid4().hex}/{safe_filename}"
     )
 
@@ -4815,7 +4822,7 @@ async def _store_application_document(
 
     doc = EntityDocument(
         client_id=driver.client_id,
-        entity_type=EntityType.candidate,
+        entity_type=EntityType.driver,
         entity_id=driver.id,
         document_type=document_type,
         status=DocumentStatus.pending_review,
@@ -5092,14 +5099,28 @@ async def delete_application_document(
     document_id: int,
     db: AsyncSessionDep,
 ) -> dict:
-    """Delete a document from an application."""
+    """Delete a document from an application.
+
+    Only one the applicant uploaded and nobody has reviewed: the record's
+    other documents are the carrier's (screening reports, signed forms, a
+    returning driver's file), and an application link is not a login.
+    """
     driver = await _get_driver_by_token(db, token)
-    doc = await db.get(EntityDocument, document_id)
+    doc = (
+        await db.execute(
+            select(EntityDocument)
+            .where(EntityDocument.id == document_id)
+            .options(selectinload(EntityDocument.files))
+        )
+    ).scalar_one_or_none()
     if (
         not doc
-        or doc.entity_type != EntityType.candidate
+        or not _application_documents_open(driver)
+        or doc.entity_type != EntityType.driver
         or doc.entity_id != driver.id
         or doc.client_id != driver.client_id
+        or doc.status != DocumentStatus.pending_review
+        or any(f.uploaded_by_id is not None for f in doc.files)
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

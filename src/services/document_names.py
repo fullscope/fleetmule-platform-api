@@ -41,7 +41,7 @@ async def entity_names(
 
     names: dict[int, str] = {}
 
-    if entity_type in (EntityType.driver, EntityType.candidate):
+    if entity_type == EntityType.driver:
         # No extra permission check, unlike vehicles: `list_drivers` carries
         # no carrier-permission gate of its own, so any member of this
         # carrier can already read every driver's name. Withholding it here

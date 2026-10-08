@@ -15,6 +15,7 @@ import json
 import re
 
 import structlog
+from fleetmule_core.models.document import normalize_entity_type
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = structlog.get_logger(__name__)
@@ -29,8 +30,10 @@ _SPECIAL_ACTIONS: list[tuple[re.Pattern[str], str, str]] = [
     (re.compile(r"^drivers/(\d+)/reactivate$"), "driver.reactivated", "driver"),
     (re.compile(r"^vehicles/(\d+)/archive$"), "vehicle.archived", "vehicle"),
     (re.compile(r"^vehicles/(\d+)/restore$"), "vehicle.restored", "vehicle"),
-    (re.compile(r"^candidates/(\d+)/advance$"), "candidate.advanced", "candidate"),
-    (re.compile(r"^candidates/(\d+)/reject$"), "candidate.rejected", "candidate"),
+    # A candidate is a driver (ENG-947): the action keeps the route's name, the
+    # target is the drivers row.
+    (re.compile(r"^candidates/(\d+)/advance$"), "candidate.advanced", "driver"),
+    (re.compile(r"^candidates/(\d+)/reject$"), "candidate.rejected", "driver"),
     (
         re.compile(r"^scheduled-tasks/(\d+)/pause$"),
         "scheduled_task.paused",
@@ -151,7 +154,9 @@ def _infer_action(method: str, rest_path: str) -> tuple[str, str, str | None] | 
     verb = VERB_MAP.get(method, "modified")
 
     action = f"{target_type}.{verb}"
-    return (action, target_type, target_id)
+    # ``candidates/7`` updates the drivers row 7: the action keeps the route's
+    # name and the target is filed as a driver (ENG-947).
+    return (action, normalize_entity_type(target_type), target_id)
 
 
 # Background tasks are stored in this set to prevent garbage-collection
