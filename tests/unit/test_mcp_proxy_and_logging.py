@@ -333,6 +333,12 @@ class TestToolCallLoggingMiddlewareSanitize:
         assert result["auth_token"] == "[REDACTED]"
         assert result["secret_key"] == "[REDACTED]"
 
+    def test_an_ssn_argument_is_redacted(self, middleware):
+        """``update_driver`` takes one (ENG-1048); the log line must not."""
+        result = middleware._sanitize({"driver_id": 7, "ssn": "123-45-6789"})
+        assert result["ssn"] == "[REDACTED]"
+        assert result["driver_id"] == 7
+
     def test_all_sensitive_keys_from_constant_are_redacted(self, middleware):
         """Every entry in SENSITIVE_KEYS triggers redaction."""
         from src.mcp.logging_middleware import SENSITIVE_KEYS

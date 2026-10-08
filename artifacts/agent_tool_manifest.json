@@ -31718,6 +31718,18 @@
               }
             ]
           },
+          "ssn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The driver's Social Security Number: 9 digits, dashes optional. Write-only — stored encrypted on the application and never returned. Leave it out to keep the one on file; a blank does not clear it. Needs hiring permission, as ordering an MVR does.",
+            "title": "Ssn"
+          },
           "state_province": {
             "anyOf": [
               {
@@ -35757,6 +35769,18 @@
                 "type": "null"
               }
             ]
+          },
+          "ssn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The driver's Social Security Number: 9 digits, dashes optional. Write-only — stored encrypted on the application and never returned. Leave it out to keep the one on file; a blank does not clear it. Needs hiring permission, as ordering an MVR does.",
+            "title": "Ssn"
           },
           "state_province": {
             "anyOf": [

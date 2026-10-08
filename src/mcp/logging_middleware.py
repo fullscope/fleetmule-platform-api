@@ -24,7 +24,18 @@ from src.mcp.usage_persistence import (
 
 logger = structlog.get_logger(__name__)
 
-SENSITIVE_KEYS = {"password", "token", "secret", "api_key", "auth", "key", "credential"}
+SENSITIVE_KEYS = {
+    "password",
+    "token",
+    "secret",
+    "api_key",
+    "auth",
+    "key",
+    "credential",
+    # A tool taking an SSN (update_driver, update_candidate_application,
+    # the AccuSource order forms) must not put it in the log line.
+    "ssn",
+}
 
 
 class ToolCallLoggingMiddleware(Middleware):
