@@ -18,7 +18,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from limits.aio.storage import MemoryStorage
+from limits.aio.storage import MemoryStorage, RedisStorage
 from limits.aio.strategies import MovingWindowRateLimiter
 
 from src.mcp.rate_limit_middleware import (
@@ -494,42 +494,34 @@ class TestExtractBearerSubInvalidPayload:
 
 
 class TestBuildStorageAsync:
+    """Built for real, with only the connectivity probe stubbed: a test that
+    replaced ``RedisStorage`` itself passed for as long as production fell back
+    to memory on every start, because constructing it raised."""
+
     @pytest.mark.asyncio
     async def test_returns_memory_storage_when_no_redis_url(self):
-        """Passing redis_url=None skips Redis and returns MemoryStorage directly."""
         result = await _build_storage_async(redis_url=None)
         assert isinstance(result, MemoryStorage)
 
     @pytest.mark.asyncio
-    async def test_falls_back_to_memory_on_redis_error(self):
-        """When RedisStorage.check() raises, the function falls back to MemoryStorage."""
-        mock_storage_instance = AsyncMock()
-        mock_storage_instance.check = AsyncMock(
-            side_effect=Exception("Redis connection refused")
-        )
+    @pytest.mark.parametrize(
+        "url", ["redis://localhost:6379/0", "rediss://cache.internal:6379/0"]
+    )
+    async def test_builds_redis_storage_on_the_installed_client(self, url):
+        with patch.object(RedisStorage, "check", AsyncMock(return_value=True)):
+            result = await _build_storage_async(redis_url=url)
 
-        with patch(
-            "src.mcp.rate_limit_middleware.RedisStorage",
-            return_value=mock_storage_instance,
+        assert isinstance(result, RedisStorage)
+        assert type(result.bridge).__name__ == "RedispyBridge"
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_memory_when_redis_does_not_answer(self):
+        with patch.object(
+            RedisStorage, "check", AsyncMock(side_effect=ConnectionError("refused"))
         ):
             result = await _build_storage_async(redis_url="redis://localhost:6379/0")
 
         assert isinstance(result, MemoryStorage)
-
-    @pytest.mark.asyncio
-    async def test_returns_redis_storage_on_success(self):
-        """When RedisStorage.check() succeeds, the function returns the RedisStorage instance."""
-        mock_storage_instance = AsyncMock(spec=MemoryStorage)
-        mock_storage_instance.check = AsyncMock(return_value=True)
-
-        with patch(
-            "src.mcp.rate_limit_middleware.RedisStorage",
-            return_value=mock_storage_instance,
-        ) as mock_cls:
-            result = await _build_storage_async(redis_url="redis://localhost:6379/0")
-
-        assert result is mock_storage_instance
-        mock_cls.assert_called_once_with("redis://localhost:6379/0")
 
 
 # ---------------------------------------------------------------------------

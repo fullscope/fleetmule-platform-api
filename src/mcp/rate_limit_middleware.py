@@ -51,8 +51,10 @@ from typing import Any, Literal
 
 import structlog
 from limits import RateLimitItem, parse
-from limits.aio.storage import MemoryStorage, RedisStorage, Storage
+from limits.aio.storage import Storage
 from limits.aio.strategies import MovingWindowRateLimiter
+
+from src.core.rate_limit_storage import build_async_storage
 
 logger = structlog.get_logger(__name__)
 
@@ -140,26 +142,10 @@ def _build_rate_limit_key(scope: dict[str, Any]) -> tuple[str, bool]:
 async def _build_storage_async(redis_url: str | None) -> Storage:
     """Create an async rate-limit storage backend.
 
-    Tries Redis first when ``redis_url`` is supplied; falls back to in-process
-    ``MemoryStorage`` (safe for single-process deploys, tests, and local dev).
-    The probe is awaited so it does not block the event loop.
+    Redis when ``redis_url`` answers, otherwise in-process ``MemoryStorage``;
+    see :func:`src.core.rate_limit_storage.build_async_storage`.
     """
-    if redis_url:
-        try:
-            storage = RedisStorage(redis_url)
-            # Probe connectivity — async check() sends a real command to Redis.
-            await storage.check()
-            logger.info("mcp_rate_limit_storage", backend="redis", url=redis_url)
-            return storage
-        except Exception as exc:
-            logger.warning(
-                "mcp_rate_limit_storage_fallback",
-                reason=str(exc),
-                fallback="memory",
-            )
-
-    logger.info("mcp_rate_limit_storage", backend="memory")
-    return MemoryStorage()
+    return await build_async_storage(redis_url, purpose="mcp")
 
 
 async def _send_429(send: Any, retry_after: int) -> None:
