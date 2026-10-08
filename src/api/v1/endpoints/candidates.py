@@ -65,6 +65,7 @@ from fleetmule_core.services import (
     candidate_readiness_service,
     client_service,
     driver_archive,
+    driver_service,
     hiring_service,
 )
 from fleetmule_core.services.driver_status_service import StatusChangeNotHere
@@ -1114,6 +1115,7 @@ async def get_candidate(
         db, candidate
     )
     detail.referral = await attribution_read.build_referral_read(db, candidate)
+    detail.ssn_on_file = await driver_service.ssn_on_file(db, candidate.id)
     return detail
 
 
@@ -1140,6 +1142,9 @@ async def update_candidate(
 
     An explicit null on any of those five clears the stored value, if one is
     stored; omitting the key leaves it alone.
+
+    ``ssn`` goes on the application too, write-only: a blank or null keeps the
+    one on file.
 
     A status is not changed here: use change_driver_status (POST
     .../drivers/{id}/status). A status other than the current one is refused
