@@ -25,6 +25,7 @@ from fleetmule_core.constants.required_documents import (
 )
 from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
+from fleetmule_core.exceptions import Conflict as DomainConflict
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -2878,6 +2879,10 @@ async def query_clearinghouse_check(
 ) -> Any:
     """Run an FMCSA Clearinghouse check for this candidate.
 
+    Answers 409 for a full query while an earlier full query is still open at
+    FMCSA (waiting on driver consent): a second one sends the driver a second
+    consent request. Cancel it with cancel_clearinghouse_check first.
+
     Runs as a background job on a dedicated queue. Returns 202 Accepted with
     a task ID that can be polled for status.
     """
@@ -2950,14 +2955,18 @@ async def query_clearinghouse_check(
         )
 
     # Core sets DB status AND enqueues the Celery task in one call.
-    candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
-        db,
-        actor=current_user,
-        client_id=candidate.client_id,
-        candidate=candidate,
-        query_type=query_type,
-        employer_usdot=employer_usdot,
-    )
+    try:
+        candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type,
+            employer_usdot=employer_usdot,
+        )
+    except DomainConflict as exc:
+        # A full query is still open at FMCSA — nothing was written or queued.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if task_id is None:
         raise HTTPException(
@@ -3041,7 +3050,12 @@ async def retry_clearinghouse_check(
     candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
-    """Retry a failed or stale Clearinghouse check. Returns 202 Accepted."""
+    """Retry a failed or stuck Clearinghouse check. Returns 202 Accepted.
+
+    Answers 409 when the check is not retryable, including a full query still
+    open at FMCSA (waiting on driver consent, however long): cancel it with
+    cancel_clearinghouse_check first.
+    """
     # --- Pre-checks (mirror the primary dispatch endpoint's order) ---
 
     # 1. Missing driver fields check (cheapest, no external deps)
@@ -3099,9 +3113,10 @@ async def retry_clearinghouse_check(
             candidate=candidate,
             query_type=query_type_override,
         )
-    except DomainValidationError as exc:
+    except (DomainValidationError, DomainConflict) as exc:
         # Core raises ValidationError for non-retryable state (not missing
-        # fields -- those are now caught by the pre-check above with 400).
+        # fields -- those are now caught by the pre-check above with 400) and
+        # Conflict for a full query still open at FMCSA.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if task_id is None:
@@ -3140,7 +3155,10 @@ async def cancel_clearinghouse_check(
     candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
-    """Cancel an in-flight Clearinghouse check.
+    """Cancel an in-flight Clearinghouse check or a full query open at FMCSA.
+
+    "Open at FMCSA" includes a full query whose tracking stopped (status error,
+    result pending): it is still waiting on the driver there.
 
     Cancels the running background job (best-effort) and resets the
     cancelled query type so it can be re-run. When the query was already
