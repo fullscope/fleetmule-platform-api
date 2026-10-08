@@ -115,6 +115,98 @@ class TestFindRepairs:
 
         assert plan.orphans == []
 
+    # -- a driver that has moved on since the sweep ----------------------------
+    #
+    # Swept, then re-run (the old run route had no guard). The current row is a
+    # live wait or a finished query — not error + pending — so it is not resumed,
+    # but the swept query beside it may still be open at FMCSA.
+
+    async def test_orphan_listed_when_the_rerun_is_waiting(self, db):
+        carrier = await _carrier(db, "RPR0005")
+        driver = await _driver(
+            db, carrier, status="consent_requested", result="pending", query_id="q-2"
+        )
+        await _swept(db, driver, "q-1")
+
+        plan = await find_repairs(db, client_id=carrier.id)
+
+        assert plan.drivers == []
+        assert [(o.driver_id, o.query_id) for o in plan.orphans] == [(driver.id, "q-1")]
+
+    async def test_orphan_listed_when_the_rerun_completed(self, db):
+        carrier = await _carrier(db, "RPR0006")
+        driver = await _driver(
+            db, carrier, status="completed", result="not_prohibited", query_id="q-2"
+        )
+        await _swept(db, driver, "q-1")
+
+        plan = await find_repairs(db, driver_id=driver.id)
+
+        assert [o.query_id for o in plan.orphans] == ["q-1"]
+
+    async def test_a_swept_query_resolved_later_is_not_listed(self, db):
+        """Resumed by this script, then resolved by the poll — closed at FMCSA."""
+        carrier = await _carrier(db, "RPR0007")
+        driver = await _driver(
+            db, carrier, status="completed", result="not_prohibited", query_id="q-2"
+        )
+        await _swept(db, driver, "q-1")
+        await CandidateActivity(
+            driver_id=driver.id,
+            type="clearinghouse_consent_resolved",
+            description="Clearinghouse consent accepted — result: not_prohibited",
+            metadata_={"query_id": "q-1", "result": "not_prohibited"},
+        ).save(db)
+
+        plan = await find_repairs(db, driver_id=driver.id)
+
+        assert plan.orphans == []
+
+    async def test_client_scope_holds_for_orphans(self, db):
+        mine = await _carrier(db, "RPR0008")
+        theirs = await _carrier(db, "RPR0009")
+        mine_driver = await _driver(
+            db, mine, status="completed", result="not_prohibited", query_id="m-2"
+        )
+        theirs_driver = await _driver(
+            db, theirs, status="completed", result="not_prohibited", query_id="t-2"
+        )
+        await _swept(db, mine_driver, "m-1")
+        await _swept(db, theirs_driver, "t-1")
+
+        plan = await find_repairs(db, client_id=mine.id)
+
+        assert [o.query_id for o in plan.orphans] == ["m-1"]
+
+    # -- queries no record names ------------------------------------------------
+    #
+    # A query replaced without being swept first (a second run during a consent
+    # wait) left its id only on the driver row, which the re-run overwrote. No
+    # activity names it, so it cannot be listed — only counted.
+
+    async def test_unrecorded_submissions_are_counted(self, db):
+        carrier = await _carrier(db, "RPR0010")
+        driver = await _driver(
+            db, carrier, status="consent_requested", result="pending", query_id="q-3"
+        )
+        for _ in range(3):  # three consent requests went out
+            await CandidateActivity(
+                driver_id=driver.id,
+                type="clearinghouse_queried",
+                description="FMCSA Clearinghouse full check completed",
+                metadata_={
+                    "query_type": "full",
+                    "submission_status": "consent_requested",
+                    "result": "pending",
+                },
+            ).save(db)
+        await _swept(db, driver, "q-1")  # one is on record; q-3 is current
+
+        plan = await find_repairs(db, driver_id=driver.id)
+
+        assert [o.query_id for o in plan.orphans] == ["q-1"]
+        assert plan.unrecorded == {driver.id: 1}
+
 
 class TestApplyRepairs:
     async def test_resumes_tracking_and_notes_it(self, db):
