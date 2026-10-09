@@ -238,3 +238,39 @@ class TestContactMerge:
         )
         assert allowed.status_code == 200, allowed.text
         assert await UcContact.find(db, source.id) is None
+
+
+class TestConversationTaskDrawer:
+    async def test_lists_only_the_conversations_carriers_tasks(
+        self, client: AsyncClient, db: AsyncSession, carrier_a
+    ):
+        carrier, owner, _, _ = carrier_a
+        other = await _carrier(db)
+        inbox = await _inbox(db, carrier.id)
+        conv = await _conversation(db, inbox, await _contact(db, carrier.id))
+        own = Task(client_id=carrier.id, title="ours", source_conversation_id=conv.id)
+        await own.save(db)
+        # Another carrier's task naming the same conversation id.
+        await Task(
+            client_id=other.id, title="theirs", source_conversation_id=conv.id
+        ).save(db)
+
+        resp = await client.get(
+            f"{CONVERSATIONS}/{conv.id}/tasks", headers=_auth(owner)
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert [t["id"] for t in resp.json()["items"]] == [own.id]
+
+    async def test_needs_tasks_view(
+        self, client: AsyncClient, db: AsyncSession, carrier_a
+    ):
+        carrier, _, _, billing = carrier_a
+        inbox = await _inbox(db, carrier.id)
+        conv = await _conversation(db, inbox, await _contact(db, carrier.id))
+
+        resp = await client.get(
+            f"{CONVERSATIONS}/{conv.id}/tasks", headers=_auth(billing)
+        )
+
+        assert resp.status_code == 403, resp.text

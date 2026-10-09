@@ -1159,6 +1159,7 @@ async def remove_conversation_member(
 @router.get("/{conversation_id}/tasks", response_model=FleetPage[TaskRead])
 async def list_conversation_tasks(
     conversation_id: int,
+    current_user: CurrentUser,
     carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     status_filter: TaskStatus | None = None,
@@ -1169,6 +1170,10 @@ async def list_conversation_tasks(
 
     Optional ``status_filter`` narrows to a single status (e.g. ``todo``,
     ``in_progress``, ``done``) for the drawer's status tabs.
+
+    Needs ``tasks.view`` on the conversation's carrier (403), and lists only
+    that carrier's tasks: a task row only names the conversation it came
+    from, which says nothing about whose task it is.
     """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
@@ -1177,8 +1182,19 @@ async def list_conversation_tasks(
             detail="Conversation not found",
         )
     assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+    if conversation.carrier_id is not None and not await has_carrier_permission(
+        db, current_user, conversation.carrier_id, "tasks.view"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied"
+        )
 
-    stmt = select(Task).where(Task.source_conversation_id == conversation_id)
+    # Every task belongs to a carrier, so a platform conversation (no
+    # carrier) lists none.
+    stmt = select(Task).where(
+        Task.source_conversation_id == conversation_id,
+        Task.client_id == conversation.carrier_id,
+    )
     if status_filter is not None:
         stmt = stmt.where(Task.status == status_filter)
     stmt = stmt.order_by(desc(Task.created_at), desc(Task.id))
