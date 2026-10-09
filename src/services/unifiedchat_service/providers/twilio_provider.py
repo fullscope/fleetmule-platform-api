@@ -10,6 +10,7 @@ from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from twilio.base.exceptions import TwilioRestException
 from twilio.rest import Client as TwilioClient
 
+from src.services.unifiedchat_service.sms.initialize import sms_status_callback_url
 from src.settings import Settings
 from src.settings.settings import get_settings
 
@@ -247,6 +248,12 @@ class TwilioService:
         }
         if media_urls:
             create_kwargs["media_url"] = media_urls
+        # Without it the message stays "sent" whatever happens to it: a
+        # carrier rejection or an unreachable handset is only ever reported
+        # to this callback.
+        status_callback = sms_status_callback_url(get_settings().API_BASE_URL)
+        if status_callback:
+            create_kwargs["status_callback"] = status_callback
 
         try:
             client = await asyncio.to_thread(self._get_client)

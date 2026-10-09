@@ -14,10 +14,22 @@ from twilio.rest import Client as TwilioClient
 logger = structlog.get_logger(__name__)
 
 _TWILIO_SMS_WEBHOOK_PATH = "/api/v1/unifiedchat/webhooks/sms"
+_TWILIO_SMS_STATUS_WEBHOOK_PATH = "/api/v1/unifiedchat/webhooks/sms/status"
 
 
 def _build_url(base_url: str, path: str) -> str:
     return f"{base_url.rstrip('/')}{path}"
+
+
+def sms_status_callback_url(base_url: str | None) -> str | None:
+    """Where Twilio reports an outbound message's delivery, or None.
+
+    Built from the same ``API_BASE_URL`` the inbound webhook is registered
+    with; without one there is no public address to report to.
+    """
+    if not base_url:
+        return None
+    return _build_url(base_url, _TWILIO_SMS_STATUS_WEBHOOK_PATH)
 
 
 async def register_sms_webhook(

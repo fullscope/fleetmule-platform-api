@@ -200,6 +200,41 @@ class TestTwilioServiceSendSms:
 
         assert result.sid == "SM123"
 
+    @pytest.mark.parametrize(
+        ("base_url", "expected"),
+        [
+            (
+                "https://api.example.com/",
+                "https://api.example.com/api/v1/unifiedchat/webhooks/sms/status",
+            ),
+            ("", None),
+        ],
+    )
+    @patch(f"{_MODULE}.get_settings")
+    @pytest.mark.asyncio
+    async def test_status_callback_reports_to_the_sms_status_webhook(
+        self, mock_settings, base_url, expected
+    ):
+        """Delivery is reported to the API's own status route, on the base URL
+        the inbound webhook is registered with; with none, nothing is asked."""
+        settings = _mock_settings()
+        settings.API_BASE_URL = base_url
+        mock_settings.return_value = settings
+        svc = TwilioService()
+        mock_client = MagicMock()
+        mock_client.messages.create.return_value = MagicMock(sid="SM123")
+        svc._client = mock_client
+
+        with patch(
+            f"{_MODULE}.asyncio.to_thread",
+            side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+        ):
+            await svc.send_sms("+15559876", "hello", media_urls=["https://s3/x"])
+
+        kwargs = mock_client.messages.create.call_args.kwargs
+        assert kwargs.get("status_callback") == expected
+        assert kwargs["media_url"] == ["https://s3/x"]
+
     @patch(f"{_MODULE}.get_settings")
     @pytest.mark.asyncio
     async def test_auth_error_raises_authentication_error(self, mock_settings):

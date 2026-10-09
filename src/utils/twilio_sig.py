@@ -68,8 +68,6 @@ async def resolve_inbox_auth_token(
     - Primary inbox match (or no match) → returns ``None`` so the
       caller falls through to the platform settings token.
     """
-    from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
-
     candidates: list[str] = []
     for field in ("To", "Called", "From"):
         value = payload.get(field)
@@ -89,8 +87,34 @@ async def resolve_inbox_auth_token(
         inbox = result.first()
         if not inbox or inbox.type == UcInboxType.primary:
             continue
-        return get_phone_credentials(inbox)["twilio_auth_token"] or None
+        return _inbox_auth_token(inbox)
     return None
+
+
+def _inbox_auth_token(inbox: UcInbox) -> str | None:
+    """The token Twilio signs ``inbox``'s webhooks with; ``None`` = platform's."""
+    from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
+
+    if inbox.type == UcInboxType.primary:
+        return None
+    return get_phone_credentials(inbox)["twilio_auth_token"] or None
+
+
+async def sms_sender_auth_token(db: AsyncSession, record_inbox: UcInbox) -> str | None:
+    """The token Twilio signs reports about an SMS recorded on ``record_inbox``.
+
+    The SMS went out through the inbox's transport (the platform's account
+    when it uses the system default), and Twilio signs its status callbacks
+    with that account's token — ``None`` meaning the platform's, as in
+    :func:`resolve_inbox_auth_token`. Raises ``HTTPException`` when the
+    inbox's transport cannot be resolved.
+    """
+    from src.services.unifiedchat_service.inbox_resolver import (
+        resolve_transport_inbox,
+    )
+
+    transport = await resolve_transport_inbox(db, record_inbox, "sms")
+    return _inbox_auth_token(transport)
 
 
 async def resolve_voice_intelligence_auth_token(
