@@ -739,6 +739,14 @@ through fm-core's `enqueue_cdl_read` (the contract is pinned in
 `test_cdl_extraction_on_upload.py`). The daily backfill reads CDLs before
 anything else, as the backstop for a door that queues nothing. The check is
 behind `_LICENSE_CHECK_IN_CORE` until the pin carries it; the reads are live.
+A misread CDL is fixed at the source rather than confirmed past on every
+order: `PATCH /carriers/{client_id}/documents/{document_id}/cdl-license-number`
+(`documents.cdl_correction_router`, `documents.upload`) calls fm-core's
+`correct_cdl_license_number`, and answers 503 on a core without it. It is
+**untagged and in `CRITICAL_OPERATION_IDS`**: it rewrites the number the
+check compares against, so a model able to call it could settle a mismatch by
+making the CDL agree with the order — silently and for every order after,
+where `confirm_license_number` waives one order, on that order.
 
 ### Portal logins — the one value that must never reach a model
 
