@@ -19,6 +19,10 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.email.thread_state import (
+    remember_email_thread,
+    reply_subject,
+)
 from src.services.unifiedchat_service.email_oauth import EmailOAuthReconnectRequired
 from src.services.unifiedchat_service.inbox_channels import (
     MAILBOX_TRANSPORT_GMAIL_API,
@@ -168,10 +172,10 @@ class SendEmailService:
 
         request_attrs = content_attributes or {}
         conv_attrs = self.conversation.additional_attributes or {}
-        subject = (
-            request_attrs.get("subject")
-            or conv_attrs.get("last_subject")
-            or "(no subject)"
+        subject = request_attrs.get("subject") or (
+            reply_subject(conv_attrs["last_subject"])
+            if conv_attrs.get("last_subject")
+            else "(no subject)"
         )
         # ``body_html`` is the body that gets persisted and displayed (rich HTML
         # when the composer sends it, otherwise the plain ``content``).
@@ -262,6 +266,8 @@ class SendEmailService:
             message_id=message.id,
         )
 
+        await self._remember_thread(subject, source_id, transport_attrs)
+
         logger.info(
             "email_message_created",
             message_id=message.id,
@@ -306,8 +312,10 @@ class SendEmailService:
             content_type = ContentType.file
 
         conv_attrs = self.conversation.additional_attributes or {}
-        subject = (
-            caption or conv_attrs.get("last_subject") or file_infos[0]["file_name"]
+        subject = caption or (
+            reply_subject(conv_attrs["last_subject"])
+            if conv_attrs.get("last_subject")
+            else file_infos[0]["file_name"]
         )
 
         last_msg_attrs = conv_attrs.get("last_message_attributes") or {}
@@ -390,6 +398,8 @@ class SendEmailService:
             message_id=message.id,
         )
 
+        await self._remember_thread(subject, source_id, transport_attrs)
+
         logger.info(
             "email_file_message_created",
             message_id=message.id,
@@ -397,6 +407,27 @@ class SendEmailService:
             file_count=len(files),
         )
         return message
+
+    async def _remember_thread(
+        self, subject: str, source_id: Any, transport_attrs: dict[str, str]
+    ) -> None:
+        """Make this send what the conversation's next reply threads under.
+
+        The mailbox transports report the delivered ``Message-ID``, and
+        AgentMail's message id is one; Resend reports only its own id, which no
+        reply will ever name, so a Resend send leaves the previous one in place.
+        """
+        message_id_header = transport_attrs.get("smtp_message_id") or (
+            str(source_id)
+            if source_id and transport_attrs.get("transport") == "agentmail"
+            else None
+        )
+        await remember_email_thread(
+            self.db,
+            self.conversation.id,
+            subject=subject,
+            message_id_header=message_id_header,
+        )
 
     def _reconnect_required(self, exc: EmailOAuthReconnectRequired) -> HTTPException:
         """Build the 502 for a mailbox whose OAuth grant is gone.

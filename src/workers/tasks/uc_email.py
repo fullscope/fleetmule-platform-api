@@ -24,19 +24,21 @@ def _address_list(raw) -> list[str]:
     return [_extract_email(addr) for addr in raw if isinstance(addr, str)]
 
 
-# Headers a receiving server stamps with the mailbox it delivered to. They name
-# a recipient that neither ``To`` nor ``Cc`` does — the Bcc'd one.
-_ENVELOPE_HEADERS = ("delivered-to", "x-original-to", "envelope-to")
-
-
-def _envelope_recipients(headers) -> list[str]:
+def _header(headers, name: str):
     if not isinstance(headers, dict):
-        return []
-    found: list[str] = []
+        return None
     for key, value in headers.items():
-        if isinstance(key, str) and key.lower() in _ENVELOPE_HEADERS:
-            found.extend(_address_list(value))
-    return found
+        if isinstance(key, str) and key.lower() == name:
+            return value
+    return None
+
+
+def _references(raw) -> list[str]:
+    if isinstance(raw, str):
+        return raw.split()
+    if isinstance(raw, list):
+        return [r for r in raw if isinstance(r, str) and r]
+    return []
 
 
 def _normalize_payload(raw: dict) -> dict:
@@ -67,7 +69,9 @@ def _normalize_payload(raw: dict) -> dict:
         "to_addresses": to_addresses,
         "cc_addresses": cc_addresses,
         "bcc_addresses": _address_list(msg.get("bcc")),
-        "envelope_recipients": _envelope_recipients(headers),
+        "references": _references(
+            msg.get("references") or _header(headers, "references")
+        ),
         "message_id": msg.get("message_id") or "",
         "thread_id": msg.get("thread_id") or "",
         "subject": msg.get("subject") or "",
@@ -141,7 +145,7 @@ def _normalize_resend_payload(raw: dict) -> dict:
         "to_addresses": to_addresses,
         "cc_addresses": cc_addresses,
         "bcc_addresses": _address_list(data.get("bcc")),
-        "envelope_recipients": _envelope_recipients(headers),
+        "references": _references(_header(headers, "references")),
         # Prefer the RFC Message-ID header for threading parity with AgentMail;
         # fall back to Resend's own email id.
         "message_id": data.get("message_id")
@@ -230,9 +234,8 @@ def _enrich_resend_payload(payload: dict) -> None:
         payload["bcc_addresses"] = _address_list(email.get("bcc"))
 
     headers = email.get("headers") or {}
-    if not payload.get("envelope_recipients"):
-        payload["envelope_recipients"] = _envelope_recipients(headers)
-
+    if not payload.get("references"):
+        payload["references"] = _references(_header(headers, "references"))
     if not payload.get("in_reply_to"):
         payload["in_reply_to"] = headers.get("in-reply-to") or headers.get(
             "In-Reply-To"
@@ -283,8 +286,7 @@ async def _process_inbound_email_async(raw_payload: dict, provider: str = "agent
     # A Bcc'd copy names its recipient in no ``To``; only mail addressed to
     # nobody at all is unroutable.
     if not to_address and not any(
-        payload.get(key)
-        for key in ("cc_addresses", "bcc_addresses", "envelope_recipients", "inbox_id")
+        payload.get(key) for key in ("cc_addresses", "bcc_addresses", "inbox_id")
     ):
         logger.error("email_task_no_to_address")
         return
@@ -343,11 +345,26 @@ async def _process_inbound_email_async(raw_payload: dict, provider: str = "agent
             await redis.aclose()
 
 
+def _delivered_mailbox(payload: dict) -> str:
+    """The AgentMail mailbox this delivery arrived in, lower-cased, or ``""``.
+
+    AgentMail names a mailbox by its address, and sets it outside the message
+    itself — unlike ``Delivered-To`` and its kin, which arrive in the header
+    block the sender writes, so a sender could name any of our inboxes there.
+    """
+    if payload.get("provider") == "resend":
+        return ""
+    mailbox = payload.get("inbox_id")
+    if not isinstance(mailbox, str) or "@" not in mailbox:
+        return ""
+    return mailbox.strip().lower()
+
+
 def _recipients(payload: dict) -> list[str]:
     """Every address the message was delivered to, lower-cased, in order.
 
-    ``To`` first, then ``Cc``, ``Bcc`` and the receiving server's own record of
-    the mailbox — a Bcc'd recipient is named nowhere else. Fleetmule's shared
+    The mailbox the provider delivered to first, then ``To``, ``Cc`` and
+    ``Bcc`` — a Bcc'd recipient is named nowhere else. Fleetmule's shared
     compliance mailboxes are left out: mail reaching them is answered through
     the record it correlates to, never filed into an inbox (see
     ``compliance_inbound``).
@@ -355,85 +372,67 @@ def _recipients(payload: dict) -> list[str]:
     from fleetmule_core.services.compliance_inbox import is_compliance_inbox_address
 
     found: list[str] = []
-    for key in ("to_addresses", "cc_addresses", "bcc_addresses", "envelope_recipients"):
-        for address in payload.get(key) or []:
-            if not isinstance(address, str):
-                continue
-            address = address.strip().lower()
-            if (
-                address
-                and address not in found
-                and not is_compliance_inbox_address(address)
-            ):
-                found.append(address)
+    candidates = [_delivered_mailbox(payload)]
+    for key in ("to_addresses", "cc_addresses", "bcc_addresses"):
+        candidates.extend(payload.get(key) or [])
+    for address in candidates:
+        if not isinstance(address, str):
+            continue
+        address = address.strip().lower()
+        if (
+            address
+            and address not in found
+            and not is_compliance_inbox_address(address)
+        ):
+            found.append(address)
     return found
 
 
 async def _find_recipient_inboxes(db, payload: dict, provider: str) -> list:
     """The inboxes this message was delivered to, in the order they were named.
 
-    Addresses compare case-insensitively: mail clients keep whatever case the
-    sender typed. An AgentMail delivery also names the mailbox it arrived in,
-    which identifies the inbox even when the address is in no header — so that
-    inbox comes first. Its id is stamped on the matched inbox when the inbox
-    is known by that address and has none yet, for the attachment proxy.
+    Inboxes are matched by address only, case-insensitively: mail clients keep
+    whatever case the sender typed. ``agentmail_mailbox_id`` is never matched
+    on — older deliveries stamped it on whichever inbox was first in ``To``,
+    so a stored value can name another inbox's mailbox. It is stamped here
+    only on the inbox whose own address is the delivering mailbox, for the
+    attachment proxy.
     """
     from fleetmule_core.models.uc_inbox import UcInbox
-    from fleetmule_core.services.compliance_inbox import is_compliance_inbox_address
     from sqlalchemy import func
     from sqlmodel import select
 
     addresses = _recipients(payload)
-    agentmail_id = payload.get("inbox_id") if provider != "resend" else ""
+    if not addresses:
+        return []
 
+    result = await db.exec(
+        select(UcInbox)
+        .where(func.lower(UcInbox.email).in_(addresses))
+        .order_by(UcInbox.id)
+    )
+    by_address: dict[str, list[UcInbox]] = {}
+    for inbox in result.all():
+        by_address.setdefault((inbox.email or "").lower(), []).append(inbox)
     inboxes: list[UcInbox] = []
-    if agentmail_id:
-        result = await db.exec(
-            select(UcInbox)
-            .where(UcInbox.agentmail_mailbox_id == agentmail_id)
-            .order_by(UcInbox.id)
-        )
-        mailbox_inbox = result.first()
-        if mailbox_inbox is not None and not is_compliance_inbox_address(
-            mailbox_inbox.email
-        ):
-            inboxes.append(mailbox_inbox)
+    for address in addresses:
+        matches = by_address.get(address) or []
+        if len(matches) > 1:
+            logger.warning(
+                "email_inbox_address_ambiguous",
+                inbox_ids=[inbox.id for inbox in matches],
+            )
+        if matches and matches[0] not in inboxes:
+            inboxes.append(matches[0])
 
-    if addresses:
-        result = await db.exec(
-            select(UcInbox)
-            .where(func.lower(UcInbox.email).in_(addresses))
-            .order_by(UcInbox.id)
-        )
-        by_address: dict[str, list[UcInbox]] = {}
-        for inbox in result.all():
-            by_address.setdefault((inbox.email or "").lower(), []).append(inbox)
-        for address in addresses:
-            matches = by_address.get(address) or []
-            if len(matches) > 1:
-                logger.warning(
-                    "email_inbox_address_ambiguous",
-                    inbox_ids=[inbox.id for inbox in matches],
-                )
-            if matches and matches[0] not in inboxes:
-                inboxes.append(matches[0])
-
-    if agentmail_id and not any(
-        inbox.agentmail_mailbox_id == agentmail_id for inbox in inboxes
-    ):
-        # Only AgentMail carries a per-inbox mailbox id; persist it so the
-        # attachment proxy can call AgentMail later. AgentMail names a mailbox
-        # by its address, so the inbox holding that address is the one.
-        owner = next(
-            (
-                inbox
-                for inbox in inboxes
-                if (inbox.email or "").lower() == str(agentmail_id).lower()
-            ),
-            inboxes[0] if len(inboxes) == 1 else None,
-        )
-        if owner is not None:
-            owner.agentmail_mailbox_id = agentmail_id
-            await owner.save(db)
+    mailbox = _delivered_mailbox(payload) if provider != "resend" else ""
+    if mailbox:
+        agentmail_id = payload["inbox_id"]
+        for inbox in inboxes:
+            if (inbox.email or "").lower() == mailbox and (
+                (inbox.agentmail_mailbox_id or "").lower() != mailbox
+            ):
+                inbox.agentmail_mailbox_id = agentmail_id
+                await inbox.save(db)
 
     return inboxes

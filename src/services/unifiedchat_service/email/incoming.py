@@ -8,6 +8,7 @@ from fleetmule_core.models.uc_message import (
     ContentType,
     UcMessage,
 )
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
@@ -18,6 +19,9 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.email.thread_state import (
+    remember_email_thread,
+)
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
 from src.services.unifiedchat_service.ingest_completion import (
     IngestFacts,
@@ -43,6 +47,24 @@ logger = structlog.get_logger(__name__)
 # must not be given a fabricated AgentMail one, which the fallback below would
 # otherwise stamp on.
 _S3_BACKED_PROVIDERS = frozenset({"imap", "gmail", "graph"})
+
+
+def _message_id_variants(in_reply_to: str | None, references) -> list[str]:
+    """Every ``Message-ID`` named, bracketed and bare."""
+    if isinstance(references, str):
+        references = references.split()
+    named = [in_reply_to, *(references or [])]
+    variants: list[str] = []
+    for raw in named:
+        if not isinstance(raw, str):
+            continue
+        bare = raw.strip().strip("<>").strip()
+        if not bare:
+            continue
+        for value in (bare, f"<{bare}>"):
+            if value not in variants:
+                variants.append(value)
+    return variants
 
 
 class IncomingEmailService:
@@ -83,11 +105,22 @@ class IncomingEmailService:
                 await self._redelivered(existing, contact, record_inbox, payload)
                 return
 
-        # Step 2: find or create conversation. A sender the carrier has blocked
-        # still gets one — nothing vanishes and the record stays auditable —
-        # but it is filed in the archive with AI task creation off.
+        # Step 2: find or create conversation. A reply naming a message this
+        # inbox holds joins that message's conversation, whoever sent it — a
+        # colleague answering from their own address, or someone who was CC'd.
+        # A sender the carrier has blocked does not: it still gets its own —
+        # nothing vanishes and the record stays auditable — but filed in the
+        # archive with AI task creation off, which must not reach a thread
+        # somebody else's mail started.
         ignored = await self._is_ignored_sender(
             record_inbox.carrier_id, contact, from_address
+        )
+        threaded = (
+            None
+            if ignored
+            else await self._threaded_conversation(
+                record_inbox.id, in_reply_to, payload.get("references")
+            )
         )
         builder = ConversationBuilder(
             db=self.db,
@@ -95,21 +128,32 @@ class IncomingEmailService:
             contact_id=contact.id,
             carrier_id=record_inbox.carrier_id,
         )
-        if ignored:
+        if threaded is not None:
+            conversation, created = threaded, False
+        elif ignored:
             conversation, created = await builder.find_or_create(
                 status=ConversationStatus.archived, reuse_archived=True
             )
-            if conversation.ai_task_creation_enabled:
-                conversation.ai_task_creation_enabled = False
-                await conversation.save(self.db)
         else:
             conversation, created = await builder.find_or_create()
+        if ignored and conversation.ai_task_creation_enabled:
+            conversation.ai_task_creation_enabled = False
+            await conversation.save(self.db)
 
         # A blocked sender who already has a live thread is not archived under
         # whoever may be working it: the reply lands there like any other, and
         # only the AI stays off.
         filed_away = ignored and conversation.status == ConversationStatus.archived
-        facts = IngestFacts(conversation_created=created)
+        facts = IngestFacts(
+            conversation_created=created,
+            # Only a reply threaded onto an archived conversation reaches one
+            # here unfiltered, and it reopens it like any reply would.
+            reopened_from=(
+                ConversationStatus.archived
+                if not filed_away and conversation.status == ConversationStatus.archived
+                else None
+            ),
+        )
 
         # Step 3: create message
         content = body_text or body_html or ""
@@ -144,6 +188,14 @@ class IncomingEmailService:
                 content_attributes["agentmail_inbox_id"] = payload.get("inbox_id") or ""
                 content_attributes["agentmail_message_id"] = message_id
 
+        # Someone other than the conversation's contact is named on the message
+        # itself, or the thread would show their reply as the contact's.
+        sender_name: str | None = None
+        sender_email: str | None = None
+        if contact.id != conversation.contact_id:
+            sender_name = contact.name or from_address
+            sender_email = from_address
+
         if message_id:
             await uc_advisory_xact_lock(
                 self.db, message_lock_key(record_inbox.id, message_id)
@@ -162,6 +214,8 @@ class IncomingEmailService:
             contact_id=contact.id,
             content_attributes={**content_attributes, **pending_attributes(facts)},
             channel_type=ChannelType.email,
+            sender_name=sender_name,
+            sender_email=sender_email,
             update_conversation_status=not filed_away,
         )
 
@@ -212,6 +266,23 @@ class IncomingEmailService:
         message_id = message.id
         from_address = payload.get("from_address", "")
         subject = payload.get("subject", "")
+
+        # A Message-ID names a host; Resend's own id, used when it reported
+        # none, does not, and no reply will ever name it.
+        message_id_header = payload.get("message_id") or None
+        if message_id_header and "@" not in message_id_header:
+            message_id_header = None
+        # A retried or redelivered message can be finished after a later email
+        # in the thread was stored; that one stays what the next reply
+        # threads under.
+        if not await self._newer_email_in(conversation.id, message_id):
+            await remember_email_thread(
+                self.db,
+                conversation.id,
+                subject=subject or None,
+                message_id_header=message_id_header,
+                in_reply_to=payload.get("in_reply_to"),
+            )
 
         async def record_usage() -> None:
             await track_email_incoming(
@@ -277,6 +348,48 @@ class IncomingEmailService:
             record_usage=record_usage,
             dispatch_events=dispatch_events,
         )
+
+    async def _newer_email_in(self, conversation_id: int, message_id: int) -> bool:
+        """Whether an email either way was stored here after ``message_id``."""
+        result = await self.db.exec(
+            select(UcMessage.id)
+            .where(
+                UcMessage.conversation_id == conversation_id,
+                UcMessage.channel_type == ChannelType.email,
+                UcMessage.id > message_id,
+            )
+            .limit(1)
+        )
+        return result.first() is not None
+
+    async def _threaded_conversation(
+        self, inbox_id: int, in_reply_to: str | None, references
+    ) -> UcConversation | None:
+        """The conversation holding the message this email replies to, if any.
+
+        ``In-Reply-To`` names the message answered; ``References`` the thread
+        before it, so a reply to a message we never stored still finds the
+        thread through an earlier one. Ids are compared with and without their
+        angle brackets, since transports disagree on keeping them. Only email
+        is matched: an SMS or Telegram id in the same inbox is no Message-ID.
+        """
+        ids = _message_id_variants(in_reply_to, references)
+        if not ids:
+            return None
+        result = await self.db.exec(
+            select(UcMessage.conversation_id)
+            .where(
+                UcMessage.inbox_id == inbox_id,
+                UcMessage.channel_type == ChannelType.email,
+                UcMessage.source_id.in_(ids),
+            )
+            .order_by(UcMessage.id.desc())
+            .limit(1)
+        )
+        conversation_id = result.first()
+        if conversation_id is None:
+            return None
+        return await UcConversation.find(self.db, conversation_id)
 
     async def _is_ignored_sender(
         self, carrier_id: int | None, contact, from_address: str

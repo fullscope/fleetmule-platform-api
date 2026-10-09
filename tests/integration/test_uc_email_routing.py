@@ -105,20 +105,26 @@ class TestEveryRecipientIsMatched:
 
         assert ingested == [inbox.id]
 
-    async def test_an_inbox_named_only_by_the_delivering_server(
+    async def test_a_delivered_to_header_names_no_inbox(
         self, db: AsyncSession, ingested
     ):
-        inbox = await _inbox(db, "dispatch@carrier.example.com")
+        # The header block is the sender's to write: naming one of our inboxes
+        # there must not file the message into it.
+        await _inbox(db, "dispatch@carrier.example.com")
 
         await _route(
             db,
             _payload(
-                to_addresses=["undisclosed-recipients:;"],
-                headers={"Delivered-To": "dispatch@carrier.example.com"},
+                to_addresses=["list@shipper.com"],
+                headers={
+                    "Delivered-To": "dispatch@carrier.example.com",
+                    "X-Original-To": "dispatch@carrier.example.com",
+                    "Envelope-To": "dispatch@carrier.example.com",
+                },
             ),
         )
 
-        assert ingested == [inbox.id]
+        assert ingested == []
 
     async def test_an_inbox_second_in_to(self, db: AsyncSession, ingested):
         inbox = await _inbox(db, "dispatch@carrier.example.com")
@@ -158,20 +164,73 @@ class TestEveryRecipientIsMatched:
         self, db: AsyncSession, ingested
     ):
         await _inbox(db, "someone-else@carrier.example.com")
-        inbox = await _inbox(
+        inbox = await _inbox(db, "dispatch@agentmail.to")
+
+        await _route(
             db,
-            "dispatch@carrier.example.com",
-            agentmail_mailbox_id="dispatch@agentmail.to",
+            _payload(
+                to_addresses=["list@shipper.com"], inbox_id="Dispatch@agentmail.to"
+            ),
+        )
+
+        assert ingested == [inbox.id]
+        await db.refresh(inbox)
+        assert inbox.agentmail_mailbox_id == "Dispatch@agentmail.to"
+
+    async def test_a_mailbox_id_stamped_on_another_inbox_does_not_route(
+        self, db: AsyncSession, ingested
+    ):
+        # Earlier deliveries stamped the delivering mailbox's id on whichever
+        # inbox was first in To. Mail delivered to that mailbox later belongs
+        # to the mailbox's own inbox, not the stamped one.
+        stamped = await _inbox(
+            db, "dispatch@carrier-a.example.com", agentmail_mailbox_id="m@agentmail.to"
+        )
+        owner = await _inbox(db, "m@agentmail.to")
+
+        await _route(
+            db, _payload(to_addresses=["list@shipper.com"], inbox_id="m@agentmail.to")
+        )
+
+        assert ingested == [owner.id]
+        assert stamped.id not in ingested
+
+    async def test_a_stamped_inbox_named_in_to_still_gets_its_mail(
+        self, db: AsyncSession, ingested
+    ):
+        stamped = await _inbox(
+            db, "dispatch@carrier-a.example.com", agentmail_mailbox_id="m@agentmail.to"
         )
 
         await _route(
             db,
             _payload(
-                to_addresses=["list@shipper.com"], inbox_id="dispatch@agentmail.to"
+                to_addresses=["dispatch@carrier-a.example.com"],
+                inbox_id="m@agentmail.to",
             ),
         )
 
-        assert ingested == [inbox.id]
+        assert ingested == [stamped.id]
+
+    async def test_the_mailbox_id_is_stamped_only_on_its_own_address(
+        self, db: AsyncSession, ingested
+    ):
+        # To: X, Cc: M, delivered to mailbox M. X is a recipient, but M's id
+        # is not X's mailbox.
+        named = await _inbox(db, "dispatch@carrier.example.com")
+
+        await _route(
+            db,
+            _payload(
+                to_addresses=["dispatch@carrier.example.com"],
+                cc_addresses=["m@agentmail.to"],
+                inbox_id="m@agentmail.to",
+            ),
+        )
+
+        assert ingested == [named.id]
+        await db.refresh(named)
+        assert named.agentmail_mailbox_id is None
 
     async def test_the_shared_compliance_mailbox_on_cc_is_not_an_inbox(
         self, db: AsyncSession, ingested
@@ -211,29 +270,33 @@ class TestEveryRecipientIsMatched:
 
 
 class TestRecipientsAreNormalized:
-    def test_agentmail_bcc_and_delivered_to(self):
+    def test_agentmail_bcc_and_references(self):
         payload = uc_email._normalize_payload(
             {
                 "message": {
                     "from": "Broker <broker@shipper.com>",
                     "to": ["list@shipper.com"],
                     "bcc": ["Dispatch <dispatch@carrier.example.com>"],
+                    "references": ["<a@x>", "<b@x>"],
                     "headers": {"Delivered-To": "safety@carrier.example.com"},
                 }
             }
         )
 
         assert payload["bcc_addresses"] == ["dispatch@carrier.example.com"]
-        assert payload["envelope_recipients"] == ["safety@carrier.example.com"]
+        assert "safety@carrier.example.com" not in uc_email._recipients(payload)
+        assert payload["references"] == ["<a@x>", "<b@x>"]
 
-    def test_resend_bcc(self):
+    def test_resend_bcc_and_references_header(self):
         payload = uc_email._normalize_resend_payload(
             {
                 "data": {
                     "to": ["list@shipper.com"],
                     "bcc": ["dispatch@carrier.example.com"],
+                    "headers": {"references": "<a@x> <b@x>"},
                 }
             }
         )
 
         assert payload["bcc_addresses"] == ["dispatch@carrier.example.com"]
+        assert payload["references"] == ["<a@x>", "<b@x>"]

@@ -63,6 +63,7 @@ async def _send(svc, **kwargs):
         patch.object(SendEmailService, "_dispatch_send", dispatch_mock),
         patch.object(MessageBuilder, "create", create_mock),
         patch.object(send_module, "track_email_outgoing", new_callable=AsyncMock),
+        patch.object(send_module, "remember_email_thread", new_callable=AsyncMock),
     ):
         await svc.send_text(sender_id=7, **kwargs)
 

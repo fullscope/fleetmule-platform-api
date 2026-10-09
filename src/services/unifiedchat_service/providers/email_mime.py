@@ -157,6 +157,7 @@ def parse_inbound_message(
         "body_url": "",
         "preview": "",
         "in_reply_to": (msg.get("In-Reply-To") or "").strip() or None,
+        "references": (msg.get("References") or "").split(),
         "attachments": attachments,
     }
 

@@ -465,3 +465,208 @@ class TestEmailRetry:
         assert len(await _messages(db)) == 1
         assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 1
         assert await _usage(db, CATEGORY_UC_EMAIL_INCOMING) == 1
+
+
+class TestEmailThreading:
+    async def test_a_reply_from_another_address_joins_the_thread_it_answers(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870041")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+        service = IncomingEmailService(db=db, inbox=inbox, dispatcher=dispatcher)
+
+        await service.process(_email("<m1@shipper.com>"))
+        await service.process(
+            _email(
+                "<m2@shipper.com>",
+                sender="colleague@shipper.com",
+                subject="Re: Load 42",
+                in_reply_to="<m1@shipper.com>",
+            )
+        )
+
+        first, reply = await _messages(db)
+        assert reply.conversation_id == first.conversation_id
+        assert reply.contact_id != first.contact_id
+        assert reply.sender_email == "colleague@shipper.com"
+        assert len((await db.exec(select(UcConversation))).all()) == 1
+
+    async def test_a_reference_to_an_earlier_message_finds_the_thread(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870042")
+        inbox = await _inbox(db, carrier)
+        service = IncomingEmailService(db=db, inbox=inbox, dispatcher=_dispatcher())
+
+        await service.process(_email("<m1@shipper.com>"))
+        await service.process(
+            _email(
+                "<m3@shipper.com>",
+                sender="cc@shipper.com",
+                in_reply_to="<never-stored@elsewhere>",
+                references=["m1@shipper.com", "<never-stored@elsewhere>"],
+            )
+        )
+
+        first, reply = await _messages(db)
+        assert reply.conversation_id == first.conversation_id
+
+    async def test_a_blocked_sender_replying_on_a_thread_is_still_filed_away(
+        self, db: AsyncSession
+    ):
+        from fleetmule_core.models.uc_inbox_sender_rule import (
+            SenderRuleAction,
+            UcInboxSenderRule,
+        )
+
+        carrier = await _carrier(db, "10870045")
+        inbox = await _inbox(db, carrier)
+        await UcInboxSenderRule(
+            carrier_id=carrier.id, pattern="*@promo.com", action=SenderRuleAction.block
+        ).save(db)
+        service = IncomingEmailService(db=db, inbox=inbox, dispatcher=_dispatcher())
+
+        await service.process(_email("<m1@shipper.com>"))
+        await service.process(
+            _email(
+                "<m5@promo.com>",
+                sender="deals@promo.com",
+                in_reply_to="<m1@shipper.com>",
+            )
+        )
+
+        first, filed = await _messages(db)
+        assert filed.conversation_id != first.conversation_id
+        thread = await UcConversation.find(db, first.conversation_id)
+        # The blocked sender's AI switch-off stays on its own archived thread.
+        assert thread.ai_task_creation_enabled is True
+        assert (await UcConversation.find(db, filed.conversation_id)).status == (
+            ConversationStatus.archived
+        )
+
+    async def test_a_text_with_the_same_id_is_not_a_thread_to_join(
+        self, db: AsyncSession
+    ):
+        # Every channel's provider id lands in ``source_id``; an email naming
+        # one only matches an email.
+        carrier = await _carrier(db, "10870047")
+        inbox = await _inbox(db, carrier)
+        await SmsIncomingMessageService(
+            db=db, inbox=inbox, dispatcher=_dispatcher()
+        ).process(_sms("abc123@x"))
+        service = IncomingEmailService(db=db, inbox=inbox, dispatcher=_dispatcher())
+
+        await service.process(_email("<m1@shipper.com>", in_reply_to="abc123@x"))
+
+        text, email = await _messages(db)
+        assert email.conversation_id != text.conversation_id
+
+    async def test_a_resend_id_is_not_remembered_as_the_threads_message_id(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870048")
+        inbox = await _inbox(db, carrier)
+        service = IncomingEmailService(db=db, inbox=inbox, dispatcher=_dispatcher())
+
+        await service.process(_email("<m1@shipper.com>"))
+        # Resend reported no Message-ID; its own id stands in for one.
+        await service.process(
+            _email(
+                "4ef9a417-02e9-4d39-ad75-9611e0fcc33c",
+                provider="resend",
+                in_reply_to="<m1@shipper.com>",
+            )
+        )
+
+        [conversation] = (await db.exec(select(UcConversation))).all()
+        await db.refresh(conversation)
+        last = conversation.additional_attributes["last_message_attributes"]
+        assert last["message_id_header"] == "<m1@shipper.com>"
+
+    async def test_an_earlier_email_finished_late_leaves_the_thread_where_it_is(
+        self, db: AsyncSession
+    ):
+        from src.services.unifiedchat_service.email import incoming
+
+        carrier = await _carrier(db, "10870049")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+
+        with patch.object(
+            incoming, "track_email_incoming", _fail_once(incoming.track_email_incoming)
+        ):
+            # Stored, then the worker dies before finishing it.
+            with pytest.raises(RuntimeError):
+                await IncomingEmailService(
+                    db=db, inbox=inbox, dispatcher=dispatcher
+                ).process(_email("<m1@shipper.com>"))
+            _new_worker(db)
+            inbox = await UcInbox.find(db, inbox.id)
+            service = IncomingEmailService(db=db, inbox=inbox, dispatcher=dispatcher)
+            await service.process(
+                _email(
+                    "<m2@shipper.com>",
+                    subject="Load 42 moved to 5",
+                    in_reply_to="<m1@shipper.com>",
+                )
+            )
+            # The retry of the first finishes it after the second arrived.
+            await service.process(_email("<m1@shipper.com>"))
+
+        first, second = await _messages(db)
+        assert second.conversation_id == first.conversation_id
+        assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 2
+        conversation = await UcConversation.find(db, first.conversation_id)
+        await db.refresh(conversation)
+        attrs = conversation.additional_attributes
+        assert attrs["last_message_attributes"]["message_id_header"] == (
+            "<m2@shipper.com>"
+        )
+        assert attrs["last_subject"] == "Load 42 moved to 5"
+
+    async def test_a_reply_naming_nothing_stored_starts_its_own_thread(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870043")
+        inbox = await _inbox(db, carrier)
+        service = IncomingEmailService(db=db, inbox=inbox, dispatcher=_dispatcher())
+
+        await service.process(_email("<m1@shipper.com>"))
+        await service.process(
+            _email("<m4@x.com>", sender="stranger@x.com", in_reply_to="<other@x.com>")
+        )
+
+        first, other = await _messages(db)
+        assert other.conversation_id != first.conversation_id
+        assert other.sender_email is None
+
+    async def test_a_reply_typed_without_a_subject_threads_under_the_last_email(
+        self, db: AsyncSession
+    ):
+        from src.services.unifiedchat_service.email.send import SendEmailService
+
+        carrier = await _carrier(db, "10870044")
+        inbox = await _inbox(db, carrier)
+        await IncomingEmailService(
+            db=db, inbox=inbox, dispatcher=_dispatcher()
+        ).process(_email("<load42@shipper.com>"))
+        conversation = (await db.exec(select(UcConversation))).one()
+
+        sent = AsyncMock(
+            return_value=(
+                type("Result", (), {"message_id": "<ours1@fleetmule>"})(),
+                None,
+                {"transport": "agentmail", "agentmail_message_id": "<ours1@fleetmule>"},
+            )
+        )
+        with patch.object(SendEmailService, "_dispatch_send", sent):
+            service = SendEmailService(db=db, inbox=inbox, conversation=conversation)
+            await service.send_text(content="Picked up.", sender_id=None)
+            assert sent.await_args.kwargs["subject"] == "Re: Load 42"
+            assert sent.await_args.kwargs["in_reply_to"] == "<load42@shipper.com>"
+
+            # The follow-up continues from what we just sent.
+            await service.send_text(content="Delivered.", sender_id=None)
+            assert sent.await_args.kwargs["subject"] == "Re: Load 42"
+            assert sent.await_args.kwargs["in_reply_to"] == "<ours1@fleetmule>"
