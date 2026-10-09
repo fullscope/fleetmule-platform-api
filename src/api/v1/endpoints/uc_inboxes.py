@@ -41,6 +41,7 @@ from src.services.unifiedchat_service.inbox_channels import (
 from src.services.unifiedchat_service.providers import resolve_oauth_account_email
 from src.services.unifiedchat_service.ringcentral_calls.subscription import (
     provision_ringcentral_subscription,
+    release_ringcentral_subscription,
 )
 from src.settings import get_settings
 
@@ -542,6 +543,11 @@ async def delete_inbox(
     # onto the oldest remaining inbox (a no-op when none are left).
     promoted = await ensure_carrier_default(db, carrier_id)
     await db.commit()
+
+    # The RingCentral subscription was made for this inbox alone; a Twilio
+    # number's webhook, a mailbox or a Telegram group may still be the
+    # carrier's elsewhere and is left as it is.
+    await release_ringcentral_subscription(inbox)
 
     logger.info(
         "inbox_deleted",

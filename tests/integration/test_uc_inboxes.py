@@ -764,6 +764,49 @@ class TestDeleteInbox:
         assert response.status_code == 204
         assert await UcInbox.find(db, inbox.id) is None
 
+    async def test_delete_inbox_releases_its_ringcentral_subscription(
+        self, db: AsyncSession
+    ):
+        """The subscription delivers to this inbox's URL alone; left behind, it
+        keeps RingCentral posting calls and texts to an inbox that is gone."""
+        from unittest.mock import MagicMock
+
+        from src.services.unifiedchat_service.inbox_channels import (
+            update_ringcentral_subscription_id,
+        )
+
+        carrier = await _make_carrier(db, usdot="9990035")
+        owner = await _make_user(db, email="del-rc-owner@example.com")
+        await _assign_carrier_role(db, owner, carrier, "carrier_owner")
+        inbox = await _make_inbox(db, name="RC line", carrier_id=carrier.id)
+        update_ringcentral_subscription_id(inbox, "sub-123")
+        await inbox.save(db)
+        rc_service = MagicMock()
+        rc_service.is_configured.return_value = True
+        rc_service.delete_subscription = AsyncMock()
+
+        async def override_get_uc_db(request=None):
+            yield db
+
+        app.dependency_overrides[get_db] = override_get_uc_db
+        app.dependency_overrides[get_uc_db] = override_get_uc_db
+        with patch(
+            "src.services.unifiedchat_service.ringcentral_calls.subscription"
+            ".get_ringcentral_service_for_inbox",
+            return_value=rc_service,
+        ):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as ac:
+                response = await ac.delete(
+                    BASE + f"/{inbox.id}",
+                    headers={"Authorization": f"Bearer {_token_for(owner)}"},
+                )
+        app.dependency_overrides.clear()
+
+        assert response.status_code == 204
+        rc_service.delete_subscription.assert_awaited_once_with("sub-123")
+
     async def test_delete_inbox_without_permission_returns_403(self, db: AsyncSession):
         """A viewer (no inboxes.manage) cannot delete an inbox."""
         carrier = await _make_carrier(db, usdot="9990032")

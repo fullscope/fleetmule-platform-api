@@ -92,3 +92,32 @@ async def provision_ringcentral_subscription(
             expires_at=expires_at,
         )
     return new_id or None
+
+
+async def release_ringcentral_subscription(inbox: UcInbox) -> None:
+    """Delete the webhook subscription the platform created for ``inbox``.
+
+    Called when the inbox is deleted. The subscription delivers to this
+    inbox's own URL and to nothing else, so removing it touches nothing the
+    carrier uses elsewhere — unlike the phone number itself, which stays
+    theirs. Best-effort: a failure only means RingCentral keeps posting to a
+    URL that now answers 404 until the subscription expires.
+    """
+    subscription_id = get_ringcentral_credentials(inbox).get(
+        "ringcentral_subscription_id"
+    )
+    if not subscription_id:
+        return
+    try:
+        service = get_ringcentral_service_for_inbox(inbox)
+        if not service.is_configured():
+            return
+        await service.delete_subscription(subscription_id)
+    except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+        logger.warning(
+            "rc_subscription_release_failed",
+            inbox_id=inbox.id,
+            error_type=type(exc).__name__,
+        )
+        return
+    logger.info("rc_subscription_released", inbox_id=inbox.id)
