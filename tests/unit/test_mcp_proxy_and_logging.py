@@ -93,9 +93,11 @@ class TestForwardBotAuthToInternalCall:
       P1 - no user_id or surface → no secret
       P2 - get_settings() raises → no secret
       P3 - bot_api_key is empty → no secret
-      P4 - verified bot session matching the headers → injects x-bot-api-key
-      P5 - anything else (OAuth caller, another user's id, other surface) →
-           identity headers stripped, no secret (impersonation guard)
+      P4 - verified bot session → identity headers set from its token's
+           claims, x-bot-api-key injected (a header naming anyone else is
+           overridden)
+      P5 - no verified bot token (OAuth caller, none) → identity headers
+           stripped, no secret (impersonation guard)
     """
 
     # -----------------------------------------------------------------------
@@ -334,12 +336,17 @@ class TestForwardBotAuthToInternalCall:
         ):
             assert name not in request.headers
 
-    async def test_bot_cannot_name_a_different_user(self):
-        """A verified bot token for user 222 cannot act as user 999."""
+    async def test_bot_naming_a_different_user_acts_as_itself(self):
+        """A verified bot token for user 222 that sends user 999 (a header or
+        a tool argument) is rewritten to 222: it keeps its key, never 999's."""
         from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call
 
         request = _make_request(
-            headers={"x-fleetmule-user-id": "999", "x-fleetmule-surface": "tgbot"}
+            headers={
+                "x-fleetmule-user-id": "999",
+                "x-fleetmule-surface": "web_chat",
+                "x-telegram-user-id": "999",
+            }
         )
         mock_settings = MagicMock()
         mock_settings.BOT_API_KEY = SecretStr("k")
@@ -349,24 +356,25 @@ class TestForwardBotAuthToInternalCall:
         ):
             await forward_bot_auth_to_internal_call(request)
 
-        assert "x-bot-api-key" not in request.headers
-        assert "x-fleetmule-user-id" not in request.headers
+        assert request.headers["x-fleetmule-user-id"] == "222"
+        assert request.headers["x-fleetmule-surface"] == "tgbot"
+        assert "x-telegram-user-id" not in request.headers
+        assert request.headers["x-bot-api-key"] == "k"
 
-    async def test_bot_cannot_switch_surface(self):
+    async def test_bot_with_no_identity_headers_gets_its_own(self):
         from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call
 
-        request = _make_request(
-            headers={"x-fleetmule-user-id": "222", "x-fleetmule-surface": "web_chat"}
-        )
+        request = _make_request(headers={"x-bot-api-key": "forwarded"})
         mock_settings = MagicMock()
-        mock_settings.BOT_API_KEY = SecretStr("k")
+        mock_settings.BOT_API_KEY = SecretStr("real")
         with (
             _as_bot("222", "tgbot"),
             patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings),
         ):
             await forward_bot_auth_to_internal_call(request)
 
-        assert "x-bot-api-key" not in request.headers
+        assert request.headers["x-fleetmule-user-id"] == "222"
+        assert request.headers["x-bot-api-key"] == "real"
 
     async def test_a_forwarded_bot_key_from_a_non_bot_is_removed(self):
         from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call
@@ -760,3 +768,32 @@ class TestToolCallLoggingMiddlewareOnCallTool:
         assert kwargs["user_email"] == "op@fleetmule.com"
         assert kwargs["user_sub"] == "sub-456"
         assert kwargs["surface"] == "web_chat"
+
+
+# ===========================================================================
+# get_current_user: Path 2 never outranks a verified MCP token
+# ===========================================================================
+
+
+class TestVerifiedMcpTokenPresent:
+    def test_true_with_a_verified_token(self):
+        from src.api.deps import _verified_mcp_token_present
+
+        token = _make_access_token({"email": "a@b.c"})
+        with patch("fastmcp.server.dependencies.get_access_token", return_value=token):
+            assert _verified_mcp_token_present() is True
+
+    def test_false_without_one(self):
+        from src.api.deps import _verified_mcp_token_present
+
+        with patch("fastmcp.server.dependencies.get_access_token", return_value=None):
+            assert _verified_mcp_token_present() is False
+
+    def test_false_outside_an_mcp_request(self):
+        from src.api.deps import _verified_mcp_token_present
+
+        with patch(
+            "fastmcp.server.dependencies.get_access_token",
+            side_effect=RuntimeError("no context"),
+        ):
+            assert _verified_mcp_token_present() is False

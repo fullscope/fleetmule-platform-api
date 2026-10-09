@@ -37,11 +37,14 @@ user.
 
 So the secret is added only when the MCP access token the auth backend
 verified for this request is a bot token (``BotTokenVerifier`` sets
-``bot_auth: True``) whose ``sub`` and ``surface`` claims are the ones the
-headers name. In every other case the identity headers (and any forwarded
-``X-Bot-Api-Key``) are removed from the internal call, so it authenticates on
-the verified token alone (Path 3): an OAuth caller as themselves, never as
-the user a header names.
+``bot_auth: True``), and the identity headers are then rewritten from that
+token's ``sub`` / ``surface`` claims — a header or tool argument naming anyone
+else is overridden, so the bot keeps its agent-policy path and acts only as
+itself. For any other caller the identity headers (and any forwarded
+``X-Bot-Api-Key``) are removed, so the call authenticates on the verified token
+alone (Path 3): an OAuth caller as themselves, never as the user a header
+names. ``get_current_user`` additionally ignores Path 2 whenever a verified MCP
+token is present (defence in depth).
 
 Wired into ``src/main.py`` via
 ``FastMCP.from_fastapi(httpx_client_kwargs={"event_hooks": ...})``.
@@ -94,11 +97,10 @@ def _strip_identity_headers(request: httpx.Request) -> list[str]:
 async def forward_bot_auth_to_internal_call(request: httpx.Request) -> None:
     """httpx request hook: complete Path 2 auth for a verified bot session only.
 
-    Injects ``X-Bot-Api-Key`` when the request's verified MCP token is a bot
-    token whose ``sub`` / ``surface`` match the ``X-Fleetmule-User-Id`` /
-    ``X-Fleetmule-Surface`` headers. Otherwise removes those identity headers so
-    the internal call authenticates on the verified token alone. See the module
-    docstring.
+    For a verified bot token: sets ``X-Fleetmule-User-Id`` / ``X-Fleetmule-Surface``
+    from its claims and injects ``X-Bot-Api-Key``. For anything else: removes
+    the identity headers so the internal call authenticates on the verified
+    token alone. See the module docstring.
 
     Never raises — on any error the request is left without the secret.
     """
@@ -108,24 +110,33 @@ async def forward_bot_auth_to_internal_call(request: httpx.Request) -> None:
         return
 
     claims = _verified_bot_claims()
-    is_matching_bot = (
-        claims is not None
-        and bool(user_id)
-        and bool(surface)
-        and str(claims.get("sub")) == user_id
-        and claims.get("surface") == surface
-    )
-    if not is_matching_bot:
+    if claims is None:
         stripped = _strip_identity_headers(request)
         # Names only, never values: a header value here is caller-controlled.
         logger.warning(
             "mcp_openapi_proxy_identity_headers_stripped",
             headers=stripped,
-            verified_bot=claims is not None,
             method=request.method,
             path=str(request.url.path),
         )
         return
+
+    # A verified bot session: the identity is the token's, whatever the
+    # headers (or tool arguments, which FastMCP sends as headers) said.
+    sub = str(claims.get("sub") or "")
+    claimed_surface = str(claims.get("surface") or "")
+    if (user_id and user_id != sub) or (surface and surface != claimed_surface):
+        logger.warning(
+            "mcp_openapi_proxy_identity_headers_overridden",
+            method=request.method,
+            path=str(request.url.path),
+        )
+    _strip_identity_headers(request)
+    if not sub or not claimed_surface:
+        return
+    request.headers["x-fleetmule-user-id"] = sub
+    request.headers["x-fleetmule-surface"] = claimed_surface
+    user_id, surface = sub, claimed_surface
 
     try:
         bot_api_key = get_settings().BOT_API_KEY.get_secret_value()

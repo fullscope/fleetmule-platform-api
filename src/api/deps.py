@@ -80,6 +80,16 @@ TokenDep = Annotated[str | None, Depends(oauth2_scheme)]
 logger = structlog.get_logger(__name__)
 
 
+def _verified_mcp_token_present() -> bool:
+    """True inside an MCP request whose auth backend verified an access token."""
+    try:
+        from fastmcp.server.dependencies import get_access_token  # noqa: PLC0415
+
+        return get_access_token() is not None
+    except Exception:
+        return False
+
+
 async def get_current_user(
     db: AsyncSessionDep,
     token: TokenDep,
@@ -204,6 +214,13 @@ async def get_current_user(
             # Legacy header present but compat is disabled — ignore it; fall
             # through to Path 3 / unauthenticated error.
             pass
+
+    # Defence in depth: inside an MCP tool call the verified MCP token (Path 3)
+    # is the identity. Caller-supplied identity headers must never outrank it —
+    # the OpenAPI proxy forwards client headers and tool arguments as headers.
+    if effective_user_id and x_bot_api_key and _verified_mcp_token_present():
+        logger.warning("bot_auth_headers_ignored_under_mcp_token")
+        effective_user_id = None
 
     if effective_user_id and x_bot_api_key:
         # Use constant-time comparison to prevent timing attacks when

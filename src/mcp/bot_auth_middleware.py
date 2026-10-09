@@ -575,7 +575,9 @@ class BotApiKeyAuthMiddleware:
                     # below handles the rejection cleanly.
 
             if api_key and user_id:
-                if api_key != self._bot_api_key:
+                if not hmac.compare_digest(
+                    api_key.encode(), self._bot_api_key.encode()
+                ):
                     logger.warning(
                         "mcp_bot_auth_invalid_key",
                         user_id=user_id,
