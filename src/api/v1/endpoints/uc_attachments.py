@@ -1,4 +1,5 @@
 import httpx
+import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response
@@ -10,11 +11,16 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import authenticate_request, get_uc_db
+from src.services.unifiedchat_service.channel_permissions import message_viewable_by
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
 
 _TELEGRAM_API_BASE = "https://api.telegram.org"
+
+# Every response here is authorised for the caller (carrier and channel), so
+# only the caller's browser may keep it — never a shared cache.
+_CACHE_CONTROL = "private, max-age=86400"
 
 router = APIRouter()
 
@@ -88,19 +94,63 @@ async def _resolve_file_path(
         ) from None
 
 
+#: Messages sharing one Telegram file id that are checked for one the caller
+#: may open — the same file forwarded into several chats.
+_FILE_HOLDERS_CHECKED = 50
+
+
+def _holds_telegram_file(msg: UcMessage, file_id: str) -> bool:
+    """A single file keeps its id at the top level; an album or a multi-file
+    send keeps one per ``attachments`` item."""
+    attrs = msg.content_attributes or {}
+    if attrs.get("telegram_file_id") == file_id:
+        return True
+    items = attrs.get("attachments")
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and item.get("telegram_file_id") == file_id
+        for item in items
+    )
+
+
 @router.get("/telegram/{file_id:path}")
 async def proxy_telegram_file(
     file_id: str,
     request: Request,
     db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
 ):
     """Proxy a Telegram file by its file_id.
 
-    Uses the cached ``telegram_file_path`` stored in the message
-    content_attributes when available, otherwise calls ``getFile``
+    Served only for a file carried by a message the caller may open (see
+    ``message_viewable_by``). Uses the cached ``telegram_file_path`` stored in
+    the message content_attributes when available, otherwise calls ``getFile``
     to resolve it and persists the result for future requests.
     """
-    await authenticate_request(request)
+    current_user = await authenticate_request(request)
+    # The text match on ``attachments`` only narrows the candidates;
+    # ``_holds_telegram_file`` decides.
+    holders = await db.exec(
+        select(UcMessage)
+        .where(
+            sa.or_(
+                UcMessage.content_attributes["telegram_file_id"].as_string() == file_id,
+                sa.cast(UcMessage.content_attributes["attachments"], sa.Text).contains(
+                    file_id, autoescape=True
+                ),
+            )
+        )
+        .order_by(UcMessage.id.desc())
+        .limit(_FILE_HOLDERS_CHECKED)
+    )
+    for holder in holders.all():
+        if _holds_telegram_file(holder, file_id) and await message_viewable_by(
+            main_db, current_user, holder
+        ):
+            break
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+        )
 
     bot_token = get_settings().unifiedchat.telegram.bot_token.get_secret_value()
     if not bot_token:
@@ -179,7 +229,7 @@ async def proxy_telegram_file(
             content=file_resp.content,
             media_type=media_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": _CACHE_CONTROL,
                 "Content-Disposition": disposition,
                 # Never let the browser second-guess the declared type — that
                 # is how a "harmless" attachment becomes an HTML page.
@@ -247,6 +297,11 @@ async def proxy_email_attachment(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Attachment not found",
             )
+    # Per-role channel access, as the message list applies it.
+    if not await message_viewable_by(main_db, current_user, msg):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+        )
 
     attrs = msg.content_attributes or {}
 
@@ -280,7 +335,7 @@ async def proxy_email_attachment(
             content=content,
             media_type=media_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": _CACHE_CONTROL,
                 "Content-Disposition": disposition,
                 # Never let the browser second-guess the declared type — that
                 # is how a "harmless" attachment becomes an HTML page.
@@ -419,7 +474,7 @@ async def proxy_email_attachment(
             content=file_resp.content,
             media_type=media_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": _CACHE_CONTROL,
                 "Content-Disposition": disposition,
                 # Never let the browser second-guess the declared type — that
                 # is how a "harmless" attachment becomes an HTML page.
@@ -474,6 +529,11 @@ async def _authorize_attachment_message(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
             )
+    # Per-role channel access, as the message list applies it.
+    if not await message_viewable_by(main_db, current_user, msg):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+        )
     return msg
 
 
@@ -523,7 +583,7 @@ async def proxy_sms_attachment(
         content=content,
         media_type=media_type,
         headers={
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": _CACHE_CONTROL,
             "Content-Disposition": disposition,
             "X-Content-Type-Options": "nosniff",
         },

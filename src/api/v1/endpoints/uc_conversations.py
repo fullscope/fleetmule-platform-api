@@ -46,12 +46,13 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.channel_permissions import (
+    allowed_channels_for_inboxes,
     assert_can_send_channel,
-    conversation_visible,
+    conversation_visible_to,
     get_allowed_channels,
-    get_conversation_channels,
-    is_unrestricted,
     message_channel_allowed,
+    viewable_messages_clause,
+    visible_conversations_clause,
 )
 from src.services.unifiedchat_service.contact_resolver import (
     digits_only,
@@ -195,8 +196,14 @@ async def _get_unread_counts(
     db: AsyncSession,
     user_id: int,
     conversation_ids: list[int],
+    allowed_by_inbox: dict[int, set[str]],
 ) -> dict[int, int]:
-    """Return {conversation_id: unread_count} for the given user."""
+    """Return {conversation_id: unread_count} for the given user.
+
+    Only messages the user may view count (``allowed_by_inbox`` holds their
+    channels per inbox): a message on a channel their role cannot open is
+    not something they can read.
+    """
     if not conversation_ids:
         return {}
 
@@ -219,12 +226,14 @@ async def _get_unread_counts(
             UcMessage.conversation_id,
             sa.func.count(UcMessage.id).label("unread"),
         )
+        .join(UcConversation, UcConversation.id == UcMessage.conversation_id)
         .outerjoin(
             participant_sub,
             UcMessage.conversation_id == participant_sub.c.conversation_id,
         )
         .where(
             UcMessage.conversation_id.in_(conversation_ids),
+            viewable_messages_clause(allowed_by_inbox, UcConversation.inbox_id),
             sa.or_(
                 participant_sub.c.last_seen_at.is_(None),
                 UcMessage.created_at > participant_sub.c.last_seen_at,
@@ -271,11 +280,31 @@ async def _gather_conversation_meta(
     db: AsyncSession,
     user_id: int,
     conversation_ids: list[int],
+    allowed_by_inbox: dict[int, set[str]],
 ) -> tuple[dict[int, int], dict[int, UcMessage]]:
     """Return (unread_map, last_msg_map) in one pass."""
-    unread_map = await _get_unread_counts(db, user_id, conversation_ids)
+    unread_map = await _get_unread_counts(
+        db, user_id, conversation_ids, allowed_by_inbox
+    )
     last_msg_map = await _get_last_messages(db, conversation_ids)
     return unread_map, last_msg_map
+
+
+async def _single_conversation_meta(
+    db: AsyncSession, user: User, conversation: UcConversation, inbox: UcInbox | None
+) -> tuple[int, UcMessage | None]:
+    """Unread count and last message of one conversation, as ``user`` sees it.
+
+    Both count only messages on channels the user may view, as the list does.
+    """
+    allowed = await get_allowed_channels(db, user, inbox) if inbox else set()
+    unread_map, last_msg_map = await _gather_conversation_meta(
+        db, user.id, [conversation.id], {conversation.inbox_id: allowed}
+    )
+    msg = last_msg_map.get(conversation.id)
+    if msg is not None and not message_channel_allowed(allowed, msg.channel_type):
+        msg = None
+    return unread_map.get(conversation.id, 0), msg
 
 
 class NewConversationChannel(StrEnum):
@@ -332,12 +361,12 @@ def _no_members_clause():
     return ~sa.exists().where(UcConversationMember.conversation_id == UcConversation.id)
 
 
-def _unread_clause(user_id: int):
+def _unread_clause(user_id: int, allowed_by_inbox: dict[int, set[str]]):
     """SQL clause: the conversation has messages *user_id* has not seen.
 
     Mirrors ``_get_unread_counts``, so it holds exactly when the row's
-    ``unread_count`` is above zero: a message newer than the user's
-    ``last_seen_at``, or any message when they have no participant row.
+    ``unread_count`` is above zero: a viewable message newer than the user's
+    ``last_seen_at``, or any when they have no participant row.
     """
     seen = (
         sa.exists()
@@ -350,7 +379,11 @@ def _unread_clause(user_id: int):
     )
     return (
         sa.exists()
-        .where(UcMessage.conversation_id == UcConversation.id, ~seen)
+        .where(
+            UcMessage.conversation_id == UcConversation.id,
+            viewable_messages_clause(allowed_by_inbox, UcConversation.inbox_id),
+            ~seen,
+        )
         .correlate(UcConversation)
     )
 
@@ -360,7 +393,7 @@ def _unread_clause(user_id: int):
 _MIN_PHONE_SEARCH_DIGITS = 3
 
 
-def _search_clause(q: str):
+def _search_clause(q: str, allowed_by_inbox: dict[int, set[str]]):
     """SQL clause: the conversation matches free-text search term *q*.
 
     Matches, case-insensitively, the contact's name, email, or phone number,
@@ -371,6 +404,9 @@ def _search_clause(q: str):
     EXISTS is correlated to ``UcConversation`` only, because the blocked /
     contact-type filters put ``uc_contacts`` in the outer FROM and plain
     auto-correlation would then strip it out of the subquery.
+
+    Only messages the caller may view are searched, or a match would tell
+    them what a message on a channel they cannot open says.
 
     The message match is a per-conversation walk of the
     ``uc_messages.conversation_id`` index with an unindexed ILIKE, so its cost
@@ -396,6 +432,7 @@ def _search_clause(q: str):
             UcMessage.conversation_id == UcConversation.id,
             UcMessage.message_type != MessageType.activity,
             UcMessage.content.icontains(q, autoescape=True),
+            viewable_messages_clause(allowed_by_inbox, UcConversation.inbox_id),
         )
         .correlate(UcConversation),
     )
@@ -413,19 +450,24 @@ def _filtered_conversation_stmt(
     q: str | None = None,
     archived: bool | None = None,
     unread_for_user_id: int | None = None,
+    allowed_by_inbox: dict[int, set[str]],
 ):
     """Build the base conversation query shared by listing and counting.
 
-    Applies scope, carrier, inbox, status, archived, unread, blocked/contact-type,
-    search, and channel narrowing — every filter except the membership
-    ("Mine"/"Unassigned") and ordering/pagination that callers layer on top.
-    Returns ``None`` when the user's scope excludes everything.
+    Applies scope, per-role channel visibility (``allowed_by_inbox``, from
+    :func:`_allowed_channels_in_scope`), carrier, inbox, status, archived,
+    unread, blocked/contact-type, search, and channel narrowing — every filter
+    except the membership ("Mine"/"Unassigned") and ordering/pagination that
+    callers layer on top. Returns ``None`` when the user's scope excludes
+    everything.
     """
     scope_where = uc_scope_filter(UcConversation.carrier_id, carrier_scope)
     if scope_where is None:
         return None
 
-    stmt = select(UcConversation).where(scope_where)
+    stmt = select(UcConversation).where(
+        scope_where, visible_conversations_clause(allowed_by_inbox)
+    )
 
     if carrier_id is not None:
         assert_in_uc_scope(carrier_scope, carrier_id)
@@ -439,10 +481,10 @@ def _filtered_conversation_stmt(
     elif archived is False:
         stmt = stmt.where(UcConversation.status.notin_(_ARCHIVED_STATUSES))
     if unread_for_user_id is not None:
-        stmt = stmt.where(_unread_clause(unread_for_user_id))
+        stmt = stmt.where(_unread_clause(unread_for_user_id, allowed_by_inbox))
     search = q.strip() if q else ""
     if search:
-        stmt = stmt.where(_search_clause(search))
+        stmt = stmt.where(_search_clause(search, allowed_by_inbox))
 
     if blocked_only:
         stmt = stmt.join(UcContact, UcConversation.contact_id == UcContact.id).where(
@@ -508,6 +550,17 @@ def _filtered_conversation_stmt(
     return stmt
 
 
+async def _allowed_channels_in_scope(
+    db: AsyncSession, user: User, carrier_scope: Any
+) -> dict[int, set[str]]:
+    """The caller's viewable channels for every inbox in their scope."""
+    where = uc_scope_filter(UcInbox.carrier_id, carrier_scope)
+    if where is None:
+        return {}
+    inboxes = (await db.exec(select(UcInbox).where(where))).all()
+    return await allowed_channels_for_inboxes(db, user, inboxes)
+
+
 @router.get(
     "/",
     response_model=list[ConversationRead],
@@ -569,6 +622,7 @@ async def list_conversations(
     the text of the conversation's messages. Combines with every other filter.
     """
 
+    allowed_by_inbox = await _allowed_channels_in_scope(db, current_user, carrier_scope)
     stmt = _filtered_conversation_stmt(
         carrier_scope=carrier_scope,
         carrier_id=carrier_id,
@@ -580,6 +634,7 @@ async def list_conversations(
         q=q,
         archived=archived,
         unread_for_user_id=current_user.id if unread_only else None,
+        allowed_by_inbox=allowed_by_inbox,
     )
     if stmt is None:
         return []
@@ -621,9 +676,7 @@ async def list_conversations(
     conv_ids = [c.id for c in conversations]
     inbox_ids = list({c.inbox_id for c in conversations})
     unread_map, last_msg_map = await _gather_conversation_meta(
-        db,
-        current_user.id,
-        conv_ids,
+        db, current_user.id, conv_ids, allowed_by_inbox
     )
 
     # Batch-load contacts and inboxes for embedding
@@ -647,27 +700,12 @@ async def list_conversations(
         inbox_result = await db.exec(select(UcInbox).where(UcInbox.id.in_(inbox_ids)))
         inbox_map = {i.id: i for i in inbox_result.all()}
 
-    # Per-role channel access: restricted roles only see conversations whose
-    # channel they may view, and never the last-message preview of a channel
-    # they can't view. Owner/admin (inboxes.manage) are unrestricted.
-    allowed_by_inbox: dict[int, set[str]] = {
-        iid: await get_allowed_channels(db, current_user, ibx)
-        for iid, ibx in inbox_map.items()
-    }
-    needs_channel_filter = any(
-        not is_unrestricted(a) for a in allowed_by_inbox.values()
-    )
-    conv_channels = (
-        await get_conversation_channels(db, conv_ids) if needs_channel_filter else {}
-    )
-
+    # Per-role channel access: the query above already left out conversations
+    # on channels the caller can't view; the last-message preview of a channel
+    # they can't view is withheld too.
     items = []
     for conv in conversations:
         allowed = allowed_by_inbox.get(conv.inbox_id, set())
-        if not is_unrestricted(allowed) and not conversation_visible(
-            allowed, conv_channels.get(conv.id, set())
-        ):
-            continue
         data = _validate_conversation(conv)
         data.unread_count = unread_map.get(conv.id, 0)
         msg = last_msg_map.get(conv.id)
@@ -750,6 +788,9 @@ async def conversation_counts(
         q=q,
         archived=archived,
         unread_for_user_id=current_user.id if unread_only else None,
+        allowed_by_inbox=await _allowed_channels_in_scope(
+            db, current_user, carrier_scope
+        ),
     )
     if base is None:
         return ConversationCounts(mine=0, unassigned=0, all=0)
@@ -883,8 +924,10 @@ async def start_conversation(
             UcEventType.MESSAGE_CREATED,
             {
                 "carrier_id": conversation.carrier_id,
+                "inbox_id": conversation.inbox_id,
                 "conversation_id": conversation.id,
                 "message_id": message.id,
+                "channel_type": message.channel_type,
                 "event": UcEventType.MESSAGE_CREATED.value,
             },
         )
@@ -908,12 +951,11 @@ async def start_conversation(
         with_initial_message=bool(body.initial_message),
     )
 
-    unread_map, last_msg_map = await _gather_conversation_meta(
-        db, current_user.id, [conversation.id]
+    unread_count, msg = await _single_conversation_meta(
+        db, current_user, conversation, inbox
     )
     data = _validate_conversation(conversation)
-    data.unread_count = unread_map.get(conversation.id, 0)
-    msg = last_msg_map.get(conversation.id)
+    data.unread_count = unread_count
     if msg:
         data.last_message = MessageRead.model_validate(msg)
     data.contact = await _build_contact_read_single(db, contact)
@@ -930,7 +972,11 @@ async def get_conversation(
     carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
-    """Get a single conversation by ID."""
+    """Get a single conversation by ID.
+
+    404 for a conversation the list would not show the caller (no message on
+    a channel their role may view).
+    """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(
@@ -938,30 +984,24 @@ async def get_conversation(
             detail="Conversation not found",
         )
     assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if not await conversation_visible_to(db, current_user, conversation.id, inbox):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
 
-    unread_map, last_msg_map = await _gather_conversation_meta(
-        db,
-        current_user.id,
-        [conversation.id],
+    unread_count, msg = await _single_conversation_meta(
+        db, current_user, conversation, inbox
     )
     data = _validate_conversation(conversation)
-    data.unread_count = unread_map.get(conversation.id, 0)
+    data.unread_count = unread_count
     # Embed related contact and inbox
     contact = await UcContact.find(db, conversation.contact_id)
     if contact:
         data.contact = await _build_contact_read_single(db, contact)
-    inbox = await UcInbox.find(db, conversation.inbox_id)
-    if inbox:
-        data.inbox = InboxRead.model_validate(inbox)
-    # Per-role channel access: don't leak a last-message preview on a channel
-    # the caller can't view.
-    allowed = (
-        await get_allowed_channels(db, current_user, inbox)
-        if inbox is not None
-        else set()
-    )
-    msg = last_msg_map.get(conversation.id)
-    if msg and (inbox is None or message_channel_allowed(allowed, msg.channel_type)):
+    data.inbox = InboxRead.model_validate(inbox)
+    if msg:
         data.last_message = MessageRead.model_validate(msg)
     data.members = await _members_for_conversation(db, conversation.id)
     return data
@@ -1059,7 +1099,10 @@ async def list_conversation_members(
     carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
-    """List the staff members assigned to a conversation."""
+    """List the staff members assigned to a conversation.
+
+    404 for a conversation the caller may not open, as for the single read.
+    """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(
@@ -1067,6 +1110,12 @@ async def list_conversation_members(
             detail="Conversation not found",
         )
     assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if not await conversation_visible_to(db, current_user, conversation.id, inbox):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
     return await _members_for_conversation(db, conversation_id)
 
 
@@ -1302,21 +1351,18 @@ async def update_conversation(
         fields=list(data.keys()),
     )
 
-    unread_map, last_msg_map = await _gather_conversation_meta(
-        db,
-        current_user.id,
-        [conversation.id],
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    unread_count, msg = await _single_conversation_meta(
+        db, current_user, conversation, inbox
     )
     result = _validate_conversation(conversation)
-    result.unread_count = unread_map.get(conversation.id, 0)
-    msg = last_msg_map.get(conversation.id)
+    result.unread_count = unread_count
     if msg:
         result.last_message = MessageRead.model_validate(msg)
     # Embed related contact and inbox
     contact = await UcContact.find(db, conversation.contact_id)
     if contact:
         result.contact = await _build_contact_read_single(db, contact)
-    inbox = await UcInbox.find(db, conversation.inbox_id)
     if inbox:
         result.inbox = InboxRead.model_validate(inbox)
     result.members = await _members_for_conversation(db, conversation.id)
@@ -1330,7 +1376,10 @@ async def mark_conversation_read(
     carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> None:
-    """Mark a conversation as read for the current user (sets last_seen_at to now)."""
+    """Mark a conversation as read for the current user (sets last_seen_at to now).
+
+    Open to anyone who can view the conversation; 404 otherwise, as on read.
+    """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(
@@ -1338,6 +1387,12 @@ async def mark_conversation_read(
             detail="Conversation not found",
         )
     assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if not await conversation_visible_to(db, current_user, conversation.id, inbox):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
 
     # Upsert participant row
     stmt = select(UcConversationParticipant).where(
@@ -1417,18 +1472,17 @@ async def restore_conversation(
         user_id=current_user.id,
     )
 
-    unread_map, last_msg_map = await _gather_conversation_meta(
-        db, current_user.id, [conversation.id]
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    unread_count, msg = await _single_conversation_meta(
+        db, current_user, conversation, inbox
     )
     result = _validate_conversation(conversation)
-    result.unread_count = unread_map.get(conversation.id, 0)
-    msg = last_msg_map.get(conversation.id)
+    result.unread_count = unread_count
     if msg:
         result.last_message = MessageRead.model_validate(msg)
     contact = await UcContact.find(db, conversation.contact_id)
     if contact:
         result.contact = await _build_contact_read_single(db, contact)
-    inbox = await UcInbox.find(db, conversation.inbox_id)
     if inbox:
         result.inbox = InboxRead.model_validate(inbox)
     result.members = await _members_for_conversation(db, conversation.id)

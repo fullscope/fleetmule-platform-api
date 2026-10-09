@@ -2,8 +2,9 @@
 
 ``identities_allowed_by_db`` is the heartbeat's one-off check for an identity
 minted before identities were recorded; ``drop_non_member_identities`` keeps
-a removed member, or an identity naming a foreign inbox, out of the inbound
-fan-out and the "all operators are busy" count.
+a removed member, an identity naming a foreign inbox, or a role without the
+phone channel out of the inbound fan-out and the "all operators are busy"
+count. ``list_voice_inboxes_for_user`` decides which inboxes get a token.
 """
 
 import pytest_asyncio
@@ -18,6 +19,9 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.services.unifiedchat_service.calls.fanout import drop_non_member_identities
 from src.services.unifiedchat_service.calls.voice_identities import (
     identities_allowed_by_db,
+)
+from src.services.unifiedchat_service.inbox_resolver import (
+    list_voice_inboxes_for_user,
 )
 
 
@@ -46,13 +50,24 @@ async def _user(
     return user
 
 
-async def _join(db: AsyncSession, user: User, carrier: Client) -> None:
+async def _join(
+    db: AsyncSession, user: User, carrier: Client, role_name: str = "driver_ops"
+) -> None:
     role = (
-        await db.exec(select(CarrierRole).where(CarrierRole.name == "driver_ops"))
+        await db.exec(select(CarrierRole).where(CarrierRole.name == role_name))
     ).one()
     await UserCarrierRole(
         user_id=user.id, carrier_id=carrier.id, carrier_role_id=role.id
     ).save(db)
+
+
+#: ``driver_ops`` takes calls; ``recruiter`` works Telegram only.
+_TOGGLES = {
+    "channel_role_permissions": {
+        "phone": {"driver_ops": True},
+        "telegram": {"recruiter": True},
+    }
+}
 
 
 async def _inbox(db: AsyncSession, carrier_id: int | None) -> UcInbox:
@@ -60,6 +75,7 @@ async def _inbox(db: AsyncSession, carrier_id: int | None) -> UcInbox:
         name="Inbox",
         type=UcInboxType.primary if carrier_id is None else UcInboxType.custom,
         carrier_id=carrier_id,
+        additional_attributes=_TOGGLES if carrier_id is not None else {},
     )
     await inbox.save(db)
     return inbox
@@ -137,3 +153,40 @@ class TestFanoutMembership:
             f"operator-{member.id}-{inbox_a.id}-aa",
             f"operator-{admin.id}-{primary.id}-ee",
         ]
+
+
+class TestPhoneChannel:
+    async def test_a_role_without_phone_gets_no_token_and_does_not_ring(
+        self, db: AsyncSession, world
+    ):
+        inbox_a, _, _, member = world
+        carrier_a = await Client.find(db, inbox_a.carrier_id)
+        recruiter = await _user(db, "recruiter@a.example")
+        await _join(db, recruiter, carrier_a, "recruiter")
+        identity = f"operator-{recruiter.id}-{inbox_a.id}-aa"
+
+        assert await list_voice_inboxes_for_user(db, recruiter) == []
+        assert not await identities_allowed_by_db(db, recruiter.id, [identity])
+        assert await drop_non_member_identities(db, [identity]) == []
+        # The phone-toggled role on the same inbox still gets both.
+        assert [i.id for i in await list_voice_inboxes_for_user(db, member)] == [
+            inbox_a.id
+        ]
+        kept = await drop_non_member_identities(
+            db, [identity, f"operator-{member.id}-{inbox_a.id}-bb"]
+        )
+        assert kept == [f"operator-{member.id}-{inbox_a.id}-bb"]
+
+    async def test_a_carrier_owner_takes_calls_without_a_toggle(
+        self, db: AsyncSession, world
+    ):
+        inbox_a, _, _, _ = world
+        carrier_a = await Client.find(db, inbox_a.carrier_id)
+        owner = await _user(db, "owner@a.example")
+        await _join(db, owner, carrier_a, "carrier_owner")
+        identity = f"operator-{owner.id}-{inbox_a.id}-aa"
+
+        assert [i.id for i in await list_voice_inboxes_for_user(db, owner)] == [
+            inbox_a.id
+        ]
+        assert await drop_non_member_identities(db, [identity]) == [identity]

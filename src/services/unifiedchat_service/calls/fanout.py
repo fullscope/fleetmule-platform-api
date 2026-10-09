@@ -17,7 +17,6 @@ from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.user import SystemRoleEnum, User
-from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -25,6 +24,8 @@ from src.services.unifiedchat_service.calls.operator_identity import (
     inbox_id_from_identity,
     user_id_from_identity,
 )
+from src.services.unifiedchat_service.channel_permissions import users_with_channel
+from src.services.unifiedchat_service.inbox_channels import CHANNEL_PHONE
 from src.services.unifiedchat_service.inbox_resolver import (
     find_carrier_ids_with_contact_phone,
     find_inbox_ids_routing_through_primary_voice,
@@ -93,41 +94,41 @@ async def drop_non_member_identities(
     removed from a carrier (or deactivated) kept ringing on its inbox, and an
     identity naming an inbox its user never belonged to could count towards
     "all operators are busy". Same rule as ``list_voice_inboxes_for_user``:
-    an active user with a role on the inbox's carrier, or for the platform
-    primary a super_admin/admin. Order is preserved.
+    an active user whose role at the inbox's carrier holds the phone channel
+    there, or for the platform primary a super_admin/admin. Order is
+    preserved.
     """
     inbox_ids = {inbox_id_from_identity(i) for i in identities} - {None}
     user_ids = {user_id_from_identity(i) for i in identities} - {None}
     if not inbox_ids or not user_ids:
         return []
-    inbox_result = await db.exec(
-        select(UcInbox.id, UcInbox.carrier_id).where(UcInbox.id.in_(inbox_ids))
-    )
-    carrier_of_inbox = {row.id: row.carrier_id for row in inbox_result.all()}
+    inbox_result = await db.exec(select(UcInbox).where(UcInbox.id.in_(inbox_ids)))
+    inboxes = {inbox.id: inbox for inbox in inbox_result.all()}
     user_result = await db.exec(
-        select(User.id, User.role, UserCarrierRole.carrier_id)
-        .outerjoin(UserCarrierRole, UserCarrierRole.user_id == User.id)
-        .where(User.id.in_(user_ids), User.is_active.is_(True))
+        select(User.id, User.role).where(
+            User.id.in_(user_ids), User.is_active.is_(True)
+        )
     )
-    carriers_of_user: dict[int, set[int]] = {}
+    active_users: set[int] = set()
     platform_users: set[int] = set()
     for row in user_result.all():
-        carriers_of_user.setdefault(row.id, set())
-        if row.carrier_id is not None:
-            carriers_of_user[row.id].add(row.carrier_id)
+        active_users.add(row.id)
         if row.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
             platform_users.add(row.id)
+    on_phone = await users_with_channel(
+        db, active_users, inboxes.values(), CHANNEL_PHONE
+    )
 
     kept: list[str] = []
     for identity in identities:
-        inbox_id = inbox_id_from_identity(identity)
+        inbox = inboxes.get(inbox_id_from_identity(identity))
         user_id = user_id_from_identity(identity)
-        if inbox_id not in carrier_of_inbox or user_id not in carriers_of_user:
+        if inbox is None or user_id not in active_users:
             continue
-        carrier_id = carrier_of_inbox[inbox_id]
-        if (carrier_id is None and user_id in platform_users) or (
-            carrier_id in carriers_of_user[user_id]
-        ):
+        if inbox.carrier_id is None:
+            if user_id in platform_users:
+                kept.append(identity)
+        elif (user_id, inbox.id) in on_phone:
             kept.append(identity)
     dropped = len(identities) - len(kept)
     if dropped:

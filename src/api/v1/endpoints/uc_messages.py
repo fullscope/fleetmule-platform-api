@@ -36,6 +36,7 @@ from src.schemas.uc_message import MessageCreate, MessageRead
 from src.services.unifiedchat_service.channel_permissions import (
     allowed_channel_types,
     assert_can_send_channel,
+    conversation_visible_to,
     get_allowed_channels,
     is_unrestricted,
 )
@@ -116,6 +117,12 @@ async def list_messages(
     # Owner/admin and platform-inbox callers are unrestricted — no filter.
     stmt = select(UcMessage).where(UcMessage.conversation_id == conversation_id)
     inbox = await UcInbox.find(db, conversation.inbox_id)
+    # A conversation the list hides from the caller reads as missing here too.
+    if not await conversation_visible_to(db, current_user, conversation.id, inbox):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
     if inbox is not None:
         allowed = await get_allowed_channels(db, current_user, inbox)
         if not is_unrestricted(allowed):
@@ -531,8 +538,10 @@ async def _dispatch_message_events(dispatcher, conversation, message):
         UcEventType.MESSAGE_CREATED,
         {
             "carrier_id": conversation.carrier_id,
+            "inbox_id": conversation.inbox_id,
             "conversation_id": conversation.id,
             "message_id": message.id,
+            "channel_type": message.channel_type,
             "event": UcEventType.MESSAGE_CREATED.value,
         },
     )

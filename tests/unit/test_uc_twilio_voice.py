@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -11,6 +12,14 @@ from pydantic import SecretStr
 from src.api.v1.endpoints import uc_twilio_voice
 
 _MODULE = "src.api.v1.endpoints.uc_twilio_voice"
+
+
+@pytest.fixture(autouse=True)
+def _every_message_viewable():
+    """The call routes also check per-role channel access, which needs real
+    role rows; it has its own tests (``test_uc_channel_view_paths.py``)."""
+    with patch(f"{_MODULE}.message_viewable_by", AsyncMock(return_value=True)):
+        yield
 
 
 # ---------------------------------------------------------------------------

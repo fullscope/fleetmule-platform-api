@@ -74,6 +74,7 @@ from src.services.unifiedchat_service.calls.voice_identities import (
     remember_identities,
     unrecorded_identities,
 )
+from src.services.unifiedchat_service.channel_permissions import message_viewable_by
 from src.services.unifiedchat_service.conversation_member_service import add_member
 from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
 from src.services.unifiedchat_service.inbox_resolver import (
@@ -404,7 +405,8 @@ async def mint_voice_tokens(
 
     Access rules (from ``list_voice_inboxes_for_user``, no admin bypass
     for carrier-scoped inboxes per RBAC v2):
-      - Every user: every custom inbox for carriers they hold a role in.
+      - Every user: every custom inbox for carriers they hold a role in,
+        where that role holds the phone channel.
       - super_admin / admin: additionally the platform primary inbox
         (the residual privilege over ``carrier_id IS NULL`` rows).
 
@@ -671,6 +673,9 @@ async def get_call_recording(
         )
         if membership.first() is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Per-role channel access: a role without the phone channel hears nothing.
+    if not await message_viewable_by(main_db, user, message):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
 
@@ -772,8 +777,9 @@ async def mark_call_answered(
     The browser POSTs this when it accepts an inbound call (``call.accept()``).
     Best-effort by design: an unknown ``call_sid`` (the inbound leg isn't
     indexed yet, or this is an outbound leg already credited to its sender) is a
-    silent no-op so the accept UX is never blocked. Tenant isolation mirrors the
-    transcribe/switch routes — a user who can't see the call gets a no-op too.
+    silent no-op so the accept UX is never blocked. Access mirrors the
+    transcribe/switch routes (carrier membership, then the phone channel) — a
+    user who can't see the call gets a no-op too.
     """
     result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
     message = result.first()
@@ -792,6 +798,9 @@ async def mark_call_answered(
         )
         if membership.first() is None:
             return
+    # Per-role channel access: a role without the phone channel joins nothing.
+    if not await message_viewable_by(main_db, current_user, message):
+        return
 
     # Only inbound calls credit their answerer; outbound legs are already
     # credited to the user who placed them via the message builder.
@@ -845,6 +854,9 @@ async def trigger_call_transcription(
         )
         if membership.first() is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Per-role channel access: the call's content is the phone channel's.
+    if not await message_viewable_by(main_db, current_user, message):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
     # What is transcribed here is the call itself: Twilio's dual-channel call
@@ -968,6 +980,9 @@ async def trigger_call_summary(
         )
         if membership.first() is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Per-role channel access: the call's content is the phone channel's.
+    if not await message_viewable_by(main_db, current_user, message):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
     transcript = data.get("transcript") or {}
@@ -1059,6 +1074,9 @@ async def mark_call_summary_action_executed(
         )
         if membership.first() is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Per-role channel access: the call's content is the phone channel's.
+    if not await message_viewable_by(main_db, current_user, message):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     attrs = dict(message.content_attributes or {})
     data = dict(attrs.get("data") or {})
@@ -1094,6 +1112,8 @@ async def mark_call_summary_action_executed(
         UcEventType.MESSAGE_UPDATED,
         {
             "carrier_id": message.carrier_id,
+            "inbox_id": message.inbox_id,
+            "channel_type": message.channel_type,
             "conversation_id": message.conversation_id,
             "message_id": message.id,
             "status": message.status,
@@ -1175,7 +1195,8 @@ async def _load_switchable_call(
 
     Returns the call's message and the inbox it lives on, or raises
     HTTPException with the appropriate status:
-      - 404 if no message with that CallSid is visible to the user,
+      - 404 if no message with that CallSid is visible to the user (outside
+        their carriers, or on the phone channel their role does not hold),
       - 409 if the call isn't an inbound voice call, or (when
         ``require_in_progress=True``) isn't currently bridged.
 
@@ -1205,6 +1226,9 @@ async def _load_switchable_call(
         )
         if membership.first() is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Per-role channel access, as the recording / transcribe routes apply it.
+    if not await message_viewable_by(main_db, current_user, message):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
     if (data.get("call_direction") or "").lower() != "inbound":

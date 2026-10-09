@@ -171,7 +171,11 @@ class CallIncomingService:
         if created:
             await self.dispatcher.dispatch(
                 UcEventType.CONVERSATION_CREATED,
-                {**base_event, "event": UcEventType.CONVERSATION_CREATED.value},
+                {
+                    **base_event,
+                    "channel_type": ChannelType.phone_call,
+                    "event": UcEventType.CONVERSATION_CREATED.value,
+                },
             )
         await self.dispatcher.dispatch(
             UcEventType.CALL_STATUS_UPDATED,

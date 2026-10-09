@@ -12,13 +12,21 @@ The platform primary inbox (``carrier_id IS NULL``) is only reachable by
 here — there is no carrier role layer to consult for it.
 """
 
+from collections.abc import Iterable
+
+import sqlalchemy as sa
 from fastapi import HTTPException, status
 from fleetmule_core.models.carrier_role import CarrierRole
+from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
-from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
+from fleetmule_core.rbac.carrier_role_service import (
+    has_carrier_permission,
+    holders_of,
+)
+from sqlalchemy.orm import aliased
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -86,6 +94,17 @@ async def get_user_carrier_role_names(
     return set(result.all())
 
 
+def _toggled_channels(inbox: UcInbox, role_names: set[str]) -> set[str]:
+    """Channels toggled on for any of ``role_names`` on ``inbox``."""
+    perms = _role_permissions_map(inbox)
+    allowed: set[str] = set()
+    for channel in ALL_CHANNELS:
+        channel_roles = perms.get(channel) or {}
+        if any(channel_roles.get(name) for name in role_names):
+            allowed.add(channel)
+    return allowed
+
+
 async def get_allowed_channels(
     session: AsyncSession, user: User, inbox: UcInbox
 ) -> set[str]:
@@ -96,21 +115,157 @@ async def get_allowed_channels(
     channel is allowed only when at least one of the user's carrier roles is
     toggled on for it.
     """
-    if inbox.carrier_id is None:
-        return set(ALL_CHANNELS)
-    if await has_carrier_permission(
-        session, user, inbox.carrier_id, _MANAGE_PERMISSION
-    ):
-        return set(ALL_CHANNELS)
+    allowed = await allowed_channels_for_inboxes(session, user, [inbox])
+    return allowed[inbox.id]
 
-    perms = _role_permissions_map(inbox)
-    role_names = await get_user_carrier_role_names(session, user, inbox.carrier_id)
-    allowed: set[str] = set()
-    for channel in ALL_CHANNELS:
-        channel_roles = perms.get(channel) or {}
-        if any(channel_roles.get(name) for name in role_names):
-            allowed.add(channel)
-    return allowed
+
+async def allowed_channels_for_inboxes(
+    session: AsyncSession, user: User, inboxes: Iterable[UcInbox]
+) -> dict[int, set[str]]:
+    """:func:`get_allowed_channels` for many inboxes, by inbox id.
+
+    The role lookups are made once per carrier rather than once per inbox.
+    """
+    by_carrier: dict[int, tuple[bool, set[str]]] = {}
+    out: dict[int, set[str]] = {}
+    for inbox in inboxes:
+        carrier_id = inbox.carrier_id
+        if carrier_id is None:
+            out[inbox.id] = set(ALL_CHANNELS)
+            continue
+        if carrier_id not in by_carrier:
+            manages = await has_carrier_permission(
+                session, user, carrier_id, _MANAGE_PERMISSION
+            )
+            role_names = (
+                set()
+                if manages
+                else await get_user_carrier_role_names(session, user, carrier_id)
+            )
+            by_carrier[carrier_id] = (manages, role_names)
+        manages, role_names = by_carrier[carrier_id]
+        out[inbox.id] = (
+            set(ALL_CHANNELS) if manages else _toggled_channels(inbox, role_names)
+        )
+    return out
+
+
+async def users_with_channel(
+    session: AsyncSession,
+    user_ids: Iterable[int],
+    inboxes: Iterable[UcInbox],
+    channel: str,
+) -> set[tuple[int, int]]:
+    """``(user_id, inbox_id)`` for every carrier inbox where the user holds
+    *channel* — :func:`get_allowed_channels` for many users at once, in two
+    queries. Platform inboxes (no carrier) are left to the caller."""
+    users = set(user_ids)
+    carrier_inboxes = [inbox for inbox in inboxes if inbox.carrier_id is not None]
+    carrier_ids = {inbox.carrier_id for inbox in carrier_inboxes}
+    if not users or not carrier_ids:
+        return set()
+    managers = {
+        (user_id, carrier_id)
+        for user_id, carrier_id in await holders_of(session, _MANAGE_PERMISSION)
+        if user_id in users and carrier_id in carrier_ids
+    }
+    result = await session.exec(
+        select(UserCarrierRole.user_id, UserCarrierRole.carrier_id, CarrierRole.name)
+        .join(CarrierRole, UserCarrierRole.carrier_role_id == CarrierRole.id)
+        .where(
+            UserCarrierRole.user_id.in_(users),
+            UserCarrierRole.carrier_id.in_(carrier_ids),
+        )
+    )
+    role_names: dict[tuple[int, int], set[str]] = {}
+    for user_id, carrier_id, name in result.all():
+        role_names.setdefault((user_id, carrier_id), set()).add(name)
+    held: set[tuple[int, int]] = set()
+    for inbox in carrier_inboxes:
+        for user_id in users:
+            key = (user_id, inbox.carrier_id)
+            if key in managers or channel in _toggled_channels(
+                inbox, role_names.get(key, set())
+            ):
+                held.add((user_id, inbox.id))
+    return held
+
+
+# Every ``channel_type`` that belongs to some channel.
+_CHANNELLED_MESSAGE_TYPES: tuple[str, ...] = tuple(_CHANNEL_BY_MESSAGE_TYPE)
+
+
+def _group_inboxes(
+    allowed_by_inbox: dict[int, set[str]],
+) -> dict[frozenset[str], list[int]]:
+    groups: dict[frozenset[str], list[int]] = {}
+    for inbox_id, allowed in allowed_by_inbox.items():
+        groups.setdefault(frozenset(allowed), []).append(inbox_id)
+    return groups
+
+
+def visible_conversations_clause(allowed_by_inbox: dict[int, set[str]]):
+    """SQL condition on ``UcConversation``: :func:`conversation_visible`.
+
+    ``allowed_by_inbox`` covers every inbox the caller may reach; a
+    conversation on any other inbox is not visible. Used by the conversation
+    list and its counts alike, so filtering happens before ``LIMIT`` and the
+    two always agree.
+    """
+    msg = aliased(UcMessage)
+    branches = []
+    for allowed, inbox_ids in _group_inboxes(allowed_by_inbox).items():
+        if not allowed:
+            continue
+        in_group = UcConversation.inbox_id.in_(inbox_ids)
+        if is_unrestricted(set(allowed)):
+            branches.append(in_group)
+            continue
+        on_allowed_channel = (
+            sa.exists()
+            .where(
+                msg.conversation_id == UcConversation.id,
+                msg.channel_type.in_(sorted(allowed_channel_types(set(allowed)))),
+            )
+            .correlate(UcConversation)
+        )
+        on_any_channel = (
+            sa.exists()
+            .where(
+                msg.conversation_id == UcConversation.id,
+                msg.channel_type.in_(_CHANNELLED_MESSAGE_TYPES),
+            )
+            .correlate(UcConversation)
+        )
+        branches.append(sa.and_(in_group, sa.or_(on_allowed_channel, ~on_any_channel)))
+    return sa.or_(*branches) if branches else sa.false()
+
+
+def viewable_messages_clause(allowed_by_inbox: dict[int, set[str]], inbox_column):
+    """SQL condition on ``UcMessage``: the caller may view the message.
+
+    ``inbox_column`` names the inbox whose toggles apply — the conversation's
+    (``UcConversation.inbox_id``), as the message list keys them. Activity
+    entries (no channel) are always viewable.
+    """
+    branches = []
+    for allowed, inbox_ids in _group_inboxes(allowed_by_inbox).items():
+        in_group = inbox_column.in_(inbox_ids)
+        if is_unrestricted(set(allowed)):
+            branches.append(in_group)
+            continue
+        branches.append(
+            sa.and_(
+                in_group,
+                sa.or_(
+                    UcMessage.channel_type.is_(None),
+                    UcMessage.channel_type.in_(
+                        sorted(allowed_channel_types(set(allowed)))
+                    ),
+                ),
+            )
+        )
+    return sa.or_(*branches) if branches else sa.false()
 
 
 def is_unrestricted(allowed: set[str]) -> bool:
@@ -203,3 +358,40 @@ async def assert_can_send_channel(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Your role doesn't have access to this channel",
         )
+
+
+async def conversation_visible_to(
+    session: AsyncSession, user: User, conversation_id: int, inbox: UcInbox | None
+) -> bool:
+    """:func:`conversation_visible` for one conversation, read from the DB.
+
+    A conversation whose inbox is gone is visible to no one, as in the list.
+    """
+    if inbox is None:
+        return False
+    allowed = await get_allowed_channels(session, user, inbox)
+    if is_unrestricted(allowed):
+        return True
+    present = await get_conversation_channels(session, [conversation_id])
+    return conversation_visible(allowed, present.get(conversation_id, set()))
+
+
+async def message_viewable_by(
+    session: AsyncSession, user: User, msg: UcMessage
+) -> bool:
+    """Whether ``user`` may open ``msg`` — its attachments, its recording.
+
+    A platform-inbox message is for super_admin/admin, as the UC scope has
+    it; any other needs the message's channel toggled on for one of the
+    user's roles in the conversation's inbox (owner/admin hold every
+    channel). Someone with no channel there — including a non-member — opens
+    nothing, activity entries included.
+    """
+    conversation = await UcConversation.find(session, msg.conversation_id)
+    inbox = await UcInbox.find(session, conversation.inbox_id) if conversation else None
+    if inbox is None:
+        return False
+    if inbox.carrier_id is None:
+        return user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    allowed = await get_allowed_channels(session, user, inbox)
+    return bool(allowed) and message_channel_allowed(allowed, msg.channel_type)

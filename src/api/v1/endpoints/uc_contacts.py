@@ -36,6 +36,11 @@ from src.schemas.uc_contact import (
     ContactUpdate,
 )
 from src.schemas.uc_message import MessageRead
+from src.services.unifiedchat_service.channel_permissions import (
+    allowed_channels_for_inboxes,
+    viewable_messages_clause,
+    visible_conversations_clause,
+)
 from src.services.unifiedchat_service.contact_resolver import (
     find_contact_for_carrier,
     find_driver_contact_for_carrier,
@@ -929,6 +934,22 @@ async def delete_contact(
     )
 
 
+async def _contact_conversation_inboxes(
+    db: AsyncSession, contact_id: int
+) -> list[UcInbox]:
+    """The inboxes holding the contact's conversations."""
+    result = await db.exec(
+        select(UcInbox).where(
+            UcInbox.id.in_(
+                select(UcConversation.inbox_id).where(
+                    UcConversation.contact_id == contact_id
+                )
+            )
+        )
+    )
+    return list(result.all())
+
+
 @router.get("/{contact_id}/messages", response_model=list[MessageRead])
 async def list_contact_messages(
     contact_id: int,
@@ -938,28 +959,38 @@ async def list_contact_messages(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
-    """Get messages across all conversations for a contact, newest first (paginated)."""
+    """Get messages across all conversations for a contact, newest first (paginated).
+
+    Only the conversations and messages the caller's role may view, by the
+    same per-channel rules as the conversation list and message list.
+    """
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
-    # Get all conversation IDs for this contact
+    inboxes = await _contact_conversation_inboxes(db, contact_id)
+    allowed_by_inbox = await allowed_channels_for_inboxes(db, current_user, inboxes)
+
+    # Get the IDs of this contact's conversations the caller may see
     conv_result = await db.exec(
-        select(UcConversation.id, UcConversation.inbox_id).where(
-            UcConversation.contact_id == contact_id
+        select(UcConversation.id).where(
+            UcConversation.contact_id == contact_id,
+            visible_conversations_clause(allowed_by_inbox),
         )
     )
-    conv_rows = conv_result.all()
-    if not conv_rows:
+    conv_ids = list(conv_result.all())
+    if not conv_ids:
         return []
 
-    conv_ids = [row.id for row in conv_rows]
-
-    # Fetch a page of messages across all conversations
+    # Fetch a page of messages across those conversations
     msg_result = await db.exec(
         select(UcMessage)
-        .where(UcMessage.conversation_id.in_(conv_ids))
+        .join(UcConversation, UcConversation.id == UcMessage.conversation_id)
+        .where(
+            UcMessage.conversation_id.in_(conv_ids),
+            viewable_messages_clause(allowed_by_inbox, UcConversation.inbox_id),
+        )
         .order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
         .limit(limit)
         .offset(offset)
@@ -1089,7 +1120,11 @@ async def initiate_contact_call(
     }
     await dispatcher.dispatch(
         _Evt.MESSAGE_CREATED,
-        {**base_event, "event": _Evt.MESSAGE_CREATED.value},
+        {
+            **base_event,
+            "channel_type": message.channel_type,
+            "event": _Evt.MESSAGE_CREATED.value,
+        },
     )
     await dispatcher.dispatch(
         _Evt.INBOX_UPDATED,

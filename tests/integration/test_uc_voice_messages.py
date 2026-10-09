@@ -1226,7 +1226,9 @@ class TestRecordingsArrive:
         message = SimpleNamespace(
             id=7,
             carrier_id=CARRIER_ID,
+            inbox_id=11,
             conversation_id=3,
+            channel_type="phone_call",
             status="delivered",
             content_attributes={"data": {"voicemail": True}},
         )
@@ -1245,6 +1247,9 @@ class TestRecordingsArrive:
         assert payload["conversation_id"] == 3
         # The analysis listener ignores an update without content attributes.
         assert payload["content_attributes"] == {"data": {"voicemail": True}}
+        # The socket's per-role channel filter reads these two.
+        assert payload["inbox_id"] == 11
+        assert payload["channel_type"] == "phone_call"
         redis.aclose.assert_awaited_once()
 
 

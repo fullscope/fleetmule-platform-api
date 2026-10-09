@@ -31,7 +31,11 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services.unifiedchat_service.channel_permissions import (
+    allowed_channels_for_inboxes,
+)
 from src.services.unifiedchat_service.contact_resolver import phone_column_matches
+from src.services.unifiedchat_service.inbox_channels import CHANNEL_PHONE
 from src.services.unifiedchat_service.inbox_identifiers import (
     InboxIdentifiers,
     find_identifier_conflict,
@@ -487,7 +491,8 @@ async def list_voice_inboxes_for_user(
 
     Access rules (no admin bypass for carrier-scoped inboxes per RBAC v2):
       - Every user (including super_admin/admin): every custom inbox for
-        carriers they hold a ``user_carrier_roles`` role in.
+        carriers they hold a ``user_carrier_roles`` role in, where their
+        role holds the phone channel (``get_allowed_channels``).
       - super_admin / admin additionally see the platform primary inbox
         (residual privilege over ``carrier_id IS NULL`` rows).
 
@@ -519,6 +524,10 @@ async def list_voice_inboxes_for_user(
             )
             .order_by(UcInbox.id)
         )
-        inboxes.extend(inbox_result.all())
+        carrier_inboxes = inbox_result.all()
+        allowed = await allowed_channels_for_inboxes(db, user, carrier_inboxes)
+        inboxes.extend(
+            inbox for inbox in carrier_inboxes if CHANNEL_PHONE in allowed[inbox.id]
+        )
 
     return inboxes

@@ -400,6 +400,8 @@ class CallTranscriptionService:
             UcEventType.MESSAGE_UPDATED,
             {
                 "carrier_id": message.carrier_id,
+                "inbox_id": message.inbox_id,
+                "channel_type": message.channel_type,
                 "conversation_id": message.conversation_id,
                 "message_id": message.id,
                 "status": message.status,
@@ -624,6 +626,8 @@ class CallTranscriptCompletedService:
             UcEventType.MESSAGE_UPDATED,
             {
                 "carrier_id": message.carrier_id,
+                "inbox_id": message.inbox_id,
+                "channel_type": message.channel_type,
                 "conversation_id": message.conversation_id,
                 "message_id": message.id,
                 "status": message.status,
