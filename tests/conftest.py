@@ -40,6 +40,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -459,6 +460,25 @@ async def engine(test_settings: Settings):
 
     yield engine
 
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture(scope="function")
+async def committing_db():
+    """New sessions on a private in-memory database that commits for real.
+
+    ``db`` cannot roll back without losing the whole test. A path that rolls
+    back on failure, or a retry that starts from a fresh session as a worker's
+    would, needs this instead: call it once per session.
+    """
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+    yield lambda: AsyncSession(engine, expire_on_commit=False)
     await engine.dispose()
 
 

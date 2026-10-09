@@ -67,6 +67,19 @@ def test_the_domain_event_relay_is_schedulable(app):
     assert entry["schedule"] == 15.0
 
 
+def test_the_inbound_ingest_sweep_is_schedulable(app):
+    """Beat is the only thing that finds a message no provider redelivers.
+
+    Missing, a message stored before its worker died stays unannounced and
+    unbilled for good, and nothing errors.
+    """
+    entry = app.conf.beat_schedule["finish-pending-inbound-messages"]
+    assert entry["task"] in app.tasks
+    assert "src.workers.tasks.uc_ingest_recovery.resume_ingest" in app.tasks
+    # Every few minutes: a reply nobody was told about is a missed reply.
+    assert entry["schedule"] <= 600
+
+
 def test_the_digest_pass_is_schedulable(app):
     """Beat is the digest's only trigger, and the hour it runs on has to come
     from a wall clock: a float interval is reset by every deploy, and this

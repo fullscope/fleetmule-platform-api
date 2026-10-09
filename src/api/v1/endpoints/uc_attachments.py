@@ -10,6 +10,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import authenticate_request, get_uc_db
+from src.services.unifiedchat_service.message_attributes import reread_for_update
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -345,13 +346,24 @@ async def proxy_email_attachment(
     async def _persist_cached_url(att_response) -> None:
         if att_index < 0:
             return
-        attachments_list = list(attrs.get("attachments") or [])
-        attachments_list[att_index] = {
-            **attachments_list[att_index],
-            "cached_download_url": att_response.download_url,
-            "cached_expires_at": att_response.expires_at.isoformat(),
-        }
-        msg.content_attributes = {**attrs, "attachments": attachments_list}
+        # ``attrs`` predates the provider call; written back, it would undo
+        # whatever else changed meanwhile — an ingest crossing off its
+        # ``ingest_pending`` steps, say, which then run again.
+        await reread_for_update(db, msg)
+        current = dict(msg.content_attributes or {})
+        attachments_list = list(current.get("attachments") or [])
+        for idx, att in enumerate(attachments_list):
+            if att.get("attachment_id") == attachment_id:
+                attachments_list[idx] = {
+                    **att,
+                    "cached_download_url": att_response.download_url,
+                    "cached_expires_at": att_response.expires_at.isoformat(),
+                }
+                break
+        else:
+            await db.rollback()
+            return
+        msg.content_attributes = {**current, "attachments": attachments_list}
         await msg.save(db)
 
     if not download_url:
@@ -539,6 +551,9 @@ async def _persist_file_path(db: AsyncSession, file_id: str, file_path: str) -> 
     )
     msg = result.first()
     if msg:
+        # Locked, or a writer committing between the select and the save —
+        # an ingest crossing off ``ingest_pending``, say — is undone.
+        await reread_for_update(db, msg)
         attrs = dict(msg.content_attributes or {})
         attrs["telegram_file_path"] = file_path
         msg.content_attributes = attrs

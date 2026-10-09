@@ -315,28 +315,36 @@ class TestRingCentralSmsRedelivery:
         assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 1
 
     async def test_a_retry_after_the_message_was_stored_announces_it_once(
-        self, db: AsyncSession
+        self, committing_db
     ):
         from src.services.unifiedchat_service.ringcentral_sms import incoming
 
-        carrier = await _carrier(db, "10870012")
-        inbox = await _inbox(db, carrier)
+        async with committing_db() as db:
+            inbox_id = (await _inbox(db, await _carrier(db, "10870012"))).id
         dispatcher = _dispatcher()
 
-        with patch.object(
-            incoming, "track_sms_incoming", _fail_once(incoming.track_sms_incoming)
+        with (
+            patch.object(
+                incoming, "track_sms_incoming", _fail_once(incoming.track_sms_incoming)
+            ),
+            patch.object(incoming, "_queue_resume") as queued,
         ):
-            with pytest.raises(RuntimeError):
+            # Handled inside RingCentral's webhook, so the failure is not
+            # handed back to RingCentral: the rest is queued instead.
+            async with committing_db() as db:
                 await RingCentralSmsIncomingService(
-                    db=db, inbox=inbox, dispatcher=dispatcher
+                    db=db, inbox=await db.get(UcInbox, inbox_id), dispatcher=dispatcher
                 ).process(_rc_sms(502))
-            _new_worker(db)
-            inbox = await UcInbox.find(db, inbox.id)
-            await RingCentralSmsIncomingService(
-                db=db, inbox=inbox, dispatcher=dispatcher
-            ).process(_rc_sms(502))
+            assert _events(dispatcher) == []
+            async with committing_db() as db:
+                await RingCentralSmsIncomingService(
+                    db=db, inbox=await db.get(UcInbox, inbox_id), dispatcher=dispatcher
+                ).process(_rc_sms(502))
 
-        assert len(await _messages(db)) == 1
+        async with committing_db() as db:
+            messages = await _messages(db)
+        assert len(messages) == 1
+        queued.assert_called_once_with(messages[0].id)
         assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 1
 
     async def test_a_message_with_no_text_and_no_media_creates_nothing(

@@ -212,7 +212,17 @@ class IncomingEmailService:
             content_type=ContentType.text,
             source_id=message_id,
             contact_id=contact.id,
-            content_attributes={**content_attributes, **pending_attributes(facts)},
+            content_attributes={
+                **content_attributes,
+                **pending_attributes(
+                    facts,
+                    resume={
+                        "kind": "email",
+                        "transport_inbox_id": self.inbox.id,
+                        "from_address": from_address,
+                    },
+                ),
+            },
             channel_type=ChannelType.email,
             sender_name=sender_name,
             sender_email=sender_email,

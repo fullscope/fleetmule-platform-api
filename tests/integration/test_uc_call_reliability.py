@@ -23,9 +23,7 @@ from fleetmule_core.models.uc_message import (
 )
 from fleetmule_core.models.usage_record import UsageRecord
 from sqlalchemy import update
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import SQLModel, select
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
@@ -170,21 +168,6 @@ class TestTwilioCallStatus:
         data = message.content_attributes["data"]
         assert data["status"] == "in-progress"
         assert data["call_recording_url"] == "https://api.twilio.com/rec/RE1"
-
-
-@pytest.fixture
-async def committing_db():
-    """Sessions on a database that commits for real, so a failed attempt can
-    be rolled back and retried from a fresh session, as a worker would."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.create_all)
-    yield lambda: AsyncSession(engine, expire_on_commit=False)
-    await engine.dispose()
 
 
 class TestTwilioCallBilling:

@@ -191,12 +191,30 @@ class RingCentralSmsIncomingService:
             source_id=message_id or None,
             contact_id=contact.id,
             channel_type=ChannelType.sms,
-            content_attributes={**content_attributes, **pending_attributes(facts)},
+            content_attributes={
+                **content_attributes,
+                **pending_attributes(
+                    facts,
+                    resume={
+                        "kind": "rc_sms",
+                        "transport_inbox_id": self.inbox.id,
+                        "from_phone": from_phone,
+                    },
+                ),
+            },
             sender_name=contact.name,
         )
-        await mark_contact_inbox_used(self.db, contact_inbox_id)
-
-        await self._finish(message, conversation, contact, record_inbox, from_phone)
+        stored_id = message.id
+        try:
+            await mark_contact_inbox_used(self.db, contact_inbox_id)
+            await self._finish(message, conversation, contact, record_inbox, from_phone)
+        except Exception:
+            # This runs inside RingCentral's webhook, and RingCentral does not
+            # deliver the message again: what is still owed is queued now
+            # rather than waiting for the sweep to find it.
+            await self.db.rollback()
+            logger.exception("rc_sms_incoming_finish_queued", message_id=stored_id)
+            _queue_resume(stored_id)
 
     async def _redelivered(
         self, message: UcMessage, contact, record_inbox: UcInbox, from_phone: str
@@ -361,3 +379,15 @@ class RingCentralSmsIncomingService:
             facts,
             conversation_status=conversation.status,
         )
+
+
+def _queue_resume(message_id: int) -> None:
+    from src.workers.celery_app import app as celery_app
+
+    try:
+        celery_app.send_task(
+            "src.workers.tasks.uc_ingest_recovery.resume_ingest", args=[message_id]
+        )
+    except Exception:
+        # The broker is down too; the sweep still finds the message.
+        logger.exception("rc_sms_incoming_resume_not_queued", message_id=message_id)

@@ -127,7 +127,20 @@ async def receive_ringcentral_event(
         service = RingCentralSmsIncomingService(
             db=db, inbox=inbox, dispatcher=dispatcher
         )
-        await service.process(payload)
+        try:
+            await service.process(payload)
+        except Exception:
+            # RingCentral does not redeliver an event whose webhook failed, so
+            # a failure here (a contact merge holding the sender's rows, a
+            # dropped connection) would lose the text. The retrying task takes
+            # it instead; ingest dedupes by message id, so a text stored before
+            # the failure is not stored twice.
+            # ``inbox_id`` from the path: after a failed write the ORM instance
+            # is expired and reading ``inbox.id`` would raise here.
+            logger.exception(
+                "rc_sms_inline_failed", inbox_id=inbox_id, uuid=payload.get("uuid")
+            )
+            _queue_sms_retry(inbox_id, payload)
     elif kind == "call_status":
         body = payload.get("body") or {}
         parties = body.get("parties") or []
@@ -158,3 +171,15 @@ async def receive_ringcentral_event(
         logger.info("rc_webhook_unhandled_event", rc_event=event)
 
     return {"ok": True}
+
+
+def _queue_sms_retry(inbox_id: int, payload: dict[str, Any]) -> None:
+    from src.workers.celery_app import app as celery_app
+
+    try:
+        celery_app.send_task(
+            "src.workers.tasks.uc_ingest_recovery.retry_ringcentral_sms",
+            args=[inbox_id, payload],
+        )
+    except Exception:
+        logger.exception("rc_sms_retry_not_queued", inbox_id=inbox_id)

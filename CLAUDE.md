@@ -857,7 +857,12 @@ follow, and both fail silently when broken:
   — usage, then events — is crossed off in the commit that does it, and a
   redelivery finishes whatever is still owed rather than skipping the message
   as a duplicate. A row without the key is finished. The key is platform-owned
-  and never belongs in `SENDER_CONTENT_ATTRIBUTES`.
+  and never belongs in `SENDER_CONTENT_ATTRIBUTES`. Where no redelivery comes,
+  the `finish-pending-inbound-messages` beat (`ingest_recovery.py`) finishes
+  messages two minutes to two hours old through the same channel service,
+  rebuilt from the key's `resume` entry — so a new inbound channel also needs a
+  kind in `ingest_recovery._RESUMERS`. A message it cannot finish (no resumer,
+  or its inbox, conversation or contact gone) has the key removed unfinished.
 
 ### MCP Server (src/mcp/)
 

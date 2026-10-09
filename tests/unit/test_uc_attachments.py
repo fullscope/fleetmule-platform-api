@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from fleetmule_core.db.session import get_db
+from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import SystemRoleEnum
 from pydantic import SecretStr
 
@@ -1057,3 +1058,109 @@ class TestProxySmsAttachment:
             resp = client.get("/attachments/sms/sms-att-1")
 
         assert resp.status_code == 502
+
+
+# ===========================================================================
+# Caching a URL or file path rewrites only its own keys
+# ===========================================================================
+
+_PENDING = {"ingest_pending": {"steps": ["events"], "resume": {"kind": "email"}}}
+
+
+async def _store(session, attrs: dict, carrier_id: int | None = None) -> int:
+    async with session() as db:
+        msg = UcMessage(
+            carrier_id=carrier_id, conversation_id=1, inbox_id=1, content="hi"
+        )
+        msg.content_attributes = attrs
+        await msg.save(db)
+        return msg.id
+
+
+async def _finish_ingest_elsewhere(session, message_id: int) -> None:
+    """Another worker crosses off the message's last owed step."""
+    async with session() as db:
+        msg = await db.get(UcMessage, message_id)
+        attrs = dict(msg.content_attributes)
+        attrs.pop("ingest_pending")
+        msg.content_attributes = attrs
+        await msg.save(db)
+
+
+async def _attrs(session, message_id: int) -> dict:
+    async with session() as db:
+        return (await db.get(UcMessage, message_id)).content_attributes
+
+
+class TestCachingKeepsOtherWritersChanges:
+    async def test_a_telegram_file_path_does_not_restore_a_cleared_marker(
+        self, committing_db
+    ):
+        message_id = await _store(committing_db, {"telegram_file_id": "F1", **_PENDING})
+
+        async with committing_db() as db:
+            real_exec = db.exec
+
+            async def read_then_finished_elsewhere(*args, **kwargs):
+                result = await real_exec(*args, **kwargs)
+                await _finish_ingest_elsewhere(committing_db, message_id)
+                return result
+
+            with patch.object(db, "exec", read_then_finished_elsewhere):
+                await uc_attachments._persist_file_path(db, "F1", "photos/f1.jpg")
+
+        attrs = await _attrs(committing_db, message_id)
+        assert attrs["telegram_file_path"] == "photos/f1.jpg"
+        assert "ingest_pending" not in attrs
+
+    async def test_a_cached_email_url_does_not_restore_a_cleared_marker(
+        self, committing_db
+    ):
+        message_id = await _store(
+            committing_db,
+            {
+                "agentmail_inbox_id": "inbox-1",
+                "agentmail_message_id": "msg-1",
+                "attachments": [{"attachment_id": "att-1", "filename": "a.pdf"}],
+                **_PENDING,
+            },
+            carrier_id=7,
+        )
+
+        async def member_check_then_finished_elsewhere(*_args, **_kwargs):
+            # Runs after the route has read the message, before the provider
+            # call and the cache write.
+            await _finish_ingest_elsewhere(committing_db, message_id)
+            membership = MagicMock()
+            membership.first = MagicMock(return_value=7)
+            return membership
+
+        main_db = AsyncMock()
+        main_db.exec = AsyncMock(side_effect=member_check_then_finished_elsewhere)
+        att_response = MagicMock()
+        att_response.download_url = "https://files.example.com/a.pdf"
+        att_response.expires_at = datetime.now(UTC) + timedelta(hours=1)
+        agentmail_svc = MagicMock()
+        agentmail_svc.get_unifiedchat_attachment = MagicMock(return_value=att_response)
+        http_mock = AsyncMock()
+        http_mock.get = AsyncMock(return_value=_make_httpx_response(200, b"pdf"))
+        http_ctx = MagicMock()
+        http_ctx.__aenter__ = AsyncMock(return_value=http_mock)
+        http_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        async with committing_db() as db:
+            with (
+                _auth_ok(),
+                patch(_AGENTMAIL_PATCH, return_value=agentmail_svc),
+                patch(_HTTPX_PATCH, return_value=http_ctx),
+            ):
+                response = await uc_attachments.proxy_email_attachment(
+                    "att-1", MagicMock(), db=db, main_db=main_db
+                )
+
+        assert response.status_code == 200
+        main_db.exec.assert_awaited_once()
+        attrs = await _attrs(committing_db, message_id)
+        [attachment] = attrs["attachments"]
+        assert attachment["cached_download_url"] == "https://files.example.com/a.pdf"
+        assert "ingest_pending" not in attrs

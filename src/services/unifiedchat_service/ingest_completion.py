@@ -13,6 +13,12 @@ performs it. Whichever delivery finds steps owed finishes them, under a row
 lock so two deliveries never both do. The key is removed once nothing is owed,
 and a row without it is finished — which is also how every row stored before
 the key existed reads.
+
+A provider that never delivers again — RingCentral SMS is handled inside its
+webhook, and Celery gives up after its retries — would leave the steps owed
+for good, so the marker also carries what the channel's own resume needs
+(``resume``), and ``ingest_recovery`` finishes what is left from it. A message
+nothing can finish has its key removed there unfinished (:func:`abandon_ingest`).
 """
 
 from __future__ import annotations
@@ -41,15 +47,28 @@ class IngestFacts:
     reopened_from: str | None = None
 
 
-def pending_attributes(facts: IngestFacts) -> dict:
-    """``content_attributes`` entries a new inbound message is created with."""
+def pending_attributes(facts: IngestFacts, *, resume: dict) -> dict:
+    """``content_attributes`` entries a new inbound message is created with.
+
+    ``resume`` is what ``ingest_recovery`` needs to finish the message without
+    the delivery: its ``kind`` (the channel's service) and that service's
+    arguments the stored row does not hold.
+    """
     return {
         PENDING_KEY: {
             "steps": [_STEP_USAGE, _STEP_EVENTS],
             "conversation_created": facts.conversation_created,
             "reopened_from": facts.reopened_from,
+            "resume": resume,
         }
     }
+
+
+def resume_context(message: UcMessage) -> dict | None:
+    """The ``resume`` entry of a message still owing steps, if it has one."""
+    pending = _owed(message)
+    resume = pending.get("resume") if pending is not None else None
+    return resume if isinstance(resume, dict) else None
 
 
 def owes_steps(message: UcMessage) -> bool:
@@ -124,6 +143,25 @@ async def finish_ingest(
         _cross_off(message, _STEP_EVENTS)
         db.add(message)
         await db.commit()
+
+
+async def abandon_ingest(db: AsyncSession, message_id: int) -> bool:
+    """Stop owing ``message_id``'s steps without performing them.
+
+    For a message nothing can finish — its contact, conversation or inbox is
+    gone, or its resume names no channel — so the recovery sweep stops picking
+    it. False when it was no longer owing anything.
+    """
+    message = await _lock(db, message_id)
+    if message is None or _owed(message) is None:
+        await db.rollback()
+        return False
+    attrs = dict(message.content_attributes or {})
+    attrs.pop(PENDING_KEY, None)
+    message.content_attributes = attrs
+    db.add(message)
+    await db.commit()
+    return True
 
 
 async def dispatch_inbound_events(

@@ -168,6 +168,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.uc_imap_poll.poll_imap_inboxes",
         "schedule": 120.0,
     },
+    "finish-pending-inbound-messages": {
+        # Inbound messages stored but never announced or billed, because the
+        # provider will not deliver them again. Each is finished under its
+        # row lock, so a run overlapping a redelivery or another run is safe.
+        "task": "src.workers.tasks.uc_ingest_recovery.finish_pending_ingests",
+        "schedule": 180.0,
+    },
     "renew-ringcentral-subscriptions": {
         "task": "src.workers.tasks.uc_ringcentral_subscriptions.renew_ringcentral_subscriptions",
         # Every 6 hours — RC subscriptions max at 7 days and we renew
@@ -344,6 +351,7 @@ app.conf.include = [
     "src.workers.tasks.uc_conversations",
     "src.workers.tasks.uc_email",
     "src.workers.tasks.uc_imap_poll",
+    "src.workers.tasks.uc_ingest_recovery",
     "src.workers.tasks.uc_ringcentral_subscriptions",
     "src.workers.tasks.uc_sms",
     "src.workers.tasks.uc_telegram",

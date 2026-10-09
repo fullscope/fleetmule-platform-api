@@ -255,7 +255,23 @@ class TelegramIncomingMessageService:
             source_id=message_id,
             contact_id=contact.id,
             channel_type=ChannelType.telegram,
-            content_attributes={**content_attributes, **pending_attributes(facts)},
+            content_attributes={
+                **content_attributes,
+                **pending_attributes(
+                    facts,
+                    resume={
+                        "kind": "telegram",
+                        "transport_inbox_id": self.inbox.id,
+                        "chat_id": self.chat_id,
+                        "chat_type": self.chat_type,
+                        "chat_title": self.chat_title,
+                        "sender": {
+                            key: sender.get(key)
+                            for key in ("id", "first_name", "last_name", "username")
+                        },
+                    },
+                ),
+            },
             sender_name=sender_name,
         )
 

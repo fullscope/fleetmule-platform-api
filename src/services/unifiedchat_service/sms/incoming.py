@@ -148,7 +148,17 @@ class SmsIncomingMessageService:
             source_id=message_sid or None,
             contact_id=contact.id,
             channel_type=ChannelType.sms,
-            content_attributes={**content_attributes, **pending_attributes(facts)},
+            content_attributes={
+                **content_attributes,
+                **pending_attributes(
+                    facts,
+                    resume={
+                        "kind": "twilio_sms",
+                        "transport_inbox_id": self.inbox.id,
+                        "from_phone": from_phone,
+                    },
+                ),
+            },
             sender_name=contact.name,
         )
         await mark_contact_inbox_used(self.db, contact_inbox_id)
