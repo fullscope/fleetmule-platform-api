@@ -310,10 +310,28 @@ async def _finalize_claimed_media_group(
 async def _migrate_group_chat(
     db, old_chat_id: str, new_chat_id: str, chat_title: str | None
 ):
-    """Update ChannelTelegram and UcConversation records when a Telegram
-    group is upgraded to a supergroup."""
+    """Carry a Telegram group's records over to its supergroup's chat id.
+
+    An upgraded group gets a new chat id, and every later message arrives
+    under it. Everything keyed on the old id moves with it: the inbox bound to
+    the group (or later messages find no inbox and are dropped), the group's
+    contact and its inbox link (or the next message makes a second contact),
+    and its conversations (or a new thread starts beside the old one).
+
+    Nothing is deleted. A conversation already started under the new id — a
+    message that beat the migration event here — has its messages moved into
+    the group's existing thread and is archived empty.
+    """
     from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
-    from fleetmule_core.models.uc_conversation import UcConversation
+    from fleetmule_core.models.uc_contact import UcContact
+    from fleetmule_core.models.uc_contact_inbox import UcContactInbox
+    from fleetmule_core.models.uc_conversation import (
+        ConversationStatus,
+        UcConversation,
+    )
+    from fleetmule_core.models.uc_inbox import UcInbox
+    from fleetmule_core.models.uc_message import UcMessage
+    from sqlalchemy import update
     from sqlmodel import select
 
     # Update ChannelTelegram
@@ -349,45 +367,88 @@ async def _migrate_group_chat(
             new_chat_id=new_chat_id,
         )
 
+    inboxes = (
+        await db.exec(select(UcInbox).where(UcInbox.telegram_id == old_chat_id))
+    ).all()
+    for inbox in inboxes:
+        inbox.telegram_id = new_chat_id
+        await inbox.save(db)
+        logger.info("telegram_inbox_migrated", inbox_id=inbox.id)
+
+    links = (
+        await db.exec(
+            select(UcContactInbox).where(UcContactInbox.source_id == old_chat_id)
+        )
+    ).all()
+    for link in links:
+        taken = (
+            await db.exec(
+                select(UcContactInbox.id).where(
+                    UcContactInbox.inbox_id == link.inbox_id,
+                    UcContactInbox.source_id == new_chat_id,
+                )
+            )
+        ).first()
+        if taken is None:
+            link.source_id = new_chat_id
+            await link.save(db)
+
+    contacts = (
+        await db.exec(select(UcContact).where(UcContact.telegram_id == old_chat_id))
+    ).all()
+    for contact in contacts:
+        contact.telegram_id = new_chat_id
+        await contact.save(db)
+
     # Update conversations that reference the old chat_id
-    result = await db.exec(
-        select(UcConversation).where(UcConversation.identifier == old_chat_id)
-    )
-    old_conversations = result.all()
+    old_conversations = (
+        await db.exec(
+            select(UcConversation)
+            .where(UcConversation.identifier == old_chat_id)
+            .order_by(UcConversation.id)
+        )
+    ).all()
+    started_under_new = (
+        await db.exec(
+            select(UcConversation)
+            .where(UcConversation.identifier == new_chat_id)
+            .order_by(UcConversation.id)
+        )
+    ).all()
 
-    # Check if conversations already exist for the new chat_id
-    result = await db.exec(
-        select(UcConversation).where(UcConversation.identifier == new_chat_id)
-    )
-    existing_new = result.all()
+    for conv in old_conversations:
+        conv.identifier = new_chat_id
+        conv.telegram_chat_type = "supergroup"
+        if chat_title:
+            conv.telegram_chat_title = chat_title
+        conv.additional_attributes = {
+            **conv.additional_attributes,
+            "telegram_chat_id": new_chat_id,
+        }
+        await conv.save(db)
+    if old_conversations:
+        logger.info(
+            "telegram_conversations_migrated",
+            old_chat_id=old_chat_id,
+            new_chat_id=new_chat_id,
+            count=len(old_conversations),
+        )
 
-    if existing_new:
-        # Conversations for the new chat_id already exist; remove the stale
-        # old-chat-id conversations to avoid duplicate threads.
-        for conv in old_conversations:
-            await conv.delete(db)
-        if old_conversations:
-            logger.info(
-                "telegram_conversations_old_deleted",
-                old_chat_id=old_chat_id,
-                new_chat_id=new_chat_id,
-                count=len(old_conversations),
-            )
-    else:
-        for conv in old_conversations:
-            conv.identifier = new_chat_id
-            conv.telegram_chat_type = "supergroup"
-            if chat_title:
-                conv.telegram_chat_title = chat_title
-            conv.additional_attributes = {
-                **conv.additional_attributes,
-                "telegram_chat_id": new_chat_id,
-            }
-            await conv.save(db)
-        if old_conversations:
-            logger.info(
-                "telegram_conversations_migrated",
-                old_chat_id=old_chat_id,
-                new_chat_id=new_chat_id,
-                count=len(old_conversations),
-            )
+    by_inbox = {conv.inbox_id: conv for conv in reversed(old_conversations)}
+    for conv in started_under_new:
+        thread = by_inbox.get(conv.inbox_id)
+        if thread is None:
+            continue
+        await db.exec(
+            update(UcMessage)
+            .where(UcMessage.conversation_id == conv.id)
+            .values(conversation_id=thread.id)
+        )
+        conv.identifier = None
+        conv.status = ConversationStatus.archived
+        await conv.save(db)
+        logger.info(
+            "telegram_conversation_folded_into_thread",
+            conversation_id=conv.id,
+            thread_id=thread.id,
+        )

@@ -124,8 +124,9 @@ class TestTelegramEditScoping:
         assert group.content == "original"
 
     async def test_migrated_group_is_matched_on_its_new_chat_id(self, db: AsyncSession):
-        """A group upgraded to a supergroup keeps its old id on the contact;
-        ``_migrate_group_chat`` moves only the conversation to the new one."""
+        """A conversation re-keyed to its supergroup is matched on the new chat
+        id even where its contact still carries the old one — as contacts did
+        before ``_migrate_group_chat`` began carrying them over too."""
         inbox = await _inbox(db)
         message = await _message(
             db,
