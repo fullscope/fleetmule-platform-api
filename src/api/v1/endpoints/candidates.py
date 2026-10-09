@@ -3816,7 +3816,7 @@ async def get_medstop_registration_prefill(
         mname=prefill.mname,
         birthdate=prefill.birthdate,
         gender=prefill.gender if prefill.gender in ("MALE", "FEMALE") else "MALE",
-        ssn=prefill.ssn,
+        ssn_last_four=prefill.ssn_last_four,
         address=prefill.address,
         address1=prefill.address1,
         zip=prefill.zip,

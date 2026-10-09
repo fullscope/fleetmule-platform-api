@@ -93,7 +93,10 @@ class MedStopRegistrationPrefillResponse(SQLModel):
     mname: str = ""
     birthdate: str | None = None
     gender: Literal["MALE", "FEMALE"] = "MALE"
+    # Always "": the full SSN stays server-side. Registering with a blank SSN
+    # uses the one on file; ``ssn_last_four`` is what the form shows.
     ssn: str = ""
+    ssn_last_four: str = ""
     address: str = ""
     address1: str = ""
     zip: str = ""
