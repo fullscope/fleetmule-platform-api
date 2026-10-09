@@ -106,11 +106,14 @@ async def forward_bot_auth_to_internal_call(request: httpx.Request) -> None:
     """
     user_id = request.headers.get("x-fleetmule-user-id")
     surface = request.headers.get("x-fleetmule-surface")
-    if not any(name in request.headers for name in _IDENTITY_HEADERS):
-        return
 
+    # Claims first: a bot session that sent no identity header at all still
+    # gets its own identity and the key, so its writes stay on the agent-policy
+    # path (round-2 review R1).
     claims = _verified_bot_claims()
     if claims is None:
+        if not any(name in request.headers for name in _IDENTITY_HEADERS):
+            return
         stripped = _strip_identity_headers(request)
         # Names only, never values: a header value here is caller-controlled.
         logger.warning(

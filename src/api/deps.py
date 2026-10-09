@@ -219,7 +219,9 @@ async def get_current_user(
     # is the identity. Caller-supplied identity headers must never outrank it —
     # the OpenAPI proxy forwards client headers and tool arguments as headers.
     if effective_user_id and x_bot_api_key and _verified_mcp_token_present():
-        logger.warning("bot_auth_headers_ignored_under_mcp_token")
+        # Debug, not warning: every proxied bot MCP call takes this branch
+        # (round-2 review R2); the proxy hook already logs a mismatch.
+        logger.debug("bot_auth_headers_ignored_under_mcp_token")
         effective_user_id = None
 
     if effective_user_id and x_bot_api_key:

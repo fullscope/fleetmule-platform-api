@@ -109,7 +109,10 @@ class TestForwardBotAuthToInternalCall:
         from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call
 
         request = _make_request()
-        with patch(f"{_PROXY_AUTH_MODULE}.get_settings") as mock_get_settings:
+        with (
+            _as_oauth_client(),
+            patch(f"{_PROXY_AUTH_MODULE}.get_settings") as mock_get_settings,
+        ):
             await forward_bot_auth_to_internal_call(request)
 
         mock_get_settings.assert_not_called()
@@ -374,6 +377,23 @@ class TestForwardBotAuthToInternalCall:
             await forward_bot_auth_to_internal_call(request)
 
         assert request.headers["x-fleetmule-user-id"] == "222"
+        assert request.headers["x-bot-api-key"] == "real"
+
+    async def test_bot_with_no_headers_at_all_still_gets_its_identity(self):
+        """Round-2 R1: a bot sending only its token keeps the policy path."""
+        from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call
+
+        request = _make_request()
+        mock_settings = MagicMock()
+        mock_settings.BOT_API_KEY = SecretStr("real")
+        with (
+            _as_bot("222", "tgbot"),
+            patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings),
+        ):
+            await forward_bot_auth_to_internal_call(request)
+
+        assert request.headers["x-fleetmule-user-id"] == "222"
+        assert request.headers["x-fleetmule-surface"] == "tgbot"
         assert request.headers["x-bot-api-key"] == "real"
 
     async def test_a_forwarded_bot_key_from_a_non_bot_is_removed(self):
