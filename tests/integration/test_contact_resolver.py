@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
 from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.uc_contact import UcContact
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -17,6 +18,7 @@ from src.services.unifiedchat_service.contact_resolver import (
     find_contact_for_carrier,
     find_driver_contact_for_carrier,
     find_driver_for_phone,
+    find_or_create_contact,
     normalize_phone,
     phone_match_digits,
 )
@@ -373,3 +375,52 @@ class TestFindContactByPhoneAcrossFormats:
             db, carrier_id=1, phone_number="+13479682823"
         )
         assert found is None
+
+
+class TestFindOrCreateContactChannelAddress:
+    """The address entered for the channel is the one the contact holds."""
+
+    async def test_email_send_never_reuses_a_contact_holding_another_email(
+        self, db: AsyncSession
+    ):
+        holder = await _make_contact(
+            db, carrier_id=1, email="old@x.com", phone_number="+15555550100"
+        )
+        contact = await find_or_create_contact(
+            db,
+            email="new@x.com",
+            phone_number="+15555550100",
+            name=None,
+            carrier_id=1,
+            channel="email",
+        )
+        assert contact.id != holder.id
+        assert contact.email == "new@x.com"
+        # The phone stays with the contact that already answers to it.
+        assert contact.phone_number is None
+
+    async def test_email_send_fills_the_email_of_a_phone_only_contact(
+        self, db: AsyncSession
+    ):
+        holder = await _make_contact(db, carrier_id=1, phone_number="+15555550100")
+        contact = await find_or_create_contact(
+            db,
+            email="new@x.com",
+            phone_number="+15555550100",
+            name=None,
+            carrier_id=1,
+            channel="email",
+        )
+        assert contact.id == holder.id
+        assert contact.email == "new@x.com"
+
+    async def test_unknown_channel_is_refused(self, db: AsyncSession):
+        with pytest.raises(ValueError):
+            await find_or_create_contact(
+                db,
+                email="a@x.com",
+                phone_number=None,
+                name=None,
+                carrier_id=1,
+                channel="telegram",
+            )

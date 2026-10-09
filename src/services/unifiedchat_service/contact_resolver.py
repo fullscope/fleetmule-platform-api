@@ -255,6 +255,22 @@ async def _driver_id_for_phone(
     return driver.id if driver is not None else None
 
 
+#: For each channel a conversation can be started on: the contact field the
+#: send services address (the recipient), and the other identifier.
+_CHANNEL_FIELDS = {
+    "sms": ("phone_number", "email"),
+    "email": ("email", "phone_number"),
+}
+
+
+def _linked_elsewhere(contact: UcContact, driver_id: int | None) -> bool:
+    return (
+        driver_id is not None
+        and contact.driver_id is not None
+        and contact.driver_id != driver_id
+    )
+
+
 async def find_or_create_contact(
     db: AsyncSession,
     email: str | None,
@@ -262,47 +278,99 @@ async def find_or_create_contact(
     name: str | None,
     carrier_id: int | None,
     driver_id: int | None = None,
+    *,
+    channel: str,
 ) -> UcContact:
-    """Find an existing contact by (carrier_id, email OR phone) or create one.
+    """Find or create the contact to reach at the address entered for ``channel``.
 
-    The OR'd lookup ensures a person who already has a contact under this
-    carrier (matched by either identifier) is reused, even when only the
-    other identifier was provided originally. When creating a new contact
-    and both identifiers are present, both are stored so the next inbound
-    message on the other channel finds the same row.
+    ``channel`` is ``"sms"`` or ``"email"``. The send services address a
+    conversation's contact by its ``phone_number`` / ``email``, so the contact
+    returned must hold the address entered for that channel — that address is
+    the recipient. It is matched on that address first. The other identifier
+    only finds a contact that has no address of its own on the channel (it is
+    given the entered one); a contact found that way which already holds a
+    different one is not reused, and neither is one linked to a different
+    driver than ``driver_id``. A new contact is created instead, without the
+    other identifier, which stays with the row that has it.
+
+    A contact matched on the channel address but linked to a different driver
+    than ``driver_id`` is returned untouched: the address is that driver's, a
+    second contact on it would leave every inbound message from it ambiguous,
+    and the caller refuses by comparing ``contact.driver_id``.
 
     When ``driver_id`` is provided (launch from a driver / candidate profile
-    page), the contact is linked to that driver row and promoted out of
-    guest status. An existing match is backfilled with the link when it
-    was previously unlinked.
+    page), the contact is linked to that driver row and promoted out of guest
+    status. The other identifier is backfilled onto a reused contact only while
+    no other contact of the carrier holds it.
     """
-    norm_email = normalize_email(email)
-    norm_phone = normalize_phone(phone_number)
-
+    try:
+        primary, secondary = _CHANNEL_FIELDS[channel]
+    except KeyError:
+        raise ValueError(f"Unknown channel {channel!r}") from None
+    entered = {
+        "email": normalize_email(email),
+        "phone_number": normalize_phone(phone_number),
+    }
     norm_name = (name or "").strip() or None
 
-    existing = await find_contact_for_carrier(
-        db,
-        carrier_id=carrier_id,
-        email=norm_email,
-        phone_number=norm_phone,
-    )
+    existing: UcContact | None = None
+    if entered[primary]:
+        existing = await find_contact_for_carrier(
+            db, carrier_id=carrier_id, **{primary: entered[primary]}
+        )
+        if existing is not None and _linked_elsewhere(existing, driver_id):
+            logger.warning(
+                "uc_contact_linked_to_other_driver",
+                contact_id=existing.id,
+                carrier_id=carrier_id,
+                driver_id=driver_id,
+                linked_driver_id=existing.driver_id,
+            )
+            return existing
+
+    if existing is None and entered[secondary]:
+        other = await find_contact_for_carrier(
+            db, carrier_id=carrier_id, **{secondary: entered[secondary]}
+        )
+        if other is not None:
+            if (entered[primary] and getattr(other, primary)) or _linked_elsewhere(
+                other, driver_id
+            ):
+                logger.info(
+                    "uc_contact_secondary_match_not_reused",
+                    contact_id=other.id,
+                    carrier_id=carrier_id,
+                    channel=channel,
+                )
+                entered[secondary] = None
+            else:
+                existing = other
+
     if existing:
         # Backfill the channel that was missing on the existing row so a
         # subsequent inbound on that channel matches by direct lookup.
         changed = False
-        if norm_email and not existing.email:
-            existing.email = norm_email
+        if entered[primary] and not getattr(existing, primary):
+            setattr(existing, primary, entered[primary])
             changed = True
-        if norm_phone and not existing.phone_number:
-            existing.phone_number = norm_phone
+        if (
+            entered[secondary]
+            and not getattr(existing, secondary)
+            and await find_contact_for_carrier(
+                db, carrier_id=carrier_id, **{secondary: entered[secondary]}
+            )
+            is None
+        ):
+            setattr(existing, secondary, entered[secondary])
             changed = True
         if norm_name and not existing.name:
             existing.name = norm_name
             changed = True
         resolved_driver_id = driver_id
         if resolved_driver_id is None and existing.driver_id is None:
-            resolved_driver_id = await _driver_id_for_phone(db, carrier_id, norm_phone)
+            resolved_driver_id = await _driver_id_for_phone(
+                db, carrier_id, existing.phone_number
+            )
         if resolved_driver_id is not None and existing.driver_id is None:
             existing.driver_id = resolved_driver_id
             existing.is_guest = False
@@ -317,6 +385,8 @@ async def find_or_create_contact(
             )
         return existing
 
+    norm_email = entered["email"]
+    norm_phone = entered["phone_number"]
     if driver_id is None:
         driver_id = await _driver_id_for_phone(db, carrier_id, norm_phone)
 

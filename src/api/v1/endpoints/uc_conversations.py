@@ -824,10 +824,20 @@ async def start_conversation(
         name=body.name,
         carrier_id=inbox.carrier_id,
         driver_id=body.driver_id,
+        channel=channel_type,
     )
 
     if contact.is_blocked:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Contact is blocked")
+    if body.driver_id is not None and contact.driver_id != body.driver_id:
+        # The address is on another driver's contact: the message would go out
+        # in that driver's thread and the reply be read as theirs.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "That "
+            + ("email address" if channel_type == ChannelType.email else "phone number")
+            + " belongs to a contact linked to a different driver",
+        )
 
     builder = ConversationBuilder(
         db=db,

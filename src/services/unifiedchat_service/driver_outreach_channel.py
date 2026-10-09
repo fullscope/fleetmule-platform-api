@@ -104,6 +104,7 @@ async def send_to_driver(
         name=driver.name or None,
         carrier_id=inbox.carrier_id,
         driver_id=driver.driver_id,
+        channel=channel,
     )
     if contact.is_blocked:
         raise ContactBlocked(f"contact {contact.id} is blocked")

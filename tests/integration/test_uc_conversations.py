@@ -1024,6 +1024,196 @@ class TestStartConversationPhoneProvider:
         assert last["source_id"] == "rc-1"
 
 
+class TestStartConversationRecipient:
+    """The address entered for the channel is who the message goes to."""
+
+    @staticmethod
+    def _twilio():
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        service = MagicMock()
+        service.send_sms = AsyncMock(return_value=SimpleNamespace(sid="SM1"))
+        return service
+
+    @staticmethod
+    async def _driver(db: AsyncSession, first: str, phone: str):
+        from fleetmule_core.models.driver import Driver
+
+        driver = Driver(client_id=7, first_name=first, last_name="D", phone=phone)
+        await driver.save(db)
+        return driver
+
+    async def _start(self, ac, token, twilio, **payload):
+        with patch(
+            "src.services.unifiedchat_service.sms.send.get_twilio_service_for_inbox",
+            return_value=twilio,
+        ):
+            return await ac.post(
+                BASE + "/",
+                json={"channel": "phone", "initial_message": "Hi", **payload},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+    async def test_text_from_a_profile_goes_to_its_number_not_the_email_owner(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Driver B's email sits on driver A's contact: B's text goes to B."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=7, phone_number="+15550000007")
+        driver_a = await self._driver(db, "A", "+15555550001")
+        driver_b = await self._driver(db, "B", "+15555550002")
+        a_contact = await _make_contact(
+            db,
+            carrier_id=7,
+            email="shared@example.com",
+            phone_number="+15555550001",
+            is_guest=False,
+        )
+        a_contact.driver_id = driver_a.id
+        await a_contact.save(db)
+        twilio = self._twilio()
+
+        response = await self._start(
+            ac,
+            token,
+            twilio,
+            inbox_id=inbox.id,
+            phone_number="+15555550002",
+            email="shared@example.com",
+            driver_id=driver_b.id,
+        )
+
+        assert response.status_code == 201
+        contact = response.json()["conversation"]["contact"]
+        assert contact["id"] != a_contact.id
+        assert contact["phone_number"] == "+15555550002"
+        assert contact["driver_id"] == driver_b.id
+        # The email stays with the contact that already answers to it.
+        assert contact["email"] is None
+        assert twilio.send_sms.await_args.kwargs["to_phone"] == "+15555550002"
+        await db.refresh(a_contact)
+        assert a_contact.phone_number == "+15555550001"
+
+    async def test_email_match_holding_another_number_is_not_texted(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Unlinked contact found by email has a different phone: a new contact
+        carries the typed number, and the old row keeps its own."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=7, phone_number="+15550000007")
+        old = await _make_contact(
+            db,
+            carrier_id=7,
+            email="pat@example.com",
+            phone_number="+15555550001",
+            is_guest=False,
+        )
+        twilio = self._twilio()
+
+        response = await self._start(
+            ac,
+            token,
+            twilio,
+            inbox_id=inbox.id,
+            phone_number="+15555550009",
+            email="pat@example.com",
+        )
+
+        assert response.status_code == 201
+        contact = response.json()["conversation"]["contact"]
+        assert contact["id"] != old.id
+        assert contact["phone_number"] == "+15555550009"
+        assert twilio.send_sms.await_args.kwargs["to_phone"] == "+15555550009"
+
+    async def test_number_on_another_drivers_contact_is_refused(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=7, phone_number="+15550000007")
+        driver_a = await self._driver(db, "A", "+15555550001")
+        driver_b = await self._driver(db, "B", "+15555550002")
+        a_contact = await _make_contact(
+            db,
+            carrier_id=7,
+            email=None,
+            phone_number="+15555550001",
+            is_guest=False,
+        )
+        a_contact.driver_id = driver_a.id
+        await a_contact.save(db)
+        twilio = self._twilio()
+
+        response = await self._start(
+            ac,
+            token,
+            twilio,
+            inbox_id=inbox.id,
+            phone_number="+15555550001",
+            driver_id=driver_b.id,
+        )
+
+        assert response.status_code == 409
+        assert "different driver" in response.json()["detail"]
+        twilio.send_sms.assert_not_called()
+        await db.refresh(a_contact)
+        assert a_contact.driver_id == driver_a.id
+
+    async def test_phone_match_is_texted_and_linked(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=7, phone_number="+15550000007")
+        driver = await self._driver(db, "A", "+15555550001")
+        existing = await _make_contact(
+            db, carrier_id=7, email=None, phone_number="+15555550001", is_guest=True
+        )
+        twilio = self._twilio()
+
+        response = await self._start(
+            ac,
+            token,
+            twilio,
+            inbox_id=inbox.id,
+            phone_number="5555550001",
+            email="a@example.com",
+            driver_id=driver.id,
+        )
+
+        assert response.status_code == 201
+        contact = response.json()["conversation"]["contact"]
+        assert contact["id"] == existing.id
+        assert contact["driver_id"] == driver.id
+        assert contact["email"] == "a@example.com"
+        assert twilio.send_sms.await_args.kwargs["to_phone"] == "+15555550001"
+
+    async def test_email_held_by_another_contact_is_not_backfilled(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=7, phone_number="+15550000007")
+        await _make_contact(
+            db, carrier_id=7, email="taken@example.com", phone_number=None
+        )
+        by_phone = await _make_contact(
+            db, carrier_id=7, email=None, phone_number="+15555550003"
+        )
+
+        response = await self._start(
+            ac,
+            token,
+            self._twilio(),
+            inbox_id=inbox.id,
+            phone_number="+15555550003",
+            email="taken@example.com",
+        )
+
+        assert response.status_code == 201
+        assert response.json()["conversation"]["contact_id"] == by_phone.id
+        await db.refresh(by_phone)
+        assert by_phone.email is None
+
+
 # ---------------------------------------------------------------------------
 # TestUpdateConversation
 # ---------------------------------------------------------------------------
