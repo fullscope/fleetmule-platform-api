@@ -47,6 +47,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 )
 from src.services.unifiedchat_service.channel_permissions import (
     allowed_channels_for_inboxes,
+    assert_can_act_on_conversation,
     assert_can_send_channel,
     conversation_visible_to,
     get_allowed_channels,
@@ -1288,6 +1289,7 @@ async def update_conversation(
     """Update a conversation (status, assignee, priority, etc.).
 
     A new assignee must hold a role on the conversation's carrier (400 otherwise).
+    The caller needs a channel they may send on in the conversation (403).
     """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
@@ -1296,6 +1298,8 @@ async def update_conversation(
             detail="Conversation not found",
         )
     assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    await assert_can_act_on_conversation(db, current_user, conversation, inbox)
 
     old_status = conversation.status
     data = body.model_dump(exclude_unset=True)
@@ -1351,7 +1355,6 @@ async def update_conversation(
         fields=list(data.keys()),
     )
 
-    inbox = await UcInbox.find(db, conversation.inbox_id)
     unread_count, msg = await _single_conversation_meta(
         db, current_user, conversation, inbox
     )
@@ -1429,7 +1432,10 @@ async def restore_conversation(
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Restore an archived conversation back to open status."""
+    """Restore an archived conversation back to open status.
+
+    Needs a channel the caller may send on in the conversation (403).
+    """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(
@@ -1437,6 +1443,8 @@ async def restore_conversation(
             detail="Conversation not found",
         )
     assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    await assert_can_act_on_conversation(db, current_user, conversation, inbox)
     if conversation.status != ConversationStatus.archived:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1472,7 +1480,6 @@ async def restore_conversation(
         user_id=current_user.id,
     )
 
-    inbox = await UcInbox.find(db, conversation.inbox_id)
     unread_count, msg = await _single_conversation_meta(
         db, current_user, conversation, inbox
     )
@@ -1497,7 +1504,11 @@ async def delete_conversation(
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> None:
-    """Delete a conversation and all its messages."""
+    """Delete a conversation and all its messages.
+
+    Needs ``inboxes.manage`` on the conversation's carrier (403): the history
+    is gone for everyone.
+    """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(
@@ -1505,6 +1516,13 @@ async def delete_conversation(
             detail="Conversation not found",
         )
     assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+    if conversation.carrier_id is not None and not await has_carrier_permission(
+        db, current_user, conversation.carrier_id, "inboxes.manage"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the carrier owner or admin can delete conversations.",
+        )
 
     inbox_id = conversation.inbox_id
     carrier_id = conversation.carrier_id

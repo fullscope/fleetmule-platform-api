@@ -32,7 +32,11 @@ from src.api.deps import (
     get_uc_dispatcher,
 )
 from src.events.types import UcEventType
-from src.schemas.uc_message import MessageCreate, MessageRead
+from src.schemas.uc_message import (
+    _SIGNATURE_FIELD_MAX_LEN,
+    MessageCreate,
+    MessageRead,
+)
 from src.services.unifiedchat_service.channel_permissions import (
     allowed_channel_types,
     assert_can_send_channel,
@@ -87,6 +91,33 @@ def _resolve_sender_info(user: Any) -> tuple[str | None, str | None]:
     name = " ".join(p for p in parts if p) or None
     email = getattr(user, "email", None)
     return name, email
+
+
+def _refuse_another_sender(body: MessageCreate, user: Any) -> None:
+    """400 when the body names a sender other than the signed-in user.
+
+    The message is filed as the caller's whatever the body says, so a
+    different name or address would make the record — and the signature the
+    recipient reads — claim someone else sent it. Refused rather than
+    ignored: the agent can call this route, and a value quietly replaced
+    reads to it as one that was used.
+    """
+    name, email = _resolve_sender_info(user)
+    if (
+        body.sender_name is not None
+        and body.sender_name != ((name or "").strip()[:_SIGNATURE_FIELD_MAX_LEN])
+    ):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "sender_name must be your own name; omit it to use it",
+        )
+    if body.sender_email is not None and (
+        body.sender_email.strip().lower() != (email or "").strip().lower()
+    ):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "sender_email must be your own email; omit it to use it",
+        )
 
 
 @router.get(
@@ -172,6 +203,7 @@ async def create_message(
 
     The message is sent synchronously through the channel-specific service.
     """
+    _refuse_another_sender(body, current_user)
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")

@@ -395,3 +395,50 @@ async def message_viewable_by(
         return user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
     allowed = await get_allowed_channels(session, user, inbox)
     return bool(allowed) and message_channel_allowed(allowed, msg.channel_type)
+
+
+async def assert_can_act_on_conversation(
+    session: AsyncSession,
+    user: User,
+    conversation: UcConversation,
+    inbox: UcInbox | None,
+) -> None:
+    """Raise 403 unless *user* may send on a channel of *conversation*.
+
+    Changing a conversation (status, assignee, priority) or restoring it is
+    working it, which takes a channel present in it — or, for one with no
+    channelled messages yet, any channel on its inbox. A role toggled off
+    every channel there (a viewer, a billing manager) only reads.
+    """
+    allowed = await get_allowed_channels(session, user, inbox) if inbox else set()
+    if is_unrestricted(allowed):
+        return
+    present = await get_conversation_channels(session, [conversation.id])
+    if not conversation_visible(allowed, present.get(conversation.id, set())):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your role doesn't have access to this conversation's channels",
+        )
+
+
+async def assert_can_act_on_contacts(
+    session: AsyncSession, user: User, carrier_id: int | None
+) -> None:
+    """Raise 403 unless *user* may send on some channel of *carrier_id*'s inboxes.
+
+    Editing or blocking a contact changes who reaches the carrier's inboxes,
+    so it takes the access to work them: a channel on any of them, or
+    ``inboxes.manage``. Platform contacts (no carrier) are reachable only by
+    platform staff through the UC scope and are left to it.
+    """
+    if carrier_id is None:
+        return
+    if await has_carrier_permission(session, user, carrier_id, _MANAGE_PERMISSION):
+        return
+    result = await session.exec(select(UcInbox).where(UcInbox.carrier_id == carrier_id))
+    allowed = await allowed_channels_for_inboxes(session, user, result.all())
+    if not any(allowed.values()):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your role doesn't have access to this carrier's inboxes",
+        )

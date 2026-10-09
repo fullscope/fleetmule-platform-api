@@ -20,9 +20,10 @@ from fleetmule_core.rbac.carrier_role_service import (
     auto_assign_carrier_owner,
 )
 from httpx import ASGITransport, AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import get_uc_db, get_uc_dispatcher
+from src.api.deps import get_uc_db, get_uc_dispatcher, get_uc_redis
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.main import app
@@ -138,9 +139,17 @@ async def client(db: AsyncSession):
     async def override_dispatcher(request=None):
         return dispatcher
 
+    # Nobody is on a call.
+    redis = AsyncMock()
+    redis.zrangebyscore = AsyncMock(return_value=[])
+
+    async def override_redis(request=None):
+        return redis
+
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_uc_db] = override_get_uc_db
     app.dependency_overrides[get_uc_dispatcher] = override_dispatcher
+    app.dependency_overrides[get_uc_redis] = override_redis
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as ac:
@@ -274,3 +283,322 @@ class TestConversationTaskDrawer:
         )
 
         assert resp.status_code == 403, resp.text
+
+
+class TestConversationWrites:
+    """Deleting needs inboxes.manage; changing status, assignee, priority or
+    restoring needs a channel the caller may send on in that conversation."""
+
+    async def test_viewer_and_billing_manager_are_refused(
+        self, client: AsyncClient, db: AsyncSession, carrier_a
+    ):
+        carrier, _, viewer, billing = carrier_a
+        inbox = await _inbox(db, carrier.id)
+        contact = await _contact(db, carrier.id)
+        conv = await _conversation(db, inbox, contact, channel_types=(ChannelType.sms,))
+        archived = await _conversation(
+            db, inbox, contact, channel_types=(ChannelType.sms,), status="archived"
+        )
+
+        for user in (viewer, billing):
+            patched = await client.patch(
+                f"{CONVERSATIONS}/{conv.id}",
+                json={"status": "pending"},
+                headers=_auth(user),
+            )
+            restored = await client.post(
+                f"{CONVERSATIONS}/{archived.id}/restore", headers=_auth(user)
+            )
+            deleted = await client.delete(
+                f"{CONVERSATIONS}/{conv.id}", headers=_auth(user)
+            )
+            assert patched.status_code == 403, patched.text
+            assert restored.status_code == 403, restored.text
+            assert deleted.status_code == 403, deleted.text
+
+        await db.refresh(conv)
+        await db.refresh(archived)
+        assert conv.status == "open"
+        assert archived.status == "archived"
+
+    async def test_a_role_on_sms_can_change_an_sms_conversation(
+        self, client: AsyncClient, db: AsyncSession, carrier_a, super_admin_user
+    ):
+        carrier, _, _, _ = carrier_a
+        recruiter = await _member(
+            db, carrier, "recruiter@a.example", "recruiter", super_admin_user
+        )
+        inbox = await _inbox(db, carrier.id, role_perms={"phone": {"recruiter": True}})
+        contact = await _contact(db, carrier.id)
+        sms = await _conversation(db, inbox, contact, channel_types=(ChannelType.sms,))
+        email = await _conversation(
+            db, inbox, contact, channel_types=(ChannelType.email,)
+        )
+
+        allowed = await client.patch(
+            f"{CONVERSATIONS}/{sms.id}",
+            json={"status": "pending", "priority": 1},
+            headers=_auth(recruiter),
+        )
+        refused = await client.patch(
+            f"{CONVERSATIONS}/{email.id}",
+            json={"status": "pending"},
+            headers=_auth(recruiter),
+        )
+        # Deleting stays with whoever manages the inbox.
+        not_deleted = await client.delete(
+            f"{CONVERSATIONS}/{sms.id}", headers=_auth(recruiter)
+        )
+
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json()["status"] == "pending"
+        assert refused.status_code == 403, refused.text
+        assert not_deleted.status_code == 403, not_deleted.text
+
+    async def test_owner_is_unaffected(
+        self, client: AsyncClient, db: AsyncSession, carrier_a
+    ):
+        carrier, owner, _, _ = carrier_a
+        inbox = await _inbox(db, carrier.id)
+        contact = await _contact(db, carrier.id)
+        conv = await _conversation(
+            db, inbox, contact, channel_types=(ChannelType.email,)
+        )
+        archived = await _conversation(db, inbox, contact, status="archived")
+
+        patched = await client.patch(
+            f"{CONVERSATIONS}/{conv.id}",
+            json={"status": "pending"},
+            headers=_auth(owner),
+        )
+        restored = await client.post(
+            f"{CONVERSATIONS}/{archived.id}/restore", headers=_auth(owner)
+        )
+        deleted = await client.delete(
+            f"{CONVERSATIONS}/{conv.id}", headers=_auth(owner)
+        )
+
+        assert patched.status_code == 200, patched.text
+        assert restored.status_code == 200, restored.text
+        assert deleted.status_code == 204, deleted.text
+
+    async def test_mark_read_stays_open_to_whoever_can_view(
+        self, client: AsyncClient, db: AsyncSession, carrier_a, super_admin_user
+    ):
+        carrier, _, _, _ = carrier_a
+        recruiter = await _member(
+            db, carrier, "reader@a.example", "recruiter", super_admin_user
+        )
+        inbox = await _inbox(db, carrier.id, role_perms={"phone": {"recruiter": True}})
+        conv = await _conversation(
+            db, inbox, await _contact(db, carrier.id), channel_types=(ChannelType.sms,)
+        )
+
+        resp = await client.post(
+            f"{CONVERSATIONS}/{conv.id}/read", headers=_auth(recruiter)
+        )
+
+        assert resp.status_code == 204, resp.text
+
+
+class TestContactWrites:
+    async def test_viewer_and_billing_manager_cannot_edit_or_block(
+        self, client: AsyncClient, db: AsyncSession, carrier_a
+    ):
+        carrier, _, viewer, billing = carrier_a
+        await _inbox(db, carrier.id)
+        contact = await _contact(db, carrier.id, name="Before")
+
+        for user in (viewer, billing):
+            edited = await client.patch(
+                f"{CONTACTS}/{contact.id}", json={"name": "After"}, headers=_auth(user)
+            )
+            blocked = await client.post(
+                f"{CONTACTS}/{contact.id}/block", headers=_auth(user)
+            )
+            unblocked = await client.post(
+                f"{CONTACTS}/{contact.id}/unblock", headers=_auth(user)
+            )
+            assert edited.status_code == 403, edited.text
+            assert blocked.status_code == 403, blocked.text
+            assert unblocked.status_code == 403, unblocked.text
+
+        await db.refresh(contact)
+        assert contact.name == "Before"
+        assert contact.is_blocked is False
+
+    async def test_a_role_with_any_channel_can_edit_and_block(
+        self, client: AsyncClient, db: AsyncSession, carrier_a, super_admin_user
+    ):
+        carrier, owner, _, _ = carrier_a
+        recruiter = await _member(
+            db, carrier, "editor@a.example", "recruiter", super_admin_user
+        )
+        await _inbox(db, carrier.id, role_perms={"telegram": {"recruiter": True}})
+        contact = await _contact(db, carrier.id, name="Before")
+
+        edited = await client.patch(
+            f"{CONTACTS}/{contact.id}", json={"name": "After"}, headers=_auth(recruiter)
+        )
+        blocked = await client.post(
+            f"{CONTACTS}/{contact.id}/block", headers=_auth(owner)
+        )
+
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["name"] == "After"
+        assert blocked.status_code == 200, blocked.text
+
+    async def test_a_viewer_cannot_create_onto_an_existing_contact(
+        self, client: AsyncClient, db: AsyncSession, carrier_a
+    ):
+        carrier, _, viewer, _ = carrier_a
+        await _inbox(db, carrier.id)
+        contact = await _contact(
+            db, carrier.id, name="Before", email="driver@dedupe.example"
+        )
+
+        resp = await client.post(
+            f"{CONTACTS}/",
+            json={
+                "contact_type": "client",
+                "carrier_id": carrier.id,
+                "name": "After",
+                "email": "driver@dedupe.example",
+            },
+            headers=_auth(viewer),
+        )
+
+        assert resp.status_code == 403, resp.text
+        await db.refresh(contact)
+        assert contact.name == "Before"
+        count = await db.exec(
+            select(UcContact).where(UcContact.carrier_id == carrier.id)
+        )
+        assert len(count.all()) == 1
+
+    async def test_a_role_with_a_channel_creates_and_updates_contacts(
+        self, client: AsyncClient, db: AsyncSession, carrier_a, super_admin_user
+    ):
+        carrier, _, _, _ = carrier_a
+        recruiter = await _member(
+            db, carrier, "creator@a.example", "recruiter", super_admin_user
+        )
+        await _inbox(db, carrier.id, role_perms={"telegram": {"recruiter": True}})
+        contact = await _contact(
+            db, carrier.id, name="Before", email="driver@dedupe.example"
+        )
+
+        def _body(name: str, email: str) -> dict:
+            return {
+                "contact_type": "client",
+                "carrier_id": carrier.id,
+                "name": name,
+                "email": email,
+            }
+
+        updated = await client.post(
+            f"{CONTACTS}/",
+            json=_body("After", "driver@dedupe.example"),
+            headers=_auth(recruiter),
+        )
+        created = await client.post(
+            f"{CONTACTS}/",
+            json=_body("New", "new@dedupe.example"),
+            headers=_auth(recruiter),
+        )
+
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["id"] == contact.id
+        assert updated.json()["name"] == "After"
+        assert created.status_code == 201, created.text
+        assert created.json()["name"] == "New"
+
+
+class TestPlacingACall:
+    async def test_a_role_without_the_phone_channel_cannot_call(
+        self, client: AsyncClient, db: AsyncSession, carrier_a, super_admin_user
+    ):
+        carrier, _, viewer, _ = carrier_a
+        inbox = await _inbox(db, carrier.id)
+        contact = await _contact(db, carrier.id, phone_number="+15554440001")
+
+        resp = await client.post(
+            f"{CONTACTS}/{contact.id}/call",
+            json={"inbox_id": inbox.id},
+            headers=_auth(viewer),
+        )
+
+        assert resp.status_code == 403, resp.text
+
+    async def test_calling_as_someone_else_is_refused(
+        self, client: AsyncClient, db: AsyncSession, carrier_a
+    ):
+        carrier, owner, viewer, _ = carrier_a
+        inbox = await _inbox(db, carrier.id)
+        contact = await _contact(db, carrier.id, phone_number="+15554440002")
+
+        resp = await client.post(
+            f"{CONTACTS}/{contact.id}/call",
+            json={"inbox_id": inbox.id, "sender_id": viewer.id},
+            headers=_auth(owner),
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert "sender_id" in resp.json()["detail"]
+
+
+class TestSenderIsTheCaller:
+    async def test_a_message_signed_as_someone_else_is_refused(
+        self, client: AsyncClient, db: AsyncSession, carrier_a
+    ):
+        carrier, owner, _, _ = carrier_a
+        inbox = await _inbox(db, carrier.id)
+        conv = await _conversation(
+            db, inbox, await _contact(db, carrier.id), channel_types=(ChannelType.sms,)
+        )
+
+        for field, value in (
+            ("sender_name", "Somebody Else"),
+            ("sender_email", "boss@a.example"),
+        ):
+            resp = await client.post(
+                f"{CONVERSATIONS}/{conv.id}/messages/",
+                json={"content": "hi", "channel_type": "sms", field: value},
+                headers=_auth(owner),
+            )
+            assert resp.status_code == 400, resp.text
+            assert field in resp.json()["detail"]
+        sent = (
+            await db.exec(
+                select(UcMessage).where(
+                    UcMessage.conversation_id == conv.id,
+                    UcMessage.message_type == MessageType.outgoing,
+                )
+            )
+        ).all()
+        assert sent == []
+
+    async def test_the_callers_own_name_and_email_pass(
+        self, client: AsyncClient, db: AsyncSession, carrier_a
+    ):
+        """What the web composer sends: the signed-in user's own name and
+        address (any case)."""
+        carrier, owner, _, _ = carrier_a
+        inbox = await _inbox(db, carrier.id)
+        conv = await _conversation(
+            db, inbox, await _contact(db, carrier.id), channel_types=(ChannelType.sms,)
+        )
+
+        resp = await client.post(
+            f"{CONVERSATIONS}/{conv.id}/messages/",
+            json={
+                "content": "hi",
+                "channel_type": "sms",
+                "sender_name": "Test User",
+                "sender_email": "OWNER@a.example",
+            },
+            headers=_auth(owner),
+        )
+
+        # Past the identity check; the send itself has no provider here.
+        assert "sender_" not in resp.text, resp.text

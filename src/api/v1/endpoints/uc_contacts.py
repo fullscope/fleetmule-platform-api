@@ -11,7 +11,7 @@ from fleetmule_core.models.uc_contact_inbox import UcContactInbox
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
-from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.uc_message import ChannelType, UcMessage
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from pydantic import BaseModel
@@ -38,6 +38,8 @@ from src.schemas.uc_contact import (
 from src.schemas.uc_message import MessageRead
 from src.services.unifiedchat_service.channel_permissions import (
     allowed_channels_for_inboxes,
+    assert_can_act_on_contacts,
+    assert_can_send_channel,
     viewable_messages_clause,
     visible_conversations_clause,
 )
@@ -178,6 +180,8 @@ async def create_contact(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Driver does not belong to the specified carrier",
             )
+    # A dedupe match below edits an existing contact.
+    await assert_can_act_on_contacts(db, current_user, body.carrier_id)
 
     norm_email = normalize_email(body.email)
     norm_phone = normalize_phone(body.phone_number)
@@ -351,13 +355,23 @@ async def update_contact(
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Update a contact."""
+    """Update a contact.
+
+    Needs a channel the caller may send on in the contact's carrier — and in
+    the carrier it is moved to — or ``inboxes.manage`` (403).
+    """
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
         )
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
+    await assert_can_act_on_contacts(db, current_user, contact.carrier_id)
+    if (
+        body.carrier_id != contact.carrier_id
+        and body.carrier_id in carrier_scope.carrier_ids
+    ):
+        await assert_can_act_on_contacts(db, current_user, body.carrier_id)
     data = body.model_dump(exclude_unset=True)
 
     # When assigning a client, auto-populate contact fields from the client record
@@ -804,6 +818,7 @@ async def block_contact(
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
+    await assert_can_act_on_contacts(db, current_user, contact.carrier_id)
 
     contact.is_blocked = True
     await contact.save(db)
@@ -834,6 +849,7 @@ async def unblock_contact(
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
+    await assert_can_act_on_contacts(db, current_user, contact.carrier_id)
 
     contact.is_blocked = False
     await contact.save(db)
@@ -1056,7 +1072,14 @@ async def initiate_contact_call(
         RingCentralInitiateCallService,
     )
 
-    caller_id = body.sender_id or current_user.id
+    # The caller is always the signed-in user. Refused rather than ignored:
+    # the call would otherwise be filed as another operator's.
+    if body.sender_id is not None and body.sender_id != current_user.id:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "sender_id must be your own user id; omit it to call as yourself",
+        )
+    caller_id = current_user.id
     if await is_user_busy(redis, caller_id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1073,6 +1096,7 @@ async def initiate_contact_call(
     inbox = await UcInbox.find(db, body.inbox_id)
     if not inbox:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
+    await assert_can_send_channel(db, current_user, inbox, ChannelType.phone_call)
 
     # When the carrier inbox flags ``use_system_default`` for the phone
     # channel, transport (TwiML App SID, from-number) falls back to the
