@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from fleetmule_core.models.uc_message import ContentType, MessageType
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Upper bound for the free-text signature fields appended to outbound messages.
 # Values longer than this are silently truncated rather than rejected so a long
@@ -30,7 +30,13 @@ class MessageCreate(BaseModel):
     content: str | None = None
     content_type: str = ContentType.text
     message_type: str = MessageType.outgoing
-    private: bool = False
+    private: bool = Field(
+        default=False,
+        description=(
+            "True stores the message as an internal note for the team: it is "
+            "not sent to the contact."
+        ),
+    )
     content_attributes: dict | None = None
     channel_type: str | None = None
     sender_name: str | None = None

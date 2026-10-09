@@ -659,3 +659,82 @@ class TestSendFlattensComposerMarkup:
     async def test_email_keeps_its_markup(self, uc_client: tuple, db: AsyncSession):
         content = await self._send_through(uc_client, db, "email", "7770099")
         assert content == _COMPOSER_MARKUP
+
+
+class TestPrivateNote:
+    """``private: true`` is a note for the team: stored, sent to no one."""
+
+    async def _post(self, uc_client, db, *, inbox_fields: dict, channel: str):
+        from src.api.deps import get_uc_dispatcher
+
+        ac, token = uc_client
+        carrier = await _make_carrier(db, usdot="7770092")
+        inbox = UcInbox(
+            name="Ops", type=UcInboxType.custom, carrier_id=carrier.id, **inbox_fields
+        )
+        await inbox.save(db)
+        contact = await _make_contact(db, carrier_id=carrier.id)
+        conversation = await _make_conversation(
+            db, inbox.id, contact.id, carrier_id=carrier.id, status="pending"
+        )
+        dispatcher = AsyncMock()
+        app.dependency_overrides[get_uc_dispatcher] = lambda: dispatcher
+        module = "src.api.v1.endpoints.uc_messages"
+        with (
+            patch(f"{module}.SendSmsService") as sms,
+            patch(f"{module}.RingCentralSendSmsService") as rc,
+            patch(f"{module}.SendEmailService") as email,
+            patch(f"{module}.SendTelegramService") as telegram,
+        ):
+            response = await ac.post(
+                f"/api/v1/unifiedchat/conversations/{conversation.id}/messages/",
+                json={
+                    "content": "Driver said he'd call back Monday",
+                    "channel_type": channel,
+                    "private": True,
+                    "include_sender_name": True,
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        for service in (sms, rc, email, telegram):
+            service.assert_not_called()
+        await db.refresh(conversation)
+        return response, conversation, dispatcher
+
+    async def test_an_sms_note_reaches_no_provider(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        response, conversation, dispatcher = await self._post(
+            uc_client, db, inbox_fields={"phone_number": "+15550000000"}, channel="sms"
+        )
+
+        assert response.status_code == 201
+        body = response.json()
+        assert body["private"] is True
+        assert body["status"] == "note"
+        assert body["source_id"] is None
+        assert body["content"] == "Driver said he'd call back Monday"
+        stored = await db.get(UcMessage, body["id"])
+        assert stored.private is True
+        assert stored.message_type == MessageType.outgoing
+        # The contact is still waiting for an answer.
+        assert conversation.status == "pending"
+        dispatcher.dispatch.assert_awaited()
+
+    async def test_an_email_note_reaches_no_provider(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        response, _, _ = await self._post(
+            uc_client, db, inbox_fields={"email": "ops@x.com"}, channel="email"
+        )
+        assert response.status_code == 201
+        assert response.json()["private"] is True
+
+    async def test_a_telegram_note_reaches_no_provider(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        response, _, _ = await self._post(
+            uc_client, db, inbox_fields={"telegram_id": "123"}, channel="telegram"
+        )
+        assert response.status_code == 201
+        assert response.json()["private"] is True

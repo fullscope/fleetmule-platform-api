@@ -18,6 +18,7 @@ from fleetmule_core.models.uc_conversation_participant import UcConversationPart
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import (
     ChannelType,
+    MessageType,
     UcMessage,
 )
 from sqlmodel import select
@@ -33,6 +34,7 @@ from src.api.deps import (
 )
 from src.events.types import UcEventType
 from src.schemas.uc_message import MessageCreate, MessageRead
+from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.channel_permissions import (
     allowed_channel_types,
     assert_can_send_channel,
@@ -78,6 +80,10 @@ router = APIRouter()
 
 MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 MB
 MAX_FILES = 10
+
+#: The status of a private note. It went to no provider, so none of the
+#: delivery statuses describe it, and no delivery report will ever change it.
+PRIVATE_NOTE_STATUS = "note"
 
 
 def _resolve_sender_info(user: Any) -> tuple[str | None, str | None]:
@@ -164,6 +170,8 @@ async def create_message(
     """Create a new outgoing message in a conversation.
 
     The message is sent synchronously through the channel-specific service.
+    A ``private`` message is a note for the team instead: it is stored in the
+    conversation and sent to no one.
     """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
@@ -182,6 +190,11 @@ async def create_message(
     # flattened here, ahead of the signature, the send and the stored message.
     if channel_type in PLAIN_TEXT_CHANNELS:
         body = body.model_copy(update={"content": to_plain_text(body.content)})
+
+    if body.private:
+        return await _create_private_note(
+            conversation, inbox, current_user, body, channel_type, db, dispatcher
+        )
 
     # When "include me" is on, build the name signature that goes out to the
     # external channel. The plain ``body.content`` is still what gets persisted,
@@ -232,6 +245,46 @@ async def create_message(
         status.HTTP_400_BAD_REQUEST,
         "Message sending is not supported for this channel type",
     )
+
+
+async def _create_private_note(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    body: MessageCreate,
+    channel_type: str | None,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Store ``body`` as a note for the team; nothing is sent to the contact.
+
+    Recorded under the thread's channel so it is visible to whoever may read
+    that channel's messages, and named for the user who wrote it. It does not
+    move the conversation's status: the contact is still waiting for a reply.
+    """
+    sender_name, sender_email = _resolve_sender_info(current_user)
+    message = await MessageBuilder(
+        db=db,
+        carrier_id=conversation.carrier_id,
+        conversation_id=conversation.id,
+        inbox_id=inbox.id,
+    ).create(
+        content=body.content or "",
+        message_type=MessageType.outgoing,
+        sender_id=current_user.id,
+        content_attributes=body.content_attributes or {},
+        status=PRIVATE_NOTE_STATUS,
+        private=True,
+        channel_type=channel_type,
+        sender_name=sender_name,
+        sender_email=sender_email,
+        update_conversation_status=False,
+    )
+
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_message_events(dispatcher, conversation, message)
+
+    return MessageRead.model_validate(message)
 
 
 async def _create_telegram_message(
