@@ -2,14 +2,13 @@ import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.uc_channel_phone import ChannelPhone
-from fleetmule_core.models.uc_conversation import ConversationStatus
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox
-from fleetmule_core.models.uc_message import ChannelType, ContentType
+from fleetmule_core.models.uc_message import ChannelType, ContentType, UcMessage
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
-from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
     ContactInboxBuilder,
 )
@@ -18,6 +17,19 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
+from src.services.unifiedchat_service.ingest_completion import (
+    IngestFacts,
+    dispatch_inbound_events,
+    find_ingested_message,
+    finish_ingest,
+    owes_steps,
+    pending_attributes,
+)
+from src.services.unifiedchat_service.ingest_locks import (
+    channel_lock_key,
+    message_lock_key,
+    uc_advisory_xact_lock,
+)
 from src.services.unifiedchat_service.sms.media import persist_inbound_mms_media
 from src.services.unifiedchat_service.usage_tracking import track_sms_incoming
 
@@ -51,9 +63,23 @@ class SmsIncomingMessageService:
 
         message_sid = payload.get("MessageSid") or payload.get("SmsMessageSid") or ""
 
+        content, content_type, content_attributes = self._extract_content(payload)
+        # Nothing to show: stored, it would be an empty bubble in the thread.
+        if not content and not content_attributes.get("attachments"):
+            logger.debug("sms_incoming_ignored_empty", message_sid=message_sid)
+            return
+
         contact, _ = await self._set_contact(from_phone, None)
 
         record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+
+        if message_sid:
+            existing = await find_ingested_message(
+                self.db, inbox_id=record_inbox.id, source_id=message_sid
+            )
+            if existing is not None:
+                await self._redelivered(existing, contact, record_inbox, from_phone)
+                return
 
         builder = ConversationBuilder(
             db=self.db,
@@ -64,17 +90,17 @@ class SmsIncomingMessageService:
         )
         conversation, created = await builder.find_or_create()
 
-        if not created and conversation.status == ConversationStatus.archived:
-            logger.info(
-                "sms_incoming_ignored_archived",
-                conversation_id=conversation.id,
-                from_phone=from_phone,
-            )
-            return
-
-        await self._ensure_channel_phone(from_phone)
-
-        content, content_type, content_attributes = self._extract_content(payload)
+        # A lock-to-single inbox finds its one conversation whatever its
+        # status. One the operator archived is reopened by the reply rather
+        # than the reply being dropped.
+        facts = IngestFacts(
+            conversation_created=created,
+            reopened_from=(
+                ConversationStatus.archived
+                if not created and conversation.status == ConversationStatus.archived
+                else None
+            ),
+        )
 
         # Copy Twilio-hosted MMS media to S3 so it renders in the inbox (Twilio
         # URLs need Basic auth and are eventually purged). ``self.inbox`` is the
@@ -94,6 +120,20 @@ class SmsIncomingMessageService:
                 # UI shows the text (if any) instead of a broken media card.
                 content_attributes.pop("attachments", None)
 
+        # After the media upload: its lock lasts until the next commit.
+        await self._ensure_channel_phone(from_phone)
+
+        if message_sid:
+            await uc_advisory_xact_lock(
+                self.db, message_lock_key(record_inbox.id, message_sid)
+            )
+            existing = await find_ingested_message(
+                self.db, inbox_id=record_inbox.id, source_id=message_sid
+            )
+            if existing is not None:
+                await self._redelivered(existing, contact, record_inbox, from_phone)
+                return
+
         msg_builder = MessageBuilder(
             db=self.db,
             conversation_id=conversation.id,
@@ -106,57 +146,89 @@ class SmsIncomingMessageService:
             source_id=message_sid or None,
             contact_id=contact.id,
             channel_type=ChannelType.sms,
-            content_attributes=content_attributes,
+            content_attributes={**content_attributes, **pending_attributes(facts)},
             sender_name=contact.name,
         )
 
-        await track_sms_incoming(
-            self.db,
-            carrier_id=record_inbox.carrier_id,
-            transport_inbox=self.inbox,
-            inbox_id=record_inbox.id,
-            message_id=message.id,
-        )
+        await self._finish(message, conversation, contact, record_inbox, from_phone)
 
-        preview_source = content or (
-            "[Media]" if content_attributes.get("attachments") else ""
+    async def _redelivered(
+        self, message: UcMessage, contact, record_inbox: UcInbox, from_phone: str
+    ) -> None:
+        """Handle a message this inbox already stored: finish it, or skip it."""
+        if not owes_steps(message):
+            logger.info(
+                "sms_incoming_duplicate_skipped",
+                inbox_id=record_inbox.id,
+                message_id=message.id,
+            )
+            return
+        conversation = await UcConversation.find(self.db, message.conversation_id)
+        if conversation is None:
+            return
+        logger.info(
+            "sms_incoming_resumed", inbox_id=record_inbox.id, message_id=message.id
         )
-        content_preview = (
-            preview_source[:140] + "…" if len(preview_source) > 140 else preview_source
-        ) or None
-        carrier_name: str | None = None
-        if conversation.carrier_id is not None:
-            carrier_obj = await Carrier.find(self.db, conversation.carrier_id)
-            carrier_name = carrier_obj.name if carrier_obj else None
-        event_payload = {
-            "carrier_id": conversation.carrier_id,
-            "carrier_name": carrier_name,
-            "inbox_id": record_inbox.id,
-            "conversation_id": conversation.id,
-            "message_id": message.id,
-            "message_type": "incoming",
-            "channel_type": ChannelType.sms,
-            "contact_id": contact.id,
-            "contact_name": contact.name,
-            "contact_identifier": from_phone,
-            "content_preview": content_preview,
-            "event": UcEventType.MESSAGE_CREATED.value,
-        }
-        await self.dispatcher.dispatch(UcEventType.MESSAGE_CREATED, event_payload)
+        await self._finish(message, conversation, contact, record_inbox, from_phone)
 
-        if created:
-            event_payload["event"] = UcEventType.CONVERSATION_CREATED.value
-            await self.dispatcher.dispatch(
-                UcEventType.CONVERSATION_CREATED, event_payload
+    async def _finish(
+        self,
+        message: UcMessage,
+        conversation: UcConversation,
+        contact,
+        record_inbox: UcInbox,
+        from_phone: str,
+    ) -> None:
+        message_id = message.id
+
+        async def record_usage() -> None:
+            await track_sms_incoming(
+                self.db,
+                carrier_id=record_inbox.carrier_id,
+                transport_inbox=self.inbox,
+                inbox_id=record_inbox.id,
+                message_id=message_id,
             )
 
-        await self.dispatcher.dispatch(
-            UcEventType.INBOX_UPDATED,
-            {
+        async def dispatch_events(facts: IngestFacts) -> None:
+            attrs = message.content_attributes or {}
+            preview_source = message.content or (
+                "[Media]" if attrs.get("attachments") else ""
+            )
+            content_preview = (
+                preview_source[:140] + "…"
+                if len(preview_source) > 140
+                else preview_source
+            ) or None
+            carrier_name: str | None = None
+            if conversation.carrier_id is not None:
+                carrier_obj = await Carrier.find(self.db, conversation.carrier_id)
+                carrier_name = carrier_obj.name if carrier_obj else None
+            event_payload = {
                 "carrier_id": conversation.carrier_id,
+                "carrier_name": carrier_name,
                 "inbox_id": record_inbox.id,
-                "event": UcEventType.INBOX_UPDATED.value,
-            },
+                "conversation_id": conversation.id,
+                "message_id": message_id,
+                "message_type": "incoming",
+                "channel_type": ChannelType.sms,
+                "contact_id": contact.id,
+                "contact_name": contact.name,
+                "contact_identifier": from_phone,
+                "content_preview": content_preview,
+            }
+            await dispatch_inbound_events(
+                self.dispatcher,
+                event_payload,
+                facts,
+                conversation_status=conversation.status,
+            )
+
+        await finish_ingest(
+            self.db,
+            message_id,
+            record_usage=record_usage,
+            dispatch_events=dispatch_events,
         )
 
     async def _set_contact(self, phone_number: str, name: str | None):
@@ -173,6 +245,10 @@ class SmsIncomingMessageService:
 
     async def _ensure_channel_phone(self, phone_number: str):
         """Record the contact's number on ChannelPhone for this inbox."""
+        # First messages from one sender arrive together; one record each.
+        await uc_advisory_xact_lock(
+            self.db, channel_lock_key("phone", self.inbox.id, phone_number)
+        )
         result = await self.db.exec(
             select(ChannelPhone).where(
                 ChannelPhone.inbox_id == self.inbox.id,

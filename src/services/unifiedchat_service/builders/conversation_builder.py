@@ -4,6 +4,12 @@ from sqlalchemy import func
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services.unifiedchat_service.ingest_locks import (
+    DISPLAY_ID_LOCK_KEY,
+    conversation_lock_key,
+    uc_advisory_xact_lock,
+)
+
 logger = structlog.get_logger(__name__)
 
 
@@ -41,6 +47,26 @@ class ConversationBuilder:
         if existing:
             return existing, False
 
+        # Two first messages from one sender arrive together often enough (a
+        # driver's burst of texts, a webhook redelivered while the first copy
+        # is still running), so the lookup is repeated under a lock before
+        # inserting. The display id is a global maximum plus one and needs its
+        # own lock; it is always taken second, so two creates cannot deadlock.
+        await uc_advisory_xact_lock(
+            self.db,
+            conversation_lock_key(
+                self.inbox_id, contact_id=self.contact_id, identifier=identifier
+            ),
+        )
+        existing = await self._find_existing(identifier, reuse_archived)
+        if existing:
+            # Nothing to insert, so end the transaction now: the lock would
+            # otherwise be held until the caller's next commit, which on the
+            # send paths comes after a provider call.
+            await self.db.commit()
+            return existing, False
+
+        await uc_advisory_xact_lock(self.db, DISPLAY_ID_LOCK_KEY)
         display_id = await self._next_display_id()
 
         conversation = UcConversation(

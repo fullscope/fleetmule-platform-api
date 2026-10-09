@@ -1,0 +1,467 @@
+"""Inbound messages are stored once, announced once, and never dropped.
+
+Each provider redelivers, and Celery retries a task that failed part-way; the
+same message therefore reaches ingest more than once. These run the real
+services against the database: a redelivery stores and announces nothing new,
+and a retry after the message was committed announces it — once — instead of
+skipping it as a duplicate.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fleetmule_core.models.carrier import Carrier
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
+from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
+from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.usage_record import UsageRecord
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.events.dispatcher import UcEventDispatcher
+from src.events.types import UcEventType
+from src.services.unifiedchat_service.email.incoming import IncomingEmailService
+from src.services.unifiedchat_service.ingest_completion import PENDING_KEY
+from src.services.unifiedchat_service.ringcentral_sms.incoming import (
+    RingCentralSmsIncomingService,
+)
+from src.services.unifiedchat_service.sms.incoming import SmsIncomingMessageService
+from src.services.unifiedchat_service.telegram.incoming import (
+    TelegramIncomingMessageService,
+)
+from src.services.unifiedchat_service.usage_categories import (
+    CATEGORY_UC_EMAIL_INCOMING,
+    CATEGORY_UC_SMS_INCOMING,
+)
+
+
+async def _carrier(db: AsyncSession, usdot: str) -> Carrier:
+    carrier = Carrier(
+        name=f"Carrier {usdot}", usdot_number=usdot, driver_count=0, vehicle_count=0
+    )
+    await carrier.save(db)
+    return carrier
+
+
+async def _inbox(
+    db: AsyncSession, carrier: Carrier | None, *, lock_to_single: bool = False
+) -> UcInbox:
+    inbox = UcInbox(
+        name="Inbox",
+        type=UcInboxType.custom if carrier else UcInboxType.primary,
+        carrier_id=carrier.id if carrier else None,
+        lock_to_single_conversation=lock_to_single,
+    )
+    await inbox.save(db)
+    return inbox
+
+
+def _dispatcher() -> AsyncMock:
+    return AsyncMock(spec=UcEventDispatcher)
+
+
+def _events(dispatcher: AsyncMock) -> list:
+    return [call.args[0] for call in dispatcher.dispatch.await_args_list]
+
+
+async def _messages(db: AsyncSession) -> list[UcMessage]:
+    return list((await db.exec(select(UcMessage).order_by(UcMessage.id))).all())
+
+
+async def _usage(db: AsyncSession, category: str) -> int:
+    rows = (
+        await db.exec(select(UsageRecord).where(UsageRecord.category == category))
+    ).all()
+    return len(rows)
+
+
+def _fail_once(real):
+    """Stand-in for ``real`` that raises on its first call only."""
+    calls = {"n": 0}
+
+    async def stand_in(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("database went away")
+        return await real(*args, **kwargs)
+
+    return stand_in
+
+
+def _new_worker(db: AsyncSession) -> None:
+    """What a retry starts from: nothing the failed attempt held in memory.
+
+    A real worker's session is closed on the failure and its open transaction
+    rolled back. The suite's session cannot roll back without losing the whole
+    test, so the attempt's unflushed changes are discarded instead — before
+    any query could autoflush them.
+    """
+    db.expunge_all()
+
+
+def _sms(sid: str, body: str = "load delivered", sender: str = "+15550001111"):
+    return {"MessageSid": sid, "From": sender, "To": "+15559990000", "Body": body}
+
+
+# ---------------------------------------------------------------------------
+# Twilio SMS
+# ---------------------------------------------------------------------------
+
+
+class TestTwilioSmsRedelivery:
+    async def test_a_redelivered_sms_is_stored_and_announced_once(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870001")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+        service = SmsIncomingMessageService(db=db, inbox=inbox, dispatcher=dispatcher)
+
+        await service.process(_sms("SM1"))
+        await service.process(_sms("SM1"))
+
+        messages = await _messages(db)
+        assert len(messages) == 1
+        assert PENDING_KEY not in messages[0].content_attributes
+        assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 1
+        assert await _usage(db, CATEGORY_UC_SMS_INCOMING) == 1
+
+    async def test_a_retry_after_the_message_was_stored_announces_it_once(
+        self, db: AsyncSession
+    ):
+        from src.services.unifiedchat_service.sms import incoming
+
+        carrier = await _carrier(db, "10870002")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+
+        with patch.object(
+            incoming, "track_sms_incoming", _fail_once(incoming.track_sms_incoming)
+        ):
+            service = SmsIncomingMessageService(
+                db=db, inbox=inbox, dispatcher=dispatcher
+            )
+            with pytest.raises(RuntimeError):
+                await service.process(_sms("SM2"))
+            _new_worker(db)
+            # Stored, and nothing announced yet.
+            assert len(await _messages(db)) == 1
+            assert _events(dispatcher) == []
+
+            inbox = await UcInbox.find(db, inbox.id)
+            service = SmsIncomingMessageService(
+                db=db, inbox=inbox, dispatcher=dispatcher
+            )
+            await service.process(_sms("SM2"))
+
+        messages = await _messages(db)
+        assert len(messages) == 1
+        assert PENDING_KEY not in messages[0].content_attributes
+        assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 1
+        assert _events(dispatcher).count(UcEventType.CONVERSATION_CREATED) == 1
+        assert await _usage(db, CATEGORY_UC_SMS_INCOMING) == 1
+
+    async def test_two_texts_with_different_ids_are_both_stored(self, db: AsyncSession):
+        carrier = await _carrier(db, "10870003")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+        service = SmsIncomingMessageService(db=db, inbox=inbox, dispatcher=dispatcher)
+
+        await service.process(_sms("SM3a", "first"))
+        await service.process(_sms("SM3b", "second"))
+
+        assert [m.content for m in await _messages(db)] == ["first", "second"]
+        assert len((await db.exec(select(UcContact))).all()) == 1
+        assert len((await db.exec(select(UcConversation))).all()) == 1
+
+    async def test_an_sms_with_no_text_and_no_media_creates_nothing(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870004")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+        service = SmsIncomingMessageService(db=db, inbox=inbox, dispatcher=dispatcher)
+
+        await service.process(_sms("SM4", body=""))
+
+        assert await _messages(db) == []
+        assert (await db.exec(select(UcContact))).all() == []
+        assert _events(dispatcher) == []
+
+    async def test_a_reply_into_an_archived_single_thread_reopens_it(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870005")
+        inbox = await _inbox(db, carrier, lock_to_single=True)
+        dispatcher = _dispatcher()
+        service = SmsIncomingMessageService(db=db, inbox=inbox, dispatcher=dispatcher)
+        await service.process(_sms("SM5a", "first"))
+        conversation = (await db.exec(select(UcConversation))).one()
+        conversation.status = ConversationStatus.archived
+        await conversation.save(db)
+        dispatcher.dispatch.reset_mock()
+
+        await service.process(_sms("SM5b", "are you there"))
+
+        assert [m.content for m in await _messages(db)] == ["first", "are you there"]
+        await db.refresh(conversation)
+        assert conversation.status == ConversationStatus.pending
+        assert _events(dispatcher) == [
+            UcEventType.MESSAGE_CREATED,
+            UcEventType.CONVERSATION_STATUS_CHANGED,
+            UcEventType.INBOX_UPDATED,
+        ]
+        changed = dispatcher.dispatch.await_args_list[1].args[1]
+        assert (changed["old_status"], changed["new_status"]) == (
+            ConversationStatus.archived,
+            ConversationStatus.pending,
+        )
+
+
+# ---------------------------------------------------------------------------
+# RingCentral SMS
+# ---------------------------------------------------------------------------
+
+
+def _rc_sms(message_id: int, text: str = "on my way") -> dict:
+    return {
+        "body": {
+            "id": message_id,
+            "direction": "Inbound",
+            "from": {"phoneNumber": "+15550002222"},
+            "to": [{"phoneNumber": "+15559990000"}],
+            "subject": text,
+        }
+    }
+
+
+class TestRingCentralSmsRedelivery:
+    async def test_a_redelivered_message_is_stored_and_announced_once(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870011")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+        service = RingCentralSmsIncomingService(
+            db=db, inbox=inbox, dispatcher=dispatcher
+        )
+
+        await service.process(_rc_sms(501))
+        await service.process(_rc_sms(501))
+
+        assert len(await _messages(db)) == 1
+        assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 1
+
+    async def test_a_retry_after_the_message_was_stored_announces_it_once(
+        self, db: AsyncSession
+    ):
+        from src.services.unifiedchat_service.ringcentral_sms import incoming
+
+        carrier = await _carrier(db, "10870012")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+
+        with patch.object(
+            incoming, "track_sms_incoming", _fail_once(incoming.track_sms_incoming)
+        ):
+            with pytest.raises(RuntimeError):
+                await RingCentralSmsIncomingService(
+                    db=db, inbox=inbox, dispatcher=dispatcher
+                ).process(_rc_sms(502))
+            _new_worker(db)
+            inbox = await UcInbox.find(db, inbox.id)
+            await RingCentralSmsIncomingService(
+                db=db, inbox=inbox, dispatcher=dispatcher
+            ).process(_rc_sms(502))
+
+        assert len(await _messages(db)) == 1
+        assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 1
+
+    async def test_a_message_with_no_text_and_no_media_creates_nothing(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870013")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+
+        await RingCentralSmsIncomingService(
+            db=db, inbox=inbox, dispatcher=dispatcher
+        ).process(_rc_sms(503, text=""))
+
+        assert await _messages(db) == []
+        assert _events(dispatcher) == []
+
+    async def test_a_reply_into_an_archived_single_thread_is_stored(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870014")
+        inbox = await _inbox(db, carrier, lock_to_single=True)
+        dispatcher = _dispatcher()
+        service = RingCentralSmsIncomingService(
+            db=db, inbox=inbox, dispatcher=dispatcher
+        )
+        await service.process(_rc_sms(504, "first"))
+        conversation = (await db.exec(select(UcConversation))).one()
+        conversation.status = ConversationStatus.archived
+        await conversation.save(db)
+
+        await service.process(_rc_sms(505, "second"))
+
+        assert [m.content for m in await _messages(db)] == ["first", "second"]
+        await db.refresh(conversation)
+        assert conversation.status == ConversationStatus.pending
+        assert UcEventType.CONVERSATION_STATUS_CHANGED in _events(dispatcher)
+
+
+# ---------------------------------------------------------------------------
+# Telegram
+# ---------------------------------------------------------------------------
+
+
+def _tg(chat_id: int, message_id: int, text: str = "hello", chat_type="private"):
+    chat: dict = {"id": chat_id, "type": chat_type}
+    if chat_type != "private":
+        chat["title"] = "Dispatch group"
+    return {
+        "message_id": message_id,
+        "from": {"id": 900 + chat_id % 7, "first_name": "Sam"},
+        "chat": chat,
+        "text": text,
+    }
+
+
+def _tg_service(db, inbox, dispatcher, chat_id: int, chat_type: str = "private"):
+    return TelegramIncomingMessageService(
+        db=db,
+        chat_id=str(chat_id),
+        chat_type=chat_type,
+        chat_title="Dispatch group" if chat_type != "private" else None,
+        inbox=inbox,
+        dispatcher=dispatcher,
+    )
+
+
+class TestTelegramRedelivery:
+    async def test_a_redelivered_update_is_stored_and_announced_once(
+        self, db: AsyncSession
+    ):
+        inbox = await _inbox(db, None)
+        dispatcher = _dispatcher()
+
+        await _tg_service(db, inbox, dispatcher, 111).process(_tg(111, 7))
+        await _tg_service(db, inbox, dispatcher, 111).process(_tg(111, 7))
+
+        assert len(await _messages(db)) == 1
+        assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 1
+
+    async def test_the_same_message_id_in_another_chat_is_a_different_message(
+        self, db: AsyncSession
+    ):
+        # Every Telegram chat counts its message ids from 1, so the id alone
+        # identifies nothing on an inbox that serves many chats.
+        inbox = await _inbox(db, None)
+        dispatcher = _dispatcher()
+
+        await _tg_service(db, inbox, dispatcher, 111).process(_tg(111, 7, "from A"))
+        await _tg_service(db, inbox, dispatcher, 222).process(_tg(222, 7, "from B"))
+
+        assert [m.content for m in await _messages(db)] == ["from A", "from B"]
+
+    async def test_a_retry_after_the_message_was_stored_announces_it_once(
+        self, db: AsyncSession
+    ):
+        from src.services.unifiedchat_service.telegram import incoming
+
+        carrier = await _carrier(db, "10870021")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+
+        with patch.object(incoming.Carrier, "find", _fail_once(incoming.Carrier.find)):
+            with pytest.raises(RuntimeError):
+                await _tg_service(db, inbox, dispatcher, 333).process(_tg(333, 9))
+            assert _events(dispatcher) == []
+            _new_worker(db)
+            inbox = await UcInbox.find(db, inbox.id)
+            await _tg_service(db, inbox, dispatcher, 333).process(_tg(333, 9))
+
+        assert len(await _messages(db)) == 1
+        assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 1
+
+    async def test_a_message_into_an_archived_group_thread_reopens_it(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870022")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+        group = -100444
+        await _tg_service(db, inbox, dispatcher, group, "supergroup").process(
+            _tg(group, 1, "first", "supergroup")
+        )
+        conversation = (await db.exec(select(UcConversation))).one()
+        conversation.status = ConversationStatus.archived
+        await conversation.save(db)
+
+        await _tg_service(db, inbox, dispatcher, group, "supergroup").process(
+            _tg(group, 2, "second", "supergroup")
+        )
+
+        assert [m.content for m in await _messages(db)] == ["first", "second"]
+        await db.refresh(conversation)
+        assert conversation.status == ConversationStatus.pending
+        assert UcEventType.CONVERSATION_STATUS_CHANGED in _events(dispatcher)
+
+
+# ---------------------------------------------------------------------------
+# Email
+# ---------------------------------------------------------------------------
+
+
+def _email(
+    message_id: str,
+    sender: str = "broker@shipper.com",
+    subject: str = "Load 42",
+    **extra,
+) -> dict:
+    return {
+        "from_address": sender,
+        "message_id": message_id,
+        "subject": subject,
+        "body_text": "body",
+        **extra,
+    }
+
+
+class TestEmailRetry:
+    async def test_a_retry_after_the_message_was_stored_announces_it_once(
+        self, db: AsyncSession
+    ):
+        from src.services.unifiedchat_service.email import incoming
+
+        carrier = await _carrier(db, "10870031")
+        inbox = await _inbox(db, carrier)
+        dispatcher = _dispatcher()
+
+        with patch.object(
+            incoming, "track_email_incoming", _fail_once(incoming.track_email_incoming)
+        ):
+            with pytest.raises(RuntimeError):
+                await IncomingEmailService(
+                    db=db, inbox=inbox, dispatcher=dispatcher
+                ).process(_email("<r1@shipper.com>"))
+            assert _events(dispatcher) == []
+            _new_worker(db)
+            inbox = await UcInbox.find(db, inbox.id)
+            await IncomingEmailService(
+                db=db, inbox=inbox, dispatcher=dispatcher
+            ).process(_email("<r1@shipper.com>"))
+            # And a third delivery is a plain duplicate.
+            await IncomingEmailService(
+                db=db, inbox=inbox, dispatcher=dispatcher
+            ).process(_email("<r1@shipper.com>"))
+
+        assert len(await _messages(db)) == 1
+        assert _events(dispatcher).count(UcEventType.MESSAGE_CREATED) == 1
+        assert await _usage(db, CATEGORY_UC_EMAIL_INCOMING) == 1

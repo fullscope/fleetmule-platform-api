@@ -28,14 +28,13 @@ import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.uc_channel_phone import ChannelPhone
-from fleetmule_core.models.uc_conversation import ConversationStatus
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox
-from fleetmule_core.models.uc_message import ChannelType, ContentType
+from fleetmule_core.models.uc_message import ChannelType, ContentType, UcMessage
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
-from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
     ContactInboxBuilder,
 )
@@ -44,6 +43,19 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
+from src.services.unifiedchat_service.ingest_completion import (
+    IngestFacts,
+    dispatch_inbound_events,
+    find_ingested_message,
+    finish_ingest,
+    owes_steps,
+    pending_attributes,
+)
+from src.services.unifiedchat_service.ingest_locks import (
+    channel_lock_key,
+    message_lock_key,
+    uc_advisory_xact_lock,
+)
 from src.services.unifiedchat_service.usage_tracking import track_sms_incoming
 
 logger = structlog.get_logger(__name__)
@@ -86,9 +98,24 @@ class RingCentralSmsIncomingService:
             return
 
         message_id = str(body.get("id") or "")
+
+        content, content_type, content_attributes = self._extract_content(body)
+        # Nothing to show: stored, it would be an empty bubble in the thread.
+        if not content and not content_attributes.get("attachments"):
+            logger.debug("rc_sms_incoming_ignored_empty", message_id=message_id)
+            return
+
         contact, _ = await self._set_contact(from_phone, None)
 
         record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+
+        if message_id:
+            existing = await find_ingested_message(
+                self.db, inbox_id=record_inbox.id, source_id=message_id
+            )
+            if existing is not None:
+                await self._redelivered(existing, contact, record_inbox, from_phone)
+                return
 
         builder = ConversationBuilder(
             db=self.db,
@@ -99,17 +126,17 @@ class RingCentralSmsIncomingService:
         )
         conversation, created = await builder.find_or_create()
 
-        if not created and conversation.status == ConversationStatus.archived:
-            logger.info(
-                "rc_sms_incoming_ignored_archived",
-                conversation_id=conversation.id,
-                from_phone=from_phone,
-            )
-            return
-
-        await self._ensure_channel_phone(from_phone)
-
-        content, content_type, content_attributes = self._extract_content(body)
+        # A lock-to-single inbox finds its one conversation whatever its
+        # status. One the operator archived is reopened by the reply rather
+        # than the reply being dropped.
+        facts = IngestFacts(
+            conversation_created=created,
+            reopened_from=(
+                ConversationStatus.archived
+                if not created and conversation.status == ConversationStatus.archived
+                else None
+            ),
+        )
 
         # Copy RingCentral-hosted MMS media to S3 so it renders in the inbox
         # (RC attachment URIs need a bearer token). ``self.inbox`` owns the
@@ -136,6 +163,20 @@ class RingCentralSmsIncomingService:
                 # the text (if any) instead of a broken media card.
                 content_attributes.pop("attachments", None)
 
+        # After the media upload: its lock lasts until the next commit.
+        await self._ensure_channel_phone(from_phone)
+
+        if message_id:
+            await uc_advisory_xact_lock(
+                self.db, message_lock_key(record_inbox.id, message_id)
+            )
+            existing = await find_ingested_message(
+                self.db, inbox_id=record_inbox.id, source_id=message_id
+            )
+            if existing is not None:
+                await self._redelivered(existing, contact, record_inbox, from_phone)
+                return
+
         msg_builder = MessageBuilder(
             db=self.db,
             conversation_id=conversation.id,
@@ -148,27 +189,65 @@ class RingCentralSmsIncomingService:
             source_id=message_id or None,
             contact_id=contact.id,
             channel_type=ChannelType.sms,
-            content_attributes=content_attributes,
+            content_attributes={**content_attributes, **pending_attributes(facts)},
             sender_name=contact.name,
         )
 
-        await track_sms_incoming(
-            self.db,
-            carrier_id=record_inbox.carrier_id,
-            transport_inbox=self.inbox,
-            inbox_id=record_inbox.id,
-            message_id=message.id,
-        )
+        await self._finish(message, conversation, contact, record_inbox, from_phone)
 
-        await self._dispatch_events(
-            conversation=conversation,
-            record_inbox=record_inbox,
-            message=message,
-            contact=contact,
-            from_phone=from_phone,
-            content=content,
-            content_attributes=content_attributes,
-            created=created,
+    async def _redelivered(
+        self, message: UcMessage, contact, record_inbox: UcInbox, from_phone: str
+    ) -> None:
+        """Handle a message this inbox already stored: finish it, or skip it."""
+        if not owes_steps(message):
+            logger.info(
+                "rc_sms_incoming_duplicate_skipped",
+                inbox_id=record_inbox.id,
+                message_id=message.id,
+            )
+            return
+        conversation = await UcConversation.find(self.db, message.conversation_id)
+        if conversation is None:
+            return
+        logger.info(
+            "rc_sms_incoming_resumed", inbox_id=record_inbox.id, message_id=message.id
+        )
+        await self._finish(message, conversation, contact, record_inbox, from_phone)
+
+    async def _finish(
+        self,
+        message: UcMessage,
+        conversation: UcConversation,
+        contact,
+        record_inbox: UcInbox,
+        from_phone: str,
+    ) -> None:
+        message_id = message.id
+
+        async def record_usage() -> None:
+            await track_sms_incoming(
+                self.db,
+                carrier_id=record_inbox.carrier_id,
+                transport_inbox=self.inbox,
+                inbox_id=record_inbox.id,
+                message_id=message_id,
+            )
+
+        async def dispatch_events(facts: IngestFacts) -> None:
+            await self._dispatch_events(
+                conversation=conversation,
+                record_inbox=record_inbox,
+                message=message,
+                contact=contact,
+                from_phone=from_phone,
+                facts=facts,
+            )
+
+        await finish_ingest(
+            self.db,
+            message_id,
+            record_usage=record_usage,
+            dispatch_events=dispatch_events,
         )
 
     async def _set_contact(self, phone_number: str, name: str | None):
@@ -184,6 +263,10 @@ class RingCentralSmsIncomingService:
         )
 
     async def _ensure_channel_phone(self, phone_number: str) -> None:
+        # First messages from one sender arrive together; one record each.
+        await uc_advisory_xact_lock(
+            self.db, channel_lock_key("phone", self.inbox.id, phone_number)
+        )
         result = await self.db.exec(
             select(ChannelPhone).where(
                 ChannelPhone.inbox_id == self.inbox.id,
@@ -242,12 +325,11 @@ class RingCentralSmsIncomingService:
         message,
         contact,
         from_phone: str,
-        content: str | None,
-        content_attributes: dict[str, Any],
-        created: bool,
+        facts: IngestFacts,
     ) -> None:
-        preview_source = content or (
-            "[Media]" if content_attributes.get("attachments") else ""
+        attrs = message.content_attributes or {}
+        preview_source = message.content or (
+            "[Media]" if attrs.get("attachments") else ""
         )
         content_preview = (
             preview_source[:140] + "…" if len(preview_source) > 140 else preview_source
@@ -269,21 +351,10 @@ class RingCentralSmsIncomingService:
             "contact_name": contact.name,
             "contact_identifier": from_phone,
             "content_preview": content_preview,
-            "event": UcEventType.MESSAGE_CREATED.value,
         }
-        await self.dispatcher.dispatch(UcEventType.MESSAGE_CREATED, event_payload)
-
-        if created:
-            event_payload["event"] = UcEventType.CONVERSATION_CREATED.value
-            await self.dispatcher.dispatch(
-                UcEventType.CONVERSATION_CREATED, event_payload
-            )
-
-        await self.dispatcher.dispatch(
-            UcEventType.INBOX_UPDATED,
-            {
-                "carrier_id": conversation.carrier_id,
-                "inbox_id": record_inbox.id,
-                "event": UcEventType.INBOX_UPDATED.value,
-            },
+        await dispatch_inbound_events(
+            self.dispatcher,
+            event_payload,
+            facts,
+            conversation_status=conversation.status,
         )

@@ -10,6 +10,10 @@ from src.services.unifiedchat_service.contact_resolver import (
     normalize_email,
     normalize_phone,
 )
+from src.services.unifiedchat_service.ingest_locks import (
+    contact_lock_key,
+    uc_advisory_xact_lock,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -52,20 +56,27 @@ class ContactInboxBuilder:
         avatar_url: str | None = None,
         additional_attributes: dict | None = None,
     ) -> tuple[UcContact, UcContactInbox]:
-        """Return (contact, contact_inbox), creating if necessary."""
-        # Try existing contact_inbox first
-        result = await self.db.exec(
-            select(UcContactInbox).where(
-                UcContactInbox.inbox_id == self.inbox_id,
-                UcContactInbox.source_id == self.source_id,
-            )
+        """Return (contact, contact_inbox), creating if necessary.
+
+        A sender's first two messages can be ingested at once, so the lookup
+        is repeated under a lock before anything is created, and the contact
+        and its link commit together: committed apart, the second worker could
+        find the contact by phone before its link existed and add a second
+        link, or find neither and add a second contact.
+        """
+        found = await self._find_linked()
+        if found:
+            return found
+
+        await uc_advisory_xact_lock(
+            self.db, contact_lock_key(self.inbox_id, self.source_id)
         )
-        contact_inbox = result.first()
-        if contact_inbox:
-            contact = await UcContact.find(self.db, contact_inbox.contact_id)
-            if contact:
-                await self._link_driver(contact)
-                return contact, contact_inbox
+        found = await self._find_linked()
+        if found:
+            # Nothing to insert: end the transaction so the lock is not held
+            # until the caller's next commit.
+            await self.db.commit()
+            return found
 
         norm_email = normalize_email(email)
         norm_phone = normalize_phone(phone_number)
@@ -79,7 +90,8 @@ class ContactInboxBuilder:
             global_lookup=self.carrier_id is None,
         )
 
-        if not contact:
+        contact_created = contact is None
+        if contact is None:
             contact = UcContact(
                 carrier_id=self.carrier_id,
                 name=name,
@@ -91,28 +103,51 @@ class ContactInboxBuilder:
                 additional_attributes=additional_attributes or {},
                 is_guest=self.carrier_id is None,
             )
-            await contact.save(self.db)
-            logger.info(
-                "contact_created",
-                contact_id=contact.id,
-                is_guest=contact.is_guest,
-            )
+            self.db.add(contact)
+            await self.db.flush()
 
-        await self._link_driver(contact)
+        driver_linked = await self._match_driver(contact)
 
-        # Create contact_inbox link
         contact_inbox = UcContactInbox(
             contact_id=contact.id,
             inbox_id=self.inbox_id,
             source_id=self.source_id,
         )
+        # One commit for the contact, its driver link and its inbox link —
+        # which also ends the transaction holding the lock.
         await contact_inbox.save(self.db)
+        await self.db.refresh(contact)
+
+        if contact_created:
+            logger.info(
+                "contact_created",
+                contact_id=contact.id,
+                is_guest=contact.is_guest,
+            )
+        if driver_linked:
+            self._log_driver_link(contact)
         logger.info(
             "contact_inbox_created",
             contact_id=contact.id,
             inbox_id=self.inbox_id,
         )
 
+        return contact, contact_inbox
+
+    async def _find_linked(self) -> tuple[UcContact, UcContactInbox] | None:
+        result = await self.db.exec(
+            select(UcContactInbox).where(
+                UcContactInbox.inbox_id == self.inbox_id,
+                UcContactInbox.source_id == self.source_id,
+            )
+        )
+        contact_inbox = result.first()
+        if contact_inbox is None:
+            return None
+        contact = await UcContact.find(self.db, contact_inbox.contact_id)
+        if contact is None:
+            return None
+        await self._link_driver(contact)
         return contact, contact_inbox
 
     async def _link_driver(self, contact: UcContact) -> None:
@@ -123,6 +158,13 @@ class ContactInboxBuilder:
         consumer of ``contact.driver_id`` — AI conversation analysis, call
         summary actions, the driver/candidate contact filters — silently sees
         no driver.
+        """
+        if await self._match_driver(contact):
+            await contact.save(self.db)
+            self._log_driver_link(contact)
+
+    async def _match_driver(self, contact: UcContact) -> bool:
+        """Set the driver link on ``contact`` without saving; True if it changed.
 
         Only ever fills a NULL link: an operator's explicit assignment is not
         second-guessed by a phone match. ``contact.carrier_id`` wins over the
@@ -130,25 +172,31 @@ class ContactInboxBuilder:
         platform primary inbox resolves against its real carrier's drivers.
         """
         if contact.driver_id is not None or not contact.phone_number:
-            return
+            return False
         carrier_id = (
             contact.carrier_id if contact.carrier_id is not None else self.carrier_id
         )
         if carrier_id is None:
-            return
+            return False
 
         driver = await find_driver_for_phone(
             self.db, carrier_id=carrier_id, phone_number=contact.phone_number
         )
         if driver is None or driver.id is None:
-            return
+            return False
 
         contact.driver_id = driver.id
         contact.is_guest = False
-        await contact.save(self.db)
+        return True
+
+    def _log_driver_link(self, contact: UcContact) -> None:
         logger.info(
             "contact_driver_linked",
             contact_id=contact.id,
-            driver_id=driver.id,
-            carrier_id=carrier_id,
+            driver_id=contact.driver_id,
+            carrier_id=(
+                contact.carrier_id
+                if contact.carrier_id is not None
+                else self.carrier_id
+            ),
         )

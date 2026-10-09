@@ -22,6 +22,7 @@ from src.services.unifiedchat_service.telegram.incoming import (
     PreparedMessage,
     TelegramIncomingMessageService,
 )
+from tests.fakes import ingest_on_mocked_session
 
 
 def make_conversation(
@@ -55,6 +56,7 @@ def mock_db() -> AsyncMock:
     result = MagicMock()
     result.first.return_value = None
     db.exec = AsyncMock(return_value=result)
+    db.add = MagicMock()  # Session.add is synchronous
     return db
 
 
@@ -227,16 +229,15 @@ class TestTelegramProcessConversationRouting:
         assert conv.additional_attributes["telegram_chat_id"] == "group_999"
         conv.save.assert_awaited()
 
-    async def test_ignores_archived_conversation(self):
+    async def test_a_message_into_an_archived_conversation_is_stored(self):
         dispatcher = mock_dispatcher()
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100)
         conv = make_conversation(status=ConversationStatus.archived)
 
-        create_msg = AsyncMock()
-
         with (
+            ingest_on_mocked_session(make_message()) as create_msg,
             patch.object(
                 ContactInboxBuilder,
                 "find_or_create",
@@ -255,13 +256,15 @@ class TestTelegramProcessConversationRouting:
             await svc.process(
                 {
                     "from": {"id": 1, "first_name": "A"},
-                    "text": "ignored",
+                    "text": "still here",
                     "message_id": 3,
                 }
             )
 
-        create_msg.assert_not_called()
-        dispatcher.dispatch.assert_not_called()
+        create_msg.assert_awaited_once()
+        assert create_msg.await_args.kwargs["content"] == "still here"
+        event_types = [c.args[0] for c in dispatcher.dispatch.await_args_list]
+        assert UcEventType.MESSAGE_CREATED in event_types
 
 
 class TestTelegramProcessMessageAttributes:
@@ -499,7 +502,6 @@ class TestTelegramProcessMessageAttributes:
         """A group sender linked to a staff user is added as a member."""
         db = mock_db()
         staff = MagicMock(id=42)
-        db.exec.return_value.first.return_value = staff
         svc = _service(
             chat_id="g1",
             chat_type="supergroup",
@@ -532,6 +534,12 @@ class TestTelegramProcessMessageAttributes:
                 "src.services.unifiedchat_service.telegram.incoming.add_member",
                 new_callable=AsyncMock,
             ) as mock_add,
+            patch(
+                "src.services.unifiedchat_service.telegram.incoming.user_service"
+                ".find_by_telegram_id",
+                new_callable=AsyncMock,
+                return_value=staff,
+            ),
         ):
             await svc.process(
                 {
@@ -600,6 +608,7 @@ class TestTelegramProcessEventDispatch:
         msg = make_message()
 
         with (
+            ingest_on_mocked_session(msg) as create_msg,
             patch.object(
                 ContactInboxBuilder,
                 "find_or_create",
@@ -612,9 +621,7 @@ class TestTelegramProcessEventDispatch:
                 new_callable=AsyncMock,
                 return_value=(conv, True),
             ),
-            patch.object(
-                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
-            ),
+            patch.object(MessageBuilder, "create", create_msg),
             patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
         ):
             await svc.process(
@@ -639,6 +646,7 @@ class TestTelegramProcessEventDispatch:
         msg = make_message()
 
         with (
+            ingest_on_mocked_session(msg) as create_msg,
             patch.object(
                 ContactInboxBuilder,
                 "find_or_create",
@@ -651,9 +659,7 @@ class TestTelegramProcessEventDispatch:
                 new_callable=AsyncMock,
                 return_value=(conv, False),
             ),
-            patch.object(
-                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
-            ),
+            patch.object(MessageBuilder, "create", create_msg),
             patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
         ):
             await svc.process(

@@ -17,6 +17,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.sms.incoming import SmsIncomingMessageService
+from tests.fakes import ingest_on_mocked_session
 
 
 def make_conversation(
@@ -38,8 +39,12 @@ def make_message() -> MagicMock:
 
 
 def mock_db() -> AsyncMock:
+    """A session whose queries find nothing — no earlier copy of the message."""
     db = AsyncMock()
-    db.exec = AsyncMock()
+    result = MagicMock()
+    result.first.return_value = None
+    db.exec = AsyncMock(return_value=result)
+    db.add = MagicMock()  # Session.add is synchronous
     return db
 
 
@@ -107,15 +112,15 @@ class TestSmsIncomingContactResolution:
 
 
 class TestSmsIncomingArchivedConversation:
-    async def test_ignores_archived_conversation(self):
+    async def test_a_reply_into_an_archived_conversation_is_stored(self):
         dispatcher = mock_dispatcher()
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100, name=None)
         conv = make_conversation(status=ConversationStatus.archived)
-        create_msg = AsyncMock()
 
         with (
+            ingest_on_mocked_session(make_message()) as create_msg,
             patch.object(
                 ContactInboxBuilder,
                 "find_or_create",
@@ -135,12 +140,14 @@ class TestSmsIncomingArchivedConversation:
                 {
                     "MessageSid": "SMabc",
                     "From": "+15551234567",
-                    "Body": "ignored",
+                    "Body": "still there?",
                 }
             )
 
-        create_msg.assert_not_called()
-        dispatcher.dispatch.assert_not_called()
+        create_msg.assert_awaited_once()
+        assert create_msg.await_args.kwargs["content"] == "still there?"
+        events = [call.args[0] for call in dispatcher.dispatch.await_args_list]
+        assert UcEventType.MESSAGE_CREATED in events
 
 
 class TestSmsIncomingMessagePersistence:
@@ -265,6 +272,7 @@ class TestSmsIncomingEventDispatch:
         msg = make_message()
 
         with (
+            ingest_on_mocked_session(msg) as create_msg,
             patch.object(
                 ContactInboxBuilder,
                 "find_or_create",
@@ -277,9 +285,7 @@ class TestSmsIncomingEventDispatch:
                 new_callable=AsyncMock,
                 return_value=(conv, True),
             ),
-            patch.object(
-                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
-            ),
+            patch.object(MessageBuilder, "create", create_msg),
             patch.object(svc, "_ensure_channel_phone", new_callable=AsyncMock),
         ):
             await svc.process(
@@ -304,6 +310,7 @@ class TestSmsIncomingEventDispatch:
         msg = make_message()
 
         with (
+            ingest_on_mocked_session(msg) as create_msg,
             patch.object(
                 ContactInboxBuilder,
                 "find_or_create",
@@ -316,9 +323,7 @@ class TestSmsIncomingEventDispatch:
                 new_callable=AsyncMock,
                 return_value=(conv, False),
             ),
-            patch.object(
-                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
-            ),
+            patch.object(MessageBuilder, "create", create_msg),
             patch.object(svc, "_ensure_channel_phone", new_callable=AsyncMock),
         ):
             await svc.process(

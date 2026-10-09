@@ -4,15 +4,19 @@ import httpx
 import structlog
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
-from fleetmule_core.models.uc_conversation import ConversationStatus
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox
-from fleetmule_core.models.uc_message import ChannelType, ContentType
+from fleetmule_core.models.uc_message import (
+    ChannelType,
+    ContentType,
+    MessageType,
+    UcMessage,
+)
 from fleetmule_core.services import user_service
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
-from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
     ContactInboxBuilder,
 )
@@ -22,9 +26,22 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.conversation_member_service import add_member
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
+from src.services.unifiedchat_service.ingest_completion import (
+    IngestFacts,
+    dispatch_inbound_events,
+    finish_ingest,
+    owes_steps,
+    pending_attributes,
+)
+from src.services.unifiedchat_service.ingest_locks import (
+    channel_lock_key,
+    message_lock_key,
+    uc_advisory_xact_lock,
+)
 from src.services.unifiedchat_service.telegram.rich_message import (
     rich_message_to_text,
 )
+from src.services.unifiedchat_service.telegram.update import select_chat_messages
 from src.settings import settings as uc_settings
 
 logger = structlog.get_logger(__name__)
@@ -123,6 +140,13 @@ class TelegramIncomingMessageService:
 
         record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
 
+        message_id = str(message_data.get("message_id", ""))
+        if message_id:
+            existing = await self._find_ingested(record_inbox, message_id)
+            if existing is not None:
+                await self._redelivered(existing, contact, record_inbox, sender)
+                return
+
         # Step 2: find or create conversation
         # For groups, key the conversation by the group chat_id so all
         # members' messages land in the same conversation thread.
@@ -132,13 +156,18 @@ class TelegramIncomingMessageService:
             identifier=self.chat_id if self.is_group else None,
         )
 
-        if not created and conversation.status == ConversationStatus.archived:
-            logger.info(
-                "telegram_message_ignored_archived_conversation",
-                conversation_id=conversation.id,
-                chat_id=self.chat_id,
-            )
-            return
+        # A group's conversation is found by its chat id, and a lock-to-single
+        # inbox's by its contact, whatever their status. One the operator
+        # archived is reopened by the new message rather than the message
+        # being dropped.
+        facts = IngestFacts(
+            conversation_created=created,
+            reopened_from=(
+                ConversationStatus.archived
+                if not created and conversation.status == ConversationStatus.archived
+                else None
+            ),
+        )
 
         # Store group chat metadata on conversation columns
         if self.is_group and created:
@@ -154,18 +183,11 @@ class TelegramIncomingMessageService:
         await self._ensure_channel_telegram()
 
         # Step 4: create message
-        message_id = str(message_data.get("message_id", ""))
-
         # For group chats, resolve sender name and store extra info
         # in content_attributes for reference.
-        sender_name: str | None = None
+        sender_name = self._sender_name(sender)
         content_attributes: dict = {}
         if self.is_group:
-            sender_name_parts = [
-                sender.get("first_name", ""),
-                sender.get("last_name", ""),
-            ]
-            sender_name = " ".join(p for p in sender_name_parts if p) or None
             content_attributes["sender_username"] = sender.get("username")
             content_attributes["sender_telegram_id"] = sender_id_str
 
@@ -211,6 +233,16 @@ class TelegramIncomingMessageService:
                 "is_manual": quote_data.get("is_manual", False),
             }
 
+        if message_id:
+            await uc_advisory_xact_lock(
+                self.db,
+                message_lock_key(record_inbox.id, f"tg:{self.chat_id}:{message_id}"),
+            )
+            existing = await self._find_ingested(record_inbox, message_id)
+            if existing is not None:
+                await self._redelivered(existing, contact, record_inbox, sender)
+                return
+
         builder = MessageBuilder(
             db=self.db,
             conversation_id=conversation.id,
@@ -223,9 +255,65 @@ class TelegramIncomingMessageService:
             source_id=message_id,
             contact_id=contact.id,
             channel_type=ChannelType.telegram,
-            content_attributes=content_attributes,
+            content_attributes={**content_attributes, **pending_attributes(facts)},
             sender_name=sender_name,
         )
+
+        await self._finish(message, conversation, contact, record_inbox, sender)
+
+    async def _find_ingested(
+        self, record_inbox: UcInbox, message_id: str
+    ) -> UcMessage | None:
+        """The message this inbox already stored for this chat's ``message_id``."""
+        result = await self.db.exec(
+            select_chat_messages(message_id, self.chat_id)
+            .where(
+                UcMessage.inbox_id == record_inbox.id,
+                UcMessage.message_type == MessageType.incoming,
+            )
+            .order_by(UcMessage.id)
+            .limit(1)
+        )
+        return result.first()
+
+    async def _redelivered(
+        self, message: UcMessage, contact, record_inbox: UcInbox, sender: dict
+    ) -> None:
+        """Handle a message this inbox already stored: finish it, or skip it."""
+        if not owes_steps(message):
+            logger.info(
+                "telegram_message_duplicate_skipped",
+                inbox_id=record_inbox.id,
+                message_id=message.id,
+            )
+            return
+        conversation = await UcConversation.find(self.db, message.conversation_id)
+        if conversation is None:
+            return
+        logger.info(
+            "telegram_message_resumed", inbox_id=record_inbox.id, message_id=message.id
+        )
+        await self._finish(message, conversation, contact, record_inbox, sender)
+
+    def _sender_name(self, sender: dict) -> str | None:
+        if not self.is_group:
+            return None
+        sender_name_parts = [
+            sender.get("first_name", ""),
+            sender.get("last_name", ""),
+        ]
+        return " ".join(p for p in sender_name_parts if p) or None
+
+    async def _finish(
+        self,
+        message: UcMessage,
+        conversation: UcConversation,
+        contact,
+        record_inbox: UcInbox,
+        sender: dict,
+    ) -> None:
+        message_id = message.id
+        sender_id_str = str(sender["id"])
 
         # Group/supergroup: if the Telegram sender is a linked staff user
         # (their telegram_chat_id matches the sender's Telegram user id),
@@ -240,7 +328,34 @@ class TelegramIncomingMessageService:
             if staff_user is not None:
                 await add_member(self.db, conversation.id, staff_user.id)
 
-        # Step 5: dispatch events
+        async def record_usage() -> None:
+            # Telegram costs the platform nothing per message.
+            return None
+
+        async def dispatch_events(facts: IngestFacts) -> None:
+            await self._dispatch_events(
+                message, conversation, contact, record_inbox, sender, facts
+            )
+
+        await finish_ingest(
+            self.db,
+            message_id,
+            record_usage=record_usage,
+            dispatch_events=dispatch_events,
+        )
+
+    async def _dispatch_events(
+        self,
+        message: UcMessage,
+        conversation: UcConversation,
+        contact,
+        record_inbox: UcInbox,
+        sender: dict,
+        facts: IngestFacts,
+    ) -> None:
+        content = message.content
+        content_attributes = message.content_attributes or {}
+        sender_name = self._sender_name(sender)
         attachments = content_attributes.get("attachments")
         if content:
             preview_source = content
@@ -250,7 +365,7 @@ class TelegramIncomingMessageService:
             )
             label = "photos" if all_images else "items"
             preview_source = f"[Album: {len(attachments)} {label}]"
-        elif base_attrs:
+        elif "telegram_file_id" in content_attributes:
             preview_source = "[Media]"
         else:
             preview_source = ""
@@ -270,7 +385,7 @@ class TelegramIncomingMessageService:
         else:
             sender_username = sender.get("username")
             contact_identifier = (
-                f"@{sender_username}" if sender_username else sender_id_str
+                f"@{sender_username}" if sender_username else str(sender["id"])
             )
         carrier_name: str | None = None
         if conversation.carrier_id is not None:
@@ -288,21 +403,12 @@ class TelegramIncomingMessageService:
             "contact_name": contact_display_name,
             "contact_identifier": contact_identifier,
             "content_preview": content_preview,
-            "event": UcEventType.MESSAGE_CREATED.value,
         }
-        await self.dispatcher.dispatch(UcEventType.MESSAGE_CREATED, payload)
-
-        if created:
-            payload["event"] = UcEventType.CONVERSATION_CREATED.value
-            await self.dispatcher.dispatch(UcEventType.CONVERSATION_CREATED, payload)
-
-        await self.dispatcher.dispatch(
-            UcEventType.INBOX_UPDATED,
-            {
-                "carrier_id": conversation.carrier_id,
-                "inbox_id": record_inbox.id,
-                "event": UcEventType.INBOX_UPDATED.value,
-            },
+        await dispatch_inbound_events(
+            self.dispatcher,
+            payload,
+            facts,
+            conversation_status=conversation.status,
         )
 
     async def _set_contact(self, sender: dict, telegram_id: str, source_id: str):
@@ -362,6 +468,9 @@ class TelegramIncomingMessageService:
 
     async def _ensure_channel_telegram(self):
         """Create or update the ChannelTelegram record for this chat."""
+        # A chat's first messages arrive together, and ``chat_id`` is unique:
+        # unlocked, the second insert fails the whole delivery.
+        await uc_advisory_xact_lock(self.db, channel_lock_key("telegram", self.chat_id))
         result = await self.db.exec(
             select(ChannelTelegram).where(
                 ChannelTelegram.chat_id == self.chat_id,

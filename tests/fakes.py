@@ -126,3 +126,30 @@ def signed_in_to_mcp(claims: dict[str, Any]) -> Iterator[None]:
         yield
     finally:
         auth_context_var.reset(reset)
+
+
+@contextmanager
+def ingest_on_mocked_session(message: Any) -> Iterator[Any]:
+    """Run inbound ingest against a mocked session, finishing ``message``.
+
+    ``finish_ingest`` re-reads the stored message under a row lock before each
+    step it owes; a mocked session has no row to return. Yields a
+    ``MessageBuilder.create`` double that stores the attributes it is given on
+    ``message`` — including the steps it is created owing — and the re-read
+    returns that same ``message``, so the steps run as they would on a real
+    row. Patch ``MessageBuilder.create`` with the double.
+    """
+    from unittest.mock import AsyncMock, patch
+
+    async def _create(**kwargs):
+        message.content_attributes = dict(kwargs.get("content_attributes") or {})
+        return message
+
+    async def _lock(_db, _message_id):
+        return message
+
+    with patch(
+        "src.services.unifiedchat_service.ingest_completion._lock",
+        AsyncMock(side_effect=_lock),
+    ):
+        yield AsyncMock(side_effect=_create)

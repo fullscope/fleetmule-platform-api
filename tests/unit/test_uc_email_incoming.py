@@ -22,6 +22,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.email.incoming import IncomingEmailService
+from tests.fakes import ingest_on_mocked_session
 
 
 def make_conversation(carrier_id: int | None = None) -> MagicMock:
@@ -51,8 +52,11 @@ def mock_db(already_ingested: bool = False) -> AsyncMock:
     """
     db = AsyncMock()
     result = MagicMock()
-    result.first.return_value = 99 if already_ingested else None
+    stored = make_message()
+    stored.content_attributes = {}
+    result.first.return_value = stored if already_ingested else None
     db.exec = AsyncMock(return_value=result)
+    db.add = MagicMock()  # Session.add is synchronous
     return db
 
 
@@ -192,6 +196,7 @@ class TestIncomingEmailService:
         msg = make_message()
 
         with (
+            ingest_on_mocked_session(msg) as create_msg,
             patch.object(
                 ContactInboxBuilder,
                 "find_or_create",
@@ -204,9 +209,7 @@ class TestIncomingEmailService:
                 new_callable=AsyncMock,
                 return_value=(conv, False),
             ),
-            patch.object(
-                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
-            ),
+            patch.object(MessageBuilder, "create", create_msg),
         ):
             await svc.process(
                 {"from_address": "who@test.com", "message_id": "m1", "body_text": "hi"}
@@ -226,6 +229,7 @@ class TestIncomingEmailService:
         msg = make_message()
 
         with (
+            ingest_on_mocked_session(msg) as create_msg,
             patch.object(
                 ContactInboxBuilder,
                 "find_or_create",
@@ -238,9 +242,7 @@ class TestIncomingEmailService:
                 new_callable=AsyncMock,
                 return_value=(conv, True),
             ),
-            patch.object(
-                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
-            ),
+            patch.object(MessageBuilder, "create", create_msg),
         ):
             await svc.process(
                 {"from_address": "who@test.com", "message_id": "m1", "body_text": "hi"}

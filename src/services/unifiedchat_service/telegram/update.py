@@ -13,6 +13,34 @@ from src.services.unifiedchat_service.telegram.rich_message import (
 logger = structlog.get_logger(__name__)
 
 
+def select_chat_messages(source_id: str, chat_id: str):
+    """Select the stored Telegram messages with ``source_id`` in ``chat_id``.
+
+    A Telegram message_id is unique only within its chat — every chat counts
+    from 1 — so a message is matched on the chat as well, or it lands on
+    whichever conversation holds the same number. The chat a conversation
+    belongs to is the one ``SendTelegramService`` sends to: its
+    ``telegram_chat_id`` attribute, else its contact's telegram_id.
+    """
+    conversation_chat_id = func.coalesce(
+        func.nullif(
+            UcConversation.additional_attributes["telegram_chat_id"].as_string(),
+            "",
+        ),
+        UcContact.telegram_id,
+    )
+    return (
+        select(UcMessage)
+        .join(UcConversation, UcConversation.id == UcMessage.conversation_id)
+        .outerjoin(UcContact, UcContact.id == UcConversation.contact_id)
+        .where(
+            UcMessage.source_id == source_id,
+            UcMessage.channel_type == ChannelType.telegram,
+            conversation_chat_id == chat_id,
+        )
+    )
+
+
 class TelegramUpdateMessageService:
     """Handle edited Telegram messages."""
 
@@ -29,28 +57,7 @@ class TelegramUpdateMessageService:
         if not message_id or not chat_id or not new_text:
             return
 
-        # A Telegram message_id is unique only within its chat — every chat
-        # counts from 1 — so the edit is matched on the chat as well, or it
-        # lands on whichever conversation holds the same number. The chat a
-        # conversation belongs to is the one ``SendTelegramService`` sends to:
-        # its ``telegram_chat_id`` attribute, else its contact's telegram_id.
-        conversation_chat_id = func.coalesce(
-            func.nullif(
-                UcConversation.additional_attributes["telegram_chat_id"].as_string(),
-                "",
-            ),
-            UcContact.telegram_id,
-        )
-        result = await self.db.exec(
-            select(UcMessage)
-            .join(UcConversation, UcConversation.id == UcMessage.conversation_id)
-            .outerjoin(UcContact, UcContact.id == UcConversation.contact_id)
-            .where(
-                UcMessage.source_id == message_id,
-                UcMessage.channel_type == ChannelType.telegram,
-                conversation_chat_id == chat_id,
-            )
-        )
+        result = await self.db.exec(select_chat_messages(message_id, chat_id))
         # More than one row is the same Telegram message recorded twice (a
         # redelivered webhook), so each copy takes the edit.
         messages = result.all()

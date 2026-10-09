@@ -18,6 +18,39 @@ def mock_db() -> AsyncMock:
     return db
 
 
+_LOCK = "src.services.unifiedchat_service.builders.contact_inbox_builder.uc_advisory_xact_lock"
+
+
+class TestContactInboxBuilderUnderConcurrency:
+    async def test_a_link_created_while_waiting_for_the_lock_ends_the_transaction(
+        self,
+    ):
+        # The second look finds the other worker's link: nothing is inserted,
+        # and the lock is released now rather than at the caller's next commit.
+        db = mock_db()
+        contact = MagicMock(spec=UcContact)
+        contact.id = 100
+        contact.driver_id = 5
+        contact_inbox = MagicMock(spec=UcContactInbox)
+        contact_inbox.contact_id = 100
+        nothing = MagicMock()
+        nothing.first.return_value = None
+        linked = MagicMock()
+        linked.first.return_value = contact_inbox
+        db.exec.side_effect = [nothing, linked]
+
+        with (
+            patch(_LOCK, new_callable=AsyncMock) as lock,
+            patch.object(UcContact, "find", return_value=contact),
+        ):
+            builder = ContactInboxBuilder(db=db, inbox_id=10, source_id="src1")
+            c, ci = await builder.find_or_create(name="Test")
+
+        assert (c, ci) == (contact, contact_inbox)
+        lock.assert_awaited_once()
+        db.commit.assert_awaited_once()
+
+
 class TestContactInboxBuilderFindOrCreate:
     async def test_returns_existing_contact_inbox(self):
         db = mock_db()
@@ -51,7 +84,7 @@ class TestContactInboxBuilderFindOrCreate:
         email_result = MagicMock()
         email_result.first.return_value = None
 
-        db.exec.side_effect = [ci_result, id_result, email_result]
+        db.exec.side_effect = [ci_result, ci_result, id_result, email_result]
 
         with patch.object(UcContact, "save", new_callable=AsyncMock):
             with patch.object(UcContactInbox, "save", new_callable=AsyncMock):
@@ -81,7 +114,7 @@ class TestContactInboxBuilderFindOrCreate:
         id_result = MagicMock()
         id_result.first.return_value = existing_contact
 
-        db.exec.side_effect = [ci_result, id_result]
+        db.exec.side_effect = [ci_result, ci_result, id_result]
 
         with patch.object(UcContactInbox, "save", new_callable=AsyncMock):
             builder = ContactInboxBuilder(db=db, inbox_id=10, source_id="src1")
@@ -102,7 +135,7 @@ class TestContactInboxBuilderFindOrCreate:
         email_result = MagicMock()
         email_result.first.return_value = existing_contact
 
-        db.exec.side_effect = [ci_result, email_result]
+        db.exec.side_effect = [ci_result, ci_result, email_result]
 
         with patch.object(UcContactInbox, "save", new_callable=AsyncMock):
             builder = ContactInboxBuilder(db=db, inbox_id=10, source_id="src1")
@@ -122,7 +155,7 @@ class TestContactInboxBuilderFindOrCreate:
         phone_result = MagicMock()
         phone_result.first.return_value = existing_contact
 
-        db.exec.side_effect = [ci_result, phone_result]
+        db.exec.side_effect = [ci_result, ci_result, phone_result]
 
         with patch.object(UcContactInbox, "save", new_callable=AsyncMock):
             builder = ContactInboxBuilder(db=db, inbox_id=10, source_id="src1")
@@ -147,7 +180,7 @@ class TestContactInboxBuilderFindOrCreate:
         email_result = MagicMock()
         email_result.first.return_value = None
 
-        db.exec.side_effect = [ci_result, id_result, email_result]
+        db.exec.side_effect = [ci_result, ci_result, id_result, email_result]
 
         with patch.object(UcContact, "find", return_value=None):
             with patch.object(UcContact, "save", new_callable=AsyncMock):

@@ -85,7 +85,7 @@ class TestConversationBuilderFindOrCreate:
         display_result = MagicMock()
         display_result.one.return_value = 4  # next will be 5
 
-        db.exec.side_effect = [find_result, display_result]
+        db.exec.side_effect = [find_result, find_result, display_result]
 
         with patch.object(UcConversation, "save", new_callable=AsyncMock) as mock_save:
             builder = ConversationBuilder(
@@ -114,7 +114,7 @@ class TestConversationBuilderFindOrCreate:
         display_result = MagicMock()
         display_result.one.return_value = 0  # coalesce(max, 0)
 
-        db.exec.side_effect = [find_result, display_result]
+        db.exec.side_effect = [find_result, find_result, display_result]
 
         with patch.object(UcConversation, "save", new_callable=AsyncMock):
             builder = ConversationBuilder(db=db, inbox_id=10, contact_id=20)
@@ -149,10 +149,76 @@ class TestConversationBuilderFindOrCreate:
         display_result = MagicMock()
         display_result.one.return_value = 0
 
-        db.exec.side_effect = [find_result, display_result]
+        db.exec.side_effect = [find_result, find_result, display_result]
 
         with patch.object(UcConversation, "save", new_callable=AsyncMock):
             builder = ConversationBuilder(db=db, inbox_id=10, contact_id=20)
             conv, _ = await builder.find_or_create()
 
         assert conv.additional_attributes == {}
+
+
+_LOCK = "src.services.unifiedchat_service.builders.conversation_builder.uc_advisory_xact_lock"
+
+
+class TestConversationBuilderUnderConcurrency:
+    async def test_a_conversation_created_while_waiting_for_the_lock_is_reused(self):
+        # Worker B looks, finds nothing, then waits on the lock while worker A
+        # creates the conversation. B must find A's row on its second look
+        # instead of creating a second conversation.
+        db = mock_db()
+        nothing = MagicMock()
+        nothing.first.return_value = None
+        created_by_other = MagicMock()
+        created_by_other.first.return_value = make_conversation(id=77)
+        db.exec.side_effect = [nothing, created_by_other]
+
+        with (
+            patch(_LOCK, new_callable=AsyncMock) as lock,
+            patch.object(UcConversation, "save", new_callable=AsyncMock) as save,
+        ):
+            builder = ConversationBuilder(db=db, inbox_id=10, contact_id=20)
+            conv, created = await builder.find_or_create()
+
+        assert (conv.id, created) == (77, False)
+        save.assert_not_awaited()
+        assert [c.args[1] for c in lock.await_args_list] == ["uc:conv:10:contact:20"]
+        # The lock is released by ending the transaction here, not left held
+        # until the caller's next commit — after a provider call on send paths.
+        db.commit.assert_awaited_once()
+
+    async def test_a_conversation_found_without_the_lock_ends_no_transaction(self):
+        db = mock_db()
+        found = MagicMock()
+        found.first.return_value = make_conversation(id=77)
+        db.exec.side_effect = [found]
+
+        with patch(_LOCK, new_callable=AsyncMock) as lock:
+            builder = ConversationBuilder(db=db, inbox_id=10, contact_id=20)
+            conv, created = await builder.find_or_create()
+
+        assert (conv.id, created) == (77, False)
+        lock.assert_not_awaited()
+        db.commit.assert_not_awaited()
+
+    async def test_create_takes_the_conversation_lock_then_the_display_id_lock(self):
+        db = mock_db()
+        nothing = MagicMock()
+        nothing.first.return_value = None
+        display = MagicMock()
+        display.one.return_value = 4
+        db.exec.side_effect = [nothing, nothing, display]
+
+        with (
+            patch(_LOCK, new_callable=AsyncMock) as lock,
+            patch.object(UcConversation, "save", new_callable=AsyncMock),
+        ):
+            builder = ConversationBuilder(db=db, inbox_id=10, contact_id=20)
+            conv, created = await builder.find_or_create(identifier="-100")
+
+        assert created is True
+        assert conv.display_id == 5
+        assert [c.args[1] for c in lock.await_args_list] == [
+            "uc:conv:10:id:-100",
+            "uc:display_id",
+        ]

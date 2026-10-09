@@ -840,6 +840,25 @@ path is one forgotten check away from the same:
   (`conversation/voice_transcription.py`), for the recordings it fetches and
   for the transcription record it trusts.
 
+### Inbound ingest runs more than once
+
+Providers redeliver and Celery retries, so every inbound path
+(`unifiedchat_service/{sms,ringcentral_sms,telegram,email}/incoming.py`)
+expects to see the same message twice, sometimes at the same moment. Two rules
+follow, and both fail silently when broken:
+
+- **A check-then-insert repeats its check under `uc_advisory_xact_lock`**
+  (`ingest_locks.py`; PostgreSQL only, a no-op on SQLite). The lock is
+  released by the next commit, and `CRUDMixin.save()` commits, so nothing
+  between the lock and the insert may save. The builders and the message
+  insert follow this; a new find-or-create on the path must too.
+- **A new inbound message is created owing its follow-up steps** under
+  `content_attributes["ingest_pending"]` (`ingest_completion.py`). Each step
+  — usage, then events — is crossed off in the commit that does it, and a
+  redelivery finishes whatever is still owed rather than skipping the message
+  as a duplicate. A row without the key is finished. The key is platform-owned
+  and never belongs in `SENDER_CONTENT_ATTRIBUTES`.
+
 ### MCP Server (src/mcp/)
 
 A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's tool-eligible routes as MCP tools via `FastMCP.from_fastapi`. Two auth paths:

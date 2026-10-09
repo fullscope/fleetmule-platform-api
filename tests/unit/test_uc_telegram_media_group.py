@@ -311,8 +311,11 @@ class TestPreparedProcessPath:
     async def test_prepared_creates_image_message_with_attachments(self):
         dispatcher = AsyncMock(spec=UcEventDispatcher)
         dispatcher.dispatch = AsyncMock()
+        # No earlier copy of the album message is stored.
+        db = AsyncMock()
+        db.exec = AsyncMock(return_value=MagicMock(first=MagicMock(return_value=None)))
         svc = TelegramIncomingMessageService(
-            db=AsyncMock(),
+            db=db,
             chat_id="12345",
             chat_type="private",
             chat_title=None,
