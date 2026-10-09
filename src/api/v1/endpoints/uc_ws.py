@@ -182,9 +182,19 @@ async def inbox_ws(websocket: WebSocket):
                 event = {"event": channel, "data": data}
                 await websocket.send_json(event)
         except WebSocketDisconnect:
-            pass
+            return
         except Exception:
             logger.error("ws_reader_error", exc_info=True)
+        # The subscription is gone (Redis dropped it, or it ended) while the
+        # browser is still here; left open, the pinger keeps the socket alive
+        # and the tab silently stops updating. Closing as a server error makes
+        # the client reconnect and refetch. Shutdown cancels this task instead
+        # and never gets here.
+        logger.warning("ws_reader_ended", user_id=user.id)
+        try:
+            await websocket.close(code=1011, reason="Event stream ended")
+        except Exception:
+            logger.debug("ws_close_after_reader_end_failed", exc_info=True)
 
     async def _pinger():
         """Send periodic pings to keep the connection alive."""

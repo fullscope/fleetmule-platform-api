@@ -766,6 +766,45 @@ class TestInboxWs:
         assert event["event"] == UcEventType.CONTACT_UPDATED.value
         assert event["data"]["contact_id"] == 77
 
+    def test_a_dead_event_stream_closes_the_socket_for_a_reconnect(self):
+        """When Redis drops the subscription the socket closes with 1011, so
+        the browser reconnects and refetches instead of sitting on a socket
+        the pinger keeps alive and nothing feeds."""
+        from starlette.websockets import WebSocketDisconnect
+
+        mock_user = _mock_user(user_id=10, role=SystemRoleEnum.super_admin)
+        event_data = {"carrier_id": 1, "message_id": 1}
+
+        async def _listen():
+            yield {
+                "type": "message",
+                "channel": UcEventType.MESSAGE_CREATED.value,
+                "data": json.dumps(event_data),
+            }
+            raise ConnectionError("Connection closed by server.")
+
+        pubsub = _make_redis_pubsub([])
+        pubsub.listen = _listen
+        app = _build_app(redis=_make_redis(pubsub))
+
+        with (
+            self._settings_patch(),
+            patch(
+                f"{_MODULE}._resolve_ws_user",
+                new=AsyncMock(return_value=(mock_user, {1}, True)),
+            ),
+        ):
+            with TestClient(app, raise_server_exceptions=False) as client:
+                with client.websocket_connect("/ws") as ws:
+                    ws.send_text(json.dumps({"token": _make_token(user_id=10)}))
+                    first = ws.receive_json()
+                    with pytest.raises(WebSocketDisconnect) as closed:
+                        ws.receive_json()
+
+        assert first["data"] == event_data
+        assert closed.value.code == 1011
+        pubsub.close.assert_awaited_once()
+
     def test_channel_bytes_decoded_to_string(self):
         """
         When the Redis channel is bytes (as some redis-py versions return),
