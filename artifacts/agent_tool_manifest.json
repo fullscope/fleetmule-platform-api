@@ -29682,6 +29682,7 @@
           },
           "private": {
             "default": false,
+            "description": "True stores the message as an internal note for the team: it is not sent to the contact.",
             "title": "Private",
             "type": "boolean"
           },
