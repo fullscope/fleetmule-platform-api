@@ -69,6 +69,7 @@ async def resolve_inbox_auth_token(
       caller falls through to the platform settings token.
     """
     from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
+    from src.services.unifiedchat_service.inbox_identifiers import first_inbox_where
 
     candidates: list[str] = []
     for field in ("To", "Called", "From"):
@@ -85,8 +86,7 @@ async def resolve_inbox_auth_token(
         if number in seen:
             continue
         seen.add(number)
-        result = await db.exec(select(UcInbox).where(UcInbox.phone_number == number))
-        inbox = result.first()
+        inbox = await first_inbox_where(db, UcInbox.phone_number == number)
         if not inbox or inbox.type == UcInboxType.primary:
             continue
         return get_phone_credentials(inbox)["twilio_auth_token"] or None

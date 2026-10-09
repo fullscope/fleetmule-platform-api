@@ -25,6 +25,12 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.contact_resolver import phone_column_matches
+from src.services.unifiedchat_service.inbox_identifiers import (
+    InboxIdentifiers,
+    find_identifier_conflict,
+    first_inbox_where,
+    identifiers_of,
+)
 from src.services.unifiedchat_service.providers import sends_from_own_mailbox
 
 logger = structlog.get_logger(__name__)
@@ -84,6 +90,7 @@ async def upsert_primary_inbox(
                 "voice_intelligence_service_sid": voice_intelligence_service_sid,
             }
         inbox = UcInbox(**init_kwargs)
+        await _warn_on_identifier_conflict(db, inbox, before=None)
         db.add(inbox)
         await db.commit()
         await db.refresh(inbox)
@@ -98,6 +105,7 @@ async def upsert_primary_inbox(
         )
         return inbox
 
+    before = identifiers_of(inbox)
     changed: dict[str, object] = {}
     for field, value in derived.items():
         if field in ("type", "carrier_id") or value is not None:
@@ -120,6 +128,7 @@ async def upsert_primary_inbox(
         logger.info("primary_inbox_unchanged", inbox_id=inbox.id)
         return inbox
 
+    await _warn_on_identifier_conflict(db, inbox, before=before)
     await db.commit()
     await db.refresh(inbox)
     logger.info(
@@ -128,6 +137,23 @@ async def upsert_primary_inbox(
         changed_fields=list(changed.keys()),
     )
     return inbox
+
+
+async def _warn_on_identifier_conflict(
+    db: AsyncSession, inbox: UcInbox, *, before: InboxIdentifiers | None
+) -> None:
+    """Log, never refuse, a primary-inbox identifier a carrier inbox holds.
+
+    The primary's number and mailbox come from deploy configuration, and
+    refusing them here would leave the platform without its own channels at
+    startup. Inbound routing hands a shared identifier to the oldest inbox,
+    which for the primary is normally itself.
+    """
+    field = await find_identifier_conflict(db, inbox, before=before)
+    if field is not None:
+        logger.error(
+            "uc_primary_inbox_identifier_conflict", inbox_id=inbox.id, field=field
+        )
 
 
 async def resolve_transport_inbox(
@@ -210,10 +236,7 @@ async def find_inbox_by_phone_number(
         pass
 
     for candidate in candidates:
-        result = await db.exec(
-            select(UcInbox).where(UcInbox.phone_number == candidate).limit(1)
-        )
-        inbox = result.first()
+        inbox = await first_inbox_where(db, UcInbox.phone_number == candidate)
         if inbox is not None:
             return inbox
     return None
