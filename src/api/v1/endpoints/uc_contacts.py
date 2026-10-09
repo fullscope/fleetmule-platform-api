@@ -509,6 +509,44 @@ async def update_contact(
     return contact
 
 
+async def _can_delete_contact(db: AsyncSession, user, carrier_id: int | None) -> bool:
+    """``contacts.delete`` on ``carrier_id``.
+
+    NULL-carrier contacts live in the platform primary inbox and have no
+    carrier role to gate against; only super_admin/admin can reach them (see
+    ``get_uc_carrier_scope().include_null``) and only they may delete them.
+    """
+    if carrier_id is None:
+        return user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    return await has_carrier_permission(db, user, carrier_id, "contacts.delete")
+
+
+async def _assert_can_merge(
+    db: AsyncSession, user, *, source: UcContact, target: UcContact
+) -> None:
+    """Refuse a merge across carriers, or by someone who may not delete.
+
+    The merge moves the source's conversations and messages onto the target,
+    so it stays inside one carrier: a guest (no carrier) may be claimed into
+    a carrier, but a carrier's contact never moves to a guest or to another
+    carrier. It deletes the source, so it needs ``contacts.delete`` on the
+    carrier merged into, as deleting does.
+    """
+    if source.carrier_id is not None and source.carrier_id != target.carrier_id:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Contacts from different carriers cannot be merged",
+        )
+    if not await _can_delete_contact(db, user, target.carrier_id):
+        logger.warning(
+            "rbac.carrier_permission_denied",
+            user_id=user.id,
+            carrier_id=target.carrier_id,
+            permission="contacts.delete",
+        )
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Permission denied")
+
+
 @router.post("/{contact_id}/merge", response_model=ContactMergeResponse)
 async def merge_contacts(
     contact_id: int,
@@ -519,6 +557,10 @@ async def merge_contacts(
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
     """Merge source (guest) contact into target contact.
+
+    Both must belong to the same carrier, or the source be a guest (400
+    otherwise), and the caller needs ``contacts.delete`` on the target's
+    carrier (403).
 
     Semantics:
     - Channel identifiers (email, phone_number, telegram_id,
@@ -556,6 +598,7 @@ async def merge_contacts(
 
     assert_in_uc_scope(carrier_scope, target.carrier_id)
     assert_in_uc_scope(carrier_scope, source.carrier_id)
+    await _assert_can_merge(db, current_user, source=source, target=target)
 
     # Copy missing channel identifiers from source to target so the target
     # keeps its own values but inherits any that were only on the guest.
@@ -824,20 +867,7 @@ async def delete_contact(
         )
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
-    # NULL-carrier contacts live in the platform primary inbox and have no
-    # carrier role to gate against; only super_admin/admin can reach them
-    # (see get_uc_carrier_scope().include_null) and only they may delete.
-    # Otherwise fall back to the carrier-tier `contacts.delete` permission.
-    if contact.carrier_id is None:
-        allowed = current_user.role in (
-            SystemRoleEnum.super_admin,
-            SystemRoleEnum.admin,
-        )
-    else:
-        allowed = await has_carrier_permission(
-            db, current_user, contact.carrier_id, "contacts.delete"
-        )
-    if not allowed:
+    if not await _can_delete_contact(db, current_user, contact.carrier_id):
         logger.warning(
             "rbac.carrier_permission_denied",
             user_id=current_user.id,
