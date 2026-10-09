@@ -5505,6 +5505,7 @@ async def run_psp(
     confirm_license_number: ConfirmLicenseNumber = False,
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check.
+    Refused with 400 until the candidate has signed FCRA and PSP consent.
     Refused with 409 ``license_mismatch`` when the license number ordered on
     differs from the CDL on file: show the user both numbers, and pass
     ``confirm_license_number=true`` only once they confirm that number is right.
@@ -5514,6 +5515,16 @@ async def run_psp(
         raise HTTPException(
             status_code=409,
             detail="PSP has already been run for this candidate and cannot be re-ordered.",
+        )
+
+    # The same consent gate core puts on every MVR order. Read off the flags,
+    # not ``application_consent_status``: a submitted consent form does not
+    # mean either box was ticked.
+    app = await candidate.get_application(db)
+    if not app or not app.fcra_consent or not app.psp_consent:
+        raise HTTPException(
+            status_code=400,
+            detail="FCRA and PSP consents are required before running PSP",
         )
 
     # The order below goes straight to the provider, past core's run_psp, so

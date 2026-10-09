@@ -28312,7 +28312,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/run-psp",
       "risk_tier": "b",
-      "summary": "Initiate a PSP (Pre-Employment Screening Program) check. Refused with 409 ``license_mismatch`` when the license number ordered on differs from the CDL on file: show the user both numbers, and pass ``confirm_license_number=true`` only once they confirm that number is right."
+      "summary": "Initiate a PSP (Pre-Employment Screening Program) check. Refused with 400 until the candidate has signed FCRA and PSP consent. Refused with 409 ``license_mismatch`` when the license number ordered on differs from the CDL on file: show the user both numbers, and pass ``confirm_license_number=true`` only once they confirm that number is right."
     },
     {
       "action_type": "none",

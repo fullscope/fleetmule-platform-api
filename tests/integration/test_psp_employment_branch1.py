@@ -104,6 +104,8 @@ class TestPspBranch1SubmittedApplicationAuditTask:
         app = DriverApplication(
             driver_id=candidate.id,
             submitted_at=datetime.now(UTC),
+            fcra_consent=True,
+            psp_consent=True,
         )
         await app.save(db)
 
@@ -161,7 +163,12 @@ class TestPspBranch1SubmittedApplicationAuditTask:
         carrier = await _make_carrier_with_membership(db, admin_user, usdot="B1100002")
         candidate = await _make_candidate(db, carrier.id)
 
-        app = DriverApplication(driver_id=candidate.id, submitted_at=None)
+        app = DriverApplication(
+            driver_id=candidate.id,
+            submitted_at=None,
+            fcra_consent=True,
+            psp_consent=True,
+        )
         await app.save(db)
 
         mock_psp = MagicMock()
