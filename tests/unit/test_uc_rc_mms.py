@@ -213,6 +213,9 @@ def _mock_upload_file(
 
 def _send_service() -> RingCentralSendSmsService:
     db = AsyncMock()
+    # The contact's numbers by inbox (``reply_phone_for_contact``): none, so
+    # the reply goes to ``contact.phone_number``.
+    db.exec = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
     inbox = MagicMock()
     inbox.id = 10
     inbox.phone_number = "+15550000000"

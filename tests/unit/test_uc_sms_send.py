@@ -50,7 +50,9 @@ def mock_inbox(phone_number: str | None = "+15550000000") -> MagicMock:
 
 def _service(inbox=None, conversation=None) -> SendSmsService:
     db = AsyncMock()
-    db.exec = AsyncMock()
+    # The contact's numbers by inbox (``reply_phone_for_contact``): none, so
+    # the reply goes to ``contact.phone_number``.
+    db.exec = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
     return SendSmsService(
         db=db,
         inbox=inbox or mock_inbox(),

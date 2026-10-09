@@ -48,6 +48,7 @@ from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
     ContactInboxBuilder,
+    mark_contact_inbox_used,
 )
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
@@ -204,7 +205,8 @@ class RingCentralCallIncomingService:
             if existing.first():
                 return (0, 0, session_id)
 
-        contact, _ = await self._set_contact(from_phone, None)
+        contact, contact_inbox = await self._set_contact(from_phone, None)
+        contact_inbox_id = contact_inbox.id
         record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
 
         builder = ConversationBuilder(
@@ -276,6 +278,7 @@ class RingCentralCallIncomingService:
                 }
             },
         )
+        await mark_contact_inbox_used(self.db, contact_inbox_id)
 
         await self._dispatch(
             conversation=conversation,

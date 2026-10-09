@@ -1,3 +1,6 @@
+from datetime import UTC, datetime
+
+import sqlalchemy as sa
 import structlog
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_contact_inbox import UcContactInbox
@@ -200,3 +203,20 @@ class ContactInboxBuilder:
                 else self.carrier_id
             ),
         )
+
+
+async def mark_contact_inbox_used(db: AsyncSession, contact_inbox_id: int) -> None:
+    """Record that the contact has just reached the inbox through this link.
+
+    SMS replies go to the number the contact used last
+    (``reply_phone_for_contact`` orders links by ``updated_at``). Called once
+    the inbound message has committed, and commits at once: written earlier,
+    the row lock would be held across the media upload and the message insert.
+    """
+    await db.execute(
+        sa.update(UcContactInbox)
+        .where(UcContactInbox.id == contact_inbox_id)
+        .values(updated_at=datetime.now(UTC))
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()

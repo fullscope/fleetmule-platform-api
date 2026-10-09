@@ -19,6 +19,7 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.contact_resolver import reply_phone_for_contact
 from src.services.unifiedchat_service.mms_media import mms_content_type, store_mms_bytes
 from src.services.unifiedchat_service.providers import get_ringcentral_service_for_inbox
 from src.services.unifiedchat_service.providers.ringcentral_provider import (
@@ -59,8 +60,15 @@ class RingCentralSendSmsService:
         sender_name: str | None = None,
         sender_email: str | None = None,
         transport_content: str | None = None,
+        to_phone: str | None = None,
     ) -> UcMessage:
-        to_phone = await self._resolve_to_phone()
+        """Send ``content``; ``to_phone`` overrides the conversation's number.
+
+        A caller that was handed the recipient's number — a conversation
+        started from a typed number — passes it, so the text goes where the
+        user said even when the contact has texted in from others.
+        """
+        to_phone = to_phone or await self._resolve_to_phone()
         service = get_ringcentral_service_for_inbox(self.transport_inbox)
 
         try:
@@ -249,7 +257,15 @@ class RingCentralSendSmsService:
 
     async def _resolve_to_phone(self) -> str:
         contact = await UcContact.find(self.db, self.conversation.contact_id)
-        phone = contact.phone_number if contact else None
+        phone = (
+            await reply_phone_for_contact(
+                self.db,
+                contact,
+                {self.transport_inbox.id, self.inbox.id},
+            )
+            if contact
+            else None
+        )
         if not phone:
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST,

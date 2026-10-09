@@ -68,6 +68,7 @@ async def send_to_driver(
     )
     from src.services.unifiedchat_service.contact_resolver import (
         find_or_create_contact,
+        normalize_phone,
     )
     from src.services.unifiedchat_service.email.send import SendEmailService
     from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
@@ -133,7 +134,11 @@ async def send_to_driver(
     if channel == "sms":
         message = await sms_send_service(
             db=db, inbox=inbox, conversation=conversation, transport_inbox=transport
-        ).send_text(content=body, sender_id=sender_user_id)
+        ).send_text(
+            content=body,
+            sender_id=sender_user_id,
+            to_phone=normalize_phone(driver.phone),
+        )
     else:
         message = await SendEmailService(
             db=db, inbox=inbox, conversation=conversation, transport_inbox=transport

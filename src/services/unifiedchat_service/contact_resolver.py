@@ -6,17 +6,21 @@ scope; pass ``global_lookup=True`` from inbound webhook paths landing on the
 platform primary inbox so a carrier-claimed contact can be reused and
 ``resolve_record_inbox`` can route the conversation to that carrier's inbox.
 
-Lives outside ``builders/`` because three siblings call it (the inbox builder,
-the conversation-start endpoint, and the contact-create endpoint).
+Lives outside ``builders/`` because its callers are spread across the package:
+the inbox builder, the conversation-start and contact endpoints, chains
+outreach, and the SMS send services (for the number a reply goes to).
 """
 
 from __future__ import annotations
+
+from collections.abc import Iterable
 
 import sqlalchemy as sa
 import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_contact_inbox import UcContactInbox
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -150,6 +154,53 @@ async def find_driver_for_phone(
             )
         return None
     return preferred[0]
+
+
+async def reply_phone_for_contact(
+    db: AsyncSession,
+    contact: UcContact,
+    inbox_ids: Iterable[int],
+) -> str | None:
+    """The number to text ``contact`` at, from the inboxes in ``inbox_ids``.
+
+    Every number a contact has texted or called an inbox from is a
+    ``UcContactInbox`` row, and after a merge or a phone edit there can be
+    several, of which ``contact.phone_number`` is only one. While it is one of
+    them, the reply goes to the one whose row was written last — the newest
+    number the contact took up. A ``phone_number`` the contact has never
+    texted from wins: that is an operator naming the number to use. With no
+    phone on the contact, the newest number it texted from is used.
+
+    Only ``+``-prefixed source ids are numbers: inbound SMS and calls key
+    their rows on the E.164 sender, while Telegram ids are bare digits.
+    """
+    own = normalize_phone(contact.phone_number)
+    stmt = (
+        select(UcContactInbox.source_id)
+        .where(
+            UcContactInbox.contact_id == contact.id,
+            UcContactInbox.inbox_id.in_(list(inbox_ids)),
+        )
+        .order_by(
+            sa.func.coalesce(
+                UcContactInbox.updated_at, UcContactInbox.created_at
+            ).desc(),
+            UcContactInbox.id.desc(),
+        )
+    )
+    used = [
+        source_id
+        for source_id in (await db.exec(stmt)).all()
+        if source_id and source_id.startswith("+") and phone_match_digits(source_id)
+    ]
+    if not used:
+        return own
+    if own is None:
+        return used[0]
+    own_digits = phone_match_digits(own)
+    if any(phone_match_digits(source_id) & own_digits for source_id in used):
+        return used[0]
+    return own
 
 
 async def find_contact_for_carrier(

@@ -56,6 +56,7 @@ from src.services.unifiedchat_service.channel_permissions import (
 from src.services.unifiedchat_service.contact_resolver import (
     digits_only,
     find_or_create_contact,
+    normalize_phone,
 )
 from src.services.unifiedchat_service.conversation_member_service import (
     add_member,
@@ -887,6 +888,7 @@ async def start_conversation(
                 sender_id=current_user.id,
                 sender_name=sender_name,
                 sender_email=sender_email,
+                to_phone=normalize_phone(body.phone_number),
             )
 
         await dispatcher.dispatch(

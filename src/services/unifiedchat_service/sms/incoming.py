@@ -11,6 +11,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.events.dispatcher import UcEventDispatcher
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
     ContactInboxBuilder,
+    mark_contact_inbox_used,
 )
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
@@ -69,7 +70,8 @@ class SmsIncomingMessageService:
             logger.debug("sms_incoming_ignored_empty", message_sid=message_sid)
             return
 
-        contact, _ = await self._set_contact(from_phone, None)
+        contact, contact_inbox = await self._set_contact(from_phone, None)
+        contact_inbox_id = contact_inbox.id
 
         record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
 
@@ -149,6 +151,7 @@ class SmsIncomingMessageService:
             content_attributes={**content_attributes, **pending_attributes(facts)},
             sender_name=contact.name,
         )
+        await mark_contact_inbox_used(self.db, contact_inbox_id)
 
         await self._finish(message, conversation, contact, record_inbox, from_phone)
 
