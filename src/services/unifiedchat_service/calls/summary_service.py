@@ -24,6 +24,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.calls.summary import summarise_dialogue
+from src.services.unifiedchat_service.message_attributes import reread_for_update
 from src.services.unifiedchat_service.usage_tracking import (
     track_call_summary_tokens,
 )
@@ -83,7 +84,7 @@ class CallSummaryService:
                 logger.exception("call_summary_mark_failed_error", call_sid=call_sid)
             raise
 
-        message = await self._find_message(call_sid) or message
+        await reread_for_update(self.db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         data["summary"] = summary_blob
@@ -122,7 +123,7 @@ class CallSummaryService:
         return result.first()
 
     async def _mark_processing(self, call_sid: str, message: UcMessage) -> None:
-        message = await self._find_message(call_sid) or message
+        await reread_for_update(self.db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         summary = dict(data.get("summary") or {})
@@ -141,7 +142,7 @@ class CallSummaryService:
     async def _mark_failed(
         self, call_sid: str, message: UcMessage, exc: Exception
     ) -> None:
-        message = await self._find_message(call_sid) or message
+        await reread_for_update(self.db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         summary = dict(data.get("summary") or {})

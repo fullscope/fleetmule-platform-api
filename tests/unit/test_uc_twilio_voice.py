@@ -1113,7 +1113,7 @@ class TestTriggerCallTranscription:
         }
         mock_celery.send_task.assert_called_once_with(
             "src.workers.tasks.uc_calls.process_call_transcription",
-            args=[{"CallSid": "CA_xyz"}],
+            args=[{"CallSid": "CA_xyz", "force": False}],
         )
 
     def test_ringcentral_recording_queues_ringcentral_task(self):
@@ -1134,7 +1134,7 @@ class TestTriggerCallTranscription:
         assert resp.json()["transcript_status"] == "queued"
         mock_celery.send_task.assert_called_once_with(
             "src.workers.tasks.uc_calls.process_ringcentral_call_transcription",
-            args=[{"CallSid": "CA_xyz"}],
+            args=[{"CallSid": "CA_xyz", "force": False}],
         )
 
     def test_twilio_voicemail_is_not_sent_to_ringcentral(self):
@@ -1199,7 +1199,11 @@ class TestTriggerCallTranscription:
 
         assert resp.status_code == 202
         assert resp.json()["transcript_status"] == "queued"
-        mock_celery.send_task.assert_called_once()
+        # The worker skips a recording it already transcribed unless forced.
+        mock_celery.send_task.assert_called_once_with(
+            "src.workers.tasks.uc_calls.process_call_transcription",
+            args=[{"CallSid": "CA_xyz", "force": True}],
+        )
 
 
 # ---------------------------------------------------------------------------

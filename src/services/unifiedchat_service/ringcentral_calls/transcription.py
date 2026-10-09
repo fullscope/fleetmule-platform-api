@@ -34,6 +34,7 @@ from src.services.unifiedchat_service.calls.audio_transcription import (
 from src.services.unifiedchat_service.calls.transcription import (
     CallTranscriptionService,
 )
+from src.services.unifiedchat_service.message_attributes import reread_for_update
 from src.services.unifiedchat_service.providers import (
     get_ringcentral_service_for_inbox,
 )
@@ -101,7 +102,7 @@ class RingCentralTranscriptionService:
                 customer_label=customer.label,
             )
 
-            message = await self._find_message(call_sid) or message
+            await reread_for_update(self.db, message)
             attrs = dict(message.content_attributes or {})
             data = dict(attrs.get("data") or {})
             transcript = dict(data.get("transcript") or {})
@@ -169,7 +170,7 @@ class RingCentralTranscriptionService:
         return result.first()
 
     async def _mark_processing(self, call_sid: str, message: UcMessage) -> None:
-        message = await self._find_message(call_sid) or message
+        await reread_for_update(self.db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         transcript = dict(data.get("transcript") or {})
@@ -189,7 +190,7 @@ class RingCentralTranscriptionService:
     async def _mark_failed(
         self, call_sid: str, message: UcMessage, exc: Exception
     ) -> None:
-        message = await self._find_message(call_sid) or message
+        await reread_for_update(self.db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         transcript = dict(data.get("transcript") or {})

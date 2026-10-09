@@ -37,6 +37,7 @@ from twilio.base.exceptions import TwilioRestException
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
+from src.services.unifiedchat_service.message_attributes import reread_for_update
 from src.services.unifiedchat_service.providers.twilio_provider import (
     build_twilio_client_for_inbox,
 )
@@ -171,6 +172,7 @@ class CallTranscriptionService:
             logger.info("call_transcript_no_message", call_sid=call_sid)
             return
 
+        await reread_for_update(self.db, message)
         data = (message.content_attributes or {}).get("data") or {}
         recording_sid = data.get("call_recording_sid")
         if not recording_sid:
@@ -186,7 +188,32 @@ class CallTranscriptionService:
             )
             return
 
+        # Each transcript is a paid Voice Intelligence job, and the recording
+        # callback that queues this task is retried and replayed. A recording
+        # already transcribed, or being transcribed, is not sent again unless
+        # the operator asks for it (``force``). A transcript from before the
+        # recording was noted on it is taken to be of the current recording.
+        transcript = data.get("transcript") or {}
+        if (
+            not payload.get("force")
+            and transcript.get("status") in ("processing", "ready")
+            and transcript.get("recording_sid", recording_sid) == recording_sid
+        ):
+            await self.db.commit()
+            logger.info(
+                "call_transcript_already_requested",
+                call_sid=call_sid,
+                status=transcript.get("status"),
+            )
+            return
+
+        # Claimed before Twilio is called, so a second task arriving meanwhile
+        # finds it taken.
         processing_attrs = self._build_processing_attrs(message)
+        processing_attrs["data"]["transcript"]["recording_sid"] = recording_sid
+        message.content_attributes = processing_attrs
+        flag_modified(message, "content_attributes")
+        await message.save(self.db)
 
         try:
             await self._dispatch_message_updated(message, processing_attrs)
@@ -273,7 +300,7 @@ class CallTranscriptionService:
             # Persist the Voice Intelligence transcript SID on the message
             # so the completion webhook handler can correlate ack-to-call,
             # and so a manual retry knows there's an in-flight transcript.
-            message = await self._find_message(call_sid) or message
+            await reread_for_update(self.db, message)
             attrs = dict(message.content_attributes or {})
             data = dict(attrs.get("data") or {})
             transcript = dict(data.get("transcript") or {})
@@ -377,7 +404,7 @@ class CallTranscriptionService:
     async def _mark_failed(
         self, call_sid: str, message: UcMessage, exc: Exception
     ) -> None:
-        message = await self._find_message(call_sid) or message
+        await reread_for_update(self.db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         transcript = dict(data.get("transcript") or {})
@@ -498,7 +525,7 @@ class CallTranscriptCompletedService:
                 sentences, track_participants=track_participants
             )
 
-            message = await self._find_by_call_sid(call_sid) or message
+            await reread_for_update(self.db, message)
             attrs = dict(message.content_attributes or {})
             data = dict(attrs.get("data") or {})
             transcript = dict(data.get("transcript") or {})
@@ -602,6 +629,7 @@ class CallTranscriptCompletedService:
             return None
 
     async def _mark_failed(self, message: UcMessage, exc: Exception) -> None:
+        await reread_for_update(self.db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         transcript = dict(data.get("transcript") or {})

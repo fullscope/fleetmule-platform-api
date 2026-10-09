@@ -30,6 +30,7 @@ from src.services.unifiedchat_service.inbox_channels import (
     PHONE_PROVIDER_RINGCENTRAL,
     get_phone_provider,
 )
+from src.services.unifiedchat_service.message_attributes import reread_for_update
 from src.services.unifiedchat_service.providers import get_ringcentral_service_for_inbox
 from src.services.unifiedchat_service.providers.ringcentral_provider import (
     RingCentralServiceError,
@@ -275,7 +276,9 @@ async def switch_ringcentral_call(
         ) from exc
 
     now_iso = datetime.now(UTC).isoformat()
+    await reread_for_update(db, message)
     attrs = dict(message.content_attributes or {})
+    data = dict(attrs.get("data") or {})
     history = list(data.get("switch_history") or [])
     history.append({"from_user_id": current_user.id, "at": now_iso})
     data["switch_history"] = history

@@ -19,6 +19,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
+from src.services.unifiedchat_service.message_attributes import reread_for_update
 
 logger = structlog.get_logger(__name__)
 
@@ -72,6 +73,7 @@ class RingCentralRecordingService:
             )
             return
 
+        await reread_for_update(self.db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         data["recording_url"] = content_uri

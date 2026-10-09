@@ -74,6 +74,7 @@ from src.services.unifiedchat_service.inbox_resolver import (
     list_voice_inboxes_for_user,
     resolve_transport_inbox,
 )
+from src.services.unifiedchat_service.message_attributes import reread_for_update
 from src.services.unifiedchat_service.providers.twilio_provider import (
     build_twilio_client_for_inbox,
 )
@@ -864,7 +865,9 @@ async def trigger_call_transcription(
         if is_ringcentral
         else "src.workers.tasks.uc_calls.process_call_transcription"
     )
-    celery_app.send_task(task_name, args=[{"CallSid": call_sid}])
+    # ``force`` carries the operator's regenerate past the worker's own check
+    # for a recording already transcribed.
+    celery_app.send_task(task_name, args=[{"CallSid": call_sid, "force": regenerate}])
     logger.info(
         "call_transcription_triggered",
         call_sid=call_sid,
@@ -1021,6 +1024,7 @@ async def mark_call_summary_action_executed(
         if membership.first() is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
+    await reread_for_update(db, message)
     attrs = dict(message.content_attributes or {})
     data = dict(attrs.get("data") or {})
     summary = dict(data.get("summary") or {})
@@ -1392,6 +1396,7 @@ async def switch_call(
         ) from None
 
     now_iso = datetime.now(UTC).isoformat()
+    await reread_for_update(db, message)
     attrs = dict(message.content_attributes or {})
     data = dict(attrs.get("data") or {})
     history = list(data.get("switch_history") or [])

@@ -544,7 +544,9 @@ async def write_transcription(
     attachment proxy caching a file path, a second analysis run stamping its
     review.
     """
-    await db.refresh(message, attribute_names=["content_attributes"])
+    await db.refresh(
+        message, attribute_names=["content_attributes"], with_for_update=True
+    )
     message.content_attributes = {
         **(message.content_attributes or {}),
         TRANSCRIPTION_KEY: record,

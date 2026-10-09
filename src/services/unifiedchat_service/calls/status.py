@@ -8,6 +8,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
+from src.services.unifiedchat_service.message_attributes import reread_for_update
 from src.services.unifiedchat_service.usage_tracking import track_call_completed
 
 logger = structlog.get_logger(__name__)
@@ -56,8 +57,22 @@ class CallStatusService:
         except (TypeError, ValueError):
             duration_int = None
 
+        await reread_for_update(self.db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
+        previous_status = data.get("status")
+        # An ended call stays ended. Twilio does not deliver callbacks in
+        # order, so a late "ringing" would otherwise put a finished call back
+        # to pending — and a replayed "completed" bill it again.
+        if previous_status in _TERMINAL_STATUSES:
+            await self.db.commit()
+            logger.info(
+                "call_status_after_end_ignored",
+                call_sid=call_sid,
+                status=previous_status,
+                late_status=call_status,
+            )
+            return
         data["status"] = call_status
         if duration_int is not None:
             data["call_duration"] = duration_int

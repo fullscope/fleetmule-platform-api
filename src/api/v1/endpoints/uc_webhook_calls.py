@@ -23,6 +23,7 @@ from src.services.unifiedchat_service.calls.fanout import (
 from src.services.unifiedchat_service.inbox_resolver import (
     find_inbox_by_phone_number,
 )
+from src.services.unifiedchat_service.message_attributes import reread_for_update
 from src.settings import get_settings, settings
 from src.utils.twilio_sig import (
     resolve_inbox_auth_token,
@@ -76,6 +77,7 @@ async def _stamp_outbound_call_sid(
         )
         return
 
+    await reread_for_update(db, message)
     message.source_id = call_sid
     attrs = dict(message.content_attributes or {})
     data = dict(attrs.get("data") or {})

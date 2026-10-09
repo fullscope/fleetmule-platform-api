@@ -260,6 +260,10 @@ async def _process_call_recording_async(payload: dict):
     from fleetmule_core.models.uc_message import UcMessage
     from sqlmodel import select
 
+    from src.services.unifiedchat_service.message_attributes import (
+        reread_for_update,
+    )
+
     async with get_async_db_with_factory() as (db, session_factory):
         result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
         message = result.first()
@@ -267,6 +271,7 @@ async def _process_call_recording_async(payload: dict):
             logger.info("call_recording_no_message", call_sid=call_sid)
             return
 
+        await reread_for_update(db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         data["recording_url"] = recording_url
@@ -311,6 +316,10 @@ async def _process_call_recording_url_async(payload: dict):
     from sqlalchemy.orm.attributes import flag_modified
     from sqlmodel import select
 
+    from src.services.unifiedchat_service.message_attributes import (
+        reread_for_update,
+    )
+
     async with get_async_db_with_factory() as (db, session_factory):
         result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
         message = result.first()
@@ -318,8 +327,19 @@ async def _process_call_recording_url_async(payload: dict):
             logger.info("call_recording_url_no_message", call_sid=call_sid)
             return
 
+        await reread_for_update(db, message)
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
+        # Twilio retries this callback and replays it on redelivery. Each
+        # transcript is a paid Voice Intelligence job, so one recording is
+        # sent once: again only when the recording is a different one, or
+        # when its last attempt failed.
+        transcript = data.get("transcript") or {}
+        already_requested = (
+            bool(recording_sid)
+            and data.get("call_recording_sid") == recording_sid
+            and transcript.get("status") in ("processing", "ready")
+        )
         data["call_recording_url"] = recording_url
         # recording_sid is needed by Twilio Voice Intelligence to reference
         # the audio without re-uploading; the URL is kept for direct playback.
@@ -350,7 +370,7 @@ async def _process_call_recording_url_async(payload: dict):
         # immediately mark the transcript failed. The summary is *not*
         # auto-run; it fires on-demand when the operator opens the Call
         # Summary tab.
-        if recording_sid:
+        if recording_sid and not already_requested:
             app.send_task(
                 "src.workers.tasks.uc_calls.process_call_transcription",
                 args=[{"CallSid": call_sid}],
