@@ -9,7 +9,6 @@ from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_contact_inbox import UcContactInbox
 from fleetmule_core.models.uc_conversation import UcConversation
-from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import SystemRoleEnum
@@ -36,6 +35,10 @@ from src.schemas.uc_contact import (
     ContactUpdate,
 )
 from src.schemas.uc_message import MessageRead
+from src.services.unifiedchat_service.contact_merge import (
+    ContactMergeRefused,
+    merge_contact_into,
+)
 from src.services.unifiedchat_service.contact_resolver import (
     find_contact_for_carrier,
     find_driver_contact_for_carrier,
@@ -524,19 +527,22 @@ async def merge_contacts(
 ) -> Any:
     """Merge source (guest) contact into target contact.
 
-    Semantics:
+    Semantics (``contact_merge.merge_contact_into``):
     - Channel identifiers (email, phone_number, telegram_id,
-      telegram_username) and name from the source are copied to the
-      target when the target's field is empty.
+      telegram_username), name and the driver link from the source are
+      copied to the target when the target's field is empty. Contacts
+      linked to different drivers are not merged (400).
     - For each source conversation: if the target already has a
-      conversation in the same inbox, the source conversation's messages
-      and participants are re-pointed to the target conversation and the
+      conversation in the same inbox, the source conversation's messages,
+      members, read state, assignee and linked tasks move to it and the
       source conversation is deleted. If the target has any conversation
-      in a different inbox, source messages are merged into that one so
-      the target keeps a single conversation item. If the target has no
-      conversations yet, the source conversation is reassigned to the
-      target.
-    - The source contact is deleted.
+      in a different inbox, the source conversation is folded into that
+      one so the target keeps a single conversation item. If the target
+      has no conversations yet, the source conversation is reassigned to
+      the target.
+    - Every number and address the source was reached at stays linked to
+      the target, and the source contact is deleted.
+    - All of it commits together or not at all.
 
     Returns the updated target contact along with `target_conversation_id`
     — the conversation the UI should navigate to after the merge.
@@ -561,169 +567,25 @@ async def merge_contacts(
     assert_in_uc_scope(carrier_scope, target.carrier_id)
     assert_in_uc_scope(carrier_scope, source.carrier_id)
 
-    # Copy missing channel identifiers from source to target so the target
-    # keeps its own values but inherits any that were only on the guest.
-    if not target.email and source.email:
-        target.email = source.email
-    if not target.phone_number and source.phone_number:
-        target.phone_number = source.phone_number
-    if not target.telegram_id and source.telegram_id:
-        target.telegram_id = source.telegram_id
-    if not target.telegram_username and source.telegram_username:
-        target.telegram_username = source.telegram_username
-    if not target.name and source.name:
-        target.name = source.name
-
-    # Build a map of target's existing conversations by inbox_id
-    target_convs_result = await db.exec(
-        select(UcConversation).where(UcConversation.contact_id == target.id)
-    )
-    target_conv_by_inbox: dict[int, UcConversation] = {
-        c.inbox_id: c for c in target_convs_result.all()
-    }
-
-    # The conversation the UI should land on after the merge. Preference:
-    # (1) the target-side conversation the most-recent source conversation
-    # was merged into; (2) a reassigned source conversation; (3) any
-    # pre-existing target conversation.
-    target_conversation_id: int | None = None
-
-    # Merge or reassign source conversations
-    source_convs_result = await db.exec(
-        select(UcConversation).where(UcConversation.contact_id == source.id)
-    )
-    for source_conv in source_convs_result.all():
-        target_conv = target_conv_by_inbox.get(source_conv.inbox_id)
-        if target_conv:
-            # Same inbox — merge messages into the target conversation
-            msgs_result = await db.exec(
-                select(UcMessage).where(UcMessage.conversation_id == source_conv.id)
-            )
-            for msg in msgs_result.all():
-                msg.conversation_id = target_conv.id
-                msg.contact_id = target.id
-                db.add(msg)
-
-            # Merge conversation participants (keep latest last_seen_at)
-            source_parts = await db.exec(
-                select(UcConversationParticipant).where(
-                    UcConversationParticipant.conversation_id == source_conv.id
-                )
-            )
-            target_parts = await db.exec(
-                select(UcConversationParticipant).where(
-                    UcConversationParticipant.conversation_id == target_conv.id
-                )
-            )
-            target_parts_by_user = {p.user_id: p for p in target_parts.all()}
-            for sp in source_parts.all():
-                tp = target_parts_by_user.get(sp.user_id)
-                if tp:
-                    if sp.last_seen_at > tp.last_seen_at:
-                        tp.last_seen_at = sp.last_seen_at
-                        db.add(tp)
-                    await sp.delete(db)
-                else:
-                    sp.conversation_id = target_conv.id
-                    db.add(sp)
-
-            target_conversation_id = target_conv.id
-            # Delete the now-empty source conversation
-            await source_conv.delete(db)
-        else:
-            # No matching inbox — pick any existing target conversation to
-            # merge into so the contact keeps a single conversation item.
-            # If the target has no conversations yet, just reassign.
-            any_target_conv = next(iter(target_conv_by_inbox.values()), None)
-            if any_target_conv:
-                # Merge messages into the existing target conversation
-                msgs_result = await db.exec(
-                    select(UcMessage).where(UcMessage.conversation_id == source_conv.id)
-                )
-                for msg in msgs_result.all():
-                    msg.conversation_id = any_target_conv.id
-                    msg.contact_id = target.id
-                    db.add(msg)
-
-                # Merge conversation participants
-                source_parts = await db.exec(
-                    select(UcConversationParticipant).where(
-                        UcConversationParticipant.conversation_id == source_conv.id
-                    )
-                )
-                target_parts = await db.exec(
-                    select(UcConversationParticipant).where(
-                        UcConversationParticipant.conversation_id == any_target_conv.id
-                    )
-                )
-                target_parts_by_user = {p.user_id: p for p in target_parts.all()}
-                for sp in source_parts.all():
-                    tp = target_parts_by_user.get(sp.user_id)
-                    if tp:
-                        if sp.last_seen_at > tp.last_seen_at:
-                            tp.last_seen_at = sp.last_seen_at
-                            db.add(tp)
-                        await sp.delete(db)
-                    else:
-                        sp.conversation_id = any_target_conv.id
-                        db.add(sp)
-
-                target_conversation_id = any_target_conv.id
-                # Delete the now-empty source conversation
-                await source_conv.delete(db)
-            else:
-                # Target has no conversations — reassign
-                source_conv.contact_id = target.id
-                source_conv.carrier_id = target.carrier_id
-                db.add(source_conv)
-                target_conv_by_inbox[source_conv.inbox_id] = source_conv
-
-                # Update messages contact_id
-                msgs_result = await db.exec(
-                    select(UcMessage).where(UcMessage.conversation_id == source_conv.id)
-                )
-                for msg in msgs_result.all():
-                    msg.contact_id = target.id
-                    db.add(msg)
-
-                target_conversation_id = source_conv.id
-
-    # If the source had no conversations (e.g. identifier-only merge),
-    # fall back to any existing target conversation so the UI still has
-    # somewhere to navigate to.
-    if target_conversation_id is None:
-        any_target_conv = next(iter(target_conv_by_inbox.values()), None)
-        if any_target_conv:
-            target_conversation_id = any_target_conv.id
-
-    # Reassign contact_inboxes from source to target (deduplicate by inbox_id)
-    target_ci_result = await db.exec(
-        select(UcContactInbox).where(UcContactInbox.contact_id == target.id)
-    )
-    target_ci_inboxes = {ci.inbox_id for ci in target_ci_result.all()}
-
-    source_ci_result = await db.exec(
-        select(UcContactInbox).where(UcContactInbox.contact_id == source.id)
-    )
-    for ci in source_ci_result.all():
-        if ci.inbox_id in target_ci_inboxes:
-            await ci.delete(db)
-        else:
-            ci.contact_id = target.id
-            db.add(ci)
-            target_ci_inboxes.add(ci.inbox_id)
-
-    # Reassign any remaining messages from source to target
-    remaining_msgs = await db.exec(
-        select(UcMessage).where(UcMessage.contact_id == source.id)
-    )
-    for msg in remaining_msgs.all():
-        msg.contact_id = target.id
-        db.add(msg)
-
-    # Save target and delete source
-    await target.save(db)
-    await source.delete(db)
+    target_id, source_id = target.id, source.id
+    try:
+        target_conversation_id = await merge_contact_into(
+            db, target=target, source=source
+        )
+        await db.commit()
+    except ContactMergeRefused as exc:
+        await db.rollback()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+    except Exception as exc:
+        # Nothing of the merge is kept: both contacts stay as they were.
+        await db.rollback()
+        logger.warning(
+            "contacts_merge_rolled_back",
+            target_id=target_id,
+            source_id=source_id,
+            error_type=type(exc).__name__,
+        )
+        raise
 
     await dispatcher.dispatch(
         UcEventType.CONTACT_UPDATED,
