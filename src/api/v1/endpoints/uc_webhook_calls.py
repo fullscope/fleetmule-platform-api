@@ -17,6 +17,7 @@ from src.api.v1.endpoints.uc_twilio_voice import (
 )
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.calls.fanout import (
+    drop_non_member_identities,
     resolve_call_audience,
     select_fanout_identities,
 )
@@ -247,6 +248,9 @@ async def receive_voice(
         )
         online = []
         busy_user_ids = set()
+    # A removed member's Device stays in the presence set until its token
+    # lapses; it must not ring, nor make the inbox look "all busy".
+    online = await drop_non_member_identities(db, online)
 
     # Determine which inbox ids' identities can join this call's fan-out.
     # Default: only the called inbox itself. When the called number belongs

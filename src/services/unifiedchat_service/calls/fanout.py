@@ -16,6 +16,9 @@ import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.calls.operator_identity import (
@@ -79,6 +82,57 @@ async def resolve_call_audience(
     )
     allowed_inbox_ids.update(audience_inbox_ids)
     return allowed_inbox_ids, audience_carrier_ids, audience_inbox_ids
+
+
+async def drop_non_member_identities(
+    db: AsyncSession, identities: list[str]
+) -> list[str]:
+    """Keep the identities whose user may still take calls on their inbox.
+
+    Presence outlives membership by up to an hour of token TTL, so a member
+    removed from a carrier (or deactivated) kept ringing on its inbox, and an
+    identity naming an inbox its user never belonged to could count towards
+    "all operators are busy". Same rule as ``list_voice_inboxes_for_user``:
+    an active user with a role on the inbox's carrier, or for the platform
+    primary a super_admin/admin. Order is preserved.
+    """
+    inbox_ids = {inbox_id_from_identity(i) for i in identities} - {None}
+    user_ids = {user_id_from_identity(i) for i in identities} - {None}
+    if not inbox_ids or not user_ids:
+        return []
+    inbox_result = await db.exec(
+        select(UcInbox.id, UcInbox.carrier_id).where(UcInbox.id.in_(inbox_ids))
+    )
+    carrier_of_inbox = {row.id: row.carrier_id for row in inbox_result.all()}
+    user_result = await db.exec(
+        select(User.id, User.role, UserCarrierRole.carrier_id)
+        .outerjoin(UserCarrierRole, UserCarrierRole.user_id == User.id)
+        .where(User.id.in_(user_ids), User.is_active.is_(True))
+    )
+    carriers_of_user: dict[int, set[int]] = {}
+    platform_users: set[int] = set()
+    for row in user_result.all():
+        carriers_of_user.setdefault(row.id, set())
+        if row.carrier_id is not None:
+            carriers_of_user[row.id].add(row.carrier_id)
+        if row.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            platform_users.add(row.id)
+
+    kept: list[str] = []
+    for identity in identities:
+        inbox_id = inbox_id_from_identity(identity)
+        user_id = user_id_from_identity(identity)
+        if inbox_id not in carrier_of_inbox or user_id not in carriers_of_user:
+            continue
+        carrier_id = carrier_of_inbox[inbox_id]
+        if (carrier_id is None and user_id in platform_users) or (
+            carrier_id in carriers_of_user[user_id]
+        ):
+            kept.append(identity)
+    dropped = len(identities) - len(kept)
+    if dropped:
+        logger.info("voice_fanout_non_members_dropped", count=dropped)
+    return kept
 
 
 def select_fanout_identities(
@@ -164,7 +218,7 @@ async def count_switch_candidates(
         record_inbox=record_inbox,
         conversation=conversation,
     )
-    online = await get_online_operators(redis)
+    online = await drop_non_member_identities(db, await get_online_operators(redis))
     busy_user_ids = await get_busy_user_ids(redis)
     candidates = select_fanout_identities(
         online=online,

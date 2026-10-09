@@ -57,6 +57,7 @@ from src.api.deps import (
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.calls.fanout import (
     count_switch_candidates,
+    drop_non_member_identities,
     resolve_call_audience,
     select_fanout_identities,
 )
@@ -67,6 +68,11 @@ from src.services.unifiedchat_service.calls.operator_identity import (
 from src.services.unifiedchat_service.calls.recording_auth import (
     is_twilio_media_url,
     resolve_recording_auth,
+)
+from src.services.unifiedchat_service.calls.voice_identities import (
+    identities_allowed_by_db,
+    remember_identities,
+    unrecorded_identities,
 )
 from src.services.unifiedchat_service.conversation_member_service import add_member
 from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
@@ -507,6 +513,9 @@ async def mint_voice_tokens(
             )
         )
 
+    # What the heartbeat will accept from this user from now on.
+    await remember_identities(redis, current_user.id, *(e.identity for e in entries))
+
     logger.info(
         "twilio_voice_tokens_minted",
         user_id=current_user.id,
@@ -518,10 +527,42 @@ async def mint_voice_tokens(
     return VoiceTokensResponse(tokens=entries, skipped=skipped)
 
 
+async def _assert_owns_identities(
+    identities: list[str], user_id: int, redis: Any, db: AsyncSession
+) -> None:
+    """403 unless every identity is one this user was issued.
+
+    All-or-nothing, before any write. The prefix check alone admitted any
+    inbox id inside ``operator-{user}-{inbox}-{hex}``; the identity must
+    also be recorded for the user at mint. One that is not (a tab minted
+    before identities were recorded) is checked once against the inboxes the
+    user may take calls on and recorded if it passes — ``db`` is only used
+    then, so the steady-state heartbeat stays Redis-only.
+    """
+    for identity in identities:
+        if not _identity_belongs_to(identity, user_id):
+            raise HTTPException(status_code=403, detail="Identity mismatch")
+    if redis is None:
+        logger.warning("twilio_voice_identity_check_without_redis", user_id=user_id)
+        return
+    unrecorded = await unrecorded_identities(redis, user_id, identities)
+    if not unrecorded:
+        return
+    if not await identities_allowed_by_db(db, user_id, unrecorded):
+        logger.warning(
+            "twilio_voice_identity_refused",
+            user_id=user_id,
+            inbox_ids=sorted({inbox_id_from_identity(i) for i in unrecorded}),
+        )
+        raise HTTPException(status_code=403, detail="Identity mismatch")
+    await remember_identities(redis, user_id, *unrecorded)
+
+
 @router.post("/heartbeat")
 async def voice_heartbeat(
     body: VoicePresenceRequest,
     user_id: CurrentUserId,
+    db: AsyncSessionDep,
     redis: Any = Depends(get_uc_redis),
 ) -> dict:
     """Refresh the TTL on this operator's presence (and busy) entries.
@@ -540,15 +581,14 @@ async def voice_heartbeat(
     busy entries expire via the same TTL as presence.
 
     Deliberately DB-free (``CurrentUserId``, not ``CurrentUser``): this is
-    the hottest endpoint on the API and its only work is two Redis writes.
+    the hottest endpoint on the API and its only work is a few Redis calls.
+    ``db`` is a lazy session, touched only for an identity minted before
+    identities were recorded (see :func:`_assert_owns_identities`).
     """
     identities = body.all_identities()
     if not identities:
         return {"ok": True, "count": 0}
-    # All-or-nothing ownership check before any write.
-    for identity in identities:
-        if not _identity_belongs_to(identity, user_id):
-            raise HTTPException(status_code=403, detail="Identity mismatch")
+    await _assert_owns_identities(identities, user_id, redis, db)
     await _register_presence(redis, *identities)
     if body.is_busy:
         await _register_busy(redis, *identities)
@@ -561,6 +601,7 @@ async def voice_heartbeat(
 async def voice_offline(
     body: VoicePresenceRequest,
     user_id: CurrentUserId,
+    db: AsyncSessionDep,
     redis: Any = Depends(get_uc_redis),
 ) -> dict:
     """Explicitly remove Devices from the fan-out list.
@@ -573,9 +614,7 @@ async def voice_offline(
     identities = body.all_identities()
     if not identities:
         return {"ok": True, "count": 0}
-    for identity in identities:
-        if not _identity_belongs_to(identity, user_id):
-            raise HTTPException(status_code=403, detail="Identity mismatch")
+    await _assert_owns_identities(identities, user_id, redis, db)
     await _deregister_presence(redis, *identities)
     return {"ok": True, "count": len(identities)}
 
@@ -1311,7 +1350,7 @@ async def switch_call(
         audience_inbox_ids,
     ) = await resolve_call_audience(db, record_inbox=inbox, conversation=conversation)
 
-    online = await get_online_operators(redis)
+    online = await drop_non_member_identities(db, await get_online_operators(redis))
     busy_user_ids = await get_busy_user_ids(redis)
     # Strip *all* of the current user's identities from busy too — they're
     # the one bridged into the leg we're about to redirect, so their busy
