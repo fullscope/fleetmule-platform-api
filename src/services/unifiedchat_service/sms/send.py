@@ -22,7 +22,10 @@ from src.services.unifiedchat_service.inbox_channels import (
     PHONE_PROVIDER_RINGCENTRAL,
     get_phone_provider,
 )
-from src.services.unifiedchat_service.mms_media import mms_content_type
+from src.services.unifiedchat_service.mms_media import (
+    mms_content_type,
+    read_outbound_mms_files,
+)
 from src.services.unifiedchat_service.providers import get_twilio_service_for_inbox
 from src.services.unifiedchat_service.providers.twilio_provider import (
     TwilioAuthenticationError,
@@ -33,7 +36,10 @@ from src.services.unifiedchat_service.providers.twilio_provider import (
 from src.services.unifiedchat_service.ringcentral_sms.send import (
     RingCentralSendSmsService,
 )
-from src.services.unifiedchat_service.sms.media import upload_outbound_mms_file
+from src.services.unifiedchat_service.sms.media import (
+    MAX_MMS_BYTES,
+    upload_outbound_mms_file,
+)
 from src.services.unifiedchat_service.usage_tracking import track_sms_outgoing
 
 logger = structlog.get_logger(__name__)
@@ -159,10 +165,13 @@ class SendSmsService:
         """
         to_phone = await self._resolve_to_phone()
 
+        contents = await read_outbound_mms_files(
+            files, max_total_bytes=MAX_MMS_BYTES, limit_label="5 MB"
+        )
+
         attachments: list[dict] = []
         media_urls: list[str] = []
-        for f in files:
-            content = await f.read()
+        for f, content in zip(files, contents, strict=True):
             result = await asyncio.to_thread(
                 upload_outbound_mms_file,
                 carrier_id=self.conversation.carrier_id,

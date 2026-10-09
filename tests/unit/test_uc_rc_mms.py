@@ -292,7 +292,9 @@ class TestRingCentralSendMedia:
         contact.phone_number = "+15551234567"
         rc_svc = MagicMock()
         rc_svc.send_mms = AsyncMock()
-        big = b"x" * 1_600_000  # over RC's 1.5 MB total cap
+        store = MagicMock(return_value=_meta())
+        # Each under RC's 1.5 MB total cap; together over it.
+        half = b"x" * 800_000
 
         with (
             patch.object(
@@ -303,18 +305,21 @@ class TestRingCentralSendMedia:
                 "get_ringcentral_service_for_inbox",
                 return_value=rc_svc,
             ),
-            patch.object(
-                rc_send_module, "store_mms_bytes", MagicMock(return_value=_meta())
-            ),
+            patch.object(rc_send_module, "store_mms_bytes", store),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_media(
-                    files=[_mock_upload_file(content=big)],
+                    files=[
+                        _mock_upload_file(content=half),
+                        _mock_upload_file(content=half),
+                    ],
                     caption="x",
                     sender_id=1,
                 )
         assert exc.value.status_code == 413
         rc_svc.send_mms.assert_not_awaited()
+        # Refused before anything was stored.
+        store.assert_not_called()
 
     async def test_raises_502_when_s3_store_fails(self):
         svc = _send_service()

@@ -258,6 +258,43 @@ def mock_upload_file(
 
 
 class TestSendMms:
+    async def test_over_the_twilio_cap_is_refused_before_upload_or_send(self):
+        svc = _service()
+        contact = MagicMock()
+        contact.phone_number = "+15551234567"
+        twilio_svc = _twilio_service()
+        upload_mock = MagicMock()
+        # Each under Twilio's 5 MB per-message cap; together over it.
+        half = b"x" * (3 * 1024 * 1024)
+        unread = mock_upload_file()
+
+        with (
+            patch.object(
+                UcContact, "find", new_callable=AsyncMock, return_value=contact
+            ),
+            patch.object(
+                send_module, "get_twilio_service_for_inbox", return_value=twilio_svc
+            ),
+            patch.object(send_module, "upload_outbound_mms_file", upload_mock),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await svc.send_media(
+                    files=[
+                        mock_upload_file(content=half),
+                        mock_upload_file(content=half),
+                        unread,
+                    ],
+                    caption="look",
+                    sender_id=7,
+                )
+
+        assert exc.value.status_code == 413
+        assert "5 MB" in exc.value.detail
+        upload_mock.assert_not_called()
+        twilio_svc.send_sms.assert_not_awaited()
+        # Reading stopped at the file that crossed the cap.
+        unread.read.assert_not_awaited()
+
     async def test_uploads_media_and_persists_image_message(self):
         svc = _service()
         contact = MagicMock()

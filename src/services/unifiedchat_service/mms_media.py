@@ -17,6 +17,7 @@ import mimetypes
 import uuid
 
 import structlog
+from fastapi import HTTPException, UploadFile, status
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.uc_message import ContentType
 
@@ -24,6 +25,30 @@ from src.utils.filename import sanitize_filename
 from src.utils.filenames import is_inline_unsafe, storage_headers
 
 logger = structlog.get_logger(__name__)
+
+
+async def read_outbound_mms_files(
+    files: list[UploadFile], *, max_total_bytes: int, limit_label: str
+) -> list[bytes]:
+    """Read ``files`` for one outbound MMS, or 413 once they pass the cap.
+
+    Refused before anything is stored or sent: a provider accepts an oversized
+    request and only then fails the message, which would sit in the thread as
+    sent. Reading stops at the file that crosses the cap, so a refusal holds at
+    most that one file past it.
+    """
+    contents: list[bytes] = []
+    total = 0
+    for f in files:
+        content = await f.read()
+        total += len(content)
+        if total > max_total_bytes:
+            raise HTTPException(
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                f"MMS attachments exceed the {limit_label} total limit",
+            )
+        contents.append(content)
+    return contents
 
 
 def guess_mms_filename(mime: str, idx: int = 0) -> str:

@@ -20,7 +20,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.contact_resolver import reply_phone_for_contact
-from src.services.unifiedchat_service.mms_media import mms_content_type, store_mms_bytes
+from src.services.unifiedchat_service.mms_media import (
+    mms_content_type,
+    read_outbound_mms_files,
+    store_mms_bytes,
+)
 from src.services.unifiedchat_service.providers import get_ringcentral_service_for_inbox
 from src.services.unifiedchat_service.providers.ringcentral_provider import (
     RingCentralAuthenticationError,
@@ -154,12 +158,13 @@ class RingCentralSendSmsService:
         to_phone = await self._resolve_to_phone()
         service = get_ringcentral_service_for_inbox(self.transport_inbox)
 
+        contents = await read_outbound_mms_files(
+            files, max_total_bytes=_RC_MMS_MAX_TOTAL_BYTES, limit_label="1.5 MB"
+        )
+
         attachments: list[dict] = []
         rc_files: list[tuple[str, bytes, str]] = []
-        total_bytes = 0
-        for f in files:
-            content = await f.read()
-            total_bytes += len(content)
+        for f, content in zip(files, contents, strict=True):
             mime = f.content_type or "application/octet-stream"
             meta = await asyncio.to_thread(
                 store_mms_bytes,
@@ -179,11 +184,6 @@ class RingCentralSendSmsService:
 
         if not rc_files:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "No media to send")
-        if total_bytes > _RC_MMS_MAX_TOTAL_BYTES:
-            raise HTTPException(
-                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                "RingCentral MMS attachments exceed the 1.5 MB total limit",
-            )
 
         try:
             rc_msg = await service.send_mms(
