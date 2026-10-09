@@ -171,6 +171,7 @@ from src.schemas.candidate import (
     SendApplicationResponse,
     SendConsentsRequest,
     SendConsentsResponse,
+    SendInsuranceNotificationRequest,
     SendSmsRequest,
     StageUpdate,
     VerificationResult,
@@ -3550,14 +3551,20 @@ async def send_insurance_notification(
     current_user: CurrentUser,
     client: ClientDep,
     candidate: CandidateDep,
+    body: SendInsuranceNotificationRequest = SendInsuranceNotificationRequest(),
 ) -> Any:
-    """Send insurance notification emails for a candidate."""
+    """Send insurance notification emails for a candidate.
+
+    Every insurance contact on the carrier is emailed unless ``contact_ids``
+    names the ones to notify.
+    """
     try:
         result = await hiring_service.send_insurance_notification(
             db,
             actor=current_user,
             client_id=client.id,
             candidate=candidate,
+            contact_ids=body.contact_ids,
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
