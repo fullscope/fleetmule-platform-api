@@ -90,7 +90,15 @@ class CallStatusService:
         attrs["data"] = data
         message.content_attributes = attrs
         message.status = _message_status_for(call_status)
-        await message.save(self.db)
+        self.db.add(message)
+        # Billed in the commit that ends the call: billed in a later one, a
+        # crash in between left the call ended — so every retry stops above —
+        # and never billed. The usage row's save commits both; when nothing
+        # is billed, the commit below does.
+        if call_status == "completed" and duration_int:
+            await self._bill(message, data, call_sid, duration_int)
+        await self.db.commit()
+        await self.db.refresh(message)
 
         conversation = await UcConversation.find(self.db, message.conversation_id)
         contact = (
@@ -158,29 +166,34 @@ class CallStatusService:
                 inbox_updated_event,
             )
 
-        if call_status == "completed" and duration_int and message.inbox_id:
-            inbox = await UcInbox.find(self.db, message.inbox_id)
-            if inbox is not None:
-                # Status callbacks fire on the leg that owns the recording —
-                # the recording inbox's Twilio account is the one that paid
-                # for the call. Use the recording inbox both as transport
-                # check and as the inbox stamped on the usage record.
-                direction = (
-                    "outgoing"
-                    if (data.get("call_direction") or "").lower() == "outbound"
-                    else "incoming"
-                )
-                await track_call_completed(
-                    self.db,
-                    carrier_id=message.carrier_id,
-                    transport_inbox=inbox,
-                    direction=direction,
-                    duration_seconds=duration_int,
-                    inbox_id=inbox.id,
-                    call_sid=call_sid,
-                    user_id=message.sender_id,
-                    message_id=message.id,
-                )
+    async def _bill(
+        self, message: UcMessage, data: dict, call_sid: str, duration: int
+    ) -> None:
+        if not message.inbox_id:
+            return
+        inbox = await UcInbox.find(self.db, message.inbox_id)
+        if inbox is None:
+            return
+        # Status callbacks fire on the leg that owns the recording — the
+        # recording inbox's Twilio account is the one that paid for the call.
+        # Use the recording inbox both as transport check and as the inbox
+        # stamped on the usage record.
+        direction = (
+            "outgoing"
+            if (data.get("call_direction") or "").lower() == "outbound"
+            else "incoming"
+        )
+        await track_call_completed(
+            self.db,
+            carrier_id=message.carrier_id,
+            transport_inbox=inbox,
+            direction=direction,
+            duration_seconds=duration,
+            inbox_id=inbox.id,
+            call_sid=call_sid,
+            user_id=message.sender_id,
+            message_id=message.id,
+        )
 
     async def _find_message(self, call_sid: str) -> UcMessage | None:
         result = await self.db.exec(

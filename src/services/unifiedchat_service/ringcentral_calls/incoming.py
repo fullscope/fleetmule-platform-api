@@ -57,6 +57,11 @@ from src.services.unifiedchat_service.inbox_resolver import (
     find_carrier_ids_with_contact_phone,
     resolve_record_inbox,
 )
+from src.services.unifiedchat_service.ingest_locks import (
+    channel_lock_key,
+    message_lock_key,
+    uc_advisory_xact_lock,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -84,9 +89,35 @@ def _format_e164(phone: str | None) -> str | None:
     return BaseSmsService.format_phone_number(phone)
 
 
+# How a call that ended without being completed ended, by the party's
+# ``status.reason``. Anything else that disconnects is a completed call.
+_UNCOMPLETED_REASONS = {
+    "TargetBusy": "busy",
+    "Busy": "busy",
+    "NoAnswer": "no-answer",
+    "Timeout": "no-answer",
+    "InternalError": "failed",
+    "InvalidNumber": "failed",
+    "InternationalDisabled": "failed",
+    "DestinationBlocked": "failed",
+    "NotEnoughFunds": "failed",
+    "NoSuchUser": "failed",
+}
+
+_TERMINAL_STATUSES = frozenset({"completed", "failed", "busy", "no-answer"})
+
+
 def _map_status(party: dict[str, Any]) -> str:
-    code = ((party.get("status") or {}).get("code")) or ""
-    return _STATUS_MAP.get(code, code.lower() or "unknown")
+    status = party.get("status") or {}
+    code = status.get("code") or ""
+    mapped = _STATUS_MAP.get(code, code.lower() or "unknown")
+    if code in ("Disconnected", "Gone"):
+        reason = _UNCOMPLETED_REASONS.get(status.get("reason") or "")
+        if reason:
+            return reason
+        if party.get("missedCall"):
+            return "no-answer"
+    return mapped
 
 
 def _extract_recording_id(parties: list[Any]) -> str:
@@ -120,7 +151,17 @@ class RingCentralCallIncomingService:
         self.inbox = inbox
         self.dispatcher = dispatcher
 
-    async def process(self, payload: dict[str, Any]) -> tuple[int, int, str]:
+    async def process(
+        self, payload: dict[str, Any], *, from_status_event: bool = False
+    ) -> tuple[int, int, str]:
+        """Record the inbound call ``payload`` announces.
+
+        ``from_status_event`` records it from a later status event when the
+        ringing one never arrived — RingCentral does not redeliver, and a
+        status for a call with no record would otherwise be dropped. The record
+        is then created as ringing and the caller applies the status, so no
+        ringing event is published for a call already past it.
+        """
         body = payload.get("body") or payload
         if not isinstance(body, dict):
             return (0, 0, "")
@@ -146,7 +187,7 @@ class RingCentralCallIncomingService:
             return (0, 0, session_id)
 
         status_code = ((inbound.get("status") or {}).get("code")) or ""
-        if status_code not in ("Setup", "Proceeding"):
+        if status_code not in ("Setup", "Proceeding") and not from_status_event:
             return (0, 0, session_id)
 
         from_phone = _format_e164((inbound.get("from") or {}).get("phoneNumber"))
@@ -175,13 +216,13 @@ class RingCentralCallIncomingService:
         )
         conversation, created = await builder.find_or_create()
 
-        if not created and conversation.status == ConversationStatus.archived:
-            logger.info(
-                "rc_call_incoming_ignored_archived",
-                conversation_id=conversation.id,
-                from_phone=from_phone,
-            )
-            return (conversation.id, 0, session_id)
+        # A lock-to-single inbox finds its one conversation whatever its
+        # status; a call into one the operator archived reopens it.
+        reopened_from = (
+            ConversationStatus.archived
+            if not created and conversation.status == ConversationStatus.archived
+            else None
+        )
 
         audience_carrier_ids: list[int] | None = None
         if record_inbox.type == UcInboxType.primary:
@@ -196,6 +237,17 @@ class RingCentralCallIncomingService:
                 await conversation.save(self.db)
 
         await self._ensure_channel_phone(from_phone)
+
+        if session_id:
+            # The ringing event and a status event can both create the record.
+            await uc_advisory_xact_lock(
+                self.db, message_lock_key(self.inbox.id, f"rc-call:{session_id}")
+            )
+            existing = await self.db.exec(
+                select(UcMessage).where(UcMessage.source_id == session_id)
+            )
+            if existing.first():
+                return (0, 0, session_id)
 
         msg_builder = MessageBuilder(
             db=self.db,
@@ -235,6 +287,8 @@ class RingCentralCallIncomingService:
             session_id=session_id,
             audience_carrier_ids=audience_carrier_ids,
             created=created,
+            reopened_from=reopened_from,
+            announce_ringing=not from_status_event,
         )
         return (conversation.id, message.id, session_id)
 
@@ -248,6 +302,10 @@ class RingCentralCallIncomingService:
         return await builder.find_or_create(name=name, phone_number=phone_number)
 
     async def _ensure_channel_phone(self, phone_number: str) -> None:
+        # First messages from one sender arrive together; one record each.
+        await uc_advisory_xact_lock(
+            self.db, channel_lock_key("phone", self.inbox.id, phone_number)
+        )
         result = await self.db.exec(
             select(ChannelPhone).where(
                 ChannelPhone.inbox_id == self.inbox.id,
@@ -271,6 +329,8 @@ class RingCentralCallIncomingService:
         session_id: str,
         audience_carrier_ids: list[int] | None,
         created: bool,
+        reopened_from: str | None = None,
+        announce_ringing: bool = True,
     ) -> None:
         carrier_name: str | None = None
         if conversation.carrier_id is not None:
@@ -302,22 +362,33 @@ class RingCentralCallIncomingService:
                 UcEventType.CONVERSATION_CREATED,
                 {**base_event, "event": UcEventType.CONVERSATION_CREATED.value},
             )
-        await self.dispatcher.dispatch(
-            UcEventType.CALL_STATUS_UPDATED,
-            {
-                **base_event,
-                "event": UcEventType.CALL_STATUS_UPDATED.value,
-                "call_sid": session_id,
-                "call_status": "ringing",
-                "call_direction": "inbound",
-                "provider": "ringcentral",
-                "from": from_phone,
-                "to": to_phone,
-                "contact_name": contact.name,
-                "contact_phone": contact.phone_number,
-                "call_duration": None,
-            },
-        )
+        if announce_ringing:
+            await self.dispatcher.dispatch(
+                UcEventType.CALL_STATUS_UPDATED,
+                {
+                    **base_event,
+                    "event": UcEventType.CALL_STATUS_UPDATED.value,
+                    "call_sid": session_id,
+                    "call_status": "ringing",
+                    "call_direction": "inbound",
+                    "provider": "ringcentral",
+                    "from": from_phone,
+                    "to": to_phone,
+                    "contact_name": contact.name,
+                    "contact_phone": contact.phone_number,
+                    "call_duration": None,
+                },
+            )
+        if reopened_from and conversation.status != reopened_from:
+            await self.dispatcher.dispatch(
+                UcEventType.CONVERSATION_STATUS_CHANGED,
+                {
+                    **base_event,
+                    "event": UcEventType.CONVERSATION_STATUS_CHANGED.value,
+                    "old_status": reopened_from,
+                    "new_status": conversation.status,
+                },
+            )
         inbox_updated_event: dict[str, Any] = {
             "carrier_id": conversation.carrier_id,
             "inbox_id": record_inbox.id,
@@ -363,20 +434,24 @@ class RingCentralCallStatusService:
         if not session_id:
             return
 
-        existing = await self.db.exec(
-            select(UcMessage).where(UcMessage.source_id == session_id)
-        )
-        message = existing.first()
-        if not message:
-            # Status update arrived before the setup event — RC redelivers
-            # so we'll catch this on a retry.
-            return
-
         parties = body.get("parties") or []
         if not isinstance(parties, list) or not parties:
             return
         party = parties[0]
         if not isinstance(party, dict):
+            return
+
+        message = await self._find_message(session_id)
+        if message is None and self.inbox is not None:
+            # The status overtook the ringing event, or the ringing event was
+            # lost. RingCentral does not redeliver either, so an inbound call
+            # is recorded from this event instead of being dropped.
+            await RingCentralCallIncomingService(
+                db=self.db, inbox=self.inbox, dispatcher=self.dispatcher
+            ).process(payload, from_status_event=True)
+            message = await self._find_message(session_id)
+        if message is None:
+            logger.info("rc_call_status_no_message", session_id=session_id)
             return
 
         new_status = _map_status(party)
@@ -393,7 +468,7 @@ class RingCentralCallStatusService:
 
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
-        is_terminal = new_status in ("completed", "failed", "busy", "no-answer")
+        is_terminal = new_status in _TERMINAL_STATUSES
         # Only attach once the call has ended (the media isn't available
         # before then) and only if we haven't already attached it — this
         # also dedupes RC's event redelivery.
@@ -423,6 +498,16 @@ class RingCentralCallStatusService:
             and not attach_recording
         ):
             return
+        # An ended call stays ended: events are not delivered in order, and a
+        # late ``Answered`` would otherwise reopen a finished call.
+        if data.get("status") in _TERMINAL_STATUSES and not is_terminal:
+            logger.info(
+                "rc_call_status_late_ignored",
+                session_id=session_id,
+                status=data.get("status"),
+                late_status=new_status,
+            )
+            return
         data["status"] = new_status
         if duration is not None:
             data["call_duration"] = duration
@@ -430,7 +515,11 @@ class RingCentralCallStatusService:
         message.content_attributes = attrs
         flag_modified(message, "content_attributes")
         if is_terminal:
-            message.status = MessageStatus.delivered
+            message.status = (
+                MessageStatus.delivered
+                if new_status == "completed"
+                else MessageStatus.failed
+            )
         await message.save(self.db)
 
         # Re-emit the caller identity on every transition so the UI's terminal
@@ -496,3 +585,12 @@ class RingCentralCallStatusService:
                         }
                     }
                 )
+
+    async def _find_message(self, session_id: str) -> UcMessage | None:
+        result = await self.db.exec(
+            select(UcMessage)
+            .where(UcMessage.source_id == session_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return result.first()

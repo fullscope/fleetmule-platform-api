@@ -28,6 +28,11 @@ from src.services.unifiedchat_service.inbox_resolver import (
     find_carrier_ids_with_contact_phone,
     resolve_record_inbox,
 )
+from src.services.unifiedchat_service.ingest_locks import (
+    channel_lock_key,
+    message_lock_key,
+    uc_advisory_xact_lock,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -89,13 +94,13 @@ class CallIncomingService:
         )
         conversation, created = await builder.find_or_create()
 
-        if not created and conversation.status == ConversationStatus.archived:
-            logger.info(
-                "call_incoming_ignored_archived",
-                conversation_id=conversation.id,
-                from_phone=from_phone,
-            )
-            return (conversation.id, 0, call_sid)
+        # A lock-to-single inbox finds its one conversation whatever its
+        # status; a call into one the operator archived reopens it.
+        reopened_from = (
+            ConversationStatus.archived
+            if not created and conversation.status == ConversationStatus.archived
+            else None
+        )
 
         # When the conversation lives on the platform primary inbox, route
         # the modal audience by which carriers have registered the caller
@@ -116,6 +121,18 @@ class CallIncomingService:
                 await conversation.save(self.db)
 
         await self._ensure_channel_phone(from_phone)
+
+        if call_sid:
+            # Twilio retries the voice webhook; two copies must not both record.
+            await uc_advisory_xact_lock(
+                self.db, message_lock_key(self.inbox.id, f"call:{call_sid}")
+            )
+            existing = await self.db.exec(
+                select(UcMessage).where(UcMessage.source_id == call_sid)
+            )
+            if existing.first():
+                logger.info("call_incoming_duplicate_ignored", call_sid=call_sid)
+                return (0, 0, call_sid)
 
         msg_builder = MessageBuilder(
             db=self.db,
@@ -188,6 +205,16 @@ class CallIncomingService:
                 "call_duration": None,
             },
         )
+        if reopened_from and conversation.status != reopened_from:
+            await self.dispatcher.dispatch(
+                UcEventType.CONVERSATION_STATUS_CHANGED,
+                {
+                    **base_event,
+                    "event": UcEventType.CONVERSATION_STATUS_CHANGED.value,
+                    "old_status": reopened_from,
+                    "new_status": conversation.status,
+                },
+            )
         inbox_updated_event: dict = {
             "carrier_id": conversation.carrier_id,
             "inbox_id": record_inbox.id,
@@ -215,6 +242,10 @@ class CallIncomingService:
         )
 
     async def _ensure_channel_phone(self, phone_number: str):
+        # First messages from one sender arrive together; one record each.
+        await uc_advisory_xact_lock(
+            self.db, channel_lock_key("phone", self.inbox.id, phone_number)
+        )
         result = await self.db.exec(
             select(ChannelPhone).where(
                 ChannelPhone.inbox_id == self.inbox.id,

@@ -103,6 +103,7 @@ class TestCallStatusProcess:
 
     def _build_service(self) -> tuple[CallStatusService, AsyncMock, AsyncMock]:
         db = AsyncMock()
+        db.add = MagicMock()
         dispatcher = AsyncMock()
         svc = CallStatusService(db=db, dispatcher=dispatcher)
         return svc, db, dispatcher
@@ -172,7 +173,10 @@ class TestCallStatusProcess:
             )
 
         assert msg.status == "delivered"
-        msg.save.assert_awaited_once_with(db)
+        # The terminal status and the bill share one commit.
+        db.add.assert_called_with(msg)
+        db.commit.assert_awaited_once()
+        msg.save.assert_not_awaited()
 
         attrs = msg.content_attributes
         assert attrs["data"]["status"] == "completed"
