@@ -513,9 +513,10 @@ from src.mcp import file_bridge  # noqa: E402
 # httpx.AsyncClient with an ASGITransport that routes MCP tool calls back into
 # the same FastAPI app.  fastmcp strips the Authorization header by default, so
 # those internal calls arrive without credentials → get_current_user returns
-# 401.  forward_bot_auth_to_internal_call recovers the bot's sub + surface from
-# the MCP AccessToken (or falls back to decoding the raw JWT) and injects the
-# Path 2 shared-secret headers so _resolve_user_by_surface can resolve the user.
+# 401.  forward_bot_auth_to_internal_call injects the Path 2 shared secret only
+# when the verified MCP AccessToken is a bot token for the user and surface the
+# headers name, and otherwise strips those identity headers so a non-bot (OAuth)
+# caller cannot select another user's identity.
 from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call  # noqa: E402
 
 # The file-bridge hooks turn a JSON tool call into the multipart form an

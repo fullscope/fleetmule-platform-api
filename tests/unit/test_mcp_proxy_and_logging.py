@@ -65,14 +65,37 @@ def _make_access_token(claims: dict[str, Any]) -> AccessToken:
 _PROXY_AUTH_MODULE = "src.mcp.openapi_proxy_auth"
 
 
+def _as_bot(sub: str, surface: str):
+    """Patch the verified MCP token to be a bot token for *sub* / *surface*."""
+    return patch(
+        f"{_PROXY_AUTH_MODULE}._verified_bot_claims",
+        return_value={"bot_auth": True, "sub": sub, "surface": surface},
+    )
+
+
+def _as_bot_for(request: httpx.Request):
+    """A verified bot token matching the identity *request*'s headers name."""
+    return _as_bot(
+        request.headers.get("x-fleetmule-user-id", ""),
+        request.headers.get("x-fleetmule-surface", ""),
+    )
+
+
+def _as_oauth_client():
+    """No bot token: an OAuth MCP client (e.g. Claude Desktop), or none."""
+    return patch(f"{_PROXY_AUTH_MODULE}._verified_bot_claims", return_value=None)
+
+
 class TestForwardBotAuthToInternalCall:
     """Tests for ``forward_bot_auth_to_internal_call`` httpx request hook.
 
     Four code paths:
-      P1 - no user_id or surface → early return, no-op
-      P2 - get_settings() raises → early return, no-op
-      P3 - bot_api_key is empty → early return, no-op
-      P4 - success → injects x-bot-api-key header
+      P1 - no user_id or surface → no secret
+      P2 - get_settings() raises → no secret
+      P3 - bot_api_key is empty → no secret
+      P4 - verified bot session matching the headers → injects x-bot-api-key
+      P5 - anything else (OAuth caller, another user's id, other surface) →
+           identity headers stripped, no secret (impersonation guard)
     """
 
     # -----------------------------------------------------------------------
@@ -126,9 +149,12 @@ class TestForwardBotAuthToInternalCall:
                 "x-fleetmule-surface": "tgbot",
             }
         )
-        with patch(
-            f"{_PROXY_AUTH_MODULE}.get_settings",
-            side_effect=RuntimeError("settings unavailable"),
+        with (
+            _as_bot_for(request),
+            patch(
+                f"{_PROXY_AUTH_MODULE}.get_settings",
+                side_effect=RuntimeError("settings unavailable"),
+            ),
         ):
             # Must not raise — swallows the exception
             await forward_bot_auth_to_internal_call(request)
@@ -152,7 +178,10 @@ class TestForwardBotAuthToInternalCall:
                     "x-fleetmule-surface": "web_chat",
                 }
             )
-            with patch(f"{_PROXY_AUTH_MODULE}.get_settings", side_effect=exc):
+            with (
+                _as_bot_for(request),
+                patch(f"{_PROXY_AUTH_MODULE}.get_settings", side_effect=exc),
+            ):
                 await forward_bot_auth_to_internal_call(request)
             assert "x-bot-api-key" not in request.headers
 
@@ -173,7 +202,10 @@ class TestForwardBotAuthToInternalCall:
         mock_settings = MagicMock()
         mock_settings.BOT_API_KEY = SecretStr("")
 
-        with patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings):
+        with (
+            _as_bot_for(request),
+            patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings),
+        ):
             await forward_bot_auth_to_internal_call(request)
 
         assert "x-bot-api-key" not in request.headers
@@ -195,7 +227,10 @@ class TestForwardBotAuthToInternalCall:
         mock_settings = MagicMock()
         mock_settings.BOT_API_KEY = SecretStr("super-secret-bot-key")
 
-        with patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings):
+        with (
+            _as_bot_for(request),
+            patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings),
+        ):
             await forward_bot_auth_to_internal_call(request)
 
         assert request.headers["x-bot-api-key"] == "super-secret-bot-key"
@@ -214,7 +249,10 @@ class TestForwardBotAuthToInternalCall:
         mock_settings = MagicMock()
         mock_settings.BOT_API_KEY = SecretStr(expected_key)
 
-        with patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings):
+        with (
+            _as_bot_for(request),
+            patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings),
+        ):
             await forward_bot_auth_to_internal_call(request)
 
         assert request.headers["x-bot-api-key"] == expected_key
@@ -232,7 +270,10 @@ class TestForwardBotAuthToInternalCall:
         mock_settings = MagicMock()
         mock_settings.BOT_API_KEY = SecretStr("valid-key")
 
-        with patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings):
+        with (
+            _as_bot_for(request),
+            patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings),
+        ):
             result = await forward_bot_auth_to_internal_call(request)
 
         assert result is None  # function returns None
@@ -251,13 +292,113 @@ class TestForwardBotAuthToInternalCall:
         mock_settings = MagicMock()
         mock_settings.BOT_API_KEY = SecretStr("key-abc")
 
-        with patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings):
+        with (
+            _as_bot_for(request),
+            patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings),
+        ):
             await forward_bot_auth_to_internal_call(request)
 
         # Original header still present
         assert request.headers["content-type"] == "application/json"
         # New header injected
         assert request.headers["x-bot-api-key"] == "key-abc"
+
+    # -----------------------------------------------------------------------
+    # P5 — impersonation guard
+    # -----------------------------------------------------------------------
+
+    async def test_oauth_client_cannot_name_another_user(self):
+        """An OAuth MCP caller sending bot identity headers gets no secret,
+        and the headers are removed so Path 2 cannot pick them up."""
+        from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call
+
+        request = _make_request(
+            headers={
+                "x-fleetmule-user-id": "999",
+                "x-fleetmule-surface": "tgbot",
+                "x-telegram-user-id": "999",
+            }
+        )
+        with (
+            _as_oauth_client(),
+            patch(f"{_PROXY_AUTH_MODULE}.get_settings") as mock_get_settings,
+        ):
+            await forward_bot_auth_to_internal_call(request)
+
+        mock_get_settings.assert_not_called()
+        for name in (
+            "x-bot-api-key",
+            "x-fleetmule-user-id",
+            "x-fleetmule-surface",
+            "x-telegram-user-id",
+        ):
+            assert name not in request.headers
+
+    async def test_bot_cannot_name_a_different_user(self):
+        """A verified bot token for user 222 cannot act as user 999."""
+        from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call
+
+        request = _make_request(
+            headers={"x-fleetmule-user-id": "999", "x-fleetmule-surface": "tgbot"}
+        )
+        mock_settings = MagicMock()
+        mock_settings.BOT_API_KEY = SecretStr("k")
+        with (
+            _as_bot("222", "tgbot"),
+            patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings),
+        ):
+            await forward_bot_auth_to_internal_call(request)
+
+        assert "x-bot-api-key" not in request.headers
+        assert "x-fleetmule-user-id" not in request.headers
+
+    async def test_bot_cannot_switch_surface(self):
+        from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call
+
+        request = _make_request(
+            headers={"x-fleetmule-user-id": "222", "x-fleetmule-surface": "web_chat"}
+        )
+        mock_settings = MagicMock()
+        mock_settings.BOT_API_KEY = SecretStr("k")
+        with (
+            _as_bot("222", "tgbot"),
+            patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings),
+        ):
+            await forward_bot_auth_to_internal_call(request)
+
+        assert "x-bot-api-key" not in request.headers
+
+    async def test_a_forwarded_bot_key_from_a_non_bot_is_removed(self):
+        from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call
+
+        request = _make_request(headers={"x-bot-api-key": "guessed"})
+        with _as_oauth_client():
+            await forward_bot_auth_to_internal_call(request)
+
+        assert "x-bot-api-key" not in request.headers
+
+    def test_verified_claims_ignore_an_oauth_token(self):
+        from src.mcp.openapi_proxy_auth import _verified_bot_claims
+
+        token = _make_access_token({"sub": "999", "surface": "tgbot", "email": "a@b.c"})
+        with patch("fastmcp.server.dependencies.get_access_token", return_value=token):
+            assert _verified_bot_claims() is None
+
+    def test_verified_claims_accept_a_bot_token(self):
+        from src.mcp.openapi_proxy_auth import _verified_bot_claims
+
+        token = _make_access_token({"sub": "222", "surface": "tgbot", "bot_auth": True})
+        with patch("fastmcp.server.dependencies.get_access_token", return_value=token):
+            assert _verified_bot_claims() == token.claims
+
+    def test_verified_claims_without_context_is_none(self):
+        from src.mcp.openapi_proxy_auth import _verified_bot_claims
+
+        with patch(
+            "fastmcp.server.dependencies.get_access_token",
+            side_effect=RuntimeError("no context"),
+        ):
+            assert _verified_bot_claims() is None
 
 
 # ===========================================================================
