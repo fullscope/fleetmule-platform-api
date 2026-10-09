@@ -683,7 +683,10 @@ CandidateSortParams = sort_params_for(_CANDIDATE_SORT_COLUMNS)
 
 
 @router.get(
-    "/", response_model=FleetPage[CandidateListItem], operation_id="list_candidates"
+    "/",
+    response_model=FleetPage[CandidateListItem],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="list_candidates",
 )
 async def list_candidates(
     db: AsyncSessionDep,
@@ -1119,7 +1122,10 @@ async def list_candidate_possible_duplicates(
 
 
 @router.get(
-    "/{candidate_id}", response_model=CandidateDetailRead, operation_id="get_candidate"
+    "/{candidate_id}",
+    response_model=CandidateDetailRead,
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_candidate",
 )
 async def get_candidate(
     db: AsyncSessionDep,

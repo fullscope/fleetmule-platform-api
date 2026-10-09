@@ -107,6 +107,7 @@ DriverSortParams = sort_params_for(_DRIVER_SORT_COLUMNS)
 @router.get(
     "/",
     response_model=FleetPage[DriverListItemExtended],
+    dependencies=[Depends(require_carrier_permission("drivers.view"))],
     operation_id="list_drivers",
 )
 async def list_drivers(
@@ -288,7 +289,12 @@ async def create_driver(
         ) from exc
 
 
-@router.get("/{driver_id}", response_model=DriverDetailRead, operation_id="get_driver")
+@router.get(
+    "/{driver_id}",
+    response_model=DriverDetailRead,
+    dependencies=[Depends(require_carrier_permission("drivers.view"))],
+    operation_id="get_driver",
+)
 async def get_driver(
     db: AsyncSessionDep,
     current_user: CurrentUser,
