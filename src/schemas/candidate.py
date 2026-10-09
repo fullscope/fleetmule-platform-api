@@ -20,6 +20,7 @@ from fleetmule_core.schemas.candidate import (  # noqa: F401
     RoadTestScheduleRequest,
     SendApplicationRequest,
     SendConsentsRequest,
+    SendInsuranceNotificationRequest,
     SendSmsRequest,
     StageUpdate,
     VerificationResult,
