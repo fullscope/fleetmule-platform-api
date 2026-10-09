@@ -435,3 +435,27 @@ class TestSendSmsTwilioErrors:
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
         assert exc.value.status_code == 502
+
+
+class TestSmsSendService:
+    def test_each_phone_provider_gets_its_own_sender(self):
+        from src.services.unifiedchat_service.ringcentral_sms.send import (
+            RingCentralSendSmsService,
+        )
+
+        rc_inbox = mock_inbox()
+        rc_inbox.additional_attributes = {
+            "channels": {"phone": {"provider": "ringcentral"}}
+        }
+        twilio_inbox = mock_inbox()
+        twilio_inbox.additional_attributes = {}
+        conversation = make_conversation()
+
+        rc = send_module.sms_send_service(AsyncMock(), rc_inbox, conversation, rc_inbox)
+        twilio = send_module.sms_send_service(
+            AsyncMock(), twilio_inbox, conversation, twilio_inbox
+        )
+
+        assert isinstance(rc, RingCentralSendSmsService)
+        assert rc.transport_inbox is rc_inbox
+        assert type(twilio) is SendSmsService

@@ -71,7 +71,7 @@ async def send_to_driver(
     )
     from src.services.unifiedchat_service.email.send import SendEmailService
     from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
-    from src.services.unifiedchat_service.sms.send import SendSmsService
+    from src.services.unifiedchat_service.sms.send import sms_send_service
 
     inbox = await get_carrier_default_inbox(db, client_id)
     if inbox is None:
@@ -130,7 +130,7 @@ async def send_to_driver(
     ).find_or_create(status=ConversationStatus.open)
 
     if channel == "sms":
-        message = await SendSmsService(
+        message = await sms_send_service(
             db=db, inbox=inbox, conversation=conversation, transport_inbox=transport
         ).send_text(content=body, sender_id=sender_user_id)
     else:

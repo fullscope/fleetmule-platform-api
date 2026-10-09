@@ -977,6 +977,53 @@ class TestStartConversationDedupe:
         assert new_contact["carrier_id"] == 8
 
 
+class TestStartConversationPhoneProvider:
+    async def test_a_ringcentral_inbox_texts_through_ringcentral(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        from unittest.mock import MagicMock
+
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=7, phone_number="+15550000007")
+        inbox.additional_attributes = {
+            "channels": {"phone": {"provider": "ringcentral"}}
+        }
+        await inbox.save(db)
+        rc = MagicMock()
+        rc.from_number = "+15550000007"
+        rc.send_sms = AsyncMock(return_value={"id": "rc-1"})
+        twilio = MagicMock()
+
+        with (
+            patch(
+                "src.services.unifiedchat_service.ringcentral_sms.send."
+                "get_ringcentral_service_for_inbox",
+                return_value=rc,
+            ),
+            patch(
+                "src.services.unifiedchat_service.sms.send."
+                "get_twilio_service_for_inbox",
+                return_value=twilio,
+            ),
+        ):
+            response = await ac.post(
+                BASE + "/",
+                json={
+                    "inbox_id": inbox.id,
+                    "channel": "phone",
+                    "phone_number": "+15555550100",
+                    "initial_message": "Hi",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 201
+        assert rc.send_sms.await_args.kwargs["to_phone"] == "+15555550100"
+        twilio.send_sms.assert_not_called()
+        last = response.json()["conversation"]["last_message"]
+        assert last["source_id"] == "rc-1"
+
+
 # ---------------------------------------------------------------------------
 # TestUpdateConversation
 # ---------------------------------------------------------------------------

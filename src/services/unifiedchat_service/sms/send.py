@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 
 import structlog
@@ -15,6 +17,10 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.inbox_channels import (
+    PHONE_PROVIDER_RINGCENTRAL,
+    get_phone_provider,
+)
 from src.services.unifiedchat_service.mms_media import mms_content_type
 from src.services.unifiedchat_service.providers import get_twilio_service_for_inbox
 from src.services.unifiedchat_service.providers.twilio_provider import (
@@ -22,6 +28,9 @@ from src.services.unifiedchat_service.providers.twilio_provider import (
     TwilioDeliveryError,
     TwilioInvalidNumberError,
     TwilioNotConfiguredError,
+)
+from src.services.unifiedchat_service.ringcentral_sms.send import (
+    RingCentralSendSmsService,
 )
 from src.services.unifiedchat_service.sms.media import upload_outbound_mms_file
 from src.services.unifiedchat_service.usage_tracking import track_sms_outgoing
@@ -245,3 +254,26 @@ class SendSmsService:
                 "Cannot resolve phone number for this conversation",
             )
         return phone
+
+
+def sms_send_service(
+    db: AsyncSession,
+    inbox: UcInbox,
+    conversation: UcConversation,
+    transport_inbox: UcInbox,
+) -> SendSmsService | RingCentralSendSmsService:
+    """The SMS sender for ``transport_inbox``'s phone provider.
+
+    The two services share ``send_text``/``send_media``; picking Twilio for an
+    inbox on RingCentral fails as "Twilio SMS is not configured".
+    """
+    if get_phone_provider(transport_inbox) == PHONE_PROVIDER_RINGCENTRAL:
+        return RingCentralSendSmsService(
+            db=db,
+            inbox=inbox,
+            conversation=conversation,
+            transport_inbox=transport_inbox,
+        )
+    return SendSmsService(
+        db=db, inbox=inbox, conversation=conversation, transport_inbox=transport_inbox
+    )

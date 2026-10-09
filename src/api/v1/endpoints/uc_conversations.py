@@ -64,7 +64,7 @@ from src.services.unifiedchat_service.conversation_member_service import (
 )
 from src.services.unifiedchat_service.email.send import SendEmailService
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
-from src.services.unifiedchat_service.sms.send import SendSmsService
+from src.services.unifiedchat_service.sms.send import sms_send_service
 
 logger = structlog.get_logger(__name__)
 
@@ -866,7 +866,7 @@ async def start_conversation(
                 content_attributes=email_content_attrs,
             )
         else:
-            service = SendSmsService(
+            service = sms_send_service(
                 db=db,
                 inbox=inbox,
                 conversation=conversation,
