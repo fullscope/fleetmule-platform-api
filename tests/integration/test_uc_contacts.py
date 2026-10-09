@@ -1106,6 +1106,15 @@ class TestUpdateContact:
             source_id="CA-test-sid",
         )
         await msg.save(db)
+        reply = UcMessage(
+            conversation_id=conv.id,
+            inbox_id=primary_inbox.id,
+            carrier_id=None,
+            message_type="outgoing",
+            content="Calling you back",
+            channel_type="sms",
+        )
+        await reply.save(db)
 
         response = await ac.patch(
             BASE + f"/{contact.id}",
@@ -1116,10 +1125,12 @@ class TestUpdateContact:
 
         await db.refresh(conv)
         await db.refresh(msg)
+        await db.refresh(reply)
         assert conv.carrier_id == carrier.id
         assert conv.inbox_id == carrier_inbox.id
-        assert msg.carrier_id == carrier.id
-        assert msg.inbox_id == carrier_inbox.id
+        for moved in (msg, reply):
+            assert moved.carrier_id == carrier.id
+            assert moved.inbox_id == carrier_inbox.id
 
         ci_rows = (
             await db.exec(

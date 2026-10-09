@@ -463,8 +463,12 @@ async def update_contact(
             conv.inbox_id = target_inbox.id
             db.add(conv)
 
+        # By conversation, not by sender: the replies sent in these threads
+        # name no contact, and must move with them or the carrier's Inbox
+        # lists a thread whose replies its scope cannot read.
+        conversation_ids = [conv.id for conv in conversations]
         msgs_result = await db.exec(
-            select(UcMessage).where(UcMessage.contact_id == contact.id)
+            select(UcMessage).where(UcMessage.conversation_id.in_(conversation_ids))
         )
         for msg in msgs_result.all():
             msg.carrier_id = new_carrier_id
