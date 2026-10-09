@@ -1855,7 +1855,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/cancel-test-request",
       "risk_tier": "b",
-      "summary": "Cancel a scheduled MedStop drug-test request via ``POST /request/status/wiz``."
+      "summary": "Cancel a scheduled MedStop drug-test request."
     },
     {
       "action_type": "other",

@@ -5379,7 +5379,13 @@ async def cancel_medstop_test_request(
     # one; required, a bare call was a 422 naming only the body.
     body: MedStopCancelTestRequestBody = MedStopCancelTestRequestBody(),
 ) -> MedStopCancelTestRequestResponse:
-    """Cancel a scheduled MedStop drug-test request via ``POST /request/status/wiz``."""
+    """Cancel a scheduled MedStop drug-test request.
+
+    Reads ``GET /request/<id>``, posts ``POST /request/status/wiz`` with
+    MedStop's own employee/location/date, then reads the request back to
+    confirm it is CANCELED. A request already cancelled in MedStop is only
+    reset here.
+    """
     from fleetmule_core.services.medstop_service import (
         cancel_test_request_for_candidate,
     )
