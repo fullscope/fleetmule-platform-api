@@ -38,6 +38,8 @@ from fleetmule_core.services import agent_task_service, notification_service
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
+from src.services.agent_work import stall_key
+
 logger = structlog.get_logger()
 
 #: What a handler is handed and what it reports back.
@@ -222,11 +224,11 @@ async def candidate_stall_task(db: AsyncSession, ctx: HandlerContext) -> Handler
     name = _display_name(driver)
     step_label = STEP_LABELS.get(step_id, step_id.replace("_", " ").title())
 
-    year, week, _ = _occurred(ctx.event).isocalendar()
     _task, created = await agent_task_service.create_or_touch(
         db,
         client_id=ctx.event.client_id,
-        dedup_key=f"stall:{driver.id}:{step_id}:{year}-W{week:02d}",
+        # Closed by the agent-work sync once the step is no longer stopped.
+        dedup_key=stall_key(driver.id, step_id, _occurred(ctx.event)),
         title=f"Reach out to {name}",
         description=(
             f"{name} has been stuck on {step_label} for "

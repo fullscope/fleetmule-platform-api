@@ -513,9 +513,10 @@ async def update_driver(
                 relink_fmcsa_inspections.delay(driver.client_id)
             # Any edit can clear or create a blockage — a licence number filled in
             # unblocks the MVR, a consent withdrawn blocks it again — so this is
-            # not gated on the compliance/CDL field sets above. It is a no-op for
-            # carriers that have not switched agent tasks on, and the daily sweep
-            # is the backstop when this dispatch fails.
+            # not gated on the compliance/CDL field sets above. It only creates
+            # work for carriers that have switched agent tasks on, but it closes
+            # cleared work for every carrier, and the daily sweep is the
+            # backstop when this dispatch fails.
             #
             # Scoped to the driver that was edited. Without the id this reconciles
             # every candidate on the carrier, on every PATCH — so a bulk import

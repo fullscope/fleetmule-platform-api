@@ -5,9 +5,10 @@ Two entry points over the same reconciliation:
 * :func:`sync_carrier_agent_work` — enqueued after a candidate changes. Given a
   *driver_id* it reconciles that one candidate, which is what the post-save
   hook does; without one it reconciles the whole carrier.
-* :func:`sweep_agent_work` — every enabled carrier, daily. The safety net: it
-  is what closes work whose reason cleared through a path that forgot to say
-  so, and what picks up the remainder after a first enable was capped.
+* :func:`sweep_agent_work` — every carrier, daily. The safety net: it is what
+  closes work whose reason cleared through a path that forgot to say so, and
+  what picks up the remainder after a first enable was capped. Only creating
+  work waits for a carrier to switch agent tasks on; closing it does not.
 
 Both call the same function, so the fast path and the safety net cannot
 disagree about what "blocked" means or create a second task for one candidate.
@@ -60,6 +61,10 @@ async def sync_one_carrier(
     shape as the compliance post-save task, and what lets this be driven
     directly by a test rather than through Celery.
 
+    Runs whatever the carrier's agent-tasks switch says: the event handlers
+    open blocked and stall work under a different switch, and this is where it
+    closes once the candidate is unblocked.
+
     With *driver_id* this is one candidate's reconcile rather than the
     carrier's: the post-save hook fires on every driver PATCH, and a
     carrier-wide pass there means a bulk import queues one full reconcile per
@@ -68,12 +73,11 @@ async def sync_one_carrier(
     A *driver_id* that is no longer in the pipeline — hired, archived,
     rejected — is the case worth naming. Reconciling them as a candidate would
     re-create the very tasks their departure should retire, so their blocked
-    keys are closed instead. That makes this the timely half of the same
+    and stall keys are closed instead. That makes this the timely half of the same
     guarantee :func:`sweep_carriers` provides late: the sweep still catches
     anyone who left by a path that never reached this hook.
     """
     from fleetmule_core.models.carrier import Carrier
-    from fleetmule_core.services import agent_task_service
 
     from src.services import agent_work
 
@@ -86,11 +90,8 @@ async def sync_one_carrier(
             db, carrier_id=client_id, driver_id=driver_id
         )
         if candidate is None:
-            closed = await agent_task_service.close_by_key_prefix(
-                db,
-                client_id=client_id,
-                prefix=agent_task_service.blocked_key_prefix(driver_id),
-                reason="left_pipeline",
+            closed = await agent_work.close_work_for_departed(
+                db, client_id=client_id, driver_id=driver_id
             )
             await db.commit()
             if closed:
@@ -155,7 +156,7 @@ async def _record_readiness_transitions(db: AsyncSession, carrier, candidate) ->
     time_limit=900,
 )
 def sweep_agent_work() -> None:
-    """Daily reconciliation across every carrier that has this switched on."""
+    """Daily reconciliation across every carrier."""
     run_async(_sweep_agent_work())
 
 
@@ -174,11 +175,11 @@ async def sweep_carriers(db: AsyncSession) -> dict[str, int]:
     # excludes them: their people and alerts still exist, so without this the
     # sweep would create and assign work for a carrier somebody deleted.
     #
-    # The opt-in flag is NOT filtered in SQL. It lives inside a JSON settings
-    # block whose shape is not guaranteed, and the resolver is the only thing
-    # that knows how to read it — a hand-written JSON path would disagree with
-    # it silently. The per-carrier call below is a no-op for everyone who has
-    # not opted in, and costs no query.
+    # The opt-in flag is NOT filtered in SQL, and could not be: it gates only
+    # creating work, and a carrier that has not opted in still has the event
+    # handlers' blocked and stall tasks to close. The per-carrier call costs
+    # two key lookups for a carrier that holds no such work and has not opted
+    # in, and nothing more.
     # Ids, not ORM objects. Rolling back after a failure below expires every
     # instance in the session, so a list of carriers held across the loop would
     # try to refresh itself on the next iteration — outside the async context,

@@ -11,9 +11,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services import agent_work
 from src.workers.tasks import agent_work_sweep
 
 ENABLED = {"assistant": {"agent_tasks_enabled": True}}
+EVENTS_ONLY = {"assistant": {"event_agents_enabled": True}}
 
 
 async def _carrier(db: AsyncSession, *, usdot: str, **overrides) -> Client:
@@ -293,3 +295,74 @@ class TestCandidatesWhoLeaveThePipeline:
             if t.linked_entity_id == stays.id
         ]
         assert others and all(t.status != TaskStatus.done for t in others)
+
+
+class TestHandlerWorkWithAgentTasksOff:
+    """ISSUE-06, through the two entry points a carrier actually hits."""
+
+    @staticmethod
+    async def _stalled(db: AsyncSession, carrier_id: int) -> tuple[Driver, Task]:
+        from fleetmule_core.services import agent_task_service
+
+        candidate = await _candidate(db, carrier_id)
+        task, _ = await agent_task_service.create_or_touch(
+            db,
+            client_id=carrier_id,
+            dedup_key=agent_work.stall_key(
+                candidate.id, "application", datetime.now(UTC)
+            ),
+            title="Reach out to Dana Reyes",
+            description="",
+            module="hiring",
+            linked_entity_type="driver",
+            linked_entity_id=candidate.id,
+        )
+        return candidate, task
+
+    @pytest.mark.asyncio
+    async def test_the_post_save_hook_closes_it_once_the_step_moves(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, usdot="SW100030", settings=EVENTS_ONLY)
+        candidate, task = await self._stalled(db, carrier.id)
+
+        await agent_work_sweep.sync_one_carrier(db, carrier.id, driver_id=candidate.id)
+        await db.refresh(task)
+        assert task.status != TaskStatus.done
+
+        candidate.license_number = "D1234567"
+        candidate.license_state = "IL"
+        candidate.date_of_birth = datetime(1990, 4, 2).date()
+        await candidate.save(db)
+        await agent_work_sweep.sync_one_carrier(db, carrier.id, driver_id=candidate.id)
+
+        await db.refresh(task)
+        assert task.status == TaskStatus.done
+
+    @pytest.mark.asyncio
+    async def test_the_daily_sweep_closes_it_too(self, db: AsyncSession):
+        carrier = await _carrier(db, usdot="SW100031", settings=EVENTS_ONLY)
+        candidate, task = await self._stalled(db, carrier.id)
+
+        candidate.license_number = "D1234567"
+        candidate.license_state = "IL"
+        candidate.date_of_birth = datetime(1990, 4, 2).date()
+        await candidate.save(db)
+        await agent_work_sweep.sweep_carriers(db)
+
+        await db.refresh(task)
+        assert task.status == TaskStatus.done
+
+    @pytest.mark.asyncio
+    async def test_a_departed_candidates_reach_out_task_closes_at_once(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, usdot="SW100032", settings=EVENTS_ONLY)
+        candidate, task = await self._stalled(db, carrier.id)
+
+        candidate.status = DriverStatus.archived
+        await candidate.save(db)
+        await agent_work_sweep.sync_one_carrier(db, carrier.id, driver_id=candidate.id)
+
+        await db.refresh(task)
+        assert task.status == TaskStatus.done

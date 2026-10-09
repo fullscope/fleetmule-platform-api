@@ -11,15 +11,21 @@ changes nothing.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import structlog
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import carrier_owner_ids
-from fleetmule_core.schemas.candidate_readiness import ReadinessReason
+from fleetmule_core.schemas.candidate_readiness import (
+    CandidateReadiness,
+    ReadinessReason,
+)
 from fleetmule_core.services import agent_task_service, candidate_readiness_service
 from fleetmule_core.services.assistant_settings import is_agent_tasks_enabled
+from fleetmule_core.services.hiring_readiness_service import BLOCKED_STATUSES
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, desc, select
 
@@ -42,6 +48,51 @@ _RECENT_ACTORS_CONSIDERED = 10
 
 _BLOCKED_TASK_MODULE = "hiring"
 _SCREENING_TASK_MODULE = "hiring"
+
+#: The open-work families this reconciliation closes when their reason clears.
+#: ``blocked:`` is opened here and by the ``hiring_step_blocked_post`` event
+#: handler; ``stall:`` only by the ``candidate_stall_task`` handler.
+_BLOCKED_PREFIX = "blocked:"
+_STALL_PREFIX = "stall:"
+
+#: The step a stall task names when its event carried none.
+_STALL_ANY_STEP = "pipeline"
+
+
+def stall_key(driver_id: int, step_id: str, at: datetime) -> str:
+    """Key for "reach out to this candidate, stuck on this step, this week".
+
+    One per ISO week, matching the stall event's own key: a candidate stuck for
+    a fortnight is chased again rather than once in their life. Built here so
+    the handler that opens the task and the sweep that closes it cannot spell
+    it two ways.
+    """
+    year, week, _ = at.isocalendar()
+    return f"{_STALL_PREFIX}{driver_id}:{step_id}:{year}-W{week:02d}"
+
+
+def stall_key_prefix(driver_id: int) -> str:
+    """Prefix matching every stall key for a driver."""
+    return f"{_STALL_PREFIX}{driver_id}:"
+
+
+async def close_work_for_departed(
+    db: AsyncSession, *, client_id: int, driver_id: int
+) -> list[int]:
+    """Close every blocked and stall task about a driver who left the pipeline.
+
+    Hired, archived or rejected: nobody is working the candidate any more, so
+    neither "unblock them" nor "reach out to them" will be actioned.
+    """
+    closed: list[int] = []
+    for prefix in (
+        agent_task_service.blocked_key_prefix(driver_id),
+        stall_key_prefix(driver_id),
+    ):
+        closed += await agent_task_service.close_by_key_prefix(
+            db, client_id=client_id, prefix=prefix, reason="left_pipeline"
+        )
+    return closed
 
 
 async def resolve_assignee_ids(
@@ -172,17 +223,44 @@ async def sync_blocked_candidate_tasks(
     only that candidate's own keys.
 
     Only carrier-owned reasons become work; see :data:`_ASSIGNABLE_OWNER`.
-    """
-    if not is_agent_tasks_enabled(carrier.settings):
-        return {"created": 0, "closed": 0, "capped": 0}
 
+    **Only creating is gated on ``assistant.agent_tasks_enabled``; closing is
+    not.** Blocked and stall tasks are also opened by the event handlers, which
+    answer to ``event_agents_enabled`` instead, and this is the only thing that
+    closes them while the candidate stays in the pipeline. Gating the close on
+    the creation switch left a carrier with event agents on and agent tasks off
+    — the default — holding every such task open for good. Closing work whose
+    reason has cleared is never a decision anybody needs to opt into. With the
+    switch off a run evaluates only the candidates it holds work for, and a
+    carrier holding none costs the two key lookups and nothing else.
+    """
+    zero = {"created": 0, "closed": 0, "capped": 0}
     carrier_id = carrier.id
     if carrier_id is None:
-        return {"created": 0, "closed": 0, "capped": 0}
+        return zero
+
+    may_create = is_agent_tasks_enabled(carrier.settings)
 
     # A sweep, or a caller naming its own candidates? The answer decides whose
     # work this run may close, so it is read before *candidates* is filled in.
     is_full_sweep = candidates is None
+
+    # Every open blocked- and stall-task key this carrier holds, grouped by
+    # driver once. Asking per candidate would be a query each, and a sweep sees
+    # every candidate.
+    held_all = await agent_task_service.open_keys_with_prefix(
+        db, client_id=carrier_id, prefix=_BLOCKED_PREFIX
+    ) | await agent_task_service.open_keys_with_prefix(
+        db, client_id=carrier_id, prefix=_STALL_PREFIX
+    )
+    if not may_create and not held_all:
+        # Nothing to create and nothing to close.
+        return zero
+    held_by_driver: dict[int, set[str]] = {}
+    for key in held_all:
+        driver_id = _driver_id_of(key)
+        if driver_id is not None:
+            held_by_driver.setdefault(driver_id, set()).add(key)
 
     if candidates is None:
         stmt = await _all_pipeline_candidates(db, carrier_id)
@@ -195,24 +273,19 @@ async def sync_blocked_candidate_tasks(
     candidates = [
         c for c in candidates if c.id is not None and c.client_id == carrier_id
     ]
+    if not may_create:
+        # There is nothing to create, so only a candidate holding work has
+        # anything to reconcile.
+        candidates = [c for c in candidates if c.id in held_by_driver]
     if not candidates and not is_full_sweep:
-        return {"created": 0, "closed": 0, "capped": 0}
-
-    # Every open blocked-task key this carrier holds, in one query, grouped by
-    # driver once. Asking per candidate would be a query each, and a sweep sees
-    # every candidate.
-    held_all = await agent_task_service.open_keys_with_prefix(
-        db, client_id=carrier_id, prefix="blocked:"
-    )
-    held_by_driver: dict[int, set[str]] = {}
-    for key in held_all:
-        driver_id = _driver_id_of(key)
-        if driver_id is not None:
-            held_by_driver.setdefault(driver_id, set()).add(key)
+        return zero
 
     created = capped = 0
-    wanted_all: set[str] = set()
+    # Every key that still describes a live block, whoever owns the reason —
+    # the close pass below keeps exactly these.
+    still_held: set[str] = set()
     considered: set[int] = set()
+    owner_ids: list[int] = []
 
     # Everything below this point is about *creating* work, and a sweep of a
     # carrier whose pipeline is empty has none to create — but it may well have
@@ -227,26 +300,36 @@ async def sync_blocked_candidate_tasks(
             db, client_id=carrier_id, driver_ids=[c.id for c in candidates if c.id]
         )
 
-        # Who owns work here when the candidate has no recent human actor. One
-        # lookup for the carrier, not one per candidate that falls back to it.
-        owner_ids = await carrier_owner_ids(db, carrier_id)
-        if not owner_ids:
-            logger.warning(
-                "agent_work.no_carrier_owner",
-                client_id=carrier_id,
-                reason="carrier has no carrier_owner; work falls back to unassigned",
-            )
+        if may_create:
+            # Who owns work here when the candidate has no recent human actor.
+            # One lookup for the carrier, not one per candidate that falls back
+            # to it.
+            owner_ids = await carrier_owner_ids(db, carrier_id)
+            if not owner_ids:
+                logger.warning(
+                    "agent_work.no_carrier_owner",
+                    client_id=carrier_id,
+                    reason=(
+                        "carrier has no carrier_owner; work falls back to unassigned"
+                    ),
+                )
 
     for candidate in candidates:
         if candidate.id is None:
             continue
         considered.add(candidate.id)
+        # Unfiltered: what may be *closed* depends on every reason still
+        # blocking the candidate, not only the carrier's own. The event handler
+        # opens work for any owner's reason, and filtering here closed it while
+        # the block it describes was still in place.
         readiness = candidate_readiness_service.evaluate(
             candidate,
             facts.get(candidate.id, candidate_readiness_service.CandidateFacts()),
             context,
-            owner=_ASSIGNABLE_OWNER,
         )
+        still_held |= _live_keys(candidate.id, readiness)
+        if not may_create:
+            continue
 
         wanted = {
             # ``reason.step`` is the whole key's stability. Every reason that
@@ -259,8 +342,8 @@ async def sync_blocked_candidate_tasks(
                 candidate.id, reason.step or _CARRIER_LEVEL_STEP, reason.code
             ): reason
             for reason in readiness.blocked_reasons
+            if reason.owner == _ASSIGNABLE_OWNER
         }
-        wanted_all |= set(wanted)
 
         held = held_by_driver.get(candidate.id, set())
 
@@ -312,7 +395,9 @@ async def sync_blocked_candidate_tasks(
         considered |= set(held_by_driver)
 
     stale = sorted(
-        key for key in held_all - wanted_all if _driver_id_of(key) in considered
+        key
+        for key in held_all
+        if _driver_id_of(key) in considered and not _is_live(key, still_held)
     )
     closed = len(
         await agent_task_service.close_by_keys(
@@ -419,8 +504,49 @@ async def pipeline_candidate(
     return result.first()
 
 
+def _live_keys(driver_id: int, readiness: CandidateReadiness) -> set[str]:
+    """Every blocked and stall key that still describes *readiness*.
+
+    A blocked key is spelled two ways for one live block, and both are kept.
+    This module keys on the reason as ``blocked_reasons`` reports it, where a
+    carrier-level reason has no step (:data:`_CARRIER_LEVEL_STEP`). The
+    ``hiring_step_blocked_post`` handler keys on the step that moved and its
+    headline reason, so the same past-due balance there is filed under the
+    step it blocks. Keeping only the first spelling closed the handler's task
+    while the balance was still unpaid.
+
+    A stall key is live while its step is still stopped, whatever week it was
+    opened in, so it is returned as the prefix before the week; see
+    :func:`_is_live`. One naming no step is about the candidate as a whole, and
+    is live while any step is.
+    """
+    keys = {
+        agent_task_service.blocked_key(
+            driver_id, reason.step or _CARRIER_LEVEL_STEP, reason.code
+        )
+        for reason in readiness.blocked_reasons
+    }
+    stopped = [step for step in readiness.steps if step.status in BLOCKED_STATUSES]
+    for step in stopped:
+        keys |= {
+            agent_task_service.blocked_key(driver_id, step.id, reason.code)
+            for reason in step.reasons
+        }
+    keys |= {f"{stall_key_prefix(driver_id)}{step.id}:" for step in stopped}
+    if stopped:
+        keys.add(f"{stall_key_prefix(driver_id)}{_STALL_ANY_STEP}:")
+    return keys
+
+
+def _is_live(key: str, live: set[str]) -> bool:
+    """Whether a held *key* is among the *live* ones :func:`_live_keys` built."""
+    if key.startswith(_STALL_PREFIX):
+        return f"{key.rsplit(':', 1)[0]}:" in live
+    return key in live
+
+
 def _driver_id_of(key: str) -> int | None:
-    """The driver id embedded in a ``blocked:{driver_id}:...`` key.
+    """The driver id embedded in a ``blocked:`` or ``stall:{driver_id}:...`` key.
 
     Keys are built by :func:`agent_task_service.blocked_key`, so the shape is
     known; a value that does not parse is simply not one of this run's

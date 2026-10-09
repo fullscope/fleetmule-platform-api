@@ -674,3 +674,46 @@ class TestTheModelCallingTriggerNeedsAPerson:
         assert resp.status_code == 200, resp.text
         await db.refresh(task)
         assert task.status == ScheduledTaskStatus.active
+
+
+class TestAgentTasksSwitch:
+    """ISSUE-06: ``agent_tasks_enabled`` was undeclared, so every PATCH dropped
+    it and no carrier could ever turn it on."""
+
+    @pytest.mark.asyncio
+    async def test_it_survives_the_round_trip(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="8891020")
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+
+        before = await client.get(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert before.json()["assistant"]["agent_tasks_enabled"] is False
+
+        resp = await _patch_assistant(
+            client, admin_token, carrier.id, {"agent_tasks_enabled": True}
+        )
+        assert resp.status_code == 200
+        assert resp.json()["assistant"]["agent_tasks_enabled"] is True
+
+        await db.refresh(carrier)
+        assert _assistant_settings.is_agent_tasks_enabled(carrier.settings) is True
+
+    @pytest.mark.asyncio
+    async def test_an_unrelated_assistant_save_leaves_it_alone(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="8891021")
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+
+        await _patch_assistant(
+            client, admin_token, carrier.id, {"agent_tasks_enabled": True}
+        )
+        resp = await _patch_assistant(
+            client, admin_token, carrier.id, {"alert_nudge_enabled": False}
+        )
+
+        assert resp.json()["assistant"]["agent_tasks_enabled"] is True

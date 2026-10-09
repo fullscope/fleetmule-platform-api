@@ -924,6 +924,9 @@ class TestAssistantSettings:
             # backlog announced as news is how a signal teaches people to
             # ignore it.
             "event_agents_enabled": False,
+            # Off by default: a first run turns a standing backlog into
+            # assigned work and notifies the assignees.
+            "agent_tasks_enabled": False,
         }
 
     @pytest.mark.asyncio
@@ -1020,6 +1023,9 @@ class TestAssistantSettings:
             # backlog announced as news is how a signal teaches people to
             # ignore it.
             "event_agents_enabled": False,
+            # Off by default: a first run turns a standing backlog into
+            # assigned work and notifies the assignees.
+            "agent_tasks_enabled": False,
         }
 
         await db.refresh(test_client)

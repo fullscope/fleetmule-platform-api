@@ -96,6 +96,180 @@ class TestTheCarrierGate:
         assert await _tasks(db, carrier.id) == []
 
 
+#: Event agents on, agent tasks left at their default (off): the event handlers
+#: open blocked and stall work, and nothing here may create any.
+EVENTS_ONLY = {"assistant": {"event_agents_enabled": True}}
+
+
+async def _handler_task(
+    db: AsyncSession, carrier_id: int, candidate: Driver, key: str
+) -> Task:
+    """Open a task the way the event handlers do: same key, no assignee."""
+    task, _ = await agent_task_service.create_or_touch(
+        db,
+        client_id=carrier_id,
+        dedup_key=key,
+        title="Opened by an event handler",
+        description="",
+        module="hiring",
+        linked_entity_type="driver",
+        linked_entity_id=candidate.id,
+        source_row="domain_event:1",
+    )
+    return task
+
+
+async def _fix_application_step(candidate: Driver, db: AsyncSession) -> None:
+    candidate.license_number = "D1234567"
+    candidate.license_state = "IL"
+    candidate.date_of_birth = date(1990, 4, 2)
+    await candidate.save(db)
+
+
+class TestClosingDoesNotWaitForTheSwitch:
+    """ISSUE-06: work the event handlers open has to close when it clears.
+
+    Those handlers answer to ``event_agents_enabled``; the reconciliation that
+    closes their work used to answer to ``agent_tasks_enabled`` as a whole, so
+    on a carrier with only the first switched on — the shape the defaults and
+    the settings page allowed — every such task stayed open for good.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_blocked_task_closes_once_its_reason_clears(
+        self, db: AsyncSession, admin_user: User
+    ):
+        carrier = await _carrier(db, usdot="AW100030", settings=EVENTS_ONLY)
+        candidate = await _candidate(db, carrier.id, with_cdl=True)
+        task = await _handler_task(
+            db,
+            carrier.id,
+            candidate,
+            agent_task_service.blocked_key(
+                candidate.id, "application", "missing_license"
+            ),
+        )
+
+        still_blocked = await agent_work.sync_blocked_candidate_tasks(
+            db, carrier=carrier
+        )
+        assert still_blocked == {"created": 0, "closed": 0, "capped": 0}
+        await db.refresh(task)
+        assert task.status != TaskStatus.done
+
+        await _fix_application_step(candidate, db)
+        counts = await agent_work.sync_blocked_candidate_tasks(db, carrier=carrier)
+
+        assert counts == {"created": 0, "closed": 1, "capped": 0}
+        await db.refresh(task)
+        assert task.status == TaskStatus.done
+        # Closing is all it may do: the switch that creates work is still off.
+        assert [t.id for t in await _tasks(db, carrier.id)] == [task.id]
+
+    @pytest.mark.asyncio
+    async def test_a_reach_out_task_closes_once_its_step_moves(
+        self, db: AsyncSession, admin_user: User
+    ):
+        carrier = await _carrier(db, usdot="AW100031", settings=EVENTS_ONLY)
+        candidate = await _candidate(db, carrier.id, with_cdl=True)
+        task = await _handler_task(
+            db,
+            carrier.id,
+            candidate,
+            agent_work.stall_key(candidate.id, "application", datetime.now(UTC)),
+        )
+
+        await agent_work.sync_blocked_candidate_tasks(db, carrier=carrier)
+        await db.refresh(task)
+        assert task.status != TaskStatus.done
+
+        await _fix_application_step(candidate, db)
+        counts = await agent_work.sync_blocked_candidate_tasks(
+            db, carrier=carrier, candidates=[candidate]
+        )
+
+        assert counts["closed"] == 1
+        await db.refresh(task)
+        assert task.status == TaskStatus.done
+
+    @pytest.mark.asyncio
+    async def test_a_reach_out_task_from_an_earlier_week_closes_too(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """The key carries the week it was opened in; closing must not care."""
+        carrier = await _carrier(db, usdot="AW100032", settings=EVENTS_ONLY)
+        candidate = await _candidate(db, carrier.id, with_cdl=True)
+        task = await _handler_task(
+            db,
+            carrier.id,
+            candidate,
+            agent_work.stall_key(
+                candidate.id, "application", datetime(2026, 1, 5, tzinfo=UTC)
+            ),
+        )
+
+        await _fix_application_step(candidate, db)
+        await agent_work.sync_blocked_candidate_tasks(db, carrier=carrier)
+
+        await db.refresh(task)
+        assert task.status == TaskStatus.done
+
+    @pytest.mark.asyncio
+    async def test_work_for_somebody_elses_reason_stays_open_while_it_holds(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """The handler opens work for any owner's reason; the sync creates it
+        only for the carrier's. Closing has to read the unfiltered answer, or a
+        driver-owned block is closed the first time the sync runs — with the
+        switch on as much as off."""
+        carrier = await _carrier(db, usdot="AW100033", settings=ENABLED)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+        candidate = await _candidate(
+            db,
+            carrier.id,
+            with_cdl=True,
+            license_number="D1",
+            license_state="IL",
+            date_of_birth=date(1990, 4, 2),
+        )
+        application = (
+            await db.exec(
+                select(DriverApplication).where(
+                    DriverApplication.driver_id == candidate.id
+                )
+            )
+        ).one()
+        application.fcra_consent = False  # driver-owned: consents_pending
+        await application.save(db)
+        task = await _handler_task(
+            db,
+            carrier.id,
+            candidate,
+            agent_task_service.blocked_key(
+                candidate.id, "consents", "consents_pending"
+            ),
+        )
+
+        counts = await agent_work.sync_blocked_candidate_tasks(db, carrier=carrier)
+
+        assert counts["closed"] == 0
+        await db.refresh(task)
+        assert task.status != TaskStatus.done
+
+    @pytest.mark.asyncio
+    async def test_a_carrier_holding_no_work_is_left_alone(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """The cheap path every carrier without the switch takes daily."""
+        carrier = await _carrier(db, usdot="AW100034", settings=EVENTS_ONLY)
+        await _candidate(db, carrier.id)
+
+        counts = await agent_work.sync_blocked_candidate_tasks(db, carrier=carrier)
+
+        assert counts == {"created": 0, "closed": 0, "capped": 0}
+        assert await _tasks(db, carrier.id) == []
+
+
 class TestBlockedCandidatesBecomeWork:
     @pytest.mark.asyncio
     async def test_a_blocked_candidate_gets_an_assigned_task(

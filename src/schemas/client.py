@@ -13,6 +13,7 @@ from fleetmule_core.schemas.pipeline import (
 from fleetmule_core.schemas.winter_chains import WinterChainsSettings  # noqa: F401
 from fleetmule_core.services import assistant_settings as _assistant_settings
 from fleetmule_core.services.assistant_settings import (
+    DEFAULT_AGENT_TASKS_ENABLED,
     DEFAULT_ALERT_NUDGE_ENABLED,
     DEFAULT_PROACTIVE_FOLLOWUPS_ENABLED,
 )
@@ -186,6 +187,11 @@ class AssistantSettings(SQLModel):
     event_agents_enabled: bool = getattr(
         _assistant_settings, "DEFAULT_EVENT_AGENTS_ENABLED", False
     )
+    # Whether blocked candidates, critical alerts and flagged screenings become
+    # tasks assigned to somebody. Undeclared, it was dropped on every PATCH, so
+    # no carrier could turn it on. Only *creating* that work waits for it:
+    # closing work whose reason has cleared runs either way.
+    agent_tasks_enabled: bool = DEFAULT_AGENT_TASKS_ENABLED
 
 
 class InsuranceNotificationSettings(SQLModel):
