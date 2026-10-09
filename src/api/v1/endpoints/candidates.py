@@ -3721,7 +3721,7 @@ async def find_medstop_applicant(
     candidate: CandidateDep,
     settings: SettingsDep,
 ) -> MedStopFindApplicantResponse:
-    """Login to MedStop, search by last name, and resolve the applicant match.
+    """Login to MedStop, search by the candidate's CDL, and resolve the match.
 
     Phase 2 of drug-test scheduling. Authenticated MedStop calls use
     ``Authorization: Bearer <access_token>`` from the login response.

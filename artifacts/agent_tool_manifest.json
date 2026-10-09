@@ -10819,7 +10819,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/find-applicant",
-      "summary": "Login to MedStop, search by last name, and resolve the applicant match."
+      "summary": "Login to MedStop, search by the candidate's CDL, and resolve the match."
     },
     {
       "action_type": "file_document",
