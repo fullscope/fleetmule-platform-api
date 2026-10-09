@@ -30,6 +30,7 @@ def make_conversation(status: str = ConversationStatus.pending) -> MagicMock:
 def mock_db() -> AsyncMock:
     db = AsyncMock()
     db.exec = AsyncMock()
+    db.add = MagicMock()
     return db
 
 
@@ -226,7 +227,9 @@ class TestMessageBuilderUpdateConversationStatus:
             await builder._update_conversation_status(MessageType.incoming)
 
         assert conv.status == ConversationStatus.pending
-        conv.save.assert_called_once()
+        # Staged for the message's own commit, not committed apart from it.
+        db.add.assert_called_once_with(conv)
+        conv.save.assert_not_called()
 
     async def test_incoming_message_on_already_pending_does_not_save(self):
         db = mock_db()
@@ -236,7 +239,7 @@ class TestMessageBuilderUpdateConversationStatus:
             builder = MessageBuilder(db=db, conversation_id=1, inbox_id=10)
             await builder._update_conversation_status(MessageType.incoming)
 
-        conv.save.assert_not_called()
+        db.add.assert_not_called()
 
     async def test_outgoing_message_on_pending_sets_open(self):
         db = mock_db()
@@ -247,7 +250,8 @@ class TestMessageBuilderUpdateConversationStatus:
             await builder._update_conversation_status(MessageType.outgoing)
 
         assert conv.status == ConversationStatus.open
-        conv.save.assert_called_once()
+        db.add.assert_called_once_with(conv)
+        conv.save.assert_not_called()
 
     async def test_outgoing_message_on_open_does_not_change(self):
         db = mock_db()

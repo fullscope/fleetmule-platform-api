@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
+import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from fleetmule_core.models.carrier import Carrier
@@ -44,6 +45,7 @@ from src.main import app
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
     ContactInboxBuilder,
 )
+from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.contact_merge import (
     CONVERSATION_REFERENCES,
     merge_contact_into,
@@ -377,11 +379,55 @@ class TestMergeLocksBeforeItMoves:
             if isinstance(stmt, sa.Update | sa.Delete)
         )
         locked = [locked_table(stmt) for stmt in statements[:first_write]]
-        assert [t for t in locked if t] == ["uc_contacts", "uc_conversations"]
+        # An inbound message locks its conversation, then its contact; the
+        # merge takes them in the same order or the two deadlock.
+        assert [t for t in locked if t] == ["uc_conversations", "uc_contacts"]
         # Ordered by id, so two merges over the same rows queue rather than
         # deadlock.
         for stmt in statements[:2]:
             assert "ORDER BY" in str(stmt.compile(dialect=postgresql.dialect()))
+
+    @pytest.mark.parametrize("status_change", [True, False])
+    async def test_a_message_insert_locks_its_conversation_first(
+        self, db, status_change
+    ):
+        # The insert's foreign key checks share-lock the contact before the
+        # conversation (fm-core's migration creates the contact key first), so
+        # without this lock an insert takes them in the merge's reverse order.
+        ids = await _world(db)
+        conversation = await _row(db, UcConversation, ids["s_conv"])
+        conversation.status = "open" if status_change else "pending"
+        await conversation.save(db)
+        events: list = []
+
+        @sa.event.listens_for(db.sync_session, "do_orm_execute")
+        def _record(state):
+            events.append(state.statement)
+
+        @sa.event.listens_for(db.sync_session, "before_flush")
+        def _flush(session, _context, _instances):
+            if any(isinstance(obj, UcMessage) for obj in session.new):
+                events.append("insert")
+
+        await MessageBuilder(
+            db=db,
+            conversation_id=ids["s_conv"],
+            inbox_id=ids["inbox"],
+            carrier_id=ids["carrier"],
+        ).create(content="hi", contact_id=ids["source"])
+        sa.event.remove(db.sync_session, "do_orm_execute", _record)
+        sa.event.remove(db.sync_session, "before_flush", _flush)
+
+        before_insert = events[: events.index("insert")]
+        [lock] = [
+            stmt
+            for stmt in before_insert
+            if isinstance(stmt, sa.Select) and stmt._for_update_arg is not None
+        ]
+        assert lock.get_final_froms()[0].name == "uc_conversations"
+        compiled = str(lock.compile(dialect=postgresql.dialect()))
+        # NO KEY: other messages' inserts into the thread are not held up.
+        assert compiled.rstrip().endswith("FOR NO KEY UPDATE")
 
 
 class TestMergeRefusals:

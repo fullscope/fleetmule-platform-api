@@ -81,11 +81,14 @@ async def merge_contact_into(
       ``(inbox, source id)`` link moves to the target unless the target holds
       the same one, keeping when it was last used — the reply number is the
       most recently used one, and a merge uses none.
-    - Both contacts and all their conversations are locked first. An inbound
-      message, conversation or link being written for the source meanwhile
-      waits for the merge, then fails its foreign key and is retried, finding
-      the source's link on the target. Unlocked, it could commit into a source
-      conversation after its messages moved and be deleted with it.
+    - All the contacts' conversations, then both contacts, are locked first,
+      in the order an inbound message takes them. An inbound message that
+      reached its conversation first commits, and the merge then moves it with
+      the rest. One arriving after the locks waits for the merge, then fails
+      its foreign key on the deleted source or folded conversation and is
+      retried, finding the source's link on the target. Unlocked, it could
+      commit into a source conversation after its messages moved and be
+      deleted with it.
     """
     if (
         target.driver_id is not None
@@ -96,16 +99,19 @@ async def merge_contact_into(
 
     target_id, source_id = target.id, source.id
 
-    await db.exec(
-        select(UcContact.id)
-        .where(UcContact.id.in_([target_id, source_id]))
-        .order_by(UcContact.id)
-        .with_for_update()
-    )
+    # Conversations before contacts: a message insert locks its conversation
+    # (``MessageBuilder._lock_conversation``) and then share-locks its contact.
+    # Taken the other way round, each side waits on the other.
     await db.exec(
         select(UcConversation.id)
         .where(UcConversation.contact_id.in_([target_id, source_id]))
         .order_by(UcConversation.id)
+        .with_for_update()
+    )
+    await db.exec(
+        select(UcContact.id)
+        .where(UcContact.id.in_([target_id, source_id]))
+        .order_by(UcContact.id)
         .with_for_update()
     )
 

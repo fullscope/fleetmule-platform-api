@@ -12,6 +12,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import sqlalchemy as sa
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
@@ -219,6 +220,64 @@ class TestTwilioSmsRedelivery:
             ConversationStatus.archived,
             ConversationStatus.pending,
         )
+
+    async def test_a_crash_after_storing_a_reply_still_reopens_its_thread(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "10870006")
+        inbox = await _inbox(db, carrier, lock_to_single=True)
+        dispatcher = _dispatcher()
+        service = SmsIncomingMessageService(db=db, inbox=inbox, dispatcher=dispatcher)
+        await service.process(_sms("SM6a", "first"))
+        conversation = (await db.exec(select(UcConversation))).one()
+        conversation.status = ConversationStatus.archived
+        await conversation.save(db)
+        conversation_id = conversation.id
+        dispatcher.dispatch.reset_mock()
+
+        # The worker dies straight after the commit that stores the reply:
+        # the next statement it tries is never run.
+        stored = {"flushed": False, "committed": False, "crashed": False}
+
+        def _after_flush(session, _context):
+            if any(
+                isinstance(obj, UcMessage) and obj.source_id == "SM6b"
+                for obj in session.new
+            ):
+                stored["flushed"] = True
+
+        def _after_commit(_session):
+            stored["committed"] = stored["flushed"]
+
+        def _next_statement(_state):
+            if stored["committed"] and not stored["crashed"]:
+                stored["crashed"] = True
+                raise RuntimeError("worker killed")
+
+        hooks = (
+            ("after_flush", _after_flush),
+            ("after_commit", _after_commit),
+            ("do_orm_execute", _next_statement),
+        )
+        for name, hook in hooks:
+            sa.event.listen(db.sync_session, name, hook)
+        try:
+            with pytest.raises(RuntimeError):
+                await service.process(_sms("SM6b", "are you there"))
+        finally:
+            for name, hook in hooks:
+                sa.event.remove(db.sync_session, name, hook)
+        assert stored["crashed"]
+        _new_worker(db)
+
+        inbox = await UcInbox.find(db, inbox.id)
+        await SmsIncomingMessageService(
+            db=db, inbox=inbox, dispatcher=dispatcher
+        ).process(_sms("SM6b", "are you there"))
+
+        conversation = await UcConversation.find(db, conversation_id)
+        assert conversation.status == ConversationStatus.pending
+        assert _events(dispatcher).count(UcEventType.CONVERSATION_STATUS_CHANGED) == 1
 
 
 # ---------------------------------------------------------------------------

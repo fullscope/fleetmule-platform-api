@@ -8,6 +8,7 @@ from fleetmule_core.models.uc_message import (
 )
 from fleetmule_core.models.user import User
 from fleetmule_core.services.agent_identity_service import MOLLY_DISPLAY_NAME
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.conversation_member_service import add_member
@@ -68,14 +69,17 @@ class MessageBuilder:
             sender_name=sender_name,
             sender_email=sender_email,
         )
-        await message.save(self.db)
 
         # Auto-transition conversation status based on message direction:
         # incoming → pending (unattended), outgoing → open (attended). A caller
         # that has filed the conversation away on purpose (a filtered sender's
         # archived thread) opts out, or the first message would un-archive it.
+        # The status commits with the message: committed after it, a crash in
+        # between left a reply sitting in an archived thread.
+        await self._lock_conversation()
         if update_conversation_status:
             await self._update_conversation_status(message_type)
+        await message.save(self.db)
 
         # Assign the sender as a member of the conversation. Any staff user who
         # sends an outgoing message (email / SMS / telegram / call) is added to
@@ -114,8 +118,27 @@ class MessageBuilder:
         name = f"{user.first_name or ''} {user.last_name or ''}".strip()
         return name or user.email, sender_email or user.email
 
+    async def _lock_conversation(self) -> None:
+        """Lock the conversation row until the message's commit.
+
+        The insert's foreign key checks share-lock the contact and then the
+        conversation, in the order the constraints were created, while a
+        status change above locks the conversation first. A contact merge
+        locks conversations, then contacts; taking the conversation here
+        first gives every insert that same order, so the two queue instead of
+        deadlocking. ``NO KEY`` leaves other messages' inserts unblocked.
+        """
+        await self.db.exec(
+            select(UcConversation.id)
+            .where(UcConversation.id == self.conversation_id)
+            .with_for_update(key_share=True)
+        )
+
     async def _update_conversation_status(self, message_type: str) -> None:
-        """Set conversation to 'pending' on incoming, 'open' on outgoing."""
+        """Set conversation to 'pending' on incoming, 'open' on outgoing.
+
+        Staged only; the message's own commit writes it.
+        """
         conversation = await UcConversation.find(self.db, self.conversation_id)
         if not conversation:
             return
@@ -125,10 +148,10 @@ class MessageBuilder:
             and conversation.status != ConversationStatus.pending
         ):
             conversation.status = ConversationStatus.pending
-            await conversation.save(self.db)
+            self.db.add(conversation)
         elif (
             message_type == MessageType.outgoing
             and conversation.status == ConversationStatus.pending
         ):
             conversation.status = ConversationStatus.open
-            await conversation.save(self.db)
+            self.db.add(conversation)
