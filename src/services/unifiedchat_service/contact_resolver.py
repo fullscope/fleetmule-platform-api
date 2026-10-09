@@ -101,6 +101,39 @@ def phone_column_matches(column, phone: str | None):
     return sa.or_(column == normalized, digits_only(column).in_(digits))
 
 
+#: How many ``merged_into_driver_id`` hops are followed. The merge keeps the
+#: chain one hop long; this only bounds a chain written some other way.
+_MAX_MERGE_HOPS = 10
+
+
+async def _merge_survivor(
+    db: AsyncSession, driver: Driver, carrier_id: int
+) -> Driver | None:
+    """The record ``driver`` was merged into, followed to the end; else itself.
+
+    None for a chain that loops, runs past :data:`_MAX_MERGE_HOPS`, leaves
+    ``carrier_id``, or names a driver that no longer exists: no record there
+    can be said to be this person.
+    """
+    seen = {driver.id}
+    current = driver
+    while current.merged_into_driver_id is not None:
+        next_id = current.merged_into_driver_id
+        if next_id in seen or len(seen) > _MAX_MERGE_HOPS:
+            logger.warning(
+                "driver_merge_chain_unresolved",
+                driver_id=driver.id,
+                chain=sorted(seen),
+            )
+            return None
+        seen.add(next_id)
+        survivor = await db.get(Driver, next_id)
+        if survivor is None or survivor.client_id != carrier_id:
+            return None
+        current = survivor
+    return current
+
+
 async def find_driver_for_phone(
     db: AsyncSession,
     *,
@@ -118,6 +151,11 @@ async def find_driver_for_phone(
     as ambiguous would refuse to link the person who just texted in. When only
     archived rows match the link is still made — the person is still that
     person, and declining would turn a former driver into a stranger.
+
+    A driver merged into another stands for the one it was merged into: the
+    merge archives the duplicate with its own phone still on it, and linking
+    the contact there would hang the conversation on a record nobody opens. A
+    duplicate and its survivor on one number are one match.
 
     Returns None when more than one driver of the winning tier matches. Two
     drivers on one phone is a data question, and picking one would silently
@@ -140,7 +178,11 @@ async def find_driver_for_phone(
         .order_by(Driver.id.asc())
     )
     result = await db.exec(stmt)
-    matches = result.all()
+    matches: list[Driver] = []
+    for driver in result.all():
+        survivor = await _merge_survivor(db, driver, carrier_id)
+        if survivor is not None and all(m.id != survivor.id for m in matches):
+            matches.append(survivor)
 
     on_roster = [driver for driver in matches if driver.status != DriverStatus.archived]
     preferred = on_roster or matches

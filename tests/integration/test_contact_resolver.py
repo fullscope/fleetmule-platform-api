@@ -424,3 +424,64 @@ class TestFindOrCreateContactChannelAddress:
                 carrier_id=1,
                 channel="telegram",
             )
+
+
+class TestFindDriverForPhoneFollowsMerges:
+    async def _merged(self, db, duplicate: Driver, into: Driver) -> None:
+        duplicate.merged_into_driver_id = into.id
+        duplicate.status = DriverStatus.archived
+        await duplicate.save(db)
+
+    async def test_merged_away_drivers_phone_resolves_to_the_survivor(
+        self, db: AsyncSession
+    ):
+        survivor = await _make_driver(db, carrier_id=1, phone="+12125550199")
+        duplicate = await _make_driver(db, carrier_id=1, phone="3479682822")
+        await self._merged(db, duplicate, survivor)
+
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+13479682822"
+        )
+
+        assert found is not None
+        assert found.id == survivor.id
+
+    async def test_a_chain_is_followed_to_its_end(self, db: AsyncSession):
+        last = await _make_driver(db, carrier_id=1, phone=None)
+        middle = await _make_driver(db, carrier_id=1, phone=None)
+        first = await _make_driver(db, carrier_id=1, phone="3479682822")
+        await self._merged(db, middle, last)
+        await self._merged(db, first, middle)
+
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+13479682822"
+        )
+
+        assert found is not None
+        assert found.id == last.id
+
+    async def test_duplicate_and_survivor_on_one_number_are_one_match(
+        self, db: AsyncSession
+    ):
+        survivor = await _make_driver(db, carrier_id=1, phone="+13479682822")
+        duplicate = await _make_driver(db, carrier_id=1, phone="3479682822")
+        await self._merged(db, duplicate, survivor)
+
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+13479682822"
+        )
+
+        assert found is not None
+        assert found.id == survivor.id
+
+    async def test_a_looping_chain_links_nothing(self, db: AsyncSession):
+        one = await _make_driver(db, carrier_id=1, phone="3479682822")
+        two = await _make_driver(db, carrier_id=1, phone=None)
+        await self._merged(db, one, two)
+        await self._merged(db, two, one)
+
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+13479682822"
+        )
+
+        assert found is None
