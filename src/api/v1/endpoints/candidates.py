@@ -3786,6 +3786,8 @@ async def find_medstop_applicant(
             )
             for m in result.matches
         ],
+        name_mismatch=result.name_mismatch,
+        candidate_name=result.candidate_name,
     )
 
 

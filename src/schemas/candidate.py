@@ -74,6 +74,9 @@ class MedStopFindApplicantResponse(SQLModel):
     employee: str | None = None
     license: str | None = None
     matches: list[MedStopApplicantMatchItem] = []
+    # On ``found``: the CDL matched but MedStop's name differs from the candidate's.
+    name_mismatch: bool = False
+    candidate_name: str | None = None
 
 
 class MedStopRegistrationFieldGap(SQLModel):
