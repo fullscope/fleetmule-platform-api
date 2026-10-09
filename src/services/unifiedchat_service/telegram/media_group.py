@@ -107,6 +107,35 @@ async def claim_group(
     return envelope, attachments
 
 
+async def restore_group(
+    redis: Redis,
+    chat_id: str,
+    media_group_id: str,
+    envelope: dict,
+    attachments: list[dict],
+    *,
+    ttl: int = BUFFER_TTL_SECONDS,
+) -> None:
+    """Put a claimed album back, ready to be claimed again at once.
+
+    The claim deletes the buffer, so a finalize that fails after claiming
+    leaves its retry nothing to find and the album is lost. Restoring it
+    first lets the retry claim it. Items that arrived since the claim are kept
+    alongside, and the timestamp is set one debounce window back so the retry
+    is not held off by it — unless a newer image has set a later one.
+    """
+    base = _key_base(chat_id, media_group_id)
+    pipe = redis.pipeline()
+    for attachment in attachments:
+        pipe.rpush(f"{base}:items", json.dumps(attachment))
+    pipe.set(f"{base}:env", json.dumps(envelope), nx=True)
+    pipe.set(f"{base}:ts", str(time.time() - DEBOUNCE_SECONDS), nx=True)
+    pipe.expire(f"{base}:items", ttl)
+    pipe.expire(f"{base}:env", ttl)
+    pipe.expire(f"{base}:ts", ttl)
+    await pipe.execute()
+
+
 def extract_album_item(message_data: dict) -> dict | None:
     """Build the partial attachment dict for one album sub-message.
 

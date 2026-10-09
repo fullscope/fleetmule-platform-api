@@ -1,5 +1,7 @@
 """Celery task: process Telegram webhook events."""
 
+import copy
+
 import structlog
 
 from src.workers.async_bridge import get_async_db_with_factory, run_async
@@ -193,16 +195,12 @@ async def _buffer_media_group_image(redis, chat_id: str, message_data: dict) -> 
 
 
 async def _finalize_telegram_media_group_async(chat_id: str, media_group_id: str):
-    from fleetmule_core.models.uc_message import ContentType
     from redis.asyncio import Redis
 
-    from src.events.dispatcher import UcEventDispatcher
-    from src.events.listeners import register_listeners
-    from src.services.unifiedchat_service.telegram.incoming import (
-        PreparedMessage,
-        TelegramIncomingMessageService,
+    from src.services.unifiedchat_service.telegram.media_group import (
+        claim_group,
+        restore_group,
     )
-    from src.services.unifiedchat_service.telegram.media_group import claim_group
     from src.settings import settings
 
     redis = Redis.from_url(settings.REDIS_URL)
@@ -211,72 +209,102 @@ async def _finalize_telegram_media_group_async(chat_id: str, media_group_id: str
         if claim is None:
             # Still debounced (more images expected) or already drained.
             return
-        envelope, attachments = claim
-        if not attachments:
+        envelope, claimed = claim
+        if not claimed:
             return
-
-        chat = envelope.get("chat", {})
-        chat_type = chat.get("type", "private")
-        chat_title = chat.get("title")
-
-        # First non-empty caption wins; drop the transient key from every item.
-        caption: str | None = None
-        for att in attachments:
-            cap = att.pop("_caption", None)
-            if cap and caption is None:
-                caption = cap
-
-        first = attachments[0]
-        mime = str(first.get("mime_type", ""))
-        if mime.startswith("image/"):
-            content_type = ContentType.image
-        elif mime.startswith("video/"):
-            content_type = ContentType.video
-        else:
-            content_type = ContentType.file
-
-        content_attributes = {
-            "file_name": first.get("file_name"),
-            "mime_type": first.get("mime_type"),
-            "file_size": first.get("file_size"),
-            "attachments": attachments,
-            "media_group_id": media_group_id,
-        }
-
-        async with get_async_db_with_factory() as (db, session_factory):
-            inbox = await _resolve_inbox(db, chat_id, chat_type)
-            if not inbox:
-                logger.info("telegram_media_group_no_inbox", chat_id=chat_id)
-                return
-
-            dispatcher = UcEventDispatcher(
-                redis=redis, db_session_factory=session_factory, celery=None
+        try:
+            await _finalize_claimed_media_group(
+                redis, chat_id, media_group_id, envelope, copy.deepcopy(claimed)
             )
-            register_listeners(dispatcher)
-            service = TelegramIncomingMessageService(
-                db=db,
-                chat_id=chat_id,
-                chat_type=chat_type,
-                chat_title=chat_title,
-                inbox=inbox,
-                dispatcher=dispatcher,
-            )
-            await service.process(
-                envelope,
-                prepared=PreparedMessage(
-                    content=caption,
-                    content_type=content_type,
-                    content_attributes=content_attributes,
-                ),
-            )
-            logger.info(
-                "telegram_media_group_finalized",
-                chat_id=chat_id,
-                media_group_id=media_group_id,
-                count=len(attachments),
-            )
+        except Exception:
+            # The claim emptied the buffer; without this the retry finds
+            # nothing and the album is gone. A retry after the message was
+            # stored finds it stored and only finishes what was left.
+            try:
+                await restore_group(redis, chat_id, media_group_id, envelope, claimed)
+            except Exception:
+                logger.exception(
+                    "telegram_media_group_restore_failed",
+                    chat_id=chat_id,
+                    media_group_id=media_group_id,
+                )
+            raise
     finally:
         await redis.aclose()
+
+
+async def _finalize_claimed_media_group(
+    redis, chat_id: str, media_group_id: str, envelope: dict, attachments: list
+) -> None:
+    from fleetmule_core.models.uc_message import ContentType
+
+    from src.events.dispatcher import UcEventDispatcher
+    from src.events.listeners import register_listeners
+    from src.services.unifiedchat_service.telegram.incoming import (
+        PreparedMessage,
+        TelegramIncomingMessageService,
+    )
+
+    chat = envelope.get("chat", {})
+    chat_type = chat.get("type", "private")
+    chat_title = chat.get("title")
+
+    # First non-empty caption wins; drop the transient key from every item.
+    caption: str | None = None
+    for att in attachments:
+        cap = att.pop("_caption", None)
+        if cap and caption is None:
+            caption = cap
+
+    first = attachments[0]
+    mime = str(first.get("mime_type", ""))
+    if mime.startswith("image/"):
+        content_type = ContentType.image
+    elif mime.startswith("video/"):
+        content_type = ContentType.video
+    else:
+        content_type = ContentType.file
+
+    content_attributes = {
+        "file_name": first.get("file_name"),
+        "mime_type": first.get("mime_type"),
+        "file_size": first.get("file_size"),
+        "attachments": attachments,
+        "media_group_id": media_group_id,
+    }
+
+    async with get_async_db_with_factory() as (db, session_factory):
+        inbox = await _resolve_inbox(db, chat_id, chat_type)
+        if not inbox:
+            logger.info("telegram_media_group_no_inbox", chat_id=chat_id)
+            return
+
+        dispatcher = UcEventDispatcher(
+            redis=redis, db_session_factory=session_factory, celery=None
+        )
+        register_listeners(dispatcher)
+        service = TelegramIncomingMessageService(
+            db=db,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            chat_title=chat_title,
+            inbox=inbox,
+            dispatcher=dispatcher,
+        )
+        await service.process(
+            envelope,
+            prepared=PreparedMessage(
+                content=caption,
+                content_type=content_type,
+                content_attributes=content_attributes,
+            ),
+        )
+        logger.info(
+            "telegram_media_group_finalized",
+            chat_id=chat_id,
+            media_group_id=media_group_id,
+            count=len(attachments),
+        )
 
 
 async def _migrate_group_chat(

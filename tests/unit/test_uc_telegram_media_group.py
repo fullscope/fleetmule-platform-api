@@ -290,6 +290,58 @@ class TestFinalizeMediaGroup:
             "_caption" not in a for a in prepared.content_attributes["attachments"]
         )
 
+    async def test_an_album_whose_finalize_fails_is_claimed_again_by_the_retry(self):
+        # The claim deletes the buffer. A finalize that failed after claiming
+        # used to leave its retry nothing to claim, and the album was lost.
+        redis = FakeRedis()
+        envelope = _photo_msg(1, "PHOTO1", caption="damage")
+        for n, file_id in ((1, "A"), (2, "B")):
+            await buffer_image(
+                redis,
+                "12345",
+                "MG1",
+                {
+                    "telegram_file_id": file_id,
+                    "mime_type": "image/jpeg",
+                    "telegram_message_id": n,
+                    "_caption": "damage" if n == 1 else None,
+                },
+                envelope,
+            )
+        redis.store["uc:tg:mg:12345:MG1:ts"] = "0"  # debounce window long passed
+
+        @asynccontextmanager
+        async def fake_db_factory():
+            yield (AsyncMock(), MagicMock())
+
+        process_mock = AsyncMock(side_effect=[RuntimeError("db went away"), None])
+        with (
+            patch("redis.asyncio.Redis.from_url", return_value=redis),
+            patch.object(uc_telegram, "get_async_db_with_factory", fake_db_factory),
+            patch.object(
+                uc_telegram,
+                "_resolve_inbox",
+                new_callable=AsyncMock,
+                return_value=MagicMock(id=10),
+            ),
+            patch("src.events.listeners.register_listeners"),
+            patch.object(TelegramIncomingMessageService, "process", process_mock),
+        ):
+            try:
+                await uc_telegram._finalize_telegram_media_group_async("12345", "MG1")
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("the failure must reach Celery to be retried")
+            await uc_telegram._finalize_telegram_media_group_async("12345", "MG1")
+
+        assert process_mock.await_count == 2
+        retried: PreparedMessage = process_mock.await_args.kwargs["prepared"]
+        assert [
+            a["telegram_file_id"] for a in retried.content_attributes["attachments"]
+        ] == ["A", "B"]
+        assert retried.content == "damage"
+
     async def test_no_claim_is_noop(self):
         redis = FakeRedis()
         process_mock = AsyncMock()
