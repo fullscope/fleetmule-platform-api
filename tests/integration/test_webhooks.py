@@ -1270,6 +1270,41 @@ class TestAgentphoneSmsWebhook:
         assert resp.json() == {"status": "received"}
 
     @pytest.mark.asyncio
+    async def test_inbound_sms_is_logged_without_its_text_or_the_full_number(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """No Inbox can use AgentPhone, so the reply is not stored — and the
+        log saying so carries neither what the driver wrote nor their number."""
+        from structlog.testing import capture_logs
+
+        mock_svc = MagicMock()
+        mock_svc.webhook_secret = None
+        payload = {
+            "event": "agent.message",
+            "agent_id": "agent_001",
+            "from": "+15551234567",
+            "body": "My SSN is 123-45-6789",
+        }
+
+        with (
+            patch(
+                "fleetmule_core.integrations.sms.get_agentphone_sms_service",
+                return_value=mock_svc,
+            ),
+            capture_logs() as logs,
+        ):
+            resp = await client.post(_AGENTPHONE_SMS_URL, json=payload)
+
+        assert resp.status_code == 200
+        [entry] = [e for e in logs if e["event"].startswith("agentphone_sms_inbound")]
+        assert entry["log_level"] == "warning"
+        assert entry["from_last4"] == "4567"
+        assert "123-45-6789" not in str(logs)
+        assert "+15551234567" not in str(logs)
+
+    @pytest.mark.asyncio
     async def test_inbound_sms_no_auth_required(
         self,
         client: AsyncClient,

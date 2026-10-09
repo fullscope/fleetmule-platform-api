@@ -1320,19 +1320,18 @@ async def agentphone_sms_webhook(
 
     payload = json.loads(raw_body)
 
-    event = payload.get("event", "")
-    from_number = payload.get("from", "")
-    body_preview = (payload.get("body") or "")[:80]
-    agent_id = payload.get("agent_id", "")
-    conversation_id = payload.get("conversation_id", "")
-
-    logger.info(
-        "agentphone_sms_inbound",
-        sms_event=event,
-        from_number=from_number,
-        body_preview=body_preview,
-        agent_id=agent_id,
-        conversation_id=conversation_id,
+    # AgentPhone sends the platform's own notification texts; no Inbox can use
+    # it as its provider (``inbox_channels.PHONE_PROVIDERS``), so a reply has
+    # nowhere to land and is not stored. Logged as a warning so a reply going
+    # unread is visible — never with its text, and the sender only by the last
+    # four digits.
+    from_number = str(payload.get("from") or "")
+    logger.warning(
+        "agentphone_sms_inbound_not_stored",
+        sms_event=payload.get("event", ""),
+        from_last4=from_number[-4:] or None,
+        agent_id=payload.get("agent_id", ""),
+        conversation_id=payload.get("conversation_id", ""),
     )
 
     return {"status": "received"}
