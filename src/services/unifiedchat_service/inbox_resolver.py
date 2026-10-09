@@ -18,7 +18,14 @@ from typing import Literal
 import structlog
 from fastapi import HTTPException, status
 from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
+from fleetmule_core.models.uc_message import (
+    ChannelType,
+    MessageStatus,
+    MessageType,
+    UcMessage,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
@@ -246,6 +253,7 @@ async def resolve_record_inbox(
     db: AsyncSession,
     inbox: UcInbox,
     contact: UcContact,
+    channel: ChannelDefaultName,
 ) -> UcInbox:
     """Return the inbox an incoming message's conversation/message should be
     recorded on.
@@ -258,6 +266,10 @@ async def resolve_record_inbox(
     ``PATCH /unifiedchat/contacts/{id}`` — is reused instead of duplicated
     onto the primary inbox where only admins would see it.
 
+    The carrier inbox is the one that routes ``channel`` through the primary
+    (the inbox that sends on the shared number or mailbox, so the one the
+    person is replying to), else the carrier's oldest inbox.
+
     Mirrors the outgoing convention used by ``InitiateCallService`` etc.,
     where transport flows through one inbox while the thread lives on
     another.
@@ -265,16 +277,77 @@ async def resolve_record_inbox(
     if inbox.type != UcInboxType.primary or contact.carrier_id is None:
         return inbox
 
-    result = await db.exec(
-        select(UcInbox)
-        .where(
-            UcInbox.type == UcInboxType.custom,
-            UcInbox.carrier_id == contact.carrier_id,
+    carrier_inbox = await find_carrier_system_default_inbox(
+        db, contact.carrier_id, channel
+    )
+    if carrier_inbox is None:
+        result = await db.exec(
+            select(UcInbox)
+            .where(
+                UcInbox.type == UcInboxType.custom,
+                UcInbox.carrier_id == contact.carrier_id,
+            )
+            .order_by(UcInbox.id.asc())
+            .limit(1)
         )
+        carrier_inbox = result.first()
+    return carrier_inbox or inbox
+
+
+# The message channel types each inbox channel sends on.
+_CHANNEL_MESSAGE_TYPES: dict[str, tuple[str, ...]] = {
+    "email": (ChannelType.email,),
+    "phone": (ChannelType.sms, ChannelType.phone_call),
+    "telegram": (ChannelType.telegram,),
+}
+
+
+async def latest_outgoing_carrier(
+    db: AsyncSession,
+    *,
+    primary_inbox: UcInbox,
+    channel: ChannelDefaultName,
+    contacts: list[UcContact],
+) -> int | None:
+    """Carrier whose conversation last sent to ``contacts`` over the primary.
+
+    Only messages that actually left through the primary inbox's number or
+    mailbox count — those on the primary itself and on carrier inboxes that
+    route ``channel`` through it — since a reply arriving on the primary is
+    a reply to one of them. ``None`` when the latest such message was the
+    primary's own (platform staff) or when none was ever sent.
+    """
+    contact_ids = [c.id for c in contacts if c.id is not None]
+    if not contact_ids:
+        return None
+    carrier_ids = sorted({c.carrier_id for c in contacts if c.carrier_id is not None})
+    routed_inbox_ids = [primary_inbox.id]
+    if carrier_ids:
+        result = await db.exec(
+            select(UcInbox).where(
+                UcInbox.type == UcInboxType.custom,
+                UcInbox.carrier_id.in_(carrier_ids),
+            )
+        )
+        for carrier_inbox in result.all():
+            transport = await resolve_transport_inbox(db, carrier_inbox, channel)
+            if transport.id == primary_inbox.id:
+                routed_inbox_ids.append(carrier_inbox.id)
+
+    result = await db.exec(
+        select(UcConversation.carrier_id)
+        .join(UcMessage, UcMessage.conversation_id == UcConversation.id)
+        .where(
+            UcConversation.contact_id.in_(contact_ids),
+            UcMessage.inbox_id.in_(routed_inbox_ids),
+            UcMessage.message_type == MessageType.outgoing,
+            UcMessage.channel_type.in_(_CHANNEL_MESSAGE_TYPES[channel]),
+            UcMessage.status != MessageStatus.failed,
+        )
+        .order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
         .limit(1)
     )
-    carrier_inbox = result.first()
-    return carrier_inbox or inbox
+    return result.first()
 
 
 async def find_carrier_system_default_inbox(

@@ -76,7 +76,7 @@ class CallIncomingService:
 
         contact, _ = await self._set_contact(from_phone, None)
 
-        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact, "phone")
 
         # Use call_sid as the conversation identifier when not locked to single —
         # keeps this specific call grouped with its status updates.

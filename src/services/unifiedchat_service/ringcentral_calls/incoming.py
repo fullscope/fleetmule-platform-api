@@ -164,7 +164,7 @@ class RingCentralCallIncomingService:
                 return (0, 0, session_id)
 
         contact, _ = await self._set_contact(from_phone, None)
-        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact, "phone")
 
         builder = ConversationBuilder(
             db=self.db,

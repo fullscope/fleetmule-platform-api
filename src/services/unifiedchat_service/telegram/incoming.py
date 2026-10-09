@@ -121,7 +121,9 @@ class TelegramIncomingMessageService:
                 sender, contact_telegram_id, contact_source_id
             )
 
-        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+        record_inbox = await resolve_record_inbox(
+            self.db, self.inbox, contact, "telegram"
+        )
 
         # Step 2: find or create conversation
         # For groups, key the conversation by the group chat_id so all
