@@ -315,6 +315,13 @@ api_router.include_router(
     prefix="/carriers/{client_id}/drivers",
     tags=["drivers", "agent:hiring", "agent:driver_ops"],
 )
+# The driver page's status buttons (ENG-1092): deliberately NO ``agent:*``
+# tag — each is a fixed case of change_driver_status, the one status tool.
+api_router.include_router(
+    drivers.status_moves_router,
+    prefix="/carriers/{client_id}/drivers",
+    tags=["drivers"],
+)
 # Merging a second record into a driver or candidate: same prefixes,
 # deliberately NO ``agent:*`` tag. It archives a record and moves its whole
 # history for good, on a judgement that two records are one person — the

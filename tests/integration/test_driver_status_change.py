@@ -155,18 +155,18 @@ class TestTransitions:
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token
     ):
         carrier = await _carrier(db, admin_user, "ST100003")
-        driver = await _person(db, carrier, DriverStatus.active)
+        candidate = await _person(db, carrier, DriverStatus.lead)
 
         response = await client.post(
-            _url(carrier, driver),
-            json={"status": "lead"},
+            _url(carrier, candidate),
+            json={"status": "inactive", "notes": "x"},
             headers=_auth(admin_token),
         )
 
         assert response.status_code == 400
-        assert "hiring pipeline" in response.json()["detail"]
-        await db.refresh(driver)
-        assert driver.status == DriverStatus.active
+        assert "hired (active) first" in response.json()["detail"]
+        await db.refresh(candidate)
+        assert candidate.status == DriverStatus.lead
 
     async def test_archive_needs_a_reason_and_restore_brings_it_back(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token
@@ -243,6 +243,9 @@ _RBAC_CASES = [
     ),
     (DriverStatus.inactive, {"status": "active"}, "driver_ops", 200),
     (DriverStatus.inactive, {"status": "active"}, "recruiter", 403),
+    # Back into hiring is still a hired driver's move (ENG-1092).
+    (DriverStatus.active, {"status": "onboarding"}, "driver_ops", 200),
+    (DriverStatus.active, {"status": "onboarding"}, "recruiter", 403),
     # Archiving a hired driver: drivers.delete.
     (DriverStatus.active, {"status": "archived", "reason": "x"}, "driver_ops", 200),
     (DriverStatus.active, {"status": "archived", "reason": "x"}, "recruiter", 403),

@@ -6,6 +6,11 @@ change itself is ``fleetmule_core.services.driver_status_service.change_status``
 the only thing that changes a status. The ordinary PATCH refuses one
 (``driver_status_service.take_status_from_update``).
 
+The driver page's own buttons (ENG-1092) are fixed cases of the same change,
+each on a route of its own — ``/move-to-hiring``, ``/activate``,
+``/deactivate`` — that names the statuses it starts from
+(:func:`require_current_status`) and then lands in :func:`change` too.
+
 Who may make a change depends on the record and on where it goes, so the
 routes' gate is :func:`require_status_change_permission` rather than one
 fixed key (:func:`required_permission`):
@@ -16,8 +21,8 @@ fixed key (:func:`required_permission`):
   ``hiring.manage`` for one archived as a candidate, ``drivers.delete``
   otherwise (``record_merge.archive_permission``);
 * archiving a hired driver takes ``drivers.delete``;
-* a hired driver's other moves (active, inactive, terminated) take
-  ``drivers.edit``.
+* a hired driver's other moves (active, inactive, terminated, and back into
+  a hiring stage) take ``drivers.edit``.
 
 The agent policy middleware asks the same question before it holds a
 request for approval (``resolve_permission_key`` on the dependency), so an
@@ -27,7 +32,7 @@ approver never carries out a change the person asking could not make.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 import structlog
@@ -78,6 +83,21 @@ async def required_permission(
     if target == StatusChangeTarget.archived:
         return "drivers.delete"
     return "drivers.edit"
+
+
+def require_current_status(
+    driver: Driver, allowed: Collection[DriverStatus], refusal: str
+) -> None:
+    """400 with ``refusal`` unless ``driver`` has one of the ``allowed``
+    statuses — a dedicated route makes one move, from the statuses it names."""
+    if driver.status not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"{refusal}; this record is "
+                f"{driver_status_service.label(driver.status).lower()}"
+            ),
+        )
 
 
 def _as_int(value: Any) -> int | None:
@@ -293,10 +313,12 @@ async def change(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
 
+    # A move within hiring, a hire, or a hired driver arriving in the
+    # pipeline (ENG-1092): the people who work it hear about each.
     if (
         made.previous in driver_status_service.HIRING_STATUSES
         and made.status != DriverStatus.archived
-    ):
+    ) or driver_status_service.moves_to_hiring(made.previous, made.status):
         await notify_stage_changed(
             db,
             client_id=client.id,

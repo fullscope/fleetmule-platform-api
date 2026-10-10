@@ -16,10 +16,15 @@ from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
-from fleetmule_core.services import driver_archive, driver_service, fleet_service
+from fleetmule_core.services import (
+    driver_archive,
+    driver_service,
+    driver_status_service,
+    fleet_service,
+)
 from fleetmule_core.services.driver_status_service import StatusChangeNotHere
 from sqlalchemy import func
 from sqlmodel import select
@@ -58,8 +63,12 @@ from src.schemas.driver_list import (
 )
 from src.schemas.driver_status import (
     ArchiveRequest,
+    DriverActivateRequest,
+    DriverDeactivateRequest,
+    DriverMoveToHiringRequest,
     DriverStatusChangeRead,
     DriverStatusChangeRequest,
+    StatusChangeTarget,
 )
 from src.schemas.safety_event import EvaluationResetCreate, EvaluationResetRead
 from src.schemas.vehicle import VehicleAssignmentRead
@@ -74,6 +83,10 @@ from src.utils.recruiter import resolve_recruiter_assignment
 logger = structlog.get_logger()
 
 router = APIRouter()
+# The driver page's own status buttons (ENG-1092), mounted without an
+# ``agent:*`` tag: each is a fixed case of ``change_driver_status``, the one
+# status tool a model has, and three more would leave it to choose.
+status_moves_router = APIRouter()
 
 MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
@@ -696,8 +709,10 @@ async def change_driver_status(
     driver: DriverDep,
     body: DriverStatusChangeRequest,
 ) -> Any:
-    """The only way to change a driver's or candidate's status. Hiring stage:
-    optional notes. active (hire or rehire): date_of_hire, today if left out.
+    """The only way to change a driver's or candidate's status. Hiring stage
+    (a candidate's move, or a hired driver sent back into hiring): optional
+    notes. active (hire or rehire): date_of_hire; left out, a first hire and
+    a rehire after a termination start today and a date on file is kept.
     inactive: notes required. terminated: notes and termination_date required.
     archived: reason required. restore: back to the status it was archived
     from, never active. A move not allowed from the current status is a 400.
@@ -710,11 +725,120 @@ async def change_driver_status(
 
     Who may: hiring.manage for a record in hiring (stage moves, the hire,
     archiving it) and for restoring one archived as a candidate; drivers.edit
-    for a hired driver's other moves; drivers.delete to archive or restore a
-    hired driver.
+    for a hired driver's other moves, back into hiring included;
+    drivers.delete to archive or restore a hired driver.
     """
     return await status_change.change(
         db, actor=current_user, client=client, driver=driver, request=body
+    )
+
+
+@status_moves_router.post(
+    "/{driver_id}/move-to-hiring",
+    response_model=DriverStatusChangeRead,
+    dependencies=[Depends(require_carrier_permission("drivers.edit"))],
+    operation_id="move_driver_to_hiring",
+)
+async def move_driver_to_hiring(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver: DriverDep,
+    body: DriverMoveToHiringRequest,
+) -> Any:
+    """Send a hired driver — active, inactive or terminated — back into the
+    hiring pipeline at ``stage``. From then on the record is a candidate:
+    it moves through the stages and is hired again like any other, and a
+    hire keeps the hire date on file unless the driver had been terminated.
+
+    Nothing else changes: the vehicle assignments, the hire date and a
+    termination date stay as they are. The move is recorded on the record's
+    timeline and the carrier feed. Any other record is a 400.
+    """
+    status_change.require_current_status(
+        driver,
+        driver_status_service.HIRED_STATUSES,
+        "Only a hired driver (active, inactive or terminated) is moved back "
+        "into hiring",
+    )
+    return await status_change.change(
+        db,
+        actor=current_user,
+        client=client,
+        driver=driver,
+        request=DriverStatusChangeRequest(
+            status=StatusChangeTarget(body.stage.value), notes=body.notes
+        ),
+    )
+
+
+@status_moves_router.post(
+    "/{driver_id}/activate",
+    response_model=DriverStatusChangeRead,
+    dependencies=[Depends(require_carrier_permission("drivers.edit"))],
+    operation_id="activate_driver",
+)
+async def activate_driver(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver: DriverDep,
+    body: Annotated[DriverActivateRequest | None, Body()] = None,
+) -> Any:
+    """Make an inactive driver active again. The hire date on file stays as
+    it is. The move is recorded on the record's timeline and the carrier
+    feed.
+
+    Only from inactive; any other record is a 400. A terminated driver is
+    rehired, and a candidate hired, through change_driver_status (POST
+    .../status), which takes the hire date.
+    """
+    status_change.require_current_status(
+        driver,
+        {DriverStatus.inactive},
+        "Only an inactive driver is made active here (hire a candidate or "
+        "rehire a terminated driver through POST .../status)",
+    )
+    return await status_change.change(
+        db,
+        actor=current_user,
+        client=client,
+        driver=driver,
+        request=DriverStatusChangeRequest(
+            status=StatusChangeTarget.active, notes=body.notes if body else None
+        ),
+    )
+
+
+@status_moves_router.post(
+    "/{driver_id}/deactivate",
+    response_model=DriverStatusChangeRead,
+    dependencies=[Depends(require_carrier_permission("drivers.edit"))],
+    operation_id="deactivate_driver",
+)
+async def deactivate_driver(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver: DriverDep,
+    body: DriverDeactivateRequest,
+) -> Any:
+    """Make an active driver inactive, with the reason in ``notes``. Nothing
+    is ended and nobody is emailed: the driver keeps their truck and comes
+    back with ``/activate``. The move is recorded on the record's timeline
+    and the carrier feed. Only from active; any other record is a 400.
+    """
+    status_change.require_current_status(
+        driver, {DriverStatus.active}, "Only an active driver is made inactive"
+    )
+    return await status_change.change(
+        db,
+        actor=current_user,
+        client=client,
+        driver=driver,
+        request=DriverStatusChangeRequest(
+            status=StatusChangeTarget.inactive, notes=body.notes
+        ),
     )
 
 
