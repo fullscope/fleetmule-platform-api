@@ -2197,7 +2197,7 @@
                 "type": "null"
               }
             ],
-            "description": "Only for active: the hire date. Today when left out.",
+            "description": "Only for active: the hire date. When left out, a first hire and a rehire after a termination start today, and a hire date already on file is kept (back from inactive, or hired again after going back into hiring).",
             "title": "Date Of Hire"
           },
           "driver_id": {
@@ -2262,7 +2262,7 @@
             "type": "boolean"
           },
           "status": {
-            "description": "Where the record goes. A hiring stage (lead, screening, background_check, offer, onboarding) moves a candidate within hiring, forward or back. active hires them (or brings an inactive or terminated driver back). inactive and terminated stop a hired driver. archived hides the record. restore brings an archived record back to the status it was archived from — it never makes anyone active.",
+            "description": "Where the record goes. A hiring stage (lead, screening, background_check, offer, onboarding) moves a candidate within hiring, forward or back, or sends a hired driver back into hiring. active hires them (or brings an inactive or terminated driver back). inactive and terminated stop a hired driver. archived hides the record. restore brings an archived record back to the status it was archived from — it never makes anyone active.",
             "enum": [
               "lead",
               "screening",
@@ -2302,7 +2302,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/status",
       "risk_tier": "b",
-      "summary": "The only way to change a driver's or candidate's status. Hiring stage: optional notes. active (hire or rehire): date_of_hire, today if left out. inactive: notes required. terminated: notes and termination_date required. archived: reason required. restore: back to the status it was archived from, never active. A move not allowed from the current status is a 400."
+      "summary": "The only way to change a driver's or candidate's status. Hiring stage (a candidate's move, or a hired driver sent back into hiring): optional notes. active (hire or rehire): date_of_hire; left out, a first hire and a rehire after a termination start today and a date on file is kept. inactive: notes required. terminated: notes and termination_date required. archived: reason required. restore: ba..."
     },
     {
       "action_type": "other",
