@@ -1,6 +1,9 @@
 import html
+import importlib
 import secrets
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
+from importlib.util import find_spec
 from typing import Any
 
 import structlog
@@ -21,6 +24,7 @@ from fleetmule_core.constants.required_documents import (
     is_global_doc_type,
     normalize_doc_type,
 )
+from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.carrier import Carrier as Client
@@ -29,6 +33,7 @@ from fleetmule_core.models.document import (
     EntityDocument,
     EntityDocumentFile,
     EntityType,
+    normalize_entity_type,
 )
 from fleetmule_core.models.document_request import (
     DocumentRequest,
@@ -36,7 +41,6 @@ from fleetmule_core.models.document_request import (
 )
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
-from fleetmule_core.services import driver_archive
 from fleetmule_core.services.telegram_share_service import TelegramShareService
 from sqlalchemy import distinct, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -58,6 +62,7 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.bulk_intake import BulkIntakeResponse
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
+    CdlLicenseNumberUpdate,
     DocumentLabelAdd,
     DocumentLinkRequest,
     EntityDocumentCountRead,
@@ -89,6 +94,28 @@ from src.utils.telegram_link import (
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
+# Mounted beside ``router`` under the same prefix but without its ``agent:*``
+# tags, so nothing on it is an agent tool (see
+# ``correct_cdl_license_number`` for why that route is not one).
+cdl_correction_router = APIRouter()
+
+# Pin-window guard: ``correct_cdl_license_number`` arrives with a later
+# fleetmule-core release than the tag pinned in pyproject.toml. Its module,
+# ``services/docs/cdl.py``, is older than the function, so ``find_spec``
+# alone cannot tell the two cores apart and the attribute is what decides.
+# Resolved per request rather than once at import — after the first call
+# both lookups are a ``sys.modules`` hit — so the route answers 503 on an
+# older core instead of failing to import, and turns on with the pin bump
+# and nothing else. Delete this once the pin carries the function.
+_CDL_SERVICE_MODULE = "fleetmule_core.services.docs.cdl"
+
+
+def _cdl_license_correction() -> Callable[..., Awaitable[Any]] | None:
+    """Core's ``correct_cdl_license_number``, or ``None`` on a core without it."""
+    if find_spec(_CDL_SERVICE_MODULE) is None:
+        return None
+    module = importlib.import_module(_CDL_SERVICE_MODULE)
+    return getattr(module, "correct_cdl_license_number", None)
 
 
 def _entity_type_str(entity_type: Any) -> str:
@@ -98,22 +125,18 @@ def _entity_type_str(entity_type: Any) -> str:
 
 def _reject_global_type_for_entity_upload(entity_type: Any, document_type: str) -> None:
     """Block uploading a global-prefixed document type directly on a
-    driver/candidate/vehicle entity (ENG-310).
+    driver/vehicle entity (ENG-310).
 
     Global documents are uploaded exactly once, from the Carrier Documents
     tab (``entity_type == "carrier"``); the same file is then surfaced
-    read-only on every matching driver/vehicle/candidate listing (see
+    read-only on every matching driver/vehicle listing (see
     ``_fetch_global_documents_for_entity`` below). Allowing a second,
     per-entity upload of a global type would create an out-of-band copy
     that never gets surfaced anywhere else, so it's rejected here.
     """
     et = _entity_type_str(entity_type)
     normalized_doc_type = document_type.strip() if document_type else document_type
-    if is_global_doc_type(normalized_doc_type) and et in (
-        "driver",
-        "vehicle",
-        "candidate",
-    ):
+    if is_global_doc_type(normalized_doc_type) and et in ("driver", "vehicle"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Global documents must be uploaded from the Carrier Documents tab",
@@ -127,7 +150,7 @@ async def _fetch_global_documents_for_entity(
     entity_id: int,
 ) -> list[EntityDocumentRead]:
     """Return the carrier's global-typed documents that apply to the given
-    driver/candidate/vehicle (ENG-310), pre-serialized to ``EntityDocumentRead``
+    driver/vehicle (ENG-310), pre-serialized to ``EntityDocumentRead``
     with ``is_global=True`` / ``global_source_entity_type`` set.
 
     Global documents are stored once at the carrier level
@@ -138,7 +161,7 @@ async def _fetch_global_documents_for_entity(
     because ``is_global``/``global_source_entity_type`` are read-schema-only
     fields — SQLModel table models reject assignment of undeclared attributes.
     """
-    if entity_type not in ("driver", "candidate", "vehicle"):
+    if entity_type not in ("driver", "vehicle"):
         return []
 
     vehicle_type: str | None = None
@@ -204,7 +227,7 @@ async def _resolve_entity_display_name(
 ) -> str:
     """Resolve a human-readable name for a document's parent entity."""
     try:
-        if entity_type in ("driver", "candidate"):
+        if normalize_entity_type(entity_type) == "driver":
             from fleetmule_core.models.driver import Driver
 
             drv = await Driver.find(db, entity_id)
@@ -270,7 +293,12 @@ async def list_documents(
     """List documents for a specific entity or all client documents. Pass
     ``document_type`` to list one type's copies only — current and expired —
     rather than paging through an entity's whole history.
+
+    A candidate's documents are listed under ``entity_type=driver``, the same
+    as a hired driver's; ``candidate`` is accepted as a deprecated alias.
     """
+    if entity_type:
+        entity_type = normalize_entity_type(entity_type)
     stmt = (
         select(EntityDocument)
         .where(EntityDocument.client_id == client.id)
@@ -302,7 +330,7 @@ async def list_documents(
     page = await paginate(db, stmt)
 
     # ENG-310: surface the carrier's matching "global" documents (uploaded
-    # once at the carrier level) onto this driver/candidate/vehicle listing,
+    # once at the carrier level) onto this driver/vehicle listing,
     # read-only. Only applies when listing a specific entity — not the
     # unscoped/carrier listing, which already sees its own rows normally.
     # Only prepend on the first page: with >50 entity-owned docs, prepending
@@ -1237,6 +1265,102 @@ async def update_document(
     return result.one()
 
 
+# Not an agent tool: on ``cdl_correction_router``, which ``api.py`` mounts
+# without an ``agent:*`` tag, and held there by ``CRITICAL_OPERATION_IDS``.
+# The number this writes is the one fm-core's ``verify_license_against_cdl``
+# compares every paid MVR/PSP order against (ENG-952). That check refuses
+# an order with 409 ``license_mismatch`` so that a *person* decides which
+# number is right; a model able to call this could settle the mismatch by
+# rewriting the CDL to agree with the order, and unlike
+# ``confirm_license_number`` — which waives the check for one order, on
+# that order — the rewrite is silent and lasts for every order after it.
+# A correction to what the AI read off a licence comes from somebody
+# looking at the licence. The web app's mismatch dialog is the caller.
+@cdl_correction_router.patch(
+    "/{document_id}/cdl-license-number",
+    response_model=EntityDocumentRead,
+    # ``documents.upload`` is the carrier-tier key every document write in
+    # this file uses — metadata, labels, files, links — and there is no
+    # narrower "edit document data" key to reach for. It is held by the roles
+    # that file CDLs and order MVRs (owner, admin, recruiter, driver_ops) and
+    # not by ``viewer``. ``hiring.manage`` would be the wrong axis: this edits
+    # a stored document, which outlives any one hire, and a driver_ops user
+    # correcting a CDL on a working driver has no reason to hold it.
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="correct_cdl_license_number",
+)
+async def correct_cdl_license_number(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    document: DocumentDep,
+    data: CdlLicenseNumberUpdate,
+) -> Any:
+    """Correct the license number AI extraction read off a CDL document.
+
+    Used when an MVR/PSP order is refused with 409 ``license_mismatch``
+    because the CDL was misread: the corrected number is what later orders
+    are checked against. 400 when the document is not a CDL or the number
+    is not one core accepts; 404 when the document is not this carrier's;
+    503 on a deployment whose fleetmule-core predates the correction.
+    """
+    correct = _cdl_license_correction()
+    if correct is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Correcting a CDL's license number is not available on this "
+                "deployment yet."
+            ),
+        )
+
+    # Read before the write: a failed flush rolls back and expires every ORM
+    # attribute, so ``document.id`` inside an ``except`` would raise instead
+    # of answering (see CLAUDE.md, "Database").
+    client_id = client.id
+    document_id = document.id
+    try:
+        await correct(
+            db,
+            client_id=client_id,
+            document_id=document_id,
+            license_number=data.license_number,
+            actor=current_user,
+        )
+    except DomainNotFound as exc:
+        # ``DocumentDep`` has already scoped the document to this carrier, so
+        # this is core finding it gone between the two reads, or core's own
+        # tenant check — the same answer either way.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc) or "Document not found",
+        ) from exc
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    # The core function as written commits itself (its audit entry's
+    # ``audit_service.record`` commits, and it logs
+    # ``cdl_license_number_corrected``), so this is normally a no-op. It is
+    # here so the route does not rest on that: a core service that only
+    # flushes — the usual contract, as with ``process_bulk_intake`` above —
+    # would otherwise have its correction rolled back silently when the
+    # request's session closes, behind a 200.
+    await db.commit()
+
+    # ``populate_existing``: core may write through a statement rather than
+    # the instance ``DocumentDep`` loaded, and with ``expire_on_commit=False``
+    # the identity map would otherwise hand back the pre-correction reading.
+    result = await db.exec(
+        select(EntityDocument)
+        .where(EntityDocument.id == document_id)
+        .options(selectinload(EntityDocument.files))
+        .execution_options(populate_existing=True)
+    )
+    return result.one()
+
+
 @router.post(
     "/{document_id}/files",
     response_model=EntityDocumentFileRead,
@@ -1429,7 +1553,7 @@ async def link_document(
     document_id: int,
     body: DocumentLinkRequest,
 ) -> Any:
-    """Link an unlinked document to a specific entity (driver, vehicle, candidate, carrier)."""
+    """Link an unlinked document to an entity: a driver (candidates included), vehicle or carrier."""
     # Fetch document and verify it belongs to this client
     document = await EntityDocument.find(db, document_id)
     if document is None:
@@ -1458,7 +1582,6 @@ async def link_document(
         entity_model_map: dict[EntityType, type] = {
             EntityType.driver: Driver,
             EntityType.vehicle: Vehicle,
-            EntityType.candidate: Driver,  # candidates stored in drivers table
             EntityType.carrier: Client,
         }
         model_cls = entity_model_map.get(body.entity_type)
@@ -1488,22 +1611,6 @@ async def link_document(
                     detail=f"{body.entity_type.value} with id {body.entity_id} not found for this client",
                 )
 
-    # Validate entity_type matches the driver's status to prevent
-    # documents being filed under the wrong type (which breaks migration and
-    # frontend filtering).
-    if body.entity_type in (EntityType.driver, EntityType.candidate):
-        is_candidate = await driver_archive.filed_as(db, entity) == "candidate"
-        if body.entity_type == EntityType.candidate and not is_candidate:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot link as candidate: driver is not in a hiring pipeline stage",
-            )
-        if body.entity_type == EntityType.driver and is_candidate:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot link as driver: driver is still in the hiring pipeline. Use entity_type 'candidate' instead",
-            )
-
     # Update the document
     document.entity_type = body.entity_type
     document.entity_id = body.entity_id
@@ -1511,7 +1618,7 @@ async def link_document(
     await document.save(db)
 
     # Opportunistic compliance rescan: reassigning an unlinked document to a
-    # driver/vehicle/candidate/carrier can resolve a "missing document" alert
+    # driver/vehicle/carrier can resolve a "missing document" alert
     # for that entity (SUP-55).
     dispatch_compliance_rescan(document.client_id)
 
@@ -1643,10 +1750,9 @@ async def send_driver_documents_to_telegram(
     """Send all documents for a specific driver to the current user's Telegram chat.
 
     Fetches every EntityDocumentFile whose parent EntityDocument has
-    entity_type 'driver' or 'candidate' and entity_id matching the given
-    driver, scoped to the current client. Both entity types are included
-    because candidates share the drivers table and may have documents filed
-    under either type. Each file is downloaded from S3 and forwarded to the
+    entity_type 'driver' (a candidate's included) and entity_id matching the
+    given driver, scoped to the current client. Each file is downloaded from
+    S3 and forwarded to the
     Telegram chat associated with the authenticated user's account.
 
     Requires:
@@ -1667,7 +1773,7 @@ async def send_driver_documents_to_telegram(
         .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
         .where(
             EntityDocument.client_id == client.id,
-            EntityDocument.entity_type.in_([EntityType.driver, EntityType.candidate]),
+            EntityDocument.entity_type == EntityType.driver,
             EntityDocument.entity_id == driver.id,
         )
     )

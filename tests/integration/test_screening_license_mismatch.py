@@ -71,7 +71,7 @@ async def _setup(
     if cdl_number is not None:
         await EntityDocument(
             client_id=carrier.id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=driver.id,
             document_type="CDL Front",
             extracted_data={"license_number": cdl_number},

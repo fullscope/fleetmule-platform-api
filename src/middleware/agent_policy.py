@@ -36,6 +36,7 @@ from typing import Any
 import structlog
 from fastapi.routing import APIRoute
 from fleetmule_core.db.session import get_db
+from fleetmule_core.models.document import normalize_entity_type
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services.agent_actions import gate, service
@@ -133,7 +134,11 @@ class AgentPolicyMiddleware:
                     ),
                     summary=_summary(route, entity_type, entity_id),
                     requested_by_user_id=_requested_by(headers) or user.id,
-                    entity_type=entity_type,
+                    # A ``candidate_id`` route is about a drivers row, filed as
+                    # ``driver`` (ENG-947); the summary keeps the route's word.
+                    entity_type=(
+                        normalize_entity_type(entity_type) if entity_type else None
+                    ),
                     entity_id=entity_id,
                     permission_key=permission_key,
                 )

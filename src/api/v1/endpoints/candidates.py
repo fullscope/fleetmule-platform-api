@@ -164,6 +164,7 @@ from src.schemas.candidate import (
     SendApplicationResponse,
     SendConsentsRequest,
     SendConsentsResponse,
+    SendInsuranceNotificationRequest,
     SendSmsRequest,
     StageUpdate,
     VerificationResult,
@@ -324,6 +325,41 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     raise HTTPException(status_code=400, detail=msg) from exc
 
 
+# What a carrier is told to do about a ``geo_blocked`` failure. Core's own
+# suggested action for it ("Set APP_STARPOINT__PROXY_URL to a US-based
+# outbound proxy.") is an instruction to whoever runs this deployment: a
+# carrier can do nothing with it, and an env-var name is not something a
+# customer should ever read. The operator half stays in the warning log.
+_STARPOINT_GEO_BLOCKED_ACTION = "Contact Fleetmule support."
+
+
+def _starpoint_error_detail(summary: Any) -> dict[str, str]:
+    """``{"code", "message"}`` for a StarPoint failure, the shape every
+    status ``_raise_starpoint_operation_error`` answers with.
+
+    ``code`` is core's category verbatim, so a client can tell
+    ``already_in_flight`` (a double tap — harmless) from
+    ``order_outcome_unknown`` (an order may have been placed and charged)
+    without reading prose — before this, all three 409s were one string and
+    the web client could only say "already in flight" for every one.
+    ``message`` is the portal-facing sentence with the suggested action
+    folded in, because the action is usually the half that says what to do.
+    The same shape as ``_raise_license_mismatch``'s 409, and the web
+    ``request()`` helper already shows ``detail.message`` when detail is an
+    object.
+    """
+    action = summary.suggested_action
+    if summary.category == "geo_blocked":
+        action = _STARPOINT_GEO_BLOCKED_ACTION
+    # ``detail`` is required on the summary, but the warning log already
+    # guards it with ``or ""``; fall back to the title rather than answer
+    # with a message that is only the action.
+    message = summary.detail or summary.title or ""
+    if action:
+        message = f"{message} {action}" if message else action
+    return {"code": summary.category, "message": message}
+
+
 def _raise_starpoint_operation_error(exc: Exception) -> Never:
     """Map a ``StarpointOperationError`` onto an HTTP response.
 
@@ -331,38 +367,55 @@ def _raise_starpoint_operation_error(exc: Exception) -> Never:
     the categories that can surface mid-order: a login hiccup, a rejected
     wizard field, or the portal itself being unavailable.
 
+    Every status answers ``detail={"code": <category>, "message": <text>}``
+    (see ``_starpoint_error_detail``): 429 ``login_cooldown`` (with
+    ``Retry-After`` when core knows it); 400 ``invalid_credentials`` /
+    ``validation_error`` / ``order_not_found``; 409 ``already_ordered`` /
+    ``order_outcome_unknown`` / ``already_in_flight``; 502 for every other
+    category, including ones a newer core adds, such as
+    ``portal_error_page``. ``message`` carries the suggested action for every
+    status — it used to be folded in for the 409s only, so a 400 telling the
+    carrier to fix their saved login dropped the half that said so —
+    except ``geo_blocked``'s, which is an operator instruction and is
+    replaced with "Contact Fleetmule support.".
+
     The Redis-claim / <24h-reorder refusal (category ``already_in_flight``)
     and the two "something may already exist on the portal" categories
     (``already_ordered``, ``order_outcome_unknown``) all render as 409 — the
     web client shows 409/429 as a warning, never a red "failed" toast, which
-    is what a double-tapped button or a retried request deserves. There is no
-    substring match on ``summary.detail`` for any of this any more: a caller
-    (``hiring_service.order_starpoint_mvr`` / ``run_mvr``) that wants 409 must
-    raise ``StarpointOperationError`` with the right category, not a
-    ``DomainValidationError`` whose message happens to say the right words.
+    is what a double-tapped button or a retried request deserves. They are
+    not the same warning, which is what ``code`` is for:
+    ``order_outcome_unknown`` means the order may have gone through and been
+    charged. There is no substring match on ``summary.detail`` for any of
+    this any more: a caller (``hiring_service.order_starpoint_mvr`` /
+    ``run_mvr``) that wants 409 must raise ``StarpointOperationError`` with
+    the right category, not a ``DomainValidationError`` whose message
+    happens to say the right words.
     """
     summary = exc.summary
     # The HTTP status alone is what the access log keeps; the portal's own
     # words and our category are what a support engineer needs afterwards.
+    # ``suggested_action`` is logged as core wrote it: for ``geo_blocked`` it
+    # is the operator's fix, which the response no longer carries.
     logger.warning(
         "starpoint_operation_failed",
         category=summary.category,
         title=summary.title,
         detail=(summary.detail or "")[:300],
+        suggested_action=summary.suggested_action,
         evidence=summary.evidence,
     )
+    detail = _starpoint_error_detail(summary)
     if summary.category == "login_cooldown":
         retry_after = (summary.evidence or {}).get("retry_after_seconds")
         headers = {"Retry-After": str(retry_after)} if retry_after else None
-        raise HTTPException(
-            status_code=429, detail=summary.detail, headers=headers
-        ) from exc
+        raise HTTPException(status_code=429, detail=detail, headers=headers) from exc
     if summary.category in (
         "invalid_credentials",
         "validation_error",
         "order_not_found",
     ):
-        raise HTTPException(status_code=400, detail=summary.detail) from exc
+        raise HTTPException(status_code=400, detail=detail) from exc
     if summary.category in (
         "already_ordered",
         "order_outcome_unknown",
@@ -371,13 +424,8 @@ def _raise_starpoint_operation_error(exc: Exception) -> Never:
         # A conflict with an order that exists (or may exist) on the portal,
         # or one this request refused to even ask the portal about — the
         # operator must look before anyone re-orders; never a gateway error.
-        # suggested_action is folded into the detail (rather than dropped)
-        # since this response has no separate field for it.
-        detail = summary.detail
-        if summary.suggested_action:
-            detail = f"{detail} {summary.suggested_action}"
         raise HTTPException(status_code=409, detail=detail) from exc
-    raise HTTPException(status_code=502, detail=summary.detail) from exc
+    raise HTTPException(status_code=502, detail=detail) from exc
 
 
 def _starpoint_redis_client() -> Any | None:
@@ -3535,14 +3583,20 @@ async def send_insurance_notification(
     current_user: CurrentUser,
     client: ClientDep,
     candidate: CandidateDep,
+    body: SendInsuranceNotificationRequest = SendInsuranceNotificationRequest(),
 ) -> Any:
-    """Send insurance notification emails for a candidate."""
+    """Send insurance notification emails for a candidate.
+
+    Every insurance contact on the carrier is emailed unless ``contact_ids``
+    names the ones to notify.
+    """
     try:
         result = await hiring_service.send_insurance_notification(
             db,
             actor=current_user,
             client_id=client.id,
             candidate=candidate,
+            contact_ids=body.contact_ids,
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
@@ -6674,16 +6728,14 @@ async def get_cdl_documents(
 ) -> Any:
     """Return CDL Front/Back document presigned view URLs for the candidate."""
     from fleetmule_core.integrations.s3.s3_service import get_s3_service
-    from fleetmule_core.models.document import EntityDocument
+    from fleetmule_core.models.document import EntityDocument, EntityType
     from sqlalchemy.orm import selectinload
-
-    entity_type = await driver_archive.filed_as(db, candidate)
 
     stmt = (
         select(EntityDocument)
         .where(
             EntityDocument.client_id == client.id,
-            EntityDocument.entity_type == entity_type,
+            EntityDocument.entity_type == EntityType.driver,
             EntityDocument.entity_id == candidate.id,
             EntityDocument.document_type.in_(["CDL Front", "CDL Back"]),
         )
@@ -6734,7 +6786,7 @@ async def ai_cdl_review(
 ) -> Any:
     """Run AI review of candidate's CDL documents. Returns structured review."""
     from fleetmule_core.integrations.s3.s3_service import get_s3_service
-    from fleetmule_core.models.document import EntityDocument
+    from fleetmule_core.models.document import EntityDocument, EntityType
     from fleetmule_core.services.screening_review import (
         MODEL_NAME as SCREENING_MODEL_NAME,
     )
@@ -6759,13 +6811,11 @@ async def ai_cdl_review(
     if not google_api_key:
         raise HTTPException(status_code=503, detail="AI service not configured")
 
-    entity_type = await driver_archive.filed_as(db, candidate)
-
     stmt = (
         select(EntityDocument)
         .where(
             EntityDocument.client_id == client.id,
-            EntityDocument.entity_type == entity_type,
+            EntityDocument.entity_type == EntityType.driver,
             EntityDocument.entity_id == candidate.id,
             EntityDocument.document_type.in_(["CDL Front", "CDL Back"]),
         )
@@ -6935,14 +6985,13 @@ async def ai_review_step(
     if not document_id:
         doc_types = _STEP_DOC_TYPES.get(step_id, [])
         if doc_types:
-            from fleetmule_core.models.document import EntityDocument
+            from fleetmule_core.models.document import EntityDocument, EntityType
 
-            entity_type = await driver_archive.filed_as(db, candidate)
             stmt = (
                 select(EntityDocument)
                 .where(
                     EntityDocument.client_id == client.id,
-                    EntityDocument.entity_type == entity_type,
+                    EntityDocument.entity_type == EntityType.driver,
                     EntityDocument.entity_id == candidate.id,
                     EntityDocument.document_type.in_(doc_types),
                 )
