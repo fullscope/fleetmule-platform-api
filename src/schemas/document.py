@@ -13,7 +13,7 @@ from fleetmule_core.schemas.document import (  # noqa: F401
     EntityDocumentUpdate,
     TelegramShareResponse,
 )
-from pydantic import AnyUrl, field_validator
+from pydantic import AnyUrl, ConfigDict, field_validator
 from sqlmodel import Field, SQLModel
 
 from src.utils.filenames import HTML_CONTENT_TYPE, sanitize_filename
@@ -105,3 +105,25 @@ class EntityDocumentCountRead(SQLModel):
     entity_name: str | None = None
     document_count: int
     file_count: int
+
+
+class CdlLicenseNumberUpdate(SQLModel):
+    """A person's correction of the licence number read off a CDL.
+
+    The cap matches ``drivers.license_number`` (``max_length=50``): the
+    corrected number is what an MVR/PSP order is checked against, and one
+    longer than the driver record can hold could never match it. Surrounding
+    whitespace is stripped before the length check, so a blank or
+    space-only value is a 422 here rather than a "correction" to nothing;
+    normalising the number itself (case, separators) is core's job, done the
+    same way for the stored CDL reading and the driver record.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    license_number: str = Field(min_length=1, max_length=50)
+
+    @field_validator("license_number", mode="before")
+    @classmethod
+    def strip_license_number(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v

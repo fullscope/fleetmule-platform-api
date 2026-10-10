@@ -1,6 +1,9 @@
 import html
+import importlib
 import secrets
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
+from importlib.util import find_spec
 from typing import Any
 
 import structlog
@@ -21,6 +24,7 @@ from fleetmule_core.constants.required_documents import (
     is_global_doc_type,
     normalize_doc_type,
 )
+from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.carrier import Carrier as Client
@@ -58,6 +62,7 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.bulk_intake import BulkIntakeResponse
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
+    CdlLicenseNumberUpdate,
     DocumentLabelAdd,
     DocumentLinkRequest,
     EntityDocumentCountRead,
@@ -89,6 +94,28 @@ from src.utils.telegram_link import (
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
+# Mounted beside ``router`` under the same prefix but without its ``agent:*``
+# tags, so nothing on it is an agent tool (see
+# ``correct_cdl_license_number`` for why that route is not one).
+cdl_correction_router = APIRouter()
+
+# Pin-window guard: ``correct_cdl_license_number`` arrives with a later
+# fleetmule-core release than the tag pinned in pyproject.toml. Its module,
+# ``services/docs/cdl.py``, is older than the function, so ``find_spec``
+# alone cannot tell the two cores apart and the attribute is what decides.
+# Resolved per request rather than once at import — after the first call
+# both lookups are a ``sys.modules`` hit — so the route answers 503 on an
+# older core instead of failing to import, and turns on with the pin bump
+# and nothing else. Delete this once the pin carries the function.
+_CDL_SERVICE_MODULE = "fleetmule_core.services.docs.cdl"
+
+
+def _cdl_license_correction() -> Callable[..., Awaitable[Any]] | None:
+    """Core's ``correct_cdl_license_number``, or ``None`` on a core without it."""
+    if find_spec(_CDL_SERVICE_MODULE) is None:
+        return None
+    module = importlib.import_module(_CDL_SERVICE_MODULE)
+    return getattr(module, "correct_cdl_license_number", None)
 
 
 def _entity_type_str(entity_type: Any) -> str:
@@ -1234,6 +1261,102 @@ async def update_document(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
+    )
+    return result.one()
+
+
+# Not an agent tool: on ``cdl_correction_router``, which ``api.py`` mounts
+# without an ``agent:*`` tag, and held there by ``CRITICAL_OPERATION_IDS``.
+# The number this writes is the one fm-core's ``verify_license_against_cdl``
+# compares every paid MVR/PSP order against (ENG-952). That check refuses
+# an order with 409 ``license_mismatch`` so that a *person* decides which
+# number is right; a model able to call this could settle the mismatch by
+# rewriting the CDL to agree with the order, and unlike
+# ``confirm_license_number`` — which waives the check for one order, on
+# that order — the rewrite is silent and lasts for every order after it.
+# A correction to what the AI read off a licence comes from somebody
+# looking at the licence. The web app's mismatch dialog is the caller.
+@cdl_correction_router.patch(
+    "/{document_id}/cdl-license-number",
+    response_model=EntityDocumentRead,
+    # ``documents.upload`` is the carrier-tier key every document write in
+    # this file uses — metadata, labels, files, links — and there is no
+    # narrower "edit document data" key to reach for. It is held by the roles
+    # that file CDLs and order MVRs (owner, admin, recruiter, driver_ops) and
+    # not by ``viewer``. ``hiring.manage`` would be the wrong axis: this edits
+    # a stored document, which outlives any one hire, and a driver_ops user
+    # correcting a CDL on a working driver has no reason to hold it.
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="correct_cdl_license_number",
+)
+async def correct_cdl_license_number(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    document: DocumentDep,
+    data: CdlLicenseNumberUpdate,
+) -> Any:
+    """Correct the license number AI extraction read off a CDL document.
+
+    Used when an MVR/PSP order is refused with 409 ``license_mismatch``
+    because the CDL was misread: the corrected number is what later orders
+    are checked against. 400 when the document is not a CDL or the number
+    is not one core accepts; 404 when the document is not this carrier's;
+    503 on a deployment whose fleetmule-core predates the correction.
+    """
+    correct = _cdl_license_correction()
+    if correct is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Correcting a CDL's license number is not available on this "
+                "deployment yet."
+            ),
+        )
+
+    # Read before the write: a failed flush rolls back and expires every ORM
+    # attribute, so ``document.id`` inside an ``except`` would raise instead
+    # of answering (see CLAUDE.md, "Database").
+    client_id = client.id
+    document_id = document.id
+    try:
+        await correct(
+            db,
+            client_id=client_id,
+            document_id=document_id,
+            license_number=data.license_number,
+            actor=current_user,
+        )
+    except DomainNotFound as exc:
+        # ``DocumentDep`` has already scoped the document to this carrier, so
+        # this is core finding it gone between the two reads, or core's own
+        # tenant check — the same answer either way.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc) or "Document not found",
+        ) from exc
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    # The core function as written commits itself (its audit entry's
+    # ``audit_service.record`` commits, and it logs
+    # ``cdl_license_number_corrected``), so this is normally a no-op. It is
+    # here so the route does not rest on that: a core service that only
+    # flushes — the usual contract, as with ``process_bulk_intake`` above —
+    # would otherwise have its correction rolled back silently when the
+    # request's session closes, behind a 200.
+    await db.commit()
+
+    # ``populate_existing``: core may write through a statement rather than
+    # the instance ``DocumentDep`` loaded, and with ``expire_on_commit=False``
+    # the identity map would otherwise hand back the pre-correction reading.
+    result = await db.exec(
+        select(EntityDocument)
+        .where(EntityDocument.id == document_id)
+        .options(selectinload(EntityDocument.files))
+        .execution_options(populate_existing=True)
     )
     return result.one()
 

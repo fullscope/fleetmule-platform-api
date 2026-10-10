@@ -408,6 +408,14 @@ api_router.include_router(
     prefix="/carriers/{client_id}/documents",
     tags=["documents", "agent:docs_esign", "agent:driver_ops"],
 )
+# documents: correcting the licence number read off a CDL. Untagged, so off
+# the agent tool surface — it rewrites what the ENG-952 licence check compares
+# paid orders against; see ``correct_cdl_license_number``.
+api_router.include_router(
+    documents.cdl_correction_router,
+    prefix="/carriers/{client_id}/documents",
+    tags=["documents"],
+)
 api_router.include_router(
     document_templates.generate_router,
     prefix="/carriers/{client_id}/documents",
