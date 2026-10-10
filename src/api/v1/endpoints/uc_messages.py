@@ -45,6 +45,10 @@ from src.services.unifiedchat_service.inbox_channels import (
     get_phone_provider,
 )
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
+from src.services.unifiedchat_service.plain_text import (
+    PLAIN_TEXT_CHANNELS,
+    to_plain_text,
+)
 from src.services.unifiedchat_service.ringcentral_sms.send import (
     RingCentralSendSmsService,
 )
@@ -172,6 +176,12 @@ async def create_message(
 
     channel_type = _resolve_channel_type(inbox, body.channel_type)
     await assert_can_send_channel(db, current_user, inbox, channel_type)
+
+    # The composer posts its editor markup on every channel. Email carries it
+    # as the message body; SMS and Telegram are plain text, so the markup is
+    # flattened here, ahead of the signature, the send and the stored message.
+    if channel_type in PLAIN_TEXT_CHANNELS:
+        body = body.model_copy(update={"content": to_plain_text(body.content)})
 
     # When "include me" is on, build the name signature that goes out to the
     # external channel. The plain ``body.content`` is still what gets persisted,
@@ -386,6 +396,9 @@ async def create_file_message(
 
     channel_type = _resolve_channel_type(inbox, channel_type)
     await assert_can_send_channel(db, current_user, inbox, channel_type)
+    # The caption is composer markup too; see ``create_message``.
+    if channel_type in PLAIN_TEXT_CHANNELS:
+        caption = to_plain_text(caption)
     if channel_type == ChannelType.email:
         return await _create_email_file_message(
             conversation, inbox, current_user, file, caption, db, dispatcher
