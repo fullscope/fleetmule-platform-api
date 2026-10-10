@@ -29510,6 +29510,20 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "contact_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contact Ids"
+          },
           "env": {
             "anyOf": [
               {

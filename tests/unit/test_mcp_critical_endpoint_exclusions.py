@@ -122,6 +122,13 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         # banner; nothing about it is a step a model should take unasked.
         "merge_driver_records",
         "merge_candidate_records",
+        # CDL licence correction — rewrites the number fm-core's licence
+        # check compares every paid MVR/PSP order against (ENG-952). That
+        # check refuses a mismatch so a person decides which number is right;
+        # a model could otherwise settle it by making the CDL agree with the
+        # order, silently and for every order after. ``confirm_license_number``
+        # is the agent's door: it waives one order, visibly, on that order.
+        "correct_cdl_license_number",
     }
 )
 

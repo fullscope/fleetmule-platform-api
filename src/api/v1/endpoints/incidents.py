@@ -10,6 +10,7 @@ dedicated ``/attachments`` route after the parent exists.
 
 import csv
 import io
+import uuid
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from typing import Any
@@ -1685,9 +1686,12 @@ def _build_attachment_s3_key(
     scope: IncidentAttachmentScope = IncidentAttachmentScope.incident,
 ) -> str:
     safe_name = sanitize_filename(filename)
+    # The per-upload segment keeps two files with the same name (phone photos
+    # all arrive as ``photo.jpg``) from sharing a key: ``s3_key`` is unique, and
+    # the second PUT would otherwise overwrite the first object in storage.
     return (
         f"clients/{client_id}/incidents/{incident_id}"
-        f"/attachments/{scope.value}/{safe_name}"
+        f"/attachments/{scope.value}/{uuid.uuid4().hex[:12]}/{safe_name}"
     )
 
 
