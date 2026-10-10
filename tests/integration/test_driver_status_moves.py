@@ -398,6 +398,81 @@ class TestDeactivate:
         assert person.status == current
 
 
+class TestTheWholeLifecycle:
+    async def test_hire_stop_restart_back_to_hiring_and_hire_again(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token
+    ):
+        """The ticket end to end: a first hire fills the hire date, the edit
+        cannot change the status, each button makes its move, the hire date
+        on file survives them, and every move is on the record's timeline as
+        the driver page reads it."""
+        carrier = await _carrier(db, admin_user, "LC100001")
+        person = await _person(db, carrier, DriverStatus.onboarding)
+        drivers = f"/api/v1/carriers/{carrier.id}/drivers/{person.id}"
+        headers = _auth(admin_token)
+
+        async def post(move: str, body: dict | None = None) -> dict:
+            response = await client.post(
+                f"{drivers}/{move}", json=body, headers=headers
+            )
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        # A first hire with no date sent: the hire date is filled with today.
+        before = datetime.now(UTC).date()
+        with patch(_NOTIFY, new_callable=AsyncMock):
+            hired = await post("status", {"status": "active"})
+        after = datetime.now(UTC).date()
+        assert hired["previous_status"] == "onboarding"
+        assert hired["driver"]["date_of_hire"][:10] in {str(before), str(after)}
+
+        # The edit changes the record, never the status.
+        refused = await client.patch(
+            drivers, json={"status": "inactive"}, headers=headers
+        )
+        assert refused.status_code == 422
+        edited = await client.patch(
+            drivers,
+            json={"date_of_hire": "2024-03-04T00:00:00Z", "phone": "5550104"},
+            headers=headers,
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["status"] == "active"
+
+        # Each button makes its move, and none of them touches the hire date.
+        stopped = await post("deactivate", {"notes": "On medical leave"})
+        restarted = await post("activate")
+        with patch(_NOTIFY, new_callable=AsyncMock):
+            back = await post("move-to-hiring", {"stage": "offer", "notes": "New deal"})
+            hired_again = await post("status", {"status": "active"})
+        for step in (stopped, restarted, back, hired_again):
+            assert step["driver"]["date_of_hire"].startswith("2024-03-04")
+        assert hired_again["driver"]["status"] == "active"
+
+        # All of it is on the timeline the driver page shows, newest first.
+        detail = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/{person.id}", headers=headers
+        )
+        assert detail.status_code == 200, detail.text
+        moves = [
+            (a["metadata_"]["from"], a["metadata_"]["to"], a["metadata_"]["notes"])
+            for a in detail.json()["activities"]
+            if a["type"] == driver_status_service.STATUS_CHANGED
+        ]
+        assert sorted(moves) == sorted(
+            [
+                ("onboarding", "active", None),
+                ("active", "inactive", "On medical leave"),
+                ("inactive", "active", None),
+                ("active", "offer", "New deal"),
+                ("offer", "active", None),
+            ]
+        )
+        assert {a["actor_id"] for a in detail.json()["activities"]} == {
+            str(admin_user.id)
+        }
+
+
 # (status the driver has, move, body) — each takes drivers.edit.
 _MOVES = [
     (DriverStatus.active, "move-to-hiring", {"stage": "lead"}),
