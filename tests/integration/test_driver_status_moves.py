@@ -151,7 +151,7 @@ class TestMoveToHiring:
             await db.exec(select(Activity).where(Activity.entity_id == driver.id))
         ).one()
         assert feed.type == "driver_moved_to_hiring"
-        assert feed.entity_type == "candidate"
+        assert feed.entity_type == "driver"
         # The people who work the pipeline hear that a record arrived in it.
         notify.assert_awaited_once()
         assert notify.await_args.kwargs["old_stage"] == current.value.title()
