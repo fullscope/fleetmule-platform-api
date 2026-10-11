@@ -153,6 +153,10 @@ from src.schemas.candidate import (
     MedStopRegistrationPrefillResponse,
     MedStopSchedulePrefillRequest,
     MedStopSchedulePrefillResponse,
+    MedStopTrackingEvent,
+    MedStopTrackingOutcome,
+    MedStopTrackingResponse,
+    MedStopTrackingStep,
     MedStopZipLookupRequest,
     MedStopZipLookupResponse,
     OrientationResultRequest,
@@ -3775,7 +3779,7 @@ async def find_medstop_applicant(
     candidate: CandidateDep,
     settings: SettingsDep,
 ) -> MedStopFindApplicantResponse:
-    """Login to MedStop, search by last name, and resolve the applicant match.
+    """Login to MedStop, search by the candidate's CDL, and resolve the match.
 
     Phase 2 of drug-test scheduling. Authenticated MedStop calls use
     ``Authorization: Bearer <access_token>`` from the login response.
@@ -3840,6 +3844,8 @@ async def find_medstop_applicant(
             )
             for m in result.matches
         ],
+        name_mismatch=result.name_mismatch,
+        candidate_name=result.candidate_name,
     )
 
 
@@ -3868,7 +3874,7 @@ async def get_medstop_registration_prefill(
         mname=prefill.mname,
         birthdate=prefill.birthdate,
         gender=prefill.gender if prefill.gender in ("MALE", "FEMALE") else "MALE",
-        ssn=prefill.ssn,
+        ssn_last_four=prefill.ssn_last_four,
         address=prefill.address,
         address1=prefill.address1,
         zip=prefill.zip,
@@ -5431,7 +5437,13 @@ async def cancel_medstop_test_request(
     # one; required, a bare call was a 422 naming only the body.
     body: MedStopCancelTestRequestBody = MedStopCancelTestRequestBody(),
 ) -> MedStopCancelTestRequestResponse:
-    """Cancel a scheduled MedStop drug-test request via ``POST /request/status/wiz``."""
+    """Cancel a scheduled MedStop drug-test request.
+
+    Reads ``GET /request/<id>``, posts ``POST /request/status/wiz`` with
+    MedStop's own employee/location/date, then reads the request back to
+    confirm it is CANCELED. A request already cancelled in MedStop is only
+    reset here.
+    """
     from fleetmule_core.services.medstop_service import (
         cancel_test_request_for_candidate,
     )
@@ -5462,6 +5474,91 @@ async def cancel_medstop_test_request(
         category=result.category,
         credential_source=result.credential_source,
         request_id=result.request_id,
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/medstop/tracking",
+    response_model=MedStopTrackingResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_medstop_test_tracking",
+)
+async def get_medstop_test_tracking(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    candidate: CandidateDep,
+    settings: SettingsDep,
+) -> MedStopTrackingResponse:
+    """Where the candidate's scheduled MedStop drug test stands.
+
+    Reads the test request, its collected test and both status histories from
+    MedStop. Changes nothing: recording the result stays a recruiter's call.
+    """
+    from fleetmule_core.services.medstop_service import (
+        track_test_request_for_candidate,
+    )
+
+    from src.api.medstop.helpers import medstop_session_cache_from_settings
+
+    result = await track_test_request_for_candidate(
+        db,
+        client.id,
+        candidate,
+        session_cache=medstop_session_cache_from_settings(settings),
+    )
+    snap = result.snapshot
+    if snap is None:
+        return MedStopTrackingResponse(
+            success=False,
+            message=result.message,
+            category=result.category,
+        )
+    outcome = snap.outcome
+    return MedStopTrackingResponse(
+        success=True,
+        message=result.message,
+        checked_at=result.checked_at,
+        request_id=snap.request_id,
+        request_status=snap.request_status,
+        stage=snap.stage,
+        stage_label=snap.stage_label,
+        stage_detail=snap.stage_detail,
+        can_cancel=snap.can_cancel,
+        location=snap.location,
+        appointment_date=snap.appointment_date or None,
+        appointment_time=snap.appointment_time or None,
+        test_id=snap.test_id or None,
+        test_status=snap.test_status or None,
+        collected_date=snap.collected_date or None,
+        collected_time=snap.collected_time or None,
+        outcome=(
+            MedStopTrackingOutcome(
+                kind=outcome.kind,
+                result=outcome.result,
+                reason=outcome.reason,
+                mro_remarks=outcome.mro_remarks,
+                reviewed_date=outcome.reviewed_date or None,
+                mro=outcome.mro,
+                laboratory=outcome.laboratory,
+                specimen_id=outcome.specimen_id,
+            )
+            if outcome
+            else None
+        ),
+        steps=[
+            MedStopTrackingStep(key=s.key, label=s.label, state=s.state, at=s.at)
+            for s in snap.steps
+        ],
+        timeline=[
+            MedStopTrackingEvent(
+                at=e.at,
+                source=e.source,
+                status=e.status,
+                title=e.title,
+                detail=e.detail,
+            )
+            for e in snap.timeline
+        ],
     )
 
 
