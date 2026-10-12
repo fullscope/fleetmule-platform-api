@@ -17,8 +17,13 @@ from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
 )
+from fleetmule_core.services.compliance_service import DocumentSlotCounts
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+
+# The expiring count arrives with the fleetmule-core release after v1.0.0;
+# at an older pin the summary reports it as null.
+_EXPIRING_IN_CORE = "expiring" in DocumentSlotCounts.__dataclass_fields__
 
 
 async def _add_carrier_owner_access(
@@ -93,6 +98,8 @@ class TestDocumentStatusSummaryEndpoint:
             entity_id=driver.id,
             document_type="CDL Front",
             status=DocumentStatus.valid,
+            # Inside the 30-day alert window: OK, and counted as expiring.
+            expiry_date=datetime.now(UTC) + timedelta(days=10),
         ).save(db)
         await EntityDocument(
             client_id=carrier.id,
@@ -139,12 +146,14 @@ class TestDocumentStatusSummaryEndpoint:
         assert body["drivers"]["expired"] == 1
         assert body["drivers"]["missing"] == 0
         assert body["drivers"]["ok_percent"] == 50
+        assert body["drivers"]["expiring"] == (1 if _EXPIRING_IN_CORE else None)
         assert body["vehicles"]["active_units"] == 2
         assert body["vehicles"]["required_slots"] == 2
         assert body["vehicles"]["ok"] == 1
         assert body["vehicles"]["missing"] == 1
         assert body["vehicles"]["expired"] == 0
         assert body["vehicles"]["ok_percent"] == 50
+        assert body["vehicles"]["expiring"] == (0 if _EXPIRING_IN_CORE else None)
 
     async def test_forbidden_without_documents_view(
         self,

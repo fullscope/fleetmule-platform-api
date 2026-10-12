@@ -661,6 +661,10 @@ def _slot_counts_read(counts: DocumentSlotCounts) -> DocumentSlotCountsRead:
         required_slots=counts.required_slots,
         active_units=counts.active_units,
         ok_percent=counts.ok_percent,
+        # ``DocumentSlotCounts.expiring`` arrives with the fleetmule-core release
+        # after v1.0.0; at an older pin the summary still answers, without it.
+        # Read it directly once the pin carries it.
+        expiring=getattr(counts, "expiring", None),
     )
 
 

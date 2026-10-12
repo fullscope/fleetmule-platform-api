@@ -786,7 +786,13 @@ class BasicsByVinResponse(BaseModel):
 
 
 class DocumentSlotCountsRead(SQLModel):
-    """OK / missing / expired required-document slots for one entity group."""
+    """OK / missing / expired required-document slots for one entity group.
+
+    ``expiring`` is a subset of ``ok`` (not a fourth bucket): OK slots whose
+    document expires inside the alerts' 30-day warning window. ``None`` on a
+    fleetmule-core that does not count it yet, so the web leaves the line out
+    rather than claiming "0 expiring".
+    """
 
     ok: int = 0
     missing: int = 0
@@ -794,6 +800,7 @@ class DocumentSlotCountsRead(SQLModel):
     required_slots: int = 0
     active_units: int = 0
     ok_percent: int = 0
+    expiring: int | None = None
 
 
 class DocumentStatusSummary(SQLModel):
