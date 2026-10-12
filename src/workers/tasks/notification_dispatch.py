@@ -164,6 +164,11 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
                 user_id=user_id,
             )
             return
+        # Deactivation leaves the carrier roles in place, so the role re-check
+        # below would still pass for someone who can no longer sign in.
+        if not user.is_active:
+            logger.debug("notification_email_skip_inactive", user_id=user_id)
+            return
 
         # Re-check preference at delivery time (may have changed since enqueue).
         try:
@@ -431,6 +436,10 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
         user = await db.get(User, user_id)
         if not user:
             logger.debug("notification_telegram_skip_no_user", user_id=user_id)
+            return
+        # As for email: a deactivated user keeps their carrier roles.
+        if not user.is_active:
+            logger.debug("notification_telegram_skip_inactive", user_id=user_id)
             return
 
         # Not `user.telegram_chat_id`: a chat id whose account is gone is still

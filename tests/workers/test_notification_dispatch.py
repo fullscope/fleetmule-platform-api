@@ -781,3 +781,87 @@ class TestAutomationDispatch:
         assert rule.id not in executed_rule_ids, (
             f"Rule {rule.id} should not have been executed for a non-listed event"
         )
+
+
+# ---------------------------------------------------------------------------
+# Deactivated users
+# ---------------------------------------------------------------------------
+
+
+class TestDeactivatedUserIsNotSent:
+    """Deactivation keeps a user's carrier roles, so the role re-check alone
+    would still pass; ``is_active`` is what stops the send."""
+
+    async def _deactivate_with_pref(
+        self, db: AsyncSession, user: User, channel: NotificationChannel
+    ) -> None:
+        db.add(
+            UserNotificationPreference(
+                user_id=user.id,
+                event_type=NotificationEventType.candidate_application_submitted,
+                channel=channel,
+                enabled=True,
+            )
+        )
+        user.is_active = False
+        db.add(user)
+        await db.flush()
+
+    async def test_email_is_not_sent(
+        self, db: AsyncSession, carrier: Client, user_with_email: User
+    ):
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        await self._deactivate_with_pref(db, user_with_email, NotificationChannel.email)
+        email_service = MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=email_service,
+            ),
+        ):
+            await _send_notification_email_async(
+                user_with_email.id, _make_payload(client_id=carrier.id)
+            )
+
+        email_service.send_notification_email.assert_not_called()
+
+    async def test_telegram_is_not_sent(
+        self, db: AsyncSession, carrier: Client, user_with_telegram: User
+    ):
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        await self._deactivate_with_pref(
+            db, user_with_telegram, NotificationChannel.telegram
+        )
+        tg = MagicMock()
+        tg.send_message = AsyncMock(return_value=telegram_send_outcome())
+        mock_settings = MagicMock()
+        mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
+        mock_settings.TELEGRAM_BOT_TOKEN.get_secret_value.return_value = "test-token"
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                return_value=tg,
+            ),
+            patch("src.workers.tasks.notification_dispatch.settings", mock_settings),
+        ):
+            await _send_notification_telegram_async(
+                user_with_telegram.id, _make_payload(client_id=carrier.id)
+            )
+
+        tg.send_message.assert_not_called()
