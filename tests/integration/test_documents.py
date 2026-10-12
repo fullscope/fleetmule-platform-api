@@ -3338,3 +3338,108 @@ class TestCreateDocumentFileKeyOwnership:
         assert resp.json()["s3_key"] == key
 
 
+# ---------------------------------------------------------------------------
+# B7-02: one upload, one object — a repeated filename must not overwrite the
+# earlier document's bytes
+# ---------------------------------------------------------------------------
+
+
+class TestUploadKeysAreUniquePerUpload:
+    @pytest.mark.asyncio
+    async def test_same_name_twice_keeps_the_first_documents_bytes(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7300004"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Same",
+            last_name="Name",
+            status=DriverStatus.active,
+        )
+        await driver.save(db)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        s3 = _key_store_s3()
+
+        async def _upload(content: bytes):
+            return await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers=headers,
+                files={"file": ("cdl.pdf", content, "application/pdf")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "CDL Front",
+                },
+            )
+
+        with patch("src.api.v1.endpoints.documents.get_s3_service", return_value=s3):
+            first = await _upload(b"%PDF-1.4 first")
+            second = await _upload(b"%PDF-1.4 second, longer")
+            assert first.status_code == 201, first.text
+            assert second.status_code == 201, second.text
+
+            first_file = first.json()["files"][0]
+            second_file = second.json()["files"][0]
+            assert first_file["s3_key"] != second_file["s3_key"]
+            # The original name is still the last segment of each key.
+            assert first_file["s3_key"].endswith("/cdl.pdf")
+            assert second_file["s3_key"].endswith("/cdl.pdf")
+            assert first_file["s3_key"].startswith(
+                f"clients/{c.id}/driver/{driver.id}/"
+            )
+
+            dl = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/{first.json()['id']}"
+                f"/files/{first_file['id']}/download",
+                headers=headers,
+            )
+        assert dl.status_code == 200, dl.text
+        from urllib.parse import unquote
+
+        served_key = unquote(dl.json()["url"].removeprefix("https://s3.test/"))
+        assert s3.objects[served_key] == b"%PDF-1.4 first"
+
+    @pytest.mark.asyncio
+    async def test_presign_mints_a_distinct_key_per_call(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7300005"
+        )
+        body = {
+            "filename": "cdl.pdf",
+            "content_type": "application/pdf",
+            "entity_type": "driver",
+            "entity_id": 1,
+            "document_type": "CDL",
+        }
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service",
+            return_value=_key_store_s3(),
+        ):
+            keys = [
+                (
+                    await client.post(
+                        f"/api/v1/carriers/{c.id}/documents/presign",
+                        headers={"Authorization": f"Bearer {admin_token}"},
+                        json=body,
+                    )
+                ).json()["key"]
+                for _ in range(2)
+            ]
+
+        assert keys[0] != keys[1]
+        assert all(k.startswith(f"clients/{c.id}/driver/1/CDL/") for k in keys)
+        assert all(k.endswith("/cdl.pdf") for k in keys)
+
+

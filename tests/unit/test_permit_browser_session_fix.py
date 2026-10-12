@@ -417,3 +417,90 @@ class TestGetDocumentBrowserSessionLifetime:
             f"but it was called {session_open_count} time(s). "
             f"A single long-lived session across the poll loop is the bug we fixed."
         )
+
+
+class TestGetDocumentBrowserSameDayRerun:
+    """A same-day re-run is answered from the document already filed, before
+    anything is written to storage: every write takes a fresh key (B7-02), so
+    an upload ahead of the check would leave an object nothing points at."""
+
+    async def test_rerun_uploads_nothing_and_returns_the_existing_document(self, db):
+        from fleetmule_core.models.carrier import Carrier as Client
+        from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+        from fleetmule_core.models.credential import ClientCredential
+        from fleetmule_core.models.document import EntityDocument, EntityType
+        from fleetmule_core.models.driver import Vehicle
+
+        from src.services.permit_document_types import (
+            canonical_permit_document_type,
+        )
+
+        carrier = Client(name="Rerun Carrier", usdot_number="9000002")
+        await carrier.save(db)
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="UNIT-RR-01",
+            vin="1HGCM82633A004353",
+            vehicle_type="tractor",
+            status="active",
+            year=2021,
+            make="Kenworth",
+        )
+        await vehicle.save(db)
+        credential = ClientCredential(
+            client_id=carrier.id,
+            portal_name="oregon_permit_portal",
+            username="or_user",
+            password="or_pass",
+        )
+        await credential.save(db)
+        await CarrierPermitConfig(
+            client_id=carrier.id,
+            permit_type="oregon",
+            is_active=True,
+            credential_id=credential.id,
+        ).save(db)
+        earlier = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.vehicle,
+            entity_id=vehicle.id,
+            document_type=canonical_permit_document_type("oregon"),
+        )
+        await earlier.save(db)
+
+        @asynccontextmanager
+        async def mock_get_async_db():
+            yield db
+
+        mock_portal = AsyncMock()
+        mock_portal.get_permit_document = AsyncMock(return_value=b"%PDF-1.4 again")
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with (
+            patch(
+                "src.workers.tasks.permit_automation.get_async_db",
+                mock_get_async_db,
+            ),
+            patch(
+                "fleetmule_core.integrations.permits.oregon_wmt.OregonWMTClient",
+                MagicMock(return_value=mock_portal),
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            from src.workers.tasks.permit_automation import _get_document_browser
+
+            result = await _get_document_browser(
+                carrier_id=carrier.id,
+                permit_type="oregon",
+                vehicle_id=vehicle.id,
+                user_id=1,
+            )
+
+        assert result["success"] is True
+        assert result["dedup"] is True
+        assert result["document_id"] == earlier.id
+        mock_s3.upload_file.assert_not_called()

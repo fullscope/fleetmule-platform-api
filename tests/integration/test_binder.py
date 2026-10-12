@@ -1917,6 +1917,33 @@ class TestBinderUploadLayers:
         return stub
 
     @pytest.mark.asyncio
+    async def test_same_filename_twice_writes_two_objects(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """B7-02: a renewal filed under the same name must not overwrite the
+        bytes the earlier document still points at."""
+        carrier = await _make_carrier(db, admin_user, "BD000126")
+        tractor = await _make_vehicle(db, carrier.id, "9028")
+
+        stub = self._s3()
+        with patch("src.api.v1.endpoints.binder.get_s3_service", return_value=stub):
+            for _ in range(2):
+                r = await client.post(
+                    f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+                    headers=_auth(admin_token),
+                    files={"file": ("lease.pdf", b"fakepdf", "application/pdf")},
+                    data={"document_type": "Lease agreement", "layer": "truck"},
+                )
+                assert r.status_code == 201, r.text
+
+        keys = [c.args[1] for c in stub.upload_file.call_args_list]
+        assert len(keys) == 2
+        assert keys[0] != keys[1]
+        for key in keys:
+            assert key.startswith(f"clients/{carrier.id}/vehicle/{tractor.id}/")
+            assert key.endswith("/lease.pdf")
+
+    @pytest.mark.asyncio
     async def test_carrier_layer_files_against_the_carrier(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):

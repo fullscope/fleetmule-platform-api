@@ -32,6 +32,7 @@ import asyncio
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
+from uuid import uuid4
 
 import structlog
 from fastapi import (
@@ -424,9 +425,12 @@ async def _store_binder_document(
     segment = sanitize_s3_segment(matched, fallback="Other")
     # The owning entity is in the key, so two trucks filed from one bulk upload
     # get two objects. Deleting the original must not empty forty binders.
+    # The per-upload segment does the same for one truck over time: a renewal
+    # filed under last year's name must not overwrite the bytes the older
+    # document still points at (B7-02).
     s3_key = (
         f"clients/{client.id}/{resolved_target.entity_type.value}"
-        f"/{resolved_target.entity_id}/{segment}/{safe_name}"
+        f"/{resolved_target.entity_id}/{segment}/{uuid4().hex}/{safe_name}"
     )
 
     stored = await asyncio.to_thread(

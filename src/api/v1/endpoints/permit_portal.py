@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from math import ceil
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import structlog
 
@@ -1747,7 +1748,12 @@ async def get_permit_document(
     # required-documents checklist nor the vehicle-list Permits count.
     doc_type = canonical_permit_document_type(permit_type.value)
     filename = f"{permit_type.value}_permit_{date.today().isoformat()}.pdf"
-    s3_key = f"clients/{client.id}/vehicle/{request_body.vehicle_id}/Permit/{filename}"
+    # The name is only unique per day; the segment keeps a same-day re-fetch
+    # from overwriting the PDF the superseded document still points at (B7-02).
+    s3_key = (
+        f"clients/{client.id}/vehicle/{request_body.vehicle_id}/Permit"
+        f"/{uuid4().hex}/{filename}"
+    )
 
     s3_service = get_s3_service()
     success = s3_service.upload_file(

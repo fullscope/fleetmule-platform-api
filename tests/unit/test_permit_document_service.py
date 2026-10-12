@@ -152,6 +152,40 @@ class TestAttachPermitDocument:
         assert "permits/" in call_kwargs[1]["object_name"]
         assert call_kwargs[1]["content_type"] == "application/pdf"
 
+    async def test_each_attach_writes_its_own_object(self, db, _mock_s3):
+        """B7-02: a second attach for the same permit and filename must not
+        overwrite the first document's object — the superseded copy keeps its
+        own bytes."""
+        from fleetmule_core.models.document import EntityDocumentFile
+        from sqlmodel import select
+
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(client_id=99, vehicle_id=88, id=77)
+
+        first = await attach_permit_document(db, permit, b"first", filename="p.pdf")
+        second = await attach_permit_document(db, permit, b"second", filename="p.pdf")
+
+        written = [c.kwargs["object_name"] for c in _mock_s3.upload_file.call_args_list]
+        assert len(written) == 2
+        assert written[0] != written[1]
+        for key in written:
+            assert key.startswith("permits/99/88/77/")
+            assert key.endswith("/p.pdf")
+
+        keys = {}
+        for doc in (first, second):
+            row = (
+                await db.execute(
+                    select(EntityDocumentFile).where(
+                        EntityDocumentFile.document_id == doc.id
+                    )
+                )
+            ).scalar_one()
+            keys[doc.id] = row.s3_key
+        assert keys[first.id] == written[0]
+        assert keys[second.id] == written[1]
+
     async def test_attach_permit_document_uses_canonical_document_type(self, db):
         """A mapped permit_type must produce the exact canonical document_type,
         not the raw snake_case ``"{permit_type} Permit"`` form.

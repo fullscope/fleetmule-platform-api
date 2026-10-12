@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import structlog
 from fleetmule_core.integrations.permits.failure_capture import capture_permit_run
@@ -2518,27 +2519,7 @@ async def _get_document_browser(
             "message": "Vehicle not found on portal and could not be enrolled automatically.",
         }
 
-    # Upload to S3
     filename = f"{permit_type}_permit_{date.today().isoformat()}.{file_ext}"
-    s3_key = f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{filename}"
-
-    s3_service = get_s3_service()
-    upload_ok = s3_service.upload_file(
-        file_content=doc_bytes,
-        object_name=s3_key,
-        content_type=content_type,
-    )
-    if not upload_ok:
-        logger.error(
-            "permit_document_browser_s3_upload_failed",
-            carrier_id=carrier_id,
-            s3_key=s3_key,
-        )
-        return {
-            "success": False,
-            "error": "s3_upload_failed",
-            "message": "Failed to upload permit document to storage",
-        }
 
     # Determine portal display name for doc metadata
     try:
@@ -2571,13 +2552,22 @@ async def _get_document_browser(
             f"Vehicle auto-enrolled on {portal_name} portal and permit document fetched"
         )
 
+    # The name is only unique per day, so a second run that day would overwrite
+    # the PDF an earlier document still points at; the segment keeps one object
+    # per write (B7-02).
+    s3_key = (
+        f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{uuid4().hex}/{filename}"
+    )
+
     # Open a fresh session for the write path — short-lived, no sleeps.
     try:
         async with get_async_db() as db:
-            # Same-run dedup: if an EntityDocument for this vehicle + doc_type
-            # was already created moments ago in this exact task invocation
-            # (Celery retry re-entering this block), skip creating a second
-            # duplicate and return the existing record.
+            # Same-day dedup: if an EntityDocument for this vehicle + doc_type
+            # was already created today (a Celery retry re-entering this block,
+            # or a re-run), return it. Checked before the upload: every write
+            # takes a fresh key, so uploading first would leave an object no
+            # row points at. Superseded objects are never deleted — legacy rows
+            # written before the per-write key may still share them.
             today_start = datetime(*date.today().timetuple()[:3], tzinfo=UTC)
             existing_stmt = select(EntityDocument).where(
                 EntityDocument.client_id == carrier_id,
@@ -2602,6 +2592,25 @@ async def _get_document_browser(
                     "document_id": existing_doc.id,
                     "filename": filename,
                     "dedup": True,
+                }
+
+            # Upload to S3
+            s3_service = get_s3_service()
+            upload_ok = s3_service.upload_file(
+                file_content=doc_bytes,
+                object_name=s3_key,
+                content_type=content_type,
+            )
+            if not upload_ok:
+                logger.error(
+                    "permit_document_browser_s3_upload_failed",
+                    carrier_id=carrier_id,
+                    s3_key=s3_key,
+                )
+                return {
+                    "success": False,
+                    "error": "s3_upload_failed",
+                    "message": "Failed to upload permit document to storage",
                 }
 
             # Cross-run dedup: mark any earlier permit document(s) of this
@@ -2656,9 +2665,9 @@ async def _get_document_browser(
                 "proof_only": is_proof_only,
             }
     except Exception as db_exc:
-        # Defensive: the S3 upload already succeeded and the permit was
-        # retrieved.  Log the DB failure but return enough info so callers
-        # know the document was obtained; they can retry the DB write.
+        # Defensive: the permit was retrieved, and unless the dedup read is
+        # what failed, the S3 upload succeeded.  Log the DB failure with the
+        # key so the object can be found; callers can retry the DB write.
         logger.error(
             "permit_document_browser_db_write_failed",
             carrier_id=carrier_id,
@@ -2669,7 +2678,7 @@ async def _get_document_browser(
             exc_info=True,
         )
         # Re-raise so the task surface shows the real error rather than
-        # silently swallowing it.  The S3 artifact is already safe.
+        # silently swallowing it.
         raise
 
 
@@ -3058,7 +3067,11 @@ async def _save_failure_proof(
             )
         )
         filename = f"{permit_type}_permit_attempt_{date.today().isoformat()}.{ext}"
-        s3_key = f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{filename}"
+        # Per-write segment: a second failed attempt the same day must not
+        # overwrite the first attempt's proof (B7-02).
+        s3_key = (
+            f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{uuid4().hex}/{filename}"
+        )
         s3_service = get_s3_service()
         upload_ok = s3_service.upload_file(
             file_content=proof_bytes,

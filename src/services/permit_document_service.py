@@ -1,6 +1,7 @@
 """Permit document service — uploads and attaches permit documents to vehicles."""
 
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import structlog
 from fleetmule_core.integrations.s3 import get_s3_service
@@ -152,25 +153,21 @@ def _is_portal_written(file: EntityDocumentFile) -> bool:
 
 
 async def _file_to_refresh(
-    db: AsyncSession, document: EntityDocument, s3_key: str
+    db: AsyncSession, document: EntityDocument
 ) -> EntityDocumentFile | None:
     """The file row a refreshed permit PDF should overwrite, if any.
 
-    Prefers the row already pointing at ``s3_key`` (the same object this
-    service writes for a given permit, so the common re-fetch case updates the
-    row describing the object we just overwrote), then a portal-written primary
-    file, then a lone portal-written file (documents written by the
-    browser-automation path carry one file and no primary flag). When nothing
-    qualifies — an operator's own upload, or files they added through
+    Prefers a portal-written primary file, then a lone portal-written file
+    (documents written by the browser-automation path carry one file and no
+    primary flag). Every write goes to a fresh key, so the row is re-pointed at
+    the new object rather than describing one overwritten in place. When
+    nothing qualifies — an operator's own upload, or files they added through
     ``create_document_file`` — the caller appends instead of overwriting.
     """
     result = await db.execute(
         select(EntityDocumentFile).where(EntityDocumentFile.document_id == document.id)
     )
     files = list(result.scalars().all())
-    for f in files:
-        if f.s3_key == s3_key:
-            return f
     portal_written = [f for f in files if _is_portal_written(f)]
     for f in portal_written:
         if f.is_primary:
@@ -205,7 +202,14 @@ async def attach_permit_document(
     different bytes for identical content on every run, so a content hash would
     never match there — precisely the carrier and portal that reported this.
     """
-    s3_key = f"permits/{permit.client_id}/{permit.vehicle_id}/{permit.id}/{filename}"
+    # One object per write. A renewal re-attaches under the same permit id and
+    # usually the same filename, and the superseded document it leaves behind
+    # still points at its own key — a shared key would hand it the new bytes
+    # (B7-02). A refresh moves its file row to the new key instead.
+    s3_key = (
+        f"permits/{permit.client_id}/{permit.vehicle_id}/{permit.id}"
+        f"/{uuid4().hex}/{filename}"
+    )
 
     existing = (
         await current_permit_document(
@@ -226,7 +230,7 @@ async def attach_permit_document(
     )
 
     if existing is not None:
-        doc_file = await _file_to_refresh(db, existing, s3_key)
+        doc_file = await _file_to_refresh(db, existing)
         if doc_file is None:
             # Appending next to an operator's own file: only claim primary if
             # the document has none, so it never carries two primaries.

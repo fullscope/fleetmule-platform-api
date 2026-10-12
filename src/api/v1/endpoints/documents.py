@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from importlib.util import find_spec
 from typing import Any
+from uuid import uuid4
 
 import structlog
 from fastapi import (
@@ -590,7 +591,14 @@ async def generate_presigned_url(
     """Generate a presigned S3 URL for upload."""
     _reject_global_type_for_entity_upload(request.entity_type, request.document_type)
 
-    s3_key = f"clients/{client.id}/{request.entity_type.value}/{request.entity_id}/{sanitize_s3_segment(request.document_type)}/{request.filename}"
+    # A per-call segment, as on ``/upload``: two presigns for one name must
+    # not hand out one object, or the second upload overwrites the bytes the
+    # first document's file row still points at.
+    s3_key = (
+        f"clients/{client.id}/{request.entity_type.value}/{request.entity_id}"
+        f"/{sanitize_s3_segment(request.document_type)}/{uuid4().hex}"
+        f"/{sanitize_filename(request.filename)}"
+    )
 
     # Markup is signed with an inert content type and an attachment
     # disposition, both pinned as policy conditions — a client-driven upload
@@ -814,9 +822,12 @@ async def upload_document(
         file_content, file.content_type or "application/octet-stream", file.filename
     )
 
-    # Build S3 key
+    # Build S3 key. The per-upload segment keeps a second upload of the same
+    # name, type and entity from overwriting the object the earlier document's
+    # file row still points at (B7-02); the original name stays last.
     s3_key = (
-        f"clients/{client.id}/{et.value}/{entity_id}/{safe_doc_type_segment}/{filename}"
+        f"clients/{client.id}/{et.value}/{entity_id}/{safe_doc_type_segment}"
+        f"/{uuid4().hex}/{filename}"
     )
 
     # Upload to S3.  Markup is stored as inert text with an attachment
