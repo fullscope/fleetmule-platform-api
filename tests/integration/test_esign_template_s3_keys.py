@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.esign import EsignAgreement, EsignStatus, EsignTemplate
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -303,6 +304,20 @@ class TestDownloadRechecksKey:
         assert resp.json() == {"url": "https://signed/"}
 
 
+async def _carrier_driver(db, carrier: Client) -> Driver:
+    """A driver of *carrier*: an agreement names one the carrier holds."""
+    driver = Driver(
+        client_id=carrier.id,
+        first_name="Pat",
+        last_name="Lee",
+        email="pat@example.com",
+        driver_type="company",
+        status=DriverStatus.onboarding,
+    )
+    await driver.save(db)
+    return driver
+
+
 class TestSendPathSkipsForeignAttachment:
     @pytest.mark.asyncio
     async def test_agreement_from_template_skips_foreign_attachment(
@@ -325,7 +340,7 @@ class TestSendPathSkipsForeignAttachment:
             json={
                 "template_id": t.id,
                 "entity_type": "driver",
-                "entity_id": 1,
+                "entity_id": (await _carrier_driver(db, mine)).id,
                 "signers": [{"name": "A B", "email": "ab@example.com", "order": 1}],
             },
             headers=_auth(admin_token),
@@ -357,7 +372,7 @@ class TestSendPathSkipsForeignAttachment:
             json={
                 "template_id": t.id,
                 "entity_type": "driver",
-                "entity_id": 1,
+                "entity_id": (await _carrier_driver(db, mine)).id,
                 "signers": [{"name": "A B", "email": "ab@example.com", "order": 1}],
                 "attachments": [
                     _att(f"esign/attachments/{mine.id}/../../clients/{other.id}/s.pdf")
