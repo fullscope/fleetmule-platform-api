@@ -18,7 +18,7 @@ from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.document_export import DocumentExportCreate, DocumentExportRead
 from src.services import document_export as export
-from src.services.chat.background_tasks import make_redis
+from src.services.document_export import make_redis
 
 logger = structlog.get_logger(__name__)
 

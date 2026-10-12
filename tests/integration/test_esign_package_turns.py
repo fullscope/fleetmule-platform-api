@@ -26,6 +26,15 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from tests.conftest import give_carrier_access
 
 _PATCH_EMAIL = "fleetmule_core.integrations.email.get_email_service"
+
+
+@pytest.fixture(autouse=True)
+def _no_real_s3():
+    """Signing opens an S3 client; keep these tests off the network."""
+    with patch("fleetmule_core.integrations.s3.get_s3_service"):
+        yield
+
+
 _VALID_SIGNATURE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA"
 
 _usdot_counter = 0

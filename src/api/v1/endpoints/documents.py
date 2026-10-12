@@ -24,6 +24,16 @@ from fleetmule_core.constants.required_documents import (
     is_global_doc_type,
     normalize_doc_type,
 )
+
+try:  # SR-16: needs the fleetmule-core release carrying these; exact match before.
+    from fleetmule_core.constants.required_documents import (
+        known_document_types,
+        stored_types_for_request,
+    )
+except ImportError:  # pragma: no cover - older core pin
+    known_document_types = None  # type: ignore[assignment]
+    stored_types_for_request = None  # type: ignore[assignment]
+
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3 import get_s3_service
@@ -48,7 +58,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 
-from src.api.agent_action import NO_SIDE_EFFECT, agent_action
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -208,9 +218,12 @@ def _dispatch_cdl_extraction(document_id: int, client_id: int) -> None:
     order placed before that goes unchecked, as every order did before.
     """
     try:
+        from src.utils.broker_dispatch import dispatch_off_request
         from src.workers.tasks.cdl_extraction import extract_cdl_document
 
-        extract_cdl_document.delay(document_id, client_id)
+        dispatch_off_request(
+            "cdl_extraction", extract_cdl_document.delay, document_id, client_id
+        )
     except Exception:
         logger.warning(
             "cdl_extraction_dispatch_failed",
@@ -248,6 +261,9 @@ async def _resolve_entity_display_name(
     "/required-types",
     response_model=dict[str, list[str]],
     operation_id="get_required_document_types",
+    openapi_extra=agent_brief(
+        "Returns which document types the carrier requires per kind of record (driver, vehicle, ...): its own setting, else defaults. What is on file: list_documents.",
+    ),
 )
 async def get_required_document_types(
     client: ClientDep,
@@ -274,6 +290,14 @@ async def get_required_document_types(
     response_model=FleetPage[EntityDocumentRead],
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="list_documents",
+    openapi_extra=agent_brief(
+        "Lists document records with their files, newest first, for the carrier or one driver/vehicle/etc. Filter by document_type. Tallies: get_document_counts.",
+        params={
+            "entity_type": "Only documents of this kind of record: driver, vehicle, candidate, carrier or inspection. Use with entity_id.",
+            "entity_id": "Only documents of the record with this id; use with entity_type.",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_documents(
     db: AsyncSessionDep,
@@ -286,7 +310,9 @@ async def list_documents(
         default=None,
         description=(
             "Only documents of this type, as the slot names it (e.g. "
-            '"IRP apportioned registration cab card"); case is ignored.'
+            '"IRP apportioned registration cab card"); case is ignored. Also '
+            'returns files filed under the slot aliases (e.g. "Vehicle '
+            'Registration"). An unknown type is a 422 listing the known ones.'
         ),
     ),
 ) -> Any:
@@ -313,9 +339,39 @@ async def list_documents(
     # compares a slot's, so the copies listed are the ones its alerts read.
     # Blank means no filter, the same as absent.
     wanted_type = normalize_doc_type(document_type or "")
-    if wanted_type:
+    wanted_types: set[str] = {wanted_type} if wanted_type else set()
+    if wanted_type and stored_types_for_request is not None:
+        # SR-16: a slot name also finds files filed under its aliases or a
+        # phrase it contains, through the matcher readiness uses.  An exact
+        # match stays in the set.
+        stored_stmt = select(distinct(EntityDocument.document_type)).where(
+            EntityDocument.client_id == client.id
+        )
+        # Known-or-unknown is a question about the carrier's types, not this
+        # record's: scoped to ``entity_id``, a type the carrier uses but this
+        # record lacks read as "not a known document type" (422) when the true
+        # answer is "none on file". The listing below keeps its entity filter.
+        if entity_type:
+            stored_stmt = stored_stmt.where(EntityDocument.entity_type == entity_type)
+        stored_names = [
+            n
+            for n in (await db.execute(stored_stmt)).scalars().all()
+            if isinstance(n, str)
+        ]
+        known = known_document_types(client.settings, entity_type)
+        matched = stored_types_for_request(stored_names, document_type or "", known)
+        if matched is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"{document_type!r} is not a known document type. "
+                    f"Known types: {', '.join(known) or 'none'}."
+                ),
+            )
+        wanted_types.update(normalize_doc_type(m) for m in matched)
+    if wanted_types:
         stmt = stmt.where(
-            func.lower(func.trim(EntityDocument.document_type)) == wanted_type
+            func.lower(func.trim(EntityDocument.document_type)).in_(wanted_types)
         )
 
     stmt = apply_sorting(
@@ -340,17 +396,17 @@ async def list_documents(
         global_docs = await _fetch_global_documents_for_entity(
             db, client, entity_type, entity_id
         )
-        if wanted_type:
+        if wanted_types:
             # A global row is stored under its prefixed type and shown under
             # its display name; asking for either finds it.
             global_docs = [
                 d
                 for d in global_docs
-                if wanted_type
-                in (
+                if wanted_types
+                & {
                     normalize_doc_type(d.document_type),
                     normalize_doc_type(global_display_name(d.document_type)),
-                )
+                }
             ]
         if global_docs:
             existing_ids = {item.id for item in page.items}
@@ -367,6 +423,12 @@ async def list_documents(
     response_model=FleetPage[EntityDocumentRead],
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="list_unlinked_documents",
+    openapi_extra=agent_brief(
+        "Lists documents filed under no driver, vehicle or other record yet, newest first. Attach one to a record with link_document.",
+        params={
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_unlinked_documents(
     db: AsyncSessionDep,
@@ -413,6 +475,14 @@ async def list_unlinked_documents(
     response_model=FleetPage[EntityDocumentCountRead],
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="get_document_counts",
+    openapi_extra=agent_brief(
+        "Tallies documents and files per driver, vehicle, etc., busiest first: for 'who has documents', not list_documents per record. Records with none are absent.",
+        params={
+            "entity_type": "Which kind of record to tally: driver, vehicle, candidate, carrier or inspection.",
+            "has_files": "true counts only records with at least one document that has a file attached (default false).",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def get_document_counts(
     db: AsyncSessionDep,
@@ -499,7 +569,17 @@ async def get_document_counts(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="generate_presigned_url",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Returns a short-lived storage upload URL; stores and files nothing. A file the user sent in chat is filed with upload_document instead. Rarely needed.",
+        params={
+            "filename": "File name with extension, e.g. 'medical-card.pdf'.",
+            "content_type": "MIME type of the file, e.g. application/pdf or image/jpeg; only common document and image types are accepted.",
+            "entity_type": "What the documents belong to: driver, vehicle, candidate, carrier or inspection.",
+            "entity_id": "Id of that driver, vehicle, candidate, carrier or inspection.",
+            "document_type": "What the document is, e.g. 'CDL Front', 'Medical Card', 'Insurance'. Max 50 chars.",
+        },
+    ),
 )
 async def generate_presigned_url(
     db: AsyncSessionDep,
@@ -539,7 +619,19 @@ async def generate_presigned_url(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="create_document",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Creates an empty document record for a driver, vehicle, candidate, carrier or inspection (no file). To file a file use upload_document.",
+        params={
+            "document_type": "What the document is, e.g. 'CDL Front', 'Medical Card', 'Insurance'.",
+            "entity_type": "What it belongs to: driver, vehicle, candidate, carrier or inspection.",
+            "entity_id": "Id of that driver, vehicle, candidate, carrier or inspection.",
+            "expiry_date": "Expiry printed on this document, ISO date (a Medical Card's is the medical's, not the CDL's).",
+            "issue_date": "Issue date printed on this document, ISO date.",
+            "notes": "Free-text note about the document.",
+            "requirement_id": "Id of the document requirement this satisfies. Usually leave unset.",
+        },
+    ),
 )
 async def create_document(
     db: AsyncSessionDep,
@@ -654,7 +746,17 @@ async def create_document(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="upload_document",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Files an attached file on a driver, candidate, vehicle or carrier. use_ai also reads it (uses credits). Editing a filed one: update_document.",
+        params={
+            "file": "The file to store: an attachment the user sent in this chat.",
+            "entity_type": "What the document belongs to: driver, candidate, vehicle, carrier or inspection.",
+            "entity_id": "Id of that driver, candidate, vehicle, carrier or inspection.",
+            "document_type": "What the document is, e.g. 'CDL Front', 'CDL Back', 'Medical Card', 'MVR', 'Insurance'. Max 50 chars; defaults to 'Other'. A medical card is 'Medical Card', never a CDL.",
+            "use_ai": "True reads the file with AI and fills dates and labels (uses credits). Default false.",
+        },
+    ),
 )
 async def upload_document(
     db: AsyncSessionDep,
@@ -854,7 +956,13 @@ async def upload_document(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="extract_document_data_endpoint",
-    openapi_extra=agent_action("spend_credits"),
+    openapi_extra=agent_action(
+        "spend_credits",
+        brief="Re-reads a document's attached file with AI and saves the dates, labels and data it finds (uses credits). Needs a file. Manual edits: update_document.",
+        params={
+            "document_id": "Id of the document record; find it with list_documents. It must have a file attached.",
+        },
+    ),
 )
 async def extract_document_data_endpoint(
     db: AsyncSessionDep,
@@ -923,7 +1031,16 @@ async def extract_document_data_endpoint(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="add_document_label",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Adds a manual label (e.g. 'Name Mismatch', 'Verified') with a severity to a document. Edit: update_document_label; remove: delete_document_label.",
+        params={
+            "document_id": "Id of the document record; find it with list_documents.",
+            "name": "Label text, e.g. 'Name Mismatch', 'CDL Expiring Soon', 'Verified'.",
+            "severity": "info (neutral or positive, default), warning (needs attention) or danger (critical, needs action).",
+            "category": "Optional grouping of the label, e.g. 'expiration'.",
+        },
+    ),
 )
 async def add_document_label(
     db: AsyncSessionDep,
@@ -971,7 +1088,17 @@ async def add_document_label(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="update_document_label",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Edits one label on a document by 0-based position (name, severity, category); its source is kept. Add: add_document_label; remove: delete_document_label.",
+        params={
+            "document_id": "Id of the document record; find it with list_documents.",
+            "label_index": "0-based position of the label in the document's labels list, as get_document returns them.",
+            "name": "New label text.",
+            "severity": "info (neutral or positive, default), warning (needs attention) or danger (critical, needs action).",
+            "category": "Optional grouping of the label, e.g. 'expiration'.",
+        },
+    ),
 )
 async def update_document_label(
     db: AsyncSessionDep,
@@ -1014,7 +1141,14 @@ async def update_document_label(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="delete_document_label",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Removes one label from a document by position. The label is lost; the document stays.",
+        params={
+            "document_id": "Id of the document record; find it with list_documents.",
+            "label_index": "0-based position of the label in the document's labels list, as get_document returns them.",
+        },
+    ),
 )
 async def delete_document_label(
     db: AsyncSessionDep,
@@ -1055,7 +1189,13 @@ async def delete_document_label(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.request"))],
     operation_id="request_documents_from_driver",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="Sends the driver (email, else SMS) a 30-day upload link for the listed document types. Cannot be recalled. Filing a file yourself: upload_document.",
+        params={
+            "driver_id": "Id of the driver to ask; find it with list_drivers.",
+        },
+    ),
 )
 async def request_documents_from_driver(
     db: AsyncSessionDep,
@@ -1219,6 +1359,12 @@ async def request_documents_from_driver(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="get_document",
+    openapi_extra=agent_brief(
+        "One document record by id: type, status, dates, labels, extracted data and its files. Find ids with list_documents; link a file with download_document_file.",
+        params={
+            "document_id": "Id of the document record; find it with list_documents.",
+        },
+    ),
 )
 async def get_document(
     db: AsyncSessionDep,
@@ -1238,7 +1384,25 @@ async def get_document(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="update_document",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Edits a document's own data: type, issue/expiry dates, status, notes; not the file. Its expiry is that document's own (Medical Card, not CDL).",
+        params={
+            "document_id": "Id of the document record; find it with list_documents.",
+            "document_type": "What the document is, e.g. 'CDL Front', 'Medical Card'. Changing it moves which requirement it satisfies.",
+            "expiry_date": "Expiry printed on THIS document, ISO date. For a Medical Card it is the medical certificate's expiry; for a CDL it is the licence's. The driver's license_expiry is separate (update_driver).",
+            "issue_date": "Issue date printed on this document, ISO date.",
+            "status": "Review state: pending_review, valid (a person checked it), rejected, expired or unlinked. Set valid/rejected only on the user's say-so.",
+            "notes": "Free-text note about the document. Replaces the existing note.",
+            "requirement_id": "Id of the document requirement this satisfies. Usually leave unset.",
+            "labels": "Labels the document reader attached. Leave to the system unless the user dictates them.",
+            "summary": "Short plain-text summary of the document. Usually written by the document reader.",
+        },
+        server_owned={
+            "reviewed_by_id": "It records which person reviewed the document, and an agent is not a reviewer. A person marks documents reviewed.",
+            "validation_errors": "It holds what the document reader found wrong with the file. It is written by the system.",
+        },
+    ),
 )
 async def update_document(
     db: AsyncSessionDep,
@@ -1367,7 +1531,19 @@ async def correct_cdl_license_number(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="create_document_file",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Attaches an already-stored file (S3 key) to a document record. Not for new uploads from chat: use upload_document.",
+        params={
+            "document_id": "Id of the document record; find it with list_documents.",
+            "s3_key": "Storage key of the file already uploaded. Never invent one.",
+            "filename": "Original file name, e.g. 'medical-card.pdf'.",
+            "mime_type": "File MIME type, e.g. application/pdf or image/jpeg.",
+            "size_bytes": "File size in bytes. Optional.",
+            "page_count": "Number of pages for a PDF. Optional.",
+            "is_primary": "True makes this the file shown first for the document.",
+        },
+    ),
 )
 async def create_document_file(
     db: AsyncSessionDep,
@@ -1391,6 +1567,14 @@ async def create_document_file(
     response_model=DownloadUrlResponse,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="download_document_file",
+    openapi_extra=agent_brief(
+        "Returns a temporary download link for one stored file of a document; 410 if the stored file is missing. A link, not the content. Rename: rename_document_file.",
+        params={
+            "document_id": "Id of the document record; find it with list_documents.",
+            "file_id": "Id of the file within the document, from the files list of get_document.",
+            "disposition": "attachment (download, default) or inline (open in the browser; markup files are always attachment).",
+        },
+    ),
 )
 async def download_document_file(
     db: AsyncSessionDep,
@@ -1467,7 +1651,15 @@ async def download_document_file(
     response_model=EntityDocumentFileRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="rename_document_file",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Renames one stored file of a document (its display name; path characters are stripped). The document's type or dates: update_document.",
+        params={
+            "document_id": "Id of the document record; find it with list_documents.",
+            "file_id": "Id of the file within the document, from the files list of get_document.",
+            "filename": "New file name with extension, e.g. 'medical-card-2026.pdf'.",
+        },
+    ),
 )
 async def rename_document_file(
     db: AsyncSessionDep,
@@ -1497,7 +1689,13 @@ async def rename_document_file(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="delete_document",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes a document record and its files' records. No undo. Not for a wrong type or date (update_document). Confirm with the user first.",
+        params={
+            "document_id": "Id of the document record; find it with list_documents."
+        },
+    ),
 )
 async def delete_document(
     db: AsyncSessionDep,
@@ -1544,7 +1742,15 @@ async def delete_document(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="link_document",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Attaches an unlinked document to a driver, candidate, vehicle, carrier or inspection. Changes who it belongs to; doesn't edit the file.",
+        params={
+            "document_id": "Id of the unlinked document; find it with list_unlinked_documents.",
+            "entity_type": "What it will belong to: driver, vehicle, candidate, carrier or inspection.",
+            "entity_id": "Id of that driver, vehicle, candidate, carrier or inspection.",
+        },
+    ),
 )
 async def link_document(
     db: AsyncSessionDep,
@@ -1662,7 +1868,7 @@ def _validate_telegram_config(
     if not bot_token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Telegram document sharing is not configured on this server.",
+            detail="Telegram document sharing isn't available for this account yet. Contact Fleetmule support.",
         )
     return chat_id, bot_token
 
@@ -1673,7 +1879,10 @@ def _validate_telegram_config(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="send_documents_to_telegram",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="Sends the carrier's company-level documents to YOUR OWN connected Telegram chat, not to anyone else. Driver files: send_driver_documents_to_telegram.",
+    ),
 )
 async def send_documents_to_telegram(
     db: AsyncSessionDep,
@@ -1739,7 +1948,13 @@ async def send_documents_to_telegram(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="send_driver_documents_to_telegram",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="Sends every filed document of one driver or candidate to YOUR OWN connected Telegram chat, not to the driver. Company files: send_documents_to_telegram.",
+        params={
+            "driver_id": "Id of the driver or candidate whose documents to send; find it with list_drivers.",
+        },
+    ),
 )
 async def send_driver_documents_to_telegram(
     db: AsyncSessionDep,
@@ -1813,7 +2028,13 @@ async def send_driver_documents_to_telegram(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="send_vehicle_documents_to_telegram",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="Sends every filed document of one vehicle to YOUR OWN connected Telegram chat, not to anyone else. Driver files: send_driver_documents_to_telegram.",
+        params={
+            "vehicle_id": "Id of the vehicle whose documents to send; find it with list_vehicles.",
+        },
+    ),
 )
 async def send_vehicle_documents_to_telegram(
     db: AsyncSessionDep,
@@ -1886,7 +2107,10 @@ async def send_vehicle_documents_to_telegram(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.bulk_intake"))],
     operation_id="bulk_document_intake",
-    openapi_extra=agent_action("spend_credits"),
+    openapi_extra=agent_action(
+        "spend_credits",
+        brief="AI reads up to 20 uploaded files, types each and files it; CREATES new active drivers/vehicles when none match (uses credits). One known file: upload_document.",
+    ),
 )
 async def bulk_document_intake(
     db: AsyncSessionDep,

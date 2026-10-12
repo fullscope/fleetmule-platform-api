@@ -49,6 +49,7 @@ from fleetmule_core.services.autopilot import (
 )
 from sqlmodel import desc, select
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.autopilot import (
@@ -144,6 +145,13 @@ async def _require_member(db, carrier_id: int, assignee_id: int | None) -> None:
     response_model=PatternRulePage,
     dependencies=[_VIEW],
     operation_id="list_autopilot_rules",
+    openapi_extra=agent_brief(
+        "Lists the inbox patterns Molly is learning for this carrier (carrier-wide), with ladder stage. Read-only; accepting or pausing a rule is a person's job.",
+        params={
+            "limit": "Page size, 1-200 (default 50).",
+            "offset": "Number of rows to skip, for paging (default 0).",
+        },
+    ),
 )
 async def list_autopilot_rules(
     db: AsyncSessionDep,
@@ -190,6 +198,12 @@ async def list_autopilot_rules(
     response_model=list[PatternRuleRead],
     dependencies=[_VIEW],
     operation_id="list_autopilot_suggestions",
+    openapi_extra=agent_brief(
+        "Lists patterns now offering a one-click Molly rule, most-repeated first. Read-only and does not count as showing the offer; accepting is done in the web app.",
+        params={
+            "limit": "Page size, 1-50 (default 20).",
+        },
+    ),
 )
 async def list_autopilot_suggestions(
     db: AsyncSessionDep,
@@ -413,6 +427,9 @@ async def revert_autopilot_rule(
     response_model=list[StarterTemplateRead],
     dependencies=[_VIEW],
     operation_id="list_autopilot_starter_templates",
+    openapi_extra=agent_brief(
+        "Lists the day-one starter rules for a carrier with no history, each flagged already_present. Read-only; applying one is a person's job in the web app.",
+    ),
 )
 async def list_starter_templates(
     db: AsyncSessionDep,
@@ -532,6 +549,15 @@ async def apply_starter_template(
     response_model=ActionEventPage,
     dependencies=[_VIEW],
     operation_id="list_autopilot_events",
+    openapi_extra=agent_brief(
+        "Lists actions Molly or a person took on this carrier's inbox messages, newest first, with whether each is undoable. Undo is done by a person in the web app.",
+        params={
+            "pattern_key": "Only events of this pattern, as 'category:subtype:action_type:destination' exactly as shown in list_autopilot_rules.",
+            "conversation_id": "Only events on this inbox conversation id.",
+            "limit": "Page size, 1-200 (default 50).",
+            "offset": "Number of rows to skip, for paging (default 0).",
+        },
+    ),
 )
 async def list_autopilot_events(
     db: AsyncSessionDep,
@@ -624,6 +650,15 @@ async def undo_autopilot_event(
     response_model=list[MessageClassificationRead],
     dependencies=[_VIEW],
     operation_id="list_message_classifications",
+    openapi_extra=agent_brief(
+        "Lists how Molly classified inbound messages (category, confidence), newest first. needs_triage=true shows only those she could not act on.",
+        params={
+            "category": "Only this category: claims, insurance, dispatch, driver_qualification, safety, maintenance, permits or unclassified.",
+            "conversation_id": "Only messages in this inbox conversation id.",
+            "limit": "Page size, 1-200 (default 50).",
+            "offset": "Number of rows to skip, for paging (default 0).",
+        },
+    ),
 )
 async def list_classifications(
     db: AsyncSessionDep,
@@ -733,6 +768,9 @@ async def record_triage_action(
     response_model=AutopilotConfigRead,
     dependencies=[_VIEW],
     operation_id="get_autopilot_config",
+    openapi_extra=agent_brief(
+        "Carrier-wide Molly autopilot policy: on/off, learning thresholds and windows, confidence floor, escalation timing; platform defaults included. Read-only.",
+    ),
 )
 async def get_autopilot_config(
     db: AsyncSessionDep,

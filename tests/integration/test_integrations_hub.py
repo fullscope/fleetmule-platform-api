@@ -520,6 +520,10 @@ class TestIntegrationsHubEndpointDegradation:
             raise RuntimeError("boom")
 
         monkeypatch.setattr(hub_service, "_screening_vendor_status", _boom)
+        # Quest answers "not_connected"/"needs_attention" on its own when the
+        # platform TPA login is unset, without reaching the helper; set it so
+        # the helper is where Quest's verdict comes from, as the others' is.
+        monkeypatch.setattr(hub_service, "_quest_platform_configured", lambda: True)
 
         carrier = await _make_carrier(db, admin_user, usdot="9500001")
 

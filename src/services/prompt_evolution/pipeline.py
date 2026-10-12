@@ -79,22 +79,48 @@ def _ops_block(ops_payload: list[dict[str, Any]]) -> str:
     return "<!-- prompt-evolution:ops\n" + json.dumps(ops_payload, indent=2) + "\n-->"
 
 
+def _declared_description(node: ast.AsyncFunctionDef | ast.FunctionDef) -> str | None:
+    """The description a ``delegate_to_*`` decorator sets with
+    ``description=delegate_description("<name>")``, which replaces the docstring
+    as the tool description. Built from the installed agents package (the scopes
+    and capability index are data there, not source in ``orchestrator.py``)."""
+    for deco in node.decorator_list:
+        if not isinstance(deco, ast.Call):
+            continue
+        for kw in deco.keywords:
+            value = kw.value
+            if (
+                kw.arg == "description"
+                and isinstance(value, ast.Call)
+                and getattr(value.func, "id", None) == "delegate_description"
+                and value.args
+                and isinstance(value.args[0], ast.Constant)
+            ):
+                from fleetmule_agents.rest.capability_index import (  # noqa: PLC0415
+                    delegate_description,
+                )
+
+                return delegate_description(value.args[0].value)
+    return None
+
+
 def delegation_descriptions(source: str) -> str:
-    """The docstring of every ``delegate_to_*`` function in ``orchestrator.py``.
+    """The description of every ``delegate_to_*`` function in ``orchestrator.py``.
 
     The delegations are closures inside ``build_orchestrator`` whose
-    docstrings are their tool descriptions, so they are read off the source
-    rather than imported — which is also what lets this read the revision
-    being curated instead of the installed release. A description set any
-    other way would be missed; ``test_prompt_evolution_pipeline`` compares
-    this against the registered tools.
+    docstrings are their tool descriptions, or, when the decorator passes
+    ``description=delegate_description(...)``, that generated description. They
+    are read off the source rather than imported, which is also what lets this
+    read the revision being curated instead of the installed release.
+    ``test_prompt_evolution_pipeline`` compares this against the registered
+    tools.
     """
     blocks = [
         f"### {node.name}\n{doc}"
         for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
         and node.name.startswith("delegate_to_")
-        and (doc := ast.get_docstring(node))
+        and (doc := _declared_description(node) or ast.get_docstring(node))
     ]
     return "\n\n".join(sorted(blocks))
 
