@@ -103,6 +103,7 @@ from src.schemas.esign import (
     PublicPreviewPdfRequest,
 )
 from src.schemas.research import CarrierSuggestion
+from src.services.application_progress import persist_progress as _persist_progress
 from src.services.esign_package_turns import (
     package_signing_url,
     recipient_documents,
@@ -558,13 +559,6 @@ def _consents_are_signed(app) -> bool:
         and app.signature_name.strip()
         and all(getattr(app, name) is True for name in _SCREENING_CONSENT_FIELDS)
     )
-
-
-async def _persist_progress(driver, app, db: AsyncSession) -> None:
-    """Recalculate application progress and persist it on the driver."""
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
 
 
 @router.get("/apply/{token}/consents")

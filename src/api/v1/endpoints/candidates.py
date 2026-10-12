@@ -211,6 +211,7 @@ from src.schemas.driver_application import (
     ViolationCreate,
 )
 from src.services import attribution_read, duplicate_read
+from src.services.application_progress import persist_progress as _persist_progress
 from src.services.archive_fields import fill_archive_fields, fill_archive_fields_on
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
@@ -641,21 +642,6 @@ async def _get_active_datatruck_integration(
         )
     )
     return result.one_or_none()
-
-
-async def _persist_progress(candidate, app, db: AsyncSession) -> None:
-    """Recalculate application progress and persist it on the candidate.
-
-    While the driver is still filling in their application on the driver
-    portal, the portal's number is how close they are to applying, and an
-    edit made here must not knock it back to what the carrier's own copy
-    holds — so the higher of the two stands until the portal reports again.
-    """
-    progress, _, _ = app.get_progress()
-    if candidate.portal_progress:
-        progress = max(progress, candidate.portal_progress.get("progress") or 0)
-    candidate.application_progress = progress
-    await candidate.save(db)
 
 
 class ConsentType(StrEnum):
