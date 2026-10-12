@@ -1909,6 +1909,14 @@ async def _live_or_fresh_link(
     would pin the cab to whatever the binder looked like the day that driver
     generated it, which is the staleness ``binder_for_link`` exists to undo.
     """
+    # With links switched off a card does not resolve (fleetmule-core refuses a
+    # ``qr_card`` while ``allow_share_links`` is false), so handing back the
+    # live one would print a card that cannot be opened. Same answer as a mint.
+    if not resolve_binder_settings(client.settings).allow_share_links:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This carrier has disabled binder share links.",
+        )
     existing = await list_share_links(
         db,
         client_id=client.id,

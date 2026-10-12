@@ -47,6 +47,7 @@ from sqlmodel import select
 from src.core.security import create_access_token
 from src.middleware.logging_middleware import access_logger
 from src.services import binder_service
+from tests.conftest import requires_b7_binder_core
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -2366,6 +2367,46 @@ class TestCoverPageAndQrCard:
         assert first.json()["share"]["token"] == second.json()["share"]["token"]
         assert first.json()["share_url"].endswith(first.json()["share"]["token"])
         assert first.json()["unit_number"] == "U-504"
+
+    @requires_b7_binder_core
+    @pytest.mark.asyncio
+    async def test_qr_card_is_refused_while_share_links_are_off(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A card does not resolve while links are off, so the screen must not
+        hand one back to print; switching links on brings the same card back."""
+        carrier = await _make_carrier(db, admin_user, "BD000116")
+        tractor = await _make_vehicle(db, carrier.id, "U-507")
+        qr_url = f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/qr"
+
+        with _mock_binder_storage():
+            card = await client.post(qr_url, headers=_auth(admin_token))
+            assert card.status_code == 200, card.text
+            token = card.json()["share"]["token"]
+
+            await client.patch(
+                f"/api/v1/carriers/{carrier.id}/binder/settings",
+                headers=_auth(admin_token),
+                json={"allow_share_links": False},
+            )
+            refused = await client.post(qr_url, headers=_auth(admin_token))
+            assert refused.status_code == 409, refused.text
+            assert (
+                await client.get(f"/api/v1/public/binder/{token}/cover")
+            ).status_code == 404
+
+            await client.patch(
+                f"/api/v1/carriers/{carrier.id}/binder/settings",
+                headers=_auth(admin_token),
+                json={"allow_share_links": True},
+            )
+            back = await client.post(qr_url, headers=_auth(admin_token))
+
+        assert back.status_code == 200, back.text
+        assert back.json()["share"]["token"] == token
+        assert (
+            await client.get(f"/api/v1/public/binder/{token}/cover")
+        ).status_code == 200
 
     @pytest.mark.asyncio
     async def test_the_in_cab_card_follows_a_type_switched_off_after_printing(

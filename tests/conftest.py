@@ -150,6 +150,20 @@ requires_eng912_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates ENG-912's release",
 )
 
+#: Whether the pinned ``fleetmule-core`` carries the B7 binder release: in-cab
+#: QR cards that live until revoked (``QR_CARD_LIFETIME``) and stop resolving
+#: while the carrier has share links switched off. At an older core the card
+#: still serves publicly with links off, so only the API's 409 can be asserted.
+#: Delete it in the commit that moves the pin past that release.
+B7_BINDER_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.binder.share_service"),
+    "QR_CARD_LIFETIME",
+)
+requires_b7_binder_core = pytest.mark.skipif(
+    not B7_BINDER_IN_CORE,
+    reason="fleetmule-core pin predates the B7 binder release",
+)
+
 #: Whether the pinned ``fleetmule-core`` carries ENG-907's release: a driver or
 #: candidate created with a phone number and no email. Keyed on the behaviour —
 #: email no longer required on ``DriverCreate`` — rather than on a symbol, so
