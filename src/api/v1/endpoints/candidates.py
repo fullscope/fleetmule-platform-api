@@ -338,6 +338,20 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     raise HTTPException(status_code=400, detail=msg) from exc
 
 
+def _invalid_sms_number(candidate: Driver, exc: Exception) -> HTTPException:
+    """The 422 for a text the provider refused to send to this number."""
+    phone = candidate.phone or "unknown"
+    error = HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=(
+            f"SMS could not be sent — the phone number {phone} appears to be "
+            "invalid. Please update the candidate's phone number."
+        ),
+    )
+    error.__cause__ = exc
+    return error
+
+
 # What a carrier is told to do about a ``geo_blocked`` failure. Core's own
 # suggested action for it ("Set APP_STARPOINT__PROXY_URL to a US-based
 # outbound proxy.") is an instruction to whoever runs this deployment: a
@@ -1633,8 +1647,13 @@ async def send_application(
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
+    except SmsInvalidNumberError as exc:
+        # Core sends the text itself and raises this before it writes
+        # anything, so a refused number is not counted as a send.
+        raise _invalid_sms_number(candidate, exc) from exc
 
-    # Send SMS inline so delivery errors surface as actionable 4xx responses
+    # A core that predates that reports "sms_pending" and leaves the text to
+    # this layer; without this it would be counted and never sent.
     if send_sms and "sms_pending" in result.get("channels", []):
         application_link = apply_url
         sms_service = get_sms_service()
@@ -1650,14 +1669,7 @@ async def send_application(
                     },
                 )
             except SmsInvalidNumberError as exc:
-                phone = candidate.phone or "unknown"
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"SMS could not be sent — the phone number {phone} appears to be "
-                        "invalid. Please update the candidate's phone number."
-                    ),
-                ) from exc
+                raise _invalid_sms_number(candidate, exc) from exc
 
     warnings = result.get("warnings", [])
     return SendApplicationResponse(candidate=candidate, warnings=warnings)
@@ -1704,8 +1716,10 @@ async def send_consents(
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
+    except SmsInvalidNumberError as exc:
+        raise _invalid_sms_number(candidate, exc) from exc
 
-    # Send SMS inline so delivery errors surface as actionable 4xx responses
+    # For a core that still reports "sms_pending" (see send-application).
     if send_sms and "sms_pending" in result.get("channels", []):
         consent_url = result.get("consent_url", "")
         sms_service = get_sms_service()
@@ -1721,14 +1735,7 @@ async def send_consents(
                     },
                 )
             except SmsInvalidNumberError as exc:
-                phone = candidate.phone or "unknown"
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"SMS could not be sent — the phone number {phone} appears to be "
-                        "invalid. Please update the candidate's phone number."
-                    ),
-                ) from exc
+                raise _invalid_sms_number(candidate, exc) from exc
 
     warnings = result.get("warnings", [])
     return SendConsentsResponse(candidate=candidate, warnings=warnings)
