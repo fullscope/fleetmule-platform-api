@@ -256,7 +256,7 @@ class TestPreferences:
 
         for method in ("GET", "PUT"):
             assert "agent:user_prefs" in routes[method].tags, method
-        assert routes["PUT"].openapi_extra == {AGENT_ACTION_KEY: "update_settings"}
+        assert routes["PUT"].openapi_extra[AGENT_ACTION_KEY] == "update_settings"
 
 
 class TestOpeningADigest:

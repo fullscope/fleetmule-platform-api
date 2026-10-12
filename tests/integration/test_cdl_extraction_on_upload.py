@@ -52,7 +52,7 @@ async def _upload(client, token, carrier, candidate, *, document_type, use_ai):
             headers={"Authorization": f"Bearer {token}"},
             files={"file": ("cdl.jpg", b"fakejpeg", "image/jpeg")},
             data={
-                "entity_type": "candidate",
+                "entity_type": "driver",
                 "entity_id": str(candidate.id),
                 "document_type": document_type,
                 "use_ai": "true" if use_ai else "false",
@@ -169,7 +169,7 @@ class TestExtractCdlTask:
     async def _doc(self, db, carrier, candidate, *, extracted=None):
         doc = EntityDocument(
             client_id=carrier.id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=candidate.id,
             document_type="CDL Front",
             extracted_data=extracted,

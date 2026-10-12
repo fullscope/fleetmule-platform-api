@@ -6,6 +6,14 @@ from typing import Annotated, Any
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode
 
+#: What one web chat turn may carry. ONE source for every layer that enforces
+#: it: the ``/stream`` request body (file count), the route's offer builder (bytes
+#: per file) and the agents package's file-reading caps (``configure_agents``), so
+#: a file the browser accepts is never refused further in. The browser's own
+#: limits (``attachments.ts``) are the same two numbers.
+CHAT_MAX_FILES_PER_TURN = 10
+CHAT_MAX_FILE_BYTES = 25 * 1024 * 1024
+
 
 class ChatSettings(BaseSettings):
     """Settings for the web chat / AI assistant feature.
@@ -111,7 +119,10 @@ class ChatSettings(BaseSettings):
     CHAT_DEFAULT_MODEL: str = "anthropic:claude-sonnet-4-5"
 
     # ── History limits ───────────────────────────────────────────────────
-    CHAT_MAX_HISTORY_MESSAGES: int = 20
+    # Counts model messages (every tool round is two), not text rows: 60 keeps
+    # a tool-heavy conversation about as deep as 20 text rows were; the token
+    # cap below is the real bound.
+    CHAT_MAX_HISTORY_MESSAGES: int = 60
     CHAT_MAX_HISTORY_TOKENS: int = 16000
 
     # ── File-attachment extraction budgets ────────────────────────────────
@@ -123,26 +134,33 @@ class ChatSettings(BaseSettings):
     # Soft ceiling the summarizer aims for on the compressed output.
     CHAT_SUMMARY_TARGET_CHARS: int = Field(default=4000, ge=500, le=50_000)
 
+    # ── Turn budget for Molly web chat ───────────────────────────────────
+    # Whole-turn time budget handed to the facade as ``ChatRequest.budget_seconds``.
+    # Without it a web turn had no clock at all (a QA turn ran 406 s behind two
+    # stalled model streams). With it ``turn_deadline`` lends each model leg a
+    # shorter wall clock, a spent turn ends in the facade's tagged ``Failed`` /
+    # wrap-up path, and the run claim is released. 300 s is above an ordinary
+    # tool-heavy turn (tens of seconds, a few minutes for a long export) and
+    # below the point a person has given up and reloaded. In-code default: no
+    # env change needed in production.
+    CHAT_TURN_BUDGET_SECONDS: float = Field(default=300.0, gt=0, le=1800.0)
+
     # ── Retry policy for Molly web chat ────────────────────────────────
     # The fallback chain itself is sourced from AgentsConfig.orchestrator_models
     # (APP_AGENTS_CONFIG). Each leg is attempted up to CHAT_PER_MODEL_RETRIES
-    # times (with exponential backoff) before the chain moves to the next leg.
+    # times (with exponential backoff) before the chain moves to the next leg;
+    # fleetmule-agents applies it (src/agents_setup.py maps it onto
+    # AgentsConfig.model_leg_retries) and decides what is worth retrying.
     CHAT_PER_MODEL_RETRIES: int = Field(default=3, ge=1, le=10)
     CHAT_RETRY_BACKOFF_MS: float = Field(default=200.0, ge=0.0, le=5000.0)
 
-    # ── Cron agent (Molly orchestrator run headlessly on a schedule) ─────
-    # Smart top-level model tried first for cron_agent automation runs, before
-    # falling back to the normal orchestrator chain (build_chat_model_chain()).
-    # Unattended reports benefit from the strongest available reasoning model
-    # since there's no user to ask a follow-up if it under-delivers.
-    CRON_AGENT_MODEL: str = "google-gla:gemini-3.1-pro-preview"
     #: Run the hourly Molly digest pass. Off, no digest is built or sent,
     #: whatever anyone's preferences say; on, everyone who may approve Molly's
     #: requests gets one daily unless they chose otherwise, by email as well as
     #: in the app.
     AGENT_DIGESTS_ENABLED: bool = False
-    #: Rewrite each Molly digest into a few sentences with CRON_AGENT_MODEL
-    #: before it is sent. Off, the digest's own list goes out; on, a rewrite the
+    #: Rewrite each Molly digest into a few sentences with the orchestrator's
+    #: model chain before it is sent. Off, the digest's own list goes out; on, a rewrite the
     #: unattended output guard refuses, or a carrier out of credit, still gets
     #: the list. The rewrite is routed to APP_AGENT_QUEUE_NAME, so turn this on
     #: where a worker consumes that queue.

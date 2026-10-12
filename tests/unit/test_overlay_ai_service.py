@@ -847,9 +847,7 @@ class TestDetectOverlayFieldsIntegration:
 
         mock_agent_result = MagicMock()
         mock_agent_result.output = DetectedOverlayConfig(page_count=1)
-        mock_agent_result.usage = MagicMock(
-            return_value=MagicMock(input_tokens=10, output_tokens=5)
-        )
+        mock_agent_result.usage = MagicMock(input_tokens=10, output_tokens=5)
         mock_agent = AsyncMock()
         mock_agent.run = AsyncMock(
             side_effect=lambda parts: (captured_parts.extend(parts), mock_agent_result)[
@@ -916,9 +914,7 @@ class TestDetectOverlayFieldsIntegration:
                     ),
                 },
             )
-            result.usage = MagicMock(
-                return_value=MagicMock(input_tokens=100, output_tokens=50)
-            )
+            result.usage = MagicMock(input_tokens=100, output_tokens=50)
             return result
 
         mock_agent = AsyncMock()
@@ -987,9 +983,7 @@ class TestDetectOverlayFieldsIntegration:
                     for page in pages
                 },
             )
-            result.usage = MagicMock(
-                return_value=MagicMock(input_tokens=10, output_tokens=5)
-            )
+            result.usage = MagicMock(input_tokens=10, output_tokens=5)
             return result
 
         mock_agent = AsyncMock()
@@ -1053,9 +1047,7 @@ class TestDetectOverlayFieldsIntegration:
                     ),
                 },
             )
-            result.usage = MagicMock(
-                return_value=MagicMock(input_tokens=10, output_tokens=5)
-            )
+            result.usage = MagicMock(input_tokens=10, output_tokens=5)
             return result
 
         mock_agent = AsyncMock()
@@ -1164,9 +1156,7 @@ class TestDetectOverlayFieldsIntegration:
             checkboxes={},
             signatures={},
         )
-        mock_agent_result.usage = MagicMock(
-            return_value=MagicMock(input_tokens=11, output_tokens=6)
-        )
+        mock_agent_result.usage = MagicMock(input_tokens=11, output_tokens=6)
         mock_agent = AsyncMock()
         mock_agent.run = AsyncMock(return_value=mock_agent_result)
 

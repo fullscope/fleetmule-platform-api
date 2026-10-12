@@ -366,8 +366,45 @@ class TestEnsureAccessToken:
             {"auth_method": EMAIL_AUTH_OAUTH, "oauth_provider": "google"}
         )
 
-        with pytest.raises(email_oauth.EmailOAuthError):
+        with pytest.raises(email_oauth.EmailOAuthReconnectRequired):
             email_oauth.ensure_access_token(inbox)
+
+
+class TestTokenErrors:
+    """Which provider refusals mean "reconnect this mailbox" (ENG-1013)."""
+
+    @staticmethod
+    def _refuse(status_code: int, body: object) -> None:
+        response = MagicMock(status_code=status_code)
+        if isinstance(body, Exception):
+            response.json.side_effect = body
+        else:
+            response.json.return_value = body
+        email_oauth._parse_token_response(response)
+
+    @pytest.mark.parametrize("code", ["invalid_grant", "consent_required"])
+    def test_dead_grant_requires_a_reconnect(self, code):
+        with pytest.raises(email_oauth.EmailOAuthReconnectRequired) as caught:
+            self._refuse(400, {"error": code, "error_description": "secret detail"})
+
+        assert code in str(caught.value)
+        assert "secret detail" not in str(caught.value)
+
+    @pytest.mark.parametrize(
+        "body",
+        [{"error": "invalid_client"}, {"error": "temporarily_unavailable"}, {}],
+    )
+    def test_other_refusals_are_not_the_mailboxs_fault(self, body):
+        with pytest.raises(email_oauth.EmailOAuthError) as caught:
+            self._refuse(400, body)
+
+        assert not isinstance(caught.value, email_oauth.EmailOAuthReconnectRequired)
+
+    def test_unreadable_error_body_is_not_a_reconnect(self):
+        with pytest.raises(email_oauth.EmailOAuthError) as caught:
+            self._refuse(502, ValueError("not json"))
+
+        assert not isinstance(caught.value, email_oauth.EmailOAuthReconnectRequired)
 
 
 class TestRefreshScopes:

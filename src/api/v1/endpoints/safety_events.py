@@ -17,6 +17,7 @@ from fleetmule_core.models.safety_event import SafetyEvent, SafetyEventState
 from fleetmule_core.services import safety_event_service
 from sqlmodel import and_, func, select
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.safety_event import (
@@ -109,6 +110,19 @@ def _parse_bound(name: str, value: str) -> datetime:
     response_model=list[SafetyEventRead],
     dependencies=[Depends(require_carrier_permission("safety.view"))],
     operation_id="list_safety_events",
+    openapi_extra=agent_brief(
+        "Lists the carrier's telematics safety events (harsh braking, following distance...), newest first. Rows, not totals; for counts use get_safety_event_summary.",
+        params={
+            "driver_id": "Only this Fleetmule driver's events; find the id with list_drivers.",
+            "integration_id": "Only events from this telematics integration; find it with list_integrations.",
+            "behavior_labels": "Comma-separated telematics behavior labels, e.g. 'Following Distance,Harsh Braking'; an event matching any one is returned. Use labels seen in earlier results.",
+            "event_state": "Only events in this review state: needs_review, reviewed, needs_coaching, coached, dismissed, needs_recognition, recognized, archived, manual_review or auto_dismissed.",
+            "start_date": "Earliest event time, ISO 8601, e.g. '2026-09-01' or '2026-09-01T00:00:00Z'. No zone means UTC.",
+            "end_date": "Latest event time, ISO 8601, same format as start_date. No zone means UTC.",
+            "limit": "Page size, 1-1000 (default 100).",
+            "offset": "Number of events to skip, for paging (default 0).",
+        },
+    ),
 )
 async def list_safety_events(
     db: AsyncSessionDep,
@@ -193,6 +207,12 @@ async def list_safety_events(
     response_model=SafetyEventSummary,
     dependencies=[Depends(require_carrier_permission("safety.view"))],
     operation_id="get_safety_event_summary",
+    openapi_extra=agent_brief(
+        "Counts safety events: total, awaiting review, per behavior, and latest time, for the carrier or one driver. For the rows use list_safety_events.",
+        params={
+            "driver_id": "Limit the counts to this Fleetmule driver; find the id with list_drivers. Omit for the whole carrier.",
+        },
+    ),
 )
 async def get_safety_event_summary(
     db: AsyncSessionDep,
@@ -247,6 +267,18 @@ async def get_safety_event_summary(
     response_model=list[SafetyEventRead],
     dependencies=[Depends(require_carrier_permission("safety.view"))],
     operation_id="list_driver_safety_events",
+    openapi_extra=agent_brief(
+        "Lists one driver's telematics safety events, newest first; list_safety_events filtered to a driver. Window metrics: get_driver_safety_period_summary.",
+        params={
+            "driver_id": "Id of the Fleetmule driver; find it with list_drivers.",
+            "behavior_labels": "Comma-separated telematics behavior labels, e.g. 'Following Distance,Harsh Braking'; an event matching any one is returned. Use labels seen in earlier results.",
+            "event_state": "Only events in this review state: needs_review, reviewed, needs_coaching, coached, dismissed, needs_recognition, recognized, archived, manual_review or auto_dismissed.",
+            "start_date": "Earliest event time, ISO 8601, e.g. '2026-09-01' or '2026-09-01T00:00:00Z'. No zone means UTC.",
+            "end_date": "Latest event time, ISO 8601, same format as start_date. No zone means UTC.",
+            "limit": "Page size, 1-1000 (default 100).",
+            "offset": "Number of events to skip, for paging (default 0).",
+        },
+    ),
 )
 async def list_driver_safety_events(
     db: AsyncSessionDep,
@@ -318,6 +350,14 @@ def _reset_schema(row) -> EvaluationResetRead | None:
     response_model=DriverSafetyPeriodSummary,
     dependencies=[Depends(require_carrier_permission("safety.view"))],
     operation_id="get_driver_safety_period_summary",
+    openapi_extra=agent_brief(
+        "One driver's safety-event metrics for a window (since coaching reset, this/last month, custom) with prior-period comparison and monthly score.",
+        params={
+            "driver_id": "Id of the Fleetmule driver; find it with list_drivers.",
+            "start_date": "Window start, ISO 8601 date or datetime, e.g. '2026-09-01'. Required only when period is 'custom'; ignored otherwise.",
+            "end_date": "Window end, ISO 8601, same format as start_date. Only used when period is 'custom'; defaults to now; must not be before start_date.",
+        },
+    ),
 )
 async def get_driver_safety_period_summary(
     db: AsyncSessionDep,
@@ -488,6 +528,13 @@ async def get_driver_safety_period_summary(
     response_model=list[ScoreSnapshotRead],
     dependencies=[Depends(require_carrier_permission("safety.view"))],
     operation_id="list_driver_score_snapshots",
+    openapi_extra=agent_brief(
+        "Lists a driver's stored monthly telematics safety scores (Samsara or Motive), newest month first. Score history, not events.",
+        params={
+            "driver_id": "Id of the Fleetmule driver; find it with list_drivers.",
+            "limit": "How many monthly snapshots to return, 1-120 (default 24).",
+        },
+    ),
 )
 async def list_driver_score_snapshots(
     db: AsyncSessionDep,
@@ -514,6 +561,12 @@ async def list_driver_score_snapshots(
     response_model=MediaUrlResponse,
     dependencies=[Depends(require_carrier_permission("safety.view"))],
     operation_id="get_event_media_urls",
+    openapi_extra=agent_brief(
+        "Returns playable video links for one safety event; for Samsara it may re-fetch fresh links (they expire). Read-only; 404 if no footage.",
+        params={
+            "event_id": "Id of the safety event (the id field in list_safety_events results), not the telematics provider's id.",
+        },
+    ),
 )
 async def get_event_media_urls(
     db: AsyncSessionDep,

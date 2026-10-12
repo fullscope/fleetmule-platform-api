@@ -11,6 +11,7 @@ from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import or_, select
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
@@ -61,8 +62,15 @@ async def _build_client_user_read(
 @router.get(
     "/",
     response_model=FleetPage[ClientUserRead],
-    tags=["agent:settings"],
+    tags=["agent:settings", "agent:hiring"],
     operation_id="list_carrier_members",
+    openapi_extra=agent_brief(
+        "Lists this carrier's users with roles, paged; platform staff hidden unless include_admins. User ids (assignees, recruiter_user_id). Roles view: list_members.",
+        params={
+            "include_admins": "true also lists platform admin and super_admin staff; default false hides them.",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_client_users(
     db: AsyncSessionDep,
