@@ -34,6 +34,7 @@ from fleetmule_core.services.agent_policy.service import resolve_policy
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.agent_policy import (
@@ -112,6 +113,9 @@ async def _get_or_create_row(db, carrier_id: int) -> CarrierAgentPolicy:
     response_model=AgentPolicyRead,
     dependencies=[_VIEW],
     operation_id="get_agent_policy",
+    openapi_extra=agent_brief(
+        "Carrier-wide setting, read-only: Molly's autonomy policy for this carrier (levels, shadow mode, caps, pause). She cannot change it; an owner or admin does.",
+    ),
 )
 async def get_agent_policy(
     db: AsyncSessionDep,

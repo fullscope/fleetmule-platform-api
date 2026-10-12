@@ -103,6 +103,7 @@ class CallSummaryService:
             input_tokens=summary_usage["input_tokens"],
             output_tokens=summary_usage["output_tokens"],
             model_spec=summary_usage["model_spec"],
+            cost_usd=summary_usage.get("cost_usd"),
             inbox_id=inbox.id if inbox else None,
             call_sid=call_sid,
             user_id=message.sender_id,

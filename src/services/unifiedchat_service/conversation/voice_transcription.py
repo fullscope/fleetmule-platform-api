@@ -50,12 +50,14 @@ from celery.exceptions import SoftTimeLimitExceeded
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_message import ContentType, UcMessage
+from fleetmule_core.services.llm_errors import is_transient_http
+from fleetmule_core.services.llm_models import profile_model
+from fleetmule_core.services.usage.llm_usage import (
+    llm_usage_from_result,
+)
 from fleetmule_core.settings import get_settings
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, BinaryContent
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.providers.google import GoogleProvider
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.calls.recording_auth import (
@@ -194,9 +196,10 @@ def _get_agent() -> Agent[None, VoiceTranscriptionOutput]:
     s = get_settings()
     if not s.GOOGLE_API_KEY:
         raise RuntimeError("APP_GOOGLE_API_KEY must be set to use Google AI agents")
-    provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
     _agent_singleton = Agent(
-        GoogleModel(TRANSCRIPTION_MODEL_SPEC, provider=provider),
+        profile_model(
+            "transcription", provider_keys={"google_api_key": s.GOOGLE_API_KEY}
+        ),
         output_type=VoiceTranscriptionOutput,
         system_prompt=_SYSTEM_PROMPT,
     )
@@ -208,20 +211,20 @@ async def _hear(data: bytes, media_type: str) -> tuple[VoiceTranscriptionOutput,
     result = await _get_agent().run(
         [_USER_PROMPT, BinaryContent(data=data, media_type=media_type)]
     )
-    usage = result.usage()
+    usage = llm_usage_from_result(result, TRANSCRIPTION_MODEL_SPEC)
     return result.output, {
-        "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
-        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
-        "model_spec": TRANSCRIPTION_MODEL_SPEC,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        # The leg that answered, not the profile's primary.
+        "model_spec": usage.model_spec,
+        "cost_usd": usage.cost,
     }
 
 
 def _is_transient(exc: Exception) -> bool:
     """Worth one more try: the provider was busy, broke, or never answered."""
-    if isinstance(exc, ModelHTTPError):
-        return exc.status_code == 429 or exc.status_code >= 500
-    # An API error with no HTTP status is a request that got no response.
-    return isinstance(exc, ModelAPIError)
+    # Through a fallback chain a failure arrives as a group of the legs' errors.
+    return is_transient_http(exc)
 
 
 async def _hear_with_retry(
@@ -615,6 +618,7 @@ async def _track_usage(
             input_tokens=usage["input_tokens"],
             output_tokens=usage["output_tokens"],
             model_spec=usage["model_spec"],
+            cost_usd=usage.get("cost_usd"),
             inbox_id=conversation.inbox_id,
             conversation_id=conversation.id,
             driver_id=driver_id,

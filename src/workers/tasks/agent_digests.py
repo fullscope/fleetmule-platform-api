@@ -41,6 +41,7 @@ import functools
 import secrets
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import structlog
@@ -54,7 +55,6 @@ from src.workers.async_bridge import (
     run_async,
 )
 from src.workers.celery_app import app
-from src.workers.headless_run import _INTERACTIVE_PHRASES, _looks_interactive
 
 logger = structlog.get_logger()
 
@@ -77,10 +77,60 @@ _REWRITE_TIME_LIMIT = 150
 _LOCK_KEY = "agent_digests:pass"
 _LOCK_SECONDS = 55 * 60
 
-#: Markers of a run that failed rather than wrote, matched in lower case. The
-#: scheduled-run guard does not look for ``[error:``, and a rewrite has no
-#: business carrying either.
+#: Markers of a run that failed rather than wrote, matched in lower case. A
+#: rewrite has no business carrying either.
 _FAILURE_MARKERS = ("[sub_agent_", "[error:")
+
+# ── What a rewrite may not read like ─────────────────────────────────────────
+# Nobody answers a digest, so a rewrite that solicits a reply is no summary.
+# (Moved here from the scheduled-run machinery CS-20 deleted: this is its last
+# reader.)
+
+_MIN_REPORT_LENGTH = 40
+
+_INTERACTIVE_PHRASES = (
+    "would you like",
+    "let me know",
+    "shall i",
+    "do you want",
+    "which company",
+    "please confirm",
+    "please clarify",
+)
+
+_DELEGATION_SENTINELS = (
+    "[SUB_AGENT_NO_CLIENT",
+    "[SUB_AGENT_UNAVAILABLE",
+    "[SUB_AGENT_QUOTA",
+)
+
+#: A digest about approvals says so, and that is not a reply-seeking phrase.
+_AWAITING_APPROVAL_PHRASES = (
+    "awaiting approval",
+    "waiting for approval",
+    "[pending_approval:",
+)
+
+
+def _looks_interactive(text: str) -> bool:
+    """Does this text look like it is waiting on a human reply?
+
+    True when it is empty or very short, ends with a question mark, contains a
+    phrase that solicits a reply, or carries a delegation sentinel. False for
+    text that says an action is waiting for approval, whatever else it contains.
+    """
+    stripped = (text or "").strip()
+    if len(stripped) < _MIN_REPORT_LENGTH:
+        return True
+    lowered = stripped.lower()
+    if any(phrase in lowered for phrase in _AWAITING_APPROVAL_PHRASES):
+        return False
+    if stripped.endswith("?"):
+        return True
+    if any(phrase in lowered for phrase in _INTERACTIVE_PHRASES):
+        return True
+    return any(sentinel in stripped for sentinel in _DELEGATION_SENTINELS)
+
 
 #: A rewrite longer than this *and* than the list it rewrites is not a summary:
 #: a short list still leaves room for a couple of sentences.
@@ -219,6 +269,8 @@ async def _polish_agent_digest_async(
 
     rewrite: str | None = None
     tokens: tuple[int, int] | None = None
+    rewrite_run: dict[str, Any] = {}
+    answered_by: str | None = None
     if not in_time:
         logger.info("agent_digest.rewrite_skipped", digest_id=digest_id, reason="late")
     elif not allowed:
@@ -227,7 +279,9 @@ async def _polish_agent_digest_async(
         )
     else:
         try:
-            text, input_tokens, output_tokens = await _rewrite(original)
+            outcome = await _rewrite(original, telemetry=rewrite_run)
+            text, input_tokens, output_tokens = outcome[:3]
+            answered_by = outcome[3] if len(outcome) > 3 else None
         except SoftTimeLimitExceeded:
             raise
         except Exception:
@@ -256,7 +310,9 @@ async def _polish_agent_digest_async(
                 source="agent_digest",
                 input_tokens=tokens[0],
                 output_tokens=tokens[1],
-                model_spec=get_settings().CRON_AGENT_MODEL,
+                # The model that answered, not the configured one.
+                model_spec=answered_by,
+                cost_usd=rewrite_run.get("cost_usd"),
                 # Whether the reader got the rewrite: a usable one can still
                 # lose to a delivery that sent the list first.
                 metadata={
@@ -272,23 +328,65 @@ async def _polish_agent_digest_async(
         )
 
 
-async def _rewrite(text: str) -> tuple[str, int, int]:
-    """One model call rewriting *text*: the output and its token counts."""
+async def _rewrite(
+    text: str, *, telemetry: dict[str, Any] | None = None
+) -> tuple[str, int, int, str | None]:
+    """One model call rewriting *text*: the output, its token counts and the
+    model that answered.
+
+    *telemetry*, when given, receives ``cost_usd`` — the real priced cost of the
+    call, or nothing when it could not be priced.
+    """
+    from fleetmule_agents import build_model  # noqa: PLC0415
+    from fleetmule_agents.core.model_factory import aclose_model  # noqa: PLC0415
+    from fleetmule_agents.unattended import (  # noqa: PLC0415
+        UNATTENDED_OUTPUTS,
+        NeedsHuman,
+        render,
+    )
+    from fleetmule_core.services.usage.llm_usage import (  # noqa: PLC0415
+        answering_model_spec,
+    )
     from pydantic_ai import Agent  # noqa: PLC0415
 
     from src.workers.agent_support import (  # noqa: PLC0415
-        build_unattended_run_model,
         ensure_worker_agents_configured,
     )
 
     ensure_worker_agents_configured()
-    agent = Agent(
-        build_unattended_run_model(get_settings().CRON_AGENT_MODEL),
-        system_prompt=_POLISH_INSTRUCTIONS,
+    # The same structured outcomes as every other unattended run: a rewrite is
+    # a ``Done``, and anything that needs a person is a ``NeedsHuman`` — which a
+    # digest has nobody to ask, so it falls back to the list. Built fresh, not
+    # from the process cache: this runs in a Celery task on a loop of its own.
+    model = build_model("orchestrator", fresh=True)
+    try:
+        agent = Agent(
+            model,
+            system_prompt=_POLISH_INSTRUCTIONS,
+            output_type=UNATTENDED_OUTPUTS[:2],
+        )
+        result = await agent.run(text)
+    finally:
+        # A fresh chain owns its httpx2 clients: close them or they leak per task.
+        await aclose_model(model)
+    usage = result.usage
+    if telemetry is not None:
+        # The framework prices every response: the run's cost is its usage's.
+        cost = getattr(usage, "cost", None)
+        if isinstance(cost, Decimal) and cost > 0:
+            telemetry["cost_usd"] = cost
+    outcome = result.output
+    if isinstance(outcome, NeedsHuman):
+        logger.info("agent_digest.rewrite_needs_human")
+        rewrite = ""
+    else:
+        rewrite = render(outcome) if not isinstance(outcome, str) else outcome
+    return (
+        rewrite,
+        usage.input_tokens or 0,
+        usage.output_tokens or 0,
+        answering_model_spec(result),
     )
-    result = await agent.run(text)
-    usage = result.usage()
-    return str(result.output), usage.input_tokens or 0, usage.output_tokens or 0
 
 
 def _usable_rewrite(text: str, original: str) -> bool:

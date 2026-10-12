@@ -5,15 +5,19 @@ import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from io import BytesIO
 from typing import Any
 
 import structlog
+from fleetmule_core.services.llm_models import profile_model
+from fleetmule_core.services.usage.llm_usage import (
+    answering_model_spec,
+    llm_usage_from_result,
+)
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from pydantic_ai.messages import BinaryContent
-from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.providers.anthropic import AnthropicProvider
 
 from src.services.esign_auto_fill_catalog import (
     format_auto_fill_prompt_section,
@@ -491,8 +495,9 @@ def _get_agent(
         or _cached_prompt_version != _PROMPT_VERSION
         or _cached_max_output_tokens != max_output_tokens
     ):
-        provider = AnthropicProvider(api_key=api_key)
-        model = AnthropicModel(OVERLAY_AI_MODEL, provider=provider)
+        # The ``overlay`` profile (Claude first, then fallbacks) built by the
+        # shared factory; the key resolved above is the one it uses.
+        model = profile_model("overlay", provider_keys={"anthropic_api_key": api_key})
         _cached_agent = Agent(
             model,
             output_type=DetectedOverlayConfig,
@@ -595,7 +600,7 @@ def merge_detected_overlay_configs(
 def _usage_tokens(result: Any) -> tuple[int, int]:
     """Extract input/output token counts from an agent run result."""
     try:
-        usage = result.usage()
+        usage = result.usage
         return (
             getattr(usage, "input_tokens", 0) or 0,
             getattr(usage, "output_tokens", 0) or 0,
@@ -1414,7 +1419,7 @@ async def detect_overlay_fields(
     fields_definition: dict | None = None,
     *,
     on_progress: OverlayAiProgressCallback | None = None,
-    usage: dict[str, int] | None = None,
+    usage: dict[str, Any] | None = None,
 ) -> tuple[dict, int, int, dict]:
     """Analyze a PDF and detect form fields using vision-grounded AI.
 
@@ -1427,7 +1432,8 @@ async def detect_overlay_fields(
         on_progress: Optional callback for per-batch UI progress updates
         usage: Optional dict updated with running ``input_tokens`` /
             ``output_tokens`` after each batch (so failed jobs still record
-            partial usage)
+            partial usage); ``cost_usd`` is the framework-priced USD so far,
+            ``None`` once any batch was unpriced
 
     Returns:
         A 4-tuple of overlay_config, input_tokens, output_tokens, metadata
@@ -1497,6 +1503,8 @@ async def detect_overlay_fields(
     batch_results: list[DetectedOverlayConfig] = []
     input_tokens = 0
     output_tokens = 0
+    cost_usd: Decimal | None = Decimal(0)
+    answered_by: str | None = None
     timed_out_pages: list[int] = []
     skipped_pages: list[int] = []
     deadline = time.monotonic() + AI_DETECT_DEADLINE_SECONDS
@@ -1505,6 +1513,10 @@ async def detect_overlay_fields(
         if usage is not None:
             usage["input_tokens"] = input_tokens
             usage["output_tokens"] = output_tokens
+            usage["cost_usd"] = cost_usd
+            if answered_by is not None:
+                # The model that answered the latest batch, not the primary.
+                usage["model_spec"] = answered_by
 
     logger.info(
         "overlay_ai_detect_start",
@@ -1593,6 +1605,11 @@ async def detect_overlay_fields(
         batch_in, batch_out = _usage_tokens(result)
         input_tokens += batch_in
         output_tokens += batch_out
+        batch_cost = llm_usage_from_result(result, OVERLAY_AI_MODEL_SPEC).cost
+        cost_usd = (
+            None if cost_usd is None or batch_cost is None else cost_usd + batch_cost
+        )
+        answered_by = answering_model_spec(result, OVERLAY_AI_MODEL_SPEC)
         _publish_usage()
         counts = field_counts_by_page(batch_detected)
         batch_counts = {idx: counts.get(idx, 0) for idx in page_indexes}

@@ -22,6 +22,7 @@ from sqlalchemy import case, func
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.api.agent_action import agent_brief
 from src.api.deps import (
     CurrentUser,
     UcCarrierScope,
@@ -513,6 +514,25 @@ def _filtered_conversation_stmt(
     "/",
     response_model=list[ConversationRead],
     operation_id="list_chats",
+    openapi_extra=agent_brief(
+        "Lists Inbox conversations (SMS, email, Telegram, calls), latest activity first, with contact, last message and your unread count. Messages: get_messages.",
+        params={
+            "carrier_id": "Only this carrier's conversations; must be a carrier you belong to. Omit for all your carriers.",
+            "inbox_id": "Only conversations in this Inbox (one mailbox, number or Telegram connection).",
+            "status_filter": "Only conversations with this status: open, pending, resolved, snoozed or archived.",
+            "assignee_id": "Only conversations assigned to this user id.",
+            "member_user_id": "Only conversations this user id is a member of (their 'Mine' tab).",
+            "unassigned": "true returns only conversations with no members.",
+            "contact_type": "Only this kind of contact: client, driver, candidate (a driver still in hiring) or guest.",
+            "channel_type": "Only conversations whose latest message was on this channel: email, telegram, phone (sms or calls), sms or phone_call.",
+            "blocked_only": "true returns only conversations with blocked contacts, which are hidden by default.",
+            "q": "Free-text search over contact name, email, phone, Telegram group title and message text, up to 100 characters.",
+            "archived": "true = only archived/resolved conversations, false = hide them; omit for all.",
+            "unread_only": "true returns only conversations with messages you have not seen.",
+            "limit": "Page size, 1-500 (default 200).",
+            "offset": "Number of conversations to skip, for paging (default 0).",
+        },
+    ),
     tags=["agent:inbox"],
 )
 async def list_conversations(

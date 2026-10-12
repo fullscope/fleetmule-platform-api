@@ -14,7 +14,7 @@ from fleetmule_core.models.scheduled_task import (
 from fleetmule_core.services.compliance_service import system_automations_pausable
 from sqlmodel import func, select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -225,6 +225,9 @@ def _validate_schedule_or_422(task: ScheduledTask) -> None:
     response_model=list[dict],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_available_tools",
+    openapi_extra=agent_brief(
+        "Deprecated: always returns an empty list and is not needed before create_scheduled_task. Do not call it."
+    ),
     summary="[Deprecated] List available cron_agent tools (always empty)",
     description=(
         "Deprecated — cron_agent tasks no longer use a per-task tool "
@@ -252,6 +255,9 @@ async def list_available_tools(
     response_model=list[TaskTypeInfo],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_task_types",
+    openapi_extra=agent_brief(
+        "Lists the task_type values create_scheduled_task accepts, each with a description and config schema. Not the to-do board (list_tasks)."
+    ),
     summary="List available scheduled task types and their config schemas",
     description=(
         "Returns the authoritative, live list of valid task_type values "
@@ -275,6 +281,10 @@ async def list_task_types(
     response_model=FleetPage[ScheduledTaskRead],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_scheduled_tasks",
+    openapi_extra=agent_brief(
+        "Lists the carrier's automations (own and system-managed) with status, schedule and next run. Past executions: list_scheduled_task_runs.",
+        params={"size": "Page size, 1-100 (default 50)."},
+    ),
     summary="List scheduled tasks (automations) for a carrier",
     description=(
         "Returns a paginated list of scheduled tasks configured for this "
@@ -307,7 +317,10 @@ async def list_scheduled_tasks(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="create_scheduled_task",
-    openapi_extra=agent_action("create_automation"),
+    openapi_extra=agent_action(
+        "create_automation",
+        brief="Creates a recurring or one-time automation; cron_agent runs Molly on a prompt and delivers output to the chosen channels (max 3 per carrier). Confirm first.",
+    ),
     summary="Create a scheduled task (automation) for a carrier",
     description=(
         "Creates a new scheduled task. See the task_type field description (or "
@@ -450,6 +463,12 @@ async def create_scheduled_task(
     response_model=ScheduledTaskRead,
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="get_scheduled_task",
+    openapi_extra=agent_brief(
+        "Returns one automation's full config, status and next run time. Its execution history is list_scheduled_task_runs.",
+        params={
+            "scheduled_task_id": "Id of the automation (scheduled task); find it with list_scheduled_tasks."
+        },
+    ),
     summary="Get a single scheduled task by ID",
     description="Returns full details for one scheduled task, or 404 if it does not belong to this carrier.",
 )
@@ -474,7 +493,13 @@ async def get_scheduled_task(
     response_model=ScheduledTaskRead,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="update_scheduled_task",
-    openapi_extra=agent_action("create_automation"),
+    openapi_extra=agent_action(
+        "create_automation",
+        brief="Edits, pauses or resumes an automation; a schedule edit recomputes the next run. System ones take status only and some refuse. Remove: delete_scheduled_task.",
+        params={
+            "scheduled_task_id": "Id of the automation (scheduled task); find it with list_scheduled_tasks."
+        },
+    ),
     summary="Update a scheduled task (partial update)",
     description=(
         # Refusals first, and the whole block kept under 400 characters: the
@@ -683,7 +708,11 @@ async def update_scheduled_task(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="delete_scheduled_task",
-    openapi_extra=agent_action("create_automation"),
+    openapi_extra=agent_action(
+        "create_automation",
+        brief="PERMANENTLY deletes an automation (scheduled task); it stops running. System-managed ones refuse. No undo. Confirm first.",
+        params={"scheduled_task_id": "Id of the scheduled task; list_scheduled_tasks."},
+    ),
     summary="Delete a scheduled task",
     description="Permanently deletes a scheduled task. System-managed tasks (is_system=true) cannot be deleted — returns 403.",
 )
@@ -714,7 +743,13 @@ async def delete_scheduled_task(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="trigger_scheduled_task",
-    openapi_extra=agent_action("create_automation"),
+    openapi_extra=agent_action(
+        "create_automation",
+        brief="Runs an automation once now; a cron_agent run calls Molly and delivers to the task's channels. Daily brief, reminders, follow-ups, event triggers refuse.",
+        params={
+            "scheduled_task_id": "Id of the automation (scheduled task); find it with list_scheduled_tasks."
+        },
+    ),
     summary="Manually trigger an immediate run of a scheduled task",
     description=(
         # Kept under 400 characters on purpose: the generated agent tool
@@ -850,6 +885,12 @@ async def trigger_scheduled_task(
     response_model=list[ScheduledTaskRunRead],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_scheduled_task_runs",
+    openapi_extra=agent_brief(
+        "Returns the 10 latest runs of one automation, newest first, with status and whether scheduled or manual. Check before re-triggering.",
+        params={
+            "scheduled_task_id": "Id of the automation (scheduled task); find it with list_scheduled_tasks."
+        },
+    ),
     summary="List recent execution runs for a scheduled task",
     description="Returns up to the 10 most recent runs (scheduled and manually triggered) for a task, newest first.",
 )

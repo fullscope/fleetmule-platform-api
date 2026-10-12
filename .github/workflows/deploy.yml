@@ -422,6 +422,14 @@ jobs:
             # infrastructure/terraform/environments/production/main.tf
             # (`browser_worker_extra_secrets` local). Merged in ONLY here —
             # api and celery task definitions above are unaffected.
+            #
+            # That parameter also carries the APP_LOGFIRE_ENABLED / _TOKEN /
+            # _INCLUDE_CONTENT entries (PAI-B6, `logfire_extra_secrets` in
+            # terraform) so the browser-worker's per-process Logfire bootstrap
+            # (src/telemetry.py, service name `fm-browser-worker`) has its
+            # env. Do NOT also merge container-config-2 here: it holds the same
+            # Logfire names (ECS rejects duplicate secret names) plus Stripe
+            # secrets this worker must not get.
             aws ssm get-parameter \
               --name "/fleetmule-platform-api/${DEPLOY_ENV}/browser-worker-extra-config" \
               --with-decryption \
