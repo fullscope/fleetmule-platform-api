@@ -1,8 +1,8 @@
-"""Which Telegram chats a carrier may point a notification automation at.
+"""Which Telegram chats a carrier may point an automation at.
 
-A rule's ``telegram_chat_ids`` are free-form strings on the wire, and the bot
-is a member of every customer's groups — so an unchecked id can name another
-carrier's room. The ``safety_event_created`` path makes that concrete: it
+A notification rule's or scheduled task's ``telegram_chat_ids`` are free-form
+strings on the wire, and the bot is a member of every customer's groups — so
+an unchecked id can name another carrier's room. The ``safety_event_created`` path makes that concrete: it
 delivers the event text *and* the dashcam footage
 (``workers/tasks/safety_event_video_dispatch.py``).
 
@@ -32,12 +32,13 @@ which is the carrier's decision rather than that person's own.
 
 Checked at every point a destination is read, on purpose:
 
-- create/update (``api/v1/endpoints/notification_automations.py``) refuse an
-  unconnected id, so the caller gets an error naming it;
-- the text and video delivery paths, and the video rate-limit retry, each
-  drop one before sending. That is what covers rules written before this
-  check existed, and a group disconnected from the carrier afterwards —
-  neither of which create-time validation can see.
+- create/update (``api/v1/endpoints/notification_automations.py`` and
+  ``scheduled_tasks.py``) refuse an unconnected id, so the caller gets an
+  error naming it;
+- the text and video delivery paths, the video rate-limit retry, and both
+  scheduled-task runners each drop one before sending. That is what covers
+  rows written before this check existed, and a group disconnected from the
+  carrier afterwards — neither of which create-time validation can see.
 """
 
 from __future__ import annotations
@@ -45,8 +46,10 @@ from __future__ import annotations
 from typing import Any
 
 import structlog
+from fastapi import HTTPException, status
 from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
 from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlmodel import select
 
 logger = structlog.get_logger(__name__)
@@ -155,12 +158,41 @@ async def partition_chat_ids(
     return split_connected(chat_ids, await get_connected_chat_ids(db, carrier_id))
 
 
+async def refuse_unconnected_chat_ids(
+    db, carrier_id: int, chat_ids: list[Any], *, log_event: str
+) -> None:
+    """422 on any chat id *carrier_id* has not connected.
+
+    The write-time half of this module: it gives the caller an error naming
+    the id, which matters most on the agent surface, where the destination is
+    chosen by a model from conversational input. *log_event* names the
+    surface that refused, so each keeps its own line in the logs.
+    """
+    if not chat_ids:
+        return
+
+    _connected, unconnected = await partition_chat_ids(db, carrier_id, chat_ids)
+    if not unconnected:
+        return
+
+    logger.warning(log_event, carrier_id=carrier_id, unconnected_chat_ids=unconnected)
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail=(
+            "Telegram chat IDs not connected to this carrier: "
+            f"{', '.join(str(c) for c in unconnected)}. Connect the chat to "
+            "this carrier before using it in an automation."
+        ),
+    )
+
+
 async def drop_unconnected_chat_ids(
     db,
     carrier_id: int,
     chat_ids: list[Any],
     *,
     connected_ids: set[str] | None = None,
+    log_event: str = "notification_automation_telegram_destination_dropped",
     **log_fields,
 ) -> list[Any]:
     """Delivery-time filter: return only the chat ids *carrier_id* connected.
@@ -202,7 +234,7 @@ async def drop_unconnected_chat_ids(
 
     if unconnected:
         logger.error(
-            "notification_automation_telegram_destination_dropped",
+            log_event,
             carrier_id=carrier_id,
             dropped_chat_ids=unconnected,
             kept_count=len(connected),
@@ -210,3 +242,26 @@ async def drop_unconnected_chat_ids(
         )
 
     return connected
+
+
+async def restrict_task_to_connected_chats(db, task) -> None:
+    """Drop a scheduled task's Telegram chats its carrier has not connected.
+
+    The delivery-time half for scheduled tasks. ``deliver_output`` in
+    fleetmule-core reads ``task.telegram_chat_ids`` as stored, so the filtered
+    list is put in its place for this delivery only: ``set_committed_value``
+    changes the loaded value without marking the row dirty, so the runner's
+    commit does not write it back and a chat reconnected later is a
+    destination again.
+    """
+    stored = list(task.telegram_chat_ids or [])
+    if not stored:
+        return
+    kept = await drop_unconnected_chat_ids(
+        db,
+        task.client_id,
+        stored,
+        log_event="scheduled_task_telegram_destination_dropped",
+        task_id=task.id,
+    )
+    set_committed_value(task, "telegram_chat_ids", kept or None)

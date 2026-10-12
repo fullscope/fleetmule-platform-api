@@ -23,7 +23,7 @@ from src.schemas.notification_automation import (
 )
 from src.services.telegram_destination_service import (
     normalize_chat_ids,
-    partition_chat_ids,
+    refuse_unconnected_chat_ids,
     split_connected,
 )
 
@@ -48,30 +48,13 @@ async def _refuse_unconnected_chat_ids(
     Without this a rule can name any chat the bot can reach — another
     carrier's group, or a stranger's DM — and the ``safety_event_created``
     path would ship the event text and its dashcam footage there. Delivery
-    drops such an id too (see ``services/telegram_destination_service``);
-    this is the half that gives the caller something to act on, which matters
-    most on the agent surface, where the destination is chosen by a model
-    from conversational input.
+    drops such an id too (see ``services/telegram_destination_service``).
     """
-    if not chat_ids:
-        return
-
-    _connected, unconnected = await partition_chat_ids(db, carrier_id, chat_ids)
-    if not unconnected:
-        return
-
-    logger.warning(
-        "notification_automation_telegram_destination_refused",
-        carrier_id=carrier_id,
-        unconnected_chat_ids=unconnected,
-    )
-    raise HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-        detail=(
-            "Telegram chat IDs not connected to this carrier: "
-            f"{', '.join(unconnected)}. Connect the chat to this carrier "
-            "before using it in an automation."
-        ),
+    await refuse_unconnected_chat_ids(
+        db,
+        carrier_id,
+        chat_ids,
+        log_event="notification_automation_telegram_destination_refused",
     )
 
 

@@ -286,6 +286,11 @@ async def _execute_automation_async(task_id: int, run_id: int):
             try:
                 from fleetmule_core.services.tasks_service import deliver_output
 
+                from src.services.telegram_destination_service import (
+                    restrict_task_to_connected_chats,
+                )
+
+                await restrict_task_to_connected_chats(db, task)
                 await deliver_output(
                     db, task, run, notification_dedup_key=notification_dedup_key
                 )

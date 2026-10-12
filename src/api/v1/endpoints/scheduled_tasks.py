@@ -35,6 +35,11 @@ from src.services.schedule_service import (
     compute_next_run,
     validate_schedule,
 )
+from src.services.telegram_destination_service import (
+    normalize_chat_ids,
+    refuse_unconnected_chat_ids,
+    split_connected,
+)
 from src.workers.run_failure import close_unqueued_run
 
 router = APIRouter()
@@ -434,6 +439,16 @@ async def create_scheduled_task(
                 detail="Maximum of 3 cron_agent tasks allowed per client",
             )
 
+    # The bot sits in every carrier's groups, so a typed-in chat id can name
+    # another carrier's room. Delivery drops one too; this is the half that
+    # tells the caller which id it was.
+    await refuse_unconnected_chat_ids(
+        db,
+        client.id,
+        data.get("telegram_chat_ids") or [],
+        log_event="scheduled_task_telegram_destination_refused",
+    )
+
     task = ScheduledTask(
         client_id=client.id,
         created_by=current_user.id,
@@ -654,6 +669,19 @@ async def update_scheduled_task(
             )
 
     update_data = task_in.model_dump(exclude_unset=True)
+    # Only ids this edit adds: the automations form resends the stored list,
+    # and a chat disconnected since must not make the task uneditable. It is
+    # dropped at delivery instead.
+    _resent, newly_added = split_connected(
+        update_data.get("telegram_chat_ids") or [],
+        normalize_chat_ids(task.telegram_chat_ids or []),
+    )
+    await refuse_unconnected_chat_ids(
+        db,
+        client.id,
+        newly_added,
+        log_event="scheduled_task_telegram_destination_refused",
+    )
     for field, value in update_data.items():
         setattr(task, field, value)
 

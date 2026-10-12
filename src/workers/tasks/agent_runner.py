@@ -429,6 +429,11 @@ async def _deliver(db, task, run) -> None:
             deliver_output,
         )
 
+        from src.services.telegram_destination_service import (  # noqa: PLC0415
+            restrict_task_to_connected_chats,
+        )
+
+        await restrict_task_to_connected_chats(db, task)
         await deliver_output(db, task, run)
         await db.commit()
     except Exception:

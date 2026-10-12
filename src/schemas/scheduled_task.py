@@ -83,9 +83,11 @@ _DELIVERY_CHANNELS_DESCRIPTION = (
 )
 
 _TELEGRAM_CHAT_IDS_DESCRIPTION = (
-    "Telegram chat IDs to send run output to. Only used when 'telegram' is "
-    "included in delivery_channels; ignored (and delivery skipped with a "
-    "warning) otherwise."
+    "Telegram chat IDs to send run output to, used only when 'telegram' is in "
+    "delivery_channels. Only chats this carrier has connected are accepted — "
+    "a group Molly has been connected to, or a whitelisted DM user. Any other "
+    "ID is refused, and the error names it. Never guess an ID: a wrong one "
+    "would send this carrier's data to a chat nobody here can see."
 )
 
 _EMAIL_RECIPIENTS_DESCRIPTION = (
