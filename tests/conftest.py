@@ -546,6 +546,24 @@ def _no_real_portal_claims():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _no_real_medstop_session_cache(monkeypatch):
+    """Keep MedStop session-cache eviction off the network.
+
+    ``REDIS_URL`` defaults to ``redis://localhost:6379/0``, so saving MedStop
+    credentials built a real Redis client and awaited ``DELETE`` against it.
+    With no Redis that is redis-py's connect-retry loop (~20 s per request
+    here), and across the screening suite it pushed the ``integration-q-z`` CI
+    shard past its timeout. No cache is the production fallback when Redis is
+    not configured. Tests about eviction patch ``_invalidate_medstop_session``
+    themselves.
+    """
+    monkeypatch.setattr(
+        "src.api.medstop.helpers.medstop_session_cache_from_settings",
+        lambda settings: None,
+    )
+
+
 @pytest_asyncio.fixture(scope="function")
 async def client(db: AsyncSession):
     """
