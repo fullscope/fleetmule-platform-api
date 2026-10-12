@@ -101,6 +101,29 @@ _MUTATING_METHODS = frozenset({"post", "put", "patch", "delete"})
 #: pins the two spellings together.
 AGENT_ACTION_KEY = "x-agent-action"
 
+#: The other three extensions ``src/api/agent_action.py`` writes (CA-01/CA-02),
+#: spelled again for the same reason and pinned by the same test.
+AGENT_BRIEF_KEY = "x-agent-brief"
+AGENT_PARAMS_KEY = "x-agent-params"
+AGENT_SERVER_OWNED_KEY = "x-agent-server-owned"
+
+#: Longest ``brief`` an entry may carry. Pinned to ``BRIEF_MAX_CHARS``.
+BRIEF_MAX_CHARS = 160
+
+#: Whether an agent-tagged operation with no brief, or one over
+#: :data:`BRIEF_MAX_CHARS`, fails the build. On since CA-01 reached 100%: the
+#: next route tagged ``agent:*`` without a brief is a red PR, not a quiet gap.
+#: ``test_agent_manifest_briefs.py`` fails if this is switched off again.
+BRIEFS_ENFORCED = True
+
+#: The same switch for an agent-facing parameter with no description (CA-02).
+PARAM_DESCRIPTIONS_ENFORCED = True
+
+#: Parameters a model never fills, so never needs described: the consumer fills
+#: ``client_id`` from the run's carrier and strips ``env`` before the model
+#: sees the schema.
+_UNDESCRIBED_OK_PARAMETERS = frozenset({"client_id", "env"})
+
 
 def _risk_tier(action_type: str) -> str | None:
     """The tier ``fleetmule-core`` assigns *action_type*, when it can say.
@@ -290,6 +313,15 @@ def _build_parameters_schema(
     # --- Path and query parameters ---
     for name, param_in, param in _tool_parameters(operation, components):
         schema = _resolve_schema(param.get("schema", {}), components)
+        # A query or path parameter's description (``Query(description=...)``,
+        # a dependency's field doc) sits on the OpenAPI *parameter object*, not
+        # in its ``schema`` — which carries only the generated title. Taking
+        # the schema alone is how every one of them was lost. A description the
+        # schema already has (an enum's docstring, say) is the type's, and the
+        # parameter's own is the more specific one, so it wins.
+        param_description = param.get("description")
+        if isinstance(param_description, str) and param_description.strip():
+            schema["description"] = param_description.strip()
         # Annotate with the parameter location so downstream consumers can
         # distinguish path templating vs. query string vs. body fields.
         schema["x-param-in"] = param_in
@@ -331,6 +363,131 @@ def _build_parameters_schema(
     if request_body.get("required"):
         result["x-body-required"] = True
     return result
+
+
+# ---------------------------------------------------------------------------
+# What a route says about its own inputs (CA-02)
+# ---------------------------------------------------------------------------
+
+
+def _property_holders(schema: dict[str, Any], name: str) -> list[dict[str, Any]]:
+    """Every ``properties`` map in *schema* that carries *name*.
+
+    Most operations flatten their body into the top level, so that is one map.
+    An operation whose body is optional (``body: Request | None``) is not an
+    object at the top and keeps it whole under ``body`` — ``send_application``
+    and ``send_consents`` are two — so a declaration naming the *request's*
+    field (``send_sms``) has to be found there too. Declarations are written in
+    the vocabulary of the HTTP body, which is what the API sees and what a
+    caller sends; where the manifest files it is this function's business.
+    """
+    properties = schema.get("properties", {})
+    if name in properties:
+        return [properties]
+    holders: list[dict[str, Any]] = []
+    pending = [properties["body"]] if isinstance(properties.get("body"), dict) else []
+    while pending:
+        node = pending.pop()
+        inner = node.get("properties")
+        if isinstance(inner, dict) and name in inner:
+            holders.append(inner)
+        for key in ("anyOf", "oneOf", "allOf"):
+            if isinstance(node.get(key), list):
+                pending.extend(n for n in node[key] if isinstance(n, dict))
+    return holders
+
+
+def _drop_enum_values(node: Any, values: set[str]) -> bool:
+    """Remove *values* from every ``enum`` under *node*; True if there was one."""
+    found = False
+    if isinstance(node, dict):
+        if isinstance(node.get("enum"), list):
+            found = True
+            node["enum"] = [
+                v
+                for v in node["enum"]
+                if not (isinstance(v, str) and v.lower() in values)
+            ]
+            if (
+                node.get("default") is not None
+                and str(node["default"]).lower() in values
+            ):
+                del node["default"]
+        for child in node.values():
+            found = _drop_enum_values(child, values) or found
+    elif isinstance(node, list):
+        for child in node:
+            found = _drop_enum_values(child, values) or found
+    return found
+
+
+def _apply_input_declarations(
+    operation: dict[str, Any], parameters_schema: dict[str, Any]
+) -> list[str]:
+    """Apply the route's ``params`` and ``server_owned`` to its schema, in place.
+
+    Returns the problems found: a declaration naming something the operation
+    does not take is a typo (or a field removed since), and a typo would
+    otherwise ship as a description nobody sees or a field still offered. The
+    caller fails the run on any.
+
+    ``params`` supplies a description for a field whose own schema — often
+    ``fleetmule-core``'s, which this repo cannot edit — has none, or a better
+    one for this operation. ``server_owned`` takes a field out of the schema the
+    model is offered, or, given ``values``, takes those values out of its enum
+    and says so in its description. The API refuses the same inputs from an
+    agent, so what is not offered is also not accepted.
+    """
+    problems: list[str] = []
+
+    declared_params = operation.get(AGENT_PARAMS_KEY) or {}
+    for name, text in sorted(declared_params.items()):
+        holders = _property_holders(parameters_schema, name)
+        if not holders:
+            problems.append(
+                f"{AGENT_PARAMS_KEY} describes {name!r}, which this operation "
+                "does not take"
+            )
+            continue
+        for holder in holders:
+            holder[name]["description"] = text
+
+    declared_owned = operation.get(AGENT_SERVER_OWNED_KEY) or {}
+    for name, spec in sorted(declared_owned.items()):
+        holders = _property_holders(parameters_schema, name)
+        if not holders:
+            problems.append(
+                f"{AGENT_SERVER_OWNED_KEY} names {name!r}, which this operation "
+                "does not take"
+            )
+            continue
+        if name in parameters_schema.get("required", []):
+            problems.append(
+                f"{AGENT_SERVER_OWNED_KEY} names {name!r}, which the operation "
+                "requires; a field the agent cannot send cannot be required"
+            )
+            continue
+        values = spec.get("values")
+        for holder in holders:
+            if not values:
+                del holder[name]
+                continue
+            lowered = {str(v).lower() for v in values}
+            if not _drop_enum_values(holder[name], lowered):
+                problems.append(
+                    f"{AGENT_SERVER_OWNED_KEY} restricts values of {name!r}, "
+                    "which is not an enum"
+                )
+                continue
+            # The default sits on the property (beside ``anyOf``), not on the
+            # enum node, so a forbidden default is dropped here as well.
+            default = holder[name].get("default")
+            if default is not None and str(default).lower() in lowered:
+                del holder[name]["default"]
+            note = f"Cannot be set to {', '.join(values)}. {spec['reason']}"
+            existing = (holder[name].get("description") or "").rstrip()
+            holder[name]["description"] = f"{existing} {note}".strip()
+    return problems
 
 
 # The consumer fills ``{client_id}`` from the run's carrier whether or not the
@@ -628,6 +785,17 @@ def build_manifest(
                 )
                 continue
 
+            # What the route says about its own inputs: descriptions the
+            # schema cannot carry, and fields an agent may not send. A
+            # declaration naming a field the operation does not take fails the
+            # run like an unfillable URL does.
+            input_problems = _apply_input_declarations(operation, parameters_schema)
+            if input_problems:
+                unusable.extend(
+                    f"{method.upper()} {path} — {problem}" for problem in input_problems
+                )
+                continue
+
             entry: dict[str, Any] = {
                 "agent_domains": agent_domains,
                 "method": method.upper(),
@@ -636,6 +804,12 @@ def build_manifest(
                 "path": path,
                 "summary": summary,
             }
+            # The one line the capability index is built from. Written as
+            # declared, even over the limit, so the coverage report can name
+            # the offender rather than a silently missing key.
+            brief = operation.get(AGENT_BRIEF_KEY)
+            if isinstance(brief, str) and brief.strip():
+                entry["brief"] = brief.strip()
             if method in _MUTATING_METHODS:
                 # Derived, never listed: a write tagged for an agent that says
                 # nothing about what it does is refused here, on the PR that
@@ -666,6 +840,154 @@ def build_manifest(
 
 
 # ---------------------------------------------------------------------------
+# Coverage: briefs and parameter descriptions (CA-01, CA-02)
+# ---------------------------------------------------------------------------
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def brief_problems(manifest: dict[str, Any]) -> dict[str, str]:
+    """``{operation_id: problem}`` for every entry without a usable brief.
+
+    Three ways to fail: no brief, one longer than :data:`BRIEF_MAX_CHARS`, and
+    one that only restates the tool's name ("Create lawyer" for
+    ``create_lawyer``), which is the failure the summaries already have and the
+    reason a brief is written by hand.
+    """
+    problems: dict[str, str] = {}
+    for entry in manifest["tools"]:
+        operation_id = entry["operation_id"]
+        brief = entry.get("brief")
+        if not brief:
+            problems[operation_id] = "no brief"
+        elif len(brief) > BRIEF_MAX_CHARS:
+            problems[operation_id] = (
+                f"brief is {len(brief)} chars (limit {BRIEF_MAX_CHARS})"
+            )
+        elif _words(brief) == _words(operation_id):
+            problems[operation_id] = "brief only restates the tool name"
+    return problems
+
+
+def undescribed_parameters(manifest: dict[str, Any]) -> dict[str, list[str]]:
+    """``{operation_id: [parameter, ...]}`` for agent-facing parameters with no text.
+
+    A parameter is the top-level property the model fills, other than the two
+    in :data:`_UNDESCRIBED_OK_PARAMETERS`. A title is not a description: it is
+    the field name with spaces, and the consumer strips it.
+    """
+    gaps: dict[str, list[str]] = {}
+    for entry in manifest["tools"]:
+        properties = entry["parameters_json_schema"].get("properties", {})
+        missing = sorted(
+            name
+            for name, prop in properties.items()
+            if name not in _UNDESCRIBED_OK_PARAMETERS
+            and not str(prop.get("description") or "").strip()
+        )
+        if missing:
+            gaps[entry["operation_id"]] = missing
+    return gaps
+
+
+def coverage(manifest: dict[str, Any]) -> dict[str, dict[str, int]]:
+    """Per manifest domain (plus ``ALL``): how much of it is briefed and described.
+
+    An operation in several domains counts in each, as the consumer builds a
+    tool per domain; ``ALL`` counts each operation once.
+    """
+    bad_briefs = brief_problems(manifest)
+    gaps = undescribed_parameters(manifest)
+    rows: dict[str, dict[str, int]] = {}
+
+    def row(domain: str) -> dict[str, int]:
+        return rows.setdefault(
+            domain,
+            {
+                "ops": 0,
+                "ops_with_brief": 0,
+                "ops_without_brief": 0,
+                "params": 0,
+                "params_with_description": 0,
+                "params_without_description": 0,
+            },
+        )
+
+    for entry in manifest["tools"]:
+        operation_id = entry["operation_id"]
+        properties = entry["parameters_json_schema"].get("properties", {})
+        n_params = sum(1 for n in properties if n not in _UNDESCRIBED_OK_PARAMETERS)
+        n_missing = len(gaps.get(operation_id, []))
+        for domain in (*entry["agent_domains"], "ALL"):
+            r = row(domain)
+            r["ops"] += 1
+            r[
+                "ops_without_brief" if operation_id in bad_briefs else "ops_with_brief"
+            ] += 1
+            r["params"] += n_params
+            r["params_without_description"] += n_missing
+            r["params_with_description"] += n_params - n_missing
+    return dict(sorted(rows.items()))
+
+
+def format_coverage(rows: dict[str, dict[str, int]]) -> str:
+    header = (
+        f"{'domain':<12}{'ops':>6}{'brief':>8}{'no brief':>10}"
+        f"{'params':>8}{'described':>11}{'undescribed':>13}"
+    )
+    lines = [header]
+    for domain, r in rows.items():
+        lines.append(
+            f"{domain:<12}{r['ops']:>6}{r['ops_with_brief']:>8}"
+            f"{r['ops_without_brief']:>10}{r['params']:>8}"
+            f"{r['params_with_description']:>11}{r['params_without_description']:>13}"
+        )
+    return "\n".join(lines)
+
+
+def enforcement_failures(
+    manifest: dict[str, Any],
+    *,
+    briefs: bool = BRIEFS_ENFORCED,
+    params: bool = PARAM_DESCRIPTIONS_ENFORCED,
+) -> list[str]:
+    """What fails the build under the given enforcement switches.
+
+    Empty when a check's switch is off (a caller may pass ``False``); the
+    counts are still printed by :func:`format_coverage`. Parameters default to the module constants so the
+    CLI and the test read the same switch.
+    """
+    failures: list[str] = []
+    if briefs:
+        failures.extend(
+            f"{op}: {problem}"
+            for op, problem in sorted(brief_problems(manifest).items())
+        )
+    if params:
+        failures.extend(
+            f"{op}: parameter(s) with no description: {', '.join(names)}"
+            for op, names in sorted(undescribed_parameters(manifest).items())
+        )
+    return failures
+
+
+def _print_gaps(manifest: dict[str, Any], domain: str | None) -> None:
+    """Every operation still missing a brief or a description, for a writer to work from."""
+    tools = [
+        t for t in manifest["tools"] if domain is None or domain in t["agent_domains"]
+    ]
+    scoped = {**manifest, "tools": tools}
+    print("\nOperations without a usable brief:")
+    for op, problem in sorted(brief_problems(scoped).items()):
+        print(f"  {op}: {problem}")
+    print("\nAgent-facing parameters without a description:")
+    for op, names in sorted(undescribed_parameters(scoped).items()):
+        print(f"  {op}: {', '.join(names)}")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -691,6 +1013,27 @@ def main(argv: list[str] | None = None) -> int:
         "--sync",
         action="store_true",
         help="Also copy the manifest to ../fleetmule-agents/src/fleetmule_agents/data/",
+    )
+    parser.add_argument(
+        "--coverage",
+        action="store_true",
+        help=(
+            "List every operation still missing a brief and every agent-facing "
+            "parameter still missing a description, then exit without writing. "
+            "Combine with --domain to work one domain at a time."
+        ),
+    )
+    parser.add_argument(
+        "--domain",
+        help="Limit --coverage to one agent domain (hiring, fleet, ...).",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "Fail on a missing/over-long brief or an undescribed parameter even "
+            "while BRIEFS_ENFORCED / PARAM_DESCRIPTIONS_ENFORCED are False."
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -740,11 +1083,40 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    # Briefs and parameter descriptions: counted always, failing only once the
+    # switch for that check is on (or --strict is given).
+    print("\nCoverage (briefs, parameter descriptions):")
+    print(format_coverage(coverage(manifest)), flush=True)
+    failures = enforcement_failures(
+        manifest,
+        briefs=BRIEFS_ENFORCED or args.strict,
+        params=PARAM_DESCRIPTIONS_ENFORCED or args.strict,
+    )
+    if args.coverage:
+        _print_gaps(manifest, args.domain)
+        return 1 if failures else 0
+    if failures:
+        print(
+            f"\nERROR: {len(failures)} agent-facing gap(s) in briefs or "
+            "parameter descriptions:",
+            file=sys.stderr,
+        )
+        for item in failures:
+            print(f"  - {item}", file=sys.stderr)
+        print(
+            "\nDeclare each with openapi_extra=agent_action(..., brief=..., "
+            "params={...}) or agent_brief(...); see src/api/agent_action.py.",
+            file=sys.stderr,
+        )
+        return 1
+
     # Write output
     output_path: Path = args.output
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with output_path.open("w", encoding="utf-8") as f:
+    # newline="\n": the committed file is LF, and a Windows checkout would
+    # otherwise rewrite every line.
+    with output_path.open("w", encoding="utf-8", newline="\n") as f:
         json.dump(manifest, f, indent=args.indent, sort_keys=True, ensure_ascii=False)
         f.write("\n")
 

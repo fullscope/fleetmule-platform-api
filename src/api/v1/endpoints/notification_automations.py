@@ -8,7 +8,7 @@ from fleetmule_core.services.notification_preferences_service import (
 )
 from sqlmodel import select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -80,6 +80,9 @@ async def _refuse_unconnected_chat_ids(
     response_model=list[NotificationEventCatalogItem],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_notification_automation_events",
+    openapi_extra=agent_brief(
+        "Lists the event types a carrier-wide notification rule can listen to, with label and category. Needed for create_notification_automation. Sends nothing."
+    ),
 )
 async def list_notification_automation_events(
     current_user: CurrentUser,
@@ -99,6 +102,9 @@ async def list_notification_automation_events(
     response_model=list[NotificationAutomationRead],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_notification_automations",
+    openapi_extra=agent_brief(
+        "Lists the carrier-wide notification rules (event to emails/Telegram chats), newest first. Your own alert settings: get_notification_preferences."
+    ),
 )
 async def list_notification_automations(
     db: AsyncSessionDep,
@@ -122,7 +128,17 @@ async def list_notification_automations(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="create_notification_automation",
-    openapi_extra=agent_action("create_automation"),
+    openapi_extra=agent_action(
+        "create_automation",
+        brief="Creates a carrier-wide notification rule: when a listed event happens it emails/Telegrams the recipients (at least one). Undo: delete_notification_automation.",
+        params={
+            "name": "Rule name shown in the automations list, 1-255 characters.",
+            "description": "Optional note about the rule, up to 2000 characters.",
+            "event_names": "Event type keys that trigger the rule; valid keys come from list_notification_automation_events (e.g. 'task_assigned').",
+            "emails": "Email addresses that receive each alert (up to 50). At least one of emails or telegram_chat_ids is required.",
+            "active": "true (default) starts the rule sending now; false creates it paused.",
+        },
+    ),
 )
 async def create_notification_automation(
     db: AsyncSessionDep,
@@ -164,7 +180,19 @@ async def create_notification_automation(
     response_model=NotificationAutomationRead,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="update_notification_automation",
-    openapi_extra=agent_action("create_automation"),
+    openapi_extra=agent_action(
+        "create_automation",
+        brief="Edits or pauses a carrier-wide notification rule; only fields sent change. New recipients get alerts at once. active=false stops it; delete removes it.",
+        params={
+            "automation_id": "Id of the notification rule; find it with list_notification_automations.",
+            "name": "New rule name, 1-255 characters.",
+            "description": "New note, up to 2000 characters; null clears it.",
+            "event_names": "Full replacement list of event type keys (1-50) from list_notification_automation_events.",
+            "emails": "Full replacement list of recipient emails (up to 50), not an addition. A rule must keep at least one email or Telegram chat.",
+            "telegram_chat_ids": "Full replacement list of Telegram chat ids (up to 50) already connected to this carrier; a new unconnected id is refused.",
+            "active": "false pauses the rule, true resumes it.",
+        },
+    ),
 )
 async def update_notification_automation(
     db: AsyncSessionDep,
@@ -248,7 +276,13 @@ async def update_notification_automation(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="delete_notification_automation",
-    openapi_extra=agent_action("create_automation"),
+    openapi_extra=agent_action(
+        "create_automation",
+        brief="PERMANENTLY deletes a carrier-wide notification rule; its alerts stop for everyone. No undo (pause: update_notification_automation). Confirm first.",
+        params={
+            "automation_id": "Id of the notification rule; list_notification_automations."
+        },
+    ),
 )
 async def delete_notification_automation(
     db: AsyncSessionDep,

@@ -12,7 +12,7 @@ from fleetmule_core.models.notification import (
 )
 from sqlmodel import func, select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, CarrierScope, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.schemas.notification import (
@@ -145,7 +145,16 @@ def _to_notification_read(
 
 
 @router.get(
-    "/", response_model=FleetPage[NotificationRead], operation_id="list_notifications"
+    "/",
+    response_model=FleetPage[NotificationRead],
+    operation_id="list_notifications",
+    openapi_extra=agent_brief(
+        "Lists the signed-in user's own in-app notifications (bell), newest first, across their carriers. Counts only: get_unread_count, get_category_counts.",
+        params={
+            "is_read": "true returns only read notifications, false only unread; omit for both.",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_notifications(
     db: AsyncSessionDep,
@@ -211,7 +220,12 @@ async def list_notifications(
 
 
 @router.get(
-    "/unread-count", response_model=UnreadCountResponse, operation_id="get_unread_count"
+    "/unread-count",
+    response_model=UnreadCountResponse,
+    operation_id="get_unread_count",
+    openapi_extra=agent_brief(
+        "Returns how many unread in-app notifications the signed-in user has across their carriers. For the notifications themselves use list_notifications."
+    ),
 )
 async def get_unread_count(
     db: AsyncSessionDep,
@@ -238,6 +252,9 @@ async def get_unread_count(
     "/calendar",
     response_model=list[NotificationCalendarDay],
     operation_id="get_notification_calendar",
+    openapi_extra=agent_brief(
+        "Returns, for one month, which days had notifications for the signed-in user: count, any unread, and per-category counts. Not the items: list_notifications."
+    ),
 )
 async def get_notification_calendar(
     db: AsyncSessionDep,
@@ -324,6 +341,9 @@ async def get_notification_calendar(
     "/category-counts",
     response_model=list[NotificationCategoryCount],
     operation_id="get_category_counts",
+    openapi_extra=agent_brief(
+        "Returns total and unread notification counts per category for the signed-in user. Not the items (list_notifications) or one total (get_unread_count)."
+    ),
 )
 async def get_category_counts(
     db: AsyncSessionDep,
@@ -380,7 +400,13 @@ async def get_category_counts(
     "/{notification_id}/read",
     response_model=NotificationRead,
     operation_id="mark_as_read",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Marks one of the signed-in user's own notifications as read; nothing else changes and nobody is told. No undo. Many at once: mark_all_as_read.",
+        params={
+            "notification_id": "Id of the notification; find it with list_notifications."
+        },
+    ),
 )
 async def mark_as_read(
     db: AsyncSessionDep,
@@ -404,7 +430,10 @@ async def mark_as_read(
     response_model=BulkReadResponse,
     status_code=status.HTTP_200_OK,
     operation_id="mark_all_as_read",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Marks every unread notification of the signed-in user as read, in all their carriers. Confirm first; unread flags cannot be restored. One only: mark_as_read.",
+    ),
 )
 async def mark_all_as_read(
     db: AsyncSessionDep,
@@ -437,7 +466,11 @@ async def mark_all_as_read(
     "/{notification_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     operation_id="delete_notification",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="Deletes one notification from the user's own list; it is gone for good. Other people's copies are unaffected.",
+        params={"notification_id": "Id of the notification; list_notifications."},
+    ),
 )
 async def delete_notification(
     db: AsyncSessionDep,

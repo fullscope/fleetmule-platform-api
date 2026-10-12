@@ -27,6 +27,8 @@ import fleetmule_core.models  # noqa: F401 — registers every table on the meta
 import pytest
 import pytest_asyncio
 from celery.exceptions import Retry, SoftTimeLimitExceeded
+from fleetmule_agents import NeedsHuman
+from fleetmule_agents.unattended import Done as DoneOutcome
 
 # Skipped, not a collection error, while the ``fleetmule-core`` pin predates
 # the release carrying these models — which is the window this repo ships into
@@ -62,9 +64,15 @@ from sqlmodel import SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.workers import headless_run, run_failure
-from src.workers.headless_run import HeadlessRunResult
 from src.workers.tasks import event_agent_runner, event_handler_runner
 from tests.conftest import requires_agent_policy_core
+from tests.workers.unattended_stub import (
+    REPORT,
+    fake_molly,
+    request_of,
+    turn_done,
+    turn_failed,
+)
 
 _seq = itertools.count(66_000_001)
 
@@ -213,39 +221,36 @@ async def _enable_molly(db: AsyncSession, carrier: Carrier) -> User:
 
 
 async def _drive_llm_run(
-    db: AsyncSession, task: ScheduledTask, run: ScheduledTaskRun, event: DomainEvent
+    db: AsyncSession,
+    task: ScheduledTask,
+    run: ScheduledTaskRun,
+    event: DomainEvent,
+    end=None,
 ):
     """Run an LLM trigger through ``_execute``; the run row and the deps it built.
 
-    Only the credit check, the model and the usage row are stubbed. Identity —
-    the owner stand-in, the preflight's membership check and the Molly resolver
-    — runs against the session, and the deps are the ones ``_run`` built.
+    Only Molly's one ``run_unattended`` call and the credit check are stubbed
+    (CS-20). Identity - the owner stand-in, the preflight's membership check and
+    the Molly resolver - runs against the session, and the deps are the ones the
+    runner built (``None`` when it never reached Molly).
     """
-    built: dict = {}
-
-    async def _orchestrate(**kwargs):
-        built["deps"] = kwargs["deps"]
-        return HeadlessRunResult(output="A summary.")
+    molly = fake_molly(end if end is not None else turn_done())
 
     with (
         patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
-        patch.object(headless_run, "run_headless_orchestrator", _orchestrate),
+        patch.object(event_agent_runner, "get_unattended_molly", return_value=molly),
         patch("src.workers.agent_support.ensure_worker_agents_configured"),
-        patch("src.workers.agent_support.build_unattended_run_model"),
         patch(
             "fleetmule_core.services.usage.usage_service.check_credit_limit",
             new_callable=AsyncMock,
             return_value=(True, 0, 500_000),
         ),
-        patch(
-            "fleetmule_core.services.usage.usage_service.record_usage",
-            new_callable=AsyncMock,
-        ),
     ):
         assert await event_agent_runner._execute(task.id, run.id, event.id) is True
 
     await db.refresh(run)
-    return run, built.get("deps")
+    awaited = molly.run_unattended.await_args
+    return run, (awaited.args[0].deps if awaited is not None else None)
 
 
 class TestDeterministicRunner:
@@ -523,7 +528,9 @@ class TestAgentRunner:
         with (
             patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
             patch.object(
-                event_agent_runner, "_run", side_effect=AssertionError("must not run")
+                event_agent_runner,
+                "get_unattended_molly",
+                side_effect=AssertionError("must not run"),
             ),
             patch("src.workers.agent_support.ensure_worker_agents_configured"),
         ):
@@ -555,12 +562,9 @@ class TestAgentRunner:
                 return_value=MagicMock(pause_reason=None),
             ),
             patch.object(
-                event_agent_runner, "_run", side_effect=AssertionError("must not run")
-            ),
-            patch.object(
                 event_agent_runner,
-                "_record_usage",
-                side_effect=AssertionError("must not book usage"),
+                "get_unattended_molly",
+                side_effect=AssertionError("must not run"),
             ),
             patch(
                 "src.workers.agent_support.ensure_worker_agents_configured"
@@ -680,15 +684,14 @@ class TestAgentRunner:
             seen.update(kwargs)
             return kwargs["user"]
 
-        async def _fake_run(**kwargs):
-            return HeadlessRunResult(
-                output="A summary.", input_tokens=11, output_tokens=22
-            )
+        molly = fake_molly(turn_done(input_tokens=11, output_tokens=22))
 
         with (
             patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
             patch.object(headless_run, "preflight_headless_run", _spy),
-            patch.object(event_agent_runner, "_run", _fake_run),
+            patch.object(
+                event_agent_runner, "get_unattended_molly", return_value=molly
+            ),
             patch("src.workers.agent_support.ensure_worker_agents_configured"),
         ):
             assert await event_agent_runner._execute(task.id, run.id, event.id) is True
@@ -701,7 +704,7 @@ class TestAgentRunner:
 
         await db.refresh(run)
         assert run.status is RunStatus.success
-        assert run.output_text == "A summary."
+        assert run.output_text == REPORT
         assert run.input_tokens == 11
         assert run.output_tokens == 22
 
@@ -717,12 +720,12 @@ class TestAgentRunner:
         async def _spy(db_, **kwargs):
             return kwargs["user"]
 
-        async def _fake_run(**kwargs):
+        async def _fake_run(request):
             # An agent tool writing a row that collides — a failed *flush*,
             # which is what actually leaves the session needing a rollback. An
             # ``execute()`` that merely errors does not, so a test using one
             # passes with or without the recovery.
-            kwargs["db"].add(
+            request.deps.db.add(
                 ScheduledTaskRun(
                     scheduled_task_id=task.id,
                     client_id=task.client_id,
@@ -731,13 +734,18 @@ class TestAgentRunner:
                     trigger_event_id=event.id,
                 )
             )
-            await kwargs["db"].flush()
-            return HeadlessRunResult(output="")
+            await request.deps.db.flush()
+            return turn_done()
+
+        molly = MagicMock()
+        molly.run_unattended = AsyncMock(side_effect=_fake_run)
 
         with (
             patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
             patch.object(headless_run, "preflight_headless_run", _spy),
-            patch.object(event_agent_runner, "_run", _fake_run),
+            patch.object(
+                event_agent_runner, "get_unattended_molly", return_value=molly
+            ),
             patch("src.workers.agent_support.ensure_worker_agents_configured"),
         ):
             assert await event_agent_runner._execute(task.id, run.id, event.id) is True
@@ -831,3 +839,86 @@ class TestAutonomyPrompt:
         assert "must not change carrier settings" not in text
         # The external-contact rule holds in both modes.
         assert "must not message a driver" in text
+
+
+class TestStructuredOutcome:
+    async def test_done_is_recorded_and_succeeds(self, db: AsyncSession):
+        carrier = await _carrier(db)
+        await _owner(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+
+        run, deps = await _drive_llm_run(
+            db, task, run, event, turn_done(input_tokens=3, output_tokens=4)
+        )
+
+        assert run.status is RunStatus.success
+        assert run.output_text == REPORT
+        assert run.output_data["outcome"] == "done"
+        assert run.output_data["event_id"] == event.id
+        assert (run.input_tokens, run.output_tokens) == (3, 4)
+        assert deps.metadata["surface"] == "event_agent"
+
+    async def test_needs_human_opens_an_owned_task_and_is_recorded(
+        self, db: AsyncSession
+    ):
+        from fleetmule_core.models.task import Task
+
+        carrier = await _carrier(db)
+        carrier.settings = {"assistant": {"agent_tasks_enabled": True}}
+        await carrier.save(db)
+        owner = await _owner(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+        outcome = NeedsHuman(
+            question="Which contact should hear about this?",
+            why="Two are on file.",
+            entity_type="driver",
+            entity_id=1,
+        )
+
+        run, _deps = await _drive_llm_run(db, task, run, event, turn_done(outcome))
+
+        assert run.status is RunStatus.success
+        assert run.output_data["outcome"] == "needs_human"
+        opened = await db.get(Task, run.output_data["task_id"])
+        assert opened.assignee_ids == [owner.id]
+        assert opened.ai_dedup_key == f"molly_ask:{task.id}:driver:1"
+        assert "Which contact" in run.output_text
+
+    async def test_failed_fails_the_run_with_the_tag_and_detail(self, db: AsyncSession):
+        carrier = await _carrier(db)
+        await _owner(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+
+        run, _deps = await _drive_llm_run(
+            db, task, run, event, turn_failed("model_error", "provider fell over")
+        )
+
+        assert run.status is RunStatus.failed
+        assert "model_error: provider fell over" in run.error_message
+        assert run.output_text is None
+
+
+class TestBudgetStop:
+    async def test_a_partial_report_is_a_delivered_success_flagged_as_such(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        await _owner(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+        report = (
+            "Stopped at budget: this run reached its usage limit before it "
+            "finished, so what follows is partial."
+        )
+
+        run, _deps = await _drive_llm_run(
+            db,
+            task,
+            run,
+            event,
+            turn_done(DoneOutcome(report=report), stopped_at_budget=True),
+        )
+
+        assert run.status is RunStatus.success
+        assert run.output_text == report
+        assert run.output_data["stopped_at_budget"] is True
+        assert run.output_data["outcome"] == "done"

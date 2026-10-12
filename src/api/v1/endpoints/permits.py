@@ -10,7 +10,7 @@ from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 from sqlalchemy import func
 from sqlmodel import select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -40,6 +40,14 @@ logger = structlog.get_logger()
     response_model=FleetPage[VehiclePermitRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="list_permits",
+    openapi_extra=agent_brief(
+        "Lists permit records for every truck, filterable by status or state portal. One truck: list_permits_by_vehicle. Counts only: get_permits_summary.",
+        params={
+            "status": "Only permits in this state: pending, triggered, in_progress, completed, failed, expired, synced or cancelled.",
+            "permit_type": "Only permits from this portal: oregon, new_mexico, new_york, kentucky, california_ctc, lease_agreement or irp.",
+            "size": "Page size, 1-100 (default 50); use page for the next page.",
+        },
+    ),
 )
 async def list_permits(
     db: AsyncSessionDep,
@@ -76,6 +84,13 @@ async def list_permits(
     response_model=FleetPage[VehiclePermitRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="list_permits_by_vehicle",
+    openapi_extra=agent_brief(
+        "Lists one vehicle's permit records across all states, newest first. Records only; what is live at a state is get_inventory_snapshot.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "size": "Page size, 1-100 (default 50); use page for the next page.",
+        },
+    ),
 )
 async def list_permits_by_vehicle(
     vehicle_id: int,
@@ -112,7 +127,16 @@ async def list_permits_by_vehicle(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="create_permit",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="PAID: records a permit and, unless IRP, orders it at the state portal (enrols the truck, charges the fee). No dedupe: prefer get_permit_document. Confirm first.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "permit_type": "Permit kind: oregon, new_mexico, new_york, kentucky, california_ctc, lease_agreement or irp. Every kind except irp starts the portal order immediately.",
+            "state_code": "Two-letter state issuing the permit, e.g. 'NM'. Optional bookkeeping.",
+            "notes": "Free-text note kept on the permit record.",
+        },
+    ),
 )
 async def create_permit(
     vehicle: VehicleDep,
@@ -182,7 +206,23 @@ async def create_permit(
     response_model=VehiclePermitRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="update_permit",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits OUR permit record only (status, number, dates, cost, auto_renew, notes); nothing goes to the state. Not for ordering, renew_permit, or cancelling.",
+        params={
+            "permit_id": "Id of the permit record; find it with list_permits or list_permits_by_vehicle.",
+            "status": "State to record: pending, triggered, in_progress, completed, failed, expired, synced or cancelled. Bookkeeping only; does not act on the portal.",
+            "permit_number": "The permit number as the state issued it.",
+            "state_code": "Two-letter state issuing the permit, e.g. 'NM'.",
+            "notes": "Free-text note kept on the permit record.",
+            "cost_cents": "Fee paid, in cents (1000 = $10.00).",
+            "error_message": "Failure text shown on the permit; send null to clear it.",
+            "acquired_at": "When the permit was issued, ISO 8601 date-time.",
+            "expires_at": "When the permit expires, ISO 8601 date-time.",
+            "renewal_due_at": "When renewal is due, ISO 8601 date-time; list_upcoming_renewals reads this.",
+            "auto_renew": "true: the nightly renewal sweep re-orders it (PAID) as renewal_due_at nears; false: it only raises a task for a person.",
+        },
+    ),
 )
 async def update_permit(
     db: AsyncSessionDep,
@@ -211,7 +251,11 @@ async def update_permit(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="delete_permit",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="Deletes only OUR record of a permit; the state registration stays and tax is still owed. Ending it is remove_vehicle_from_portal.",
+        params={"permit_id": "Id of the permit record; list_permits."},
+    ),
 )
 async def delete_permit(
     db: AsyncSessionDep,
@@ -243,6 +287,10 @@ async def delete_permit(
     response_model=FleetPage[VehiclePermitRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="list_failed_permits",
+    openapi_extra=agent_brief(
+        "Lists permit records marked failed, newest first, with error text. A failed order may still have reached the portal: check list_permit_runs before retry_permit.",
+        params={"size": "Page size, 1-100 (default 50); use page for the next page."},
+    ),
 )
 async def list_failed_permits(
     db: AsyncSessionDep,
@@ -274,7 +322,13 @@ async def list_failed_permits(
     response_model=VehiclePermitRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="retry_permit",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="PAID risk: re-runs the portal order for a FAILED permit; can enrol the truck and charge the fee again. No dedupe; check list_permit_runs, confirm first.",
+        params={
+            "permit_id": "Id of a permit whose status is failed; find it with list_failed_permits."
+        },
+    ),
 )
 async def retry_permit(
     db: AsyncSessionDep,
@@ -319,6 +373,12 @@ async def retry_permit(
     response_model=list[VehiclePermitRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="list_upcoming_renewals",
+    openapi_extra=agent_brief(
+        "Lists completed permits whose renewal date falls within the next days_ahead days, soonest first. Renews nothing: that is renew_permit.",
+        params={
+            "days_ahead": "Look-ahead window in days, counted from now (default 30)."
+        },
+    ),
 )
 async def list_upcoming_renewals(
     db: AsyncSessionDep,
@@ -352,7 +412,13 @@ async def list_upcoming_renewals(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="renew_permit",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="PAID: starts a new portal order as a renewal of a completed or expired permit (new record, new fee). Can't be undone here; confirm. Failed ones: retry_permit.",
+        params={
+            "permit_id": "Id of the completed or expired permit to renew; find it with list_upcoming_renewals or list_permits."
+        },
+    ),
 )
 async def renew_permit(
     db: AsyncSessionDep,
@@ -388,6 +454,9 @@ async def renew_permit(
     response_model=PermitsSummary,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_permits_summary",
+    openapi_extra=agent_brief(
+        "Counts the carrier's permit records by status (pending, triggered, in_progress, completed, failed, expired, synced, cancelled). The records: list_permits."
+    ),
 )
 async def get_permits_summary(
     db: AsyncSessionDep,
@@ -432,6 +501,12 @@ async def get_permits_summary(
     response_model=VehicleIrpDataRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_vehicle_irp_data",
+    openapi_extra=agent_brief(
+        "Returns the IRP registration data (account, cab card, weight, states, dates) extracted for a vehicle; 404 if none yet. Edit it with update_vehicle_irp_data.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles."
+        },
+    ),
 )
 async def get_vehicle_irp_data(
     vehicle_id: int,
@@ -462,7 +537,21 @@ async def get_vehicle_irp_data(
     response_model=VehicleIrpDataRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="update_vehicle_irp_data",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Hand-corrects a vehicle's extracted IRP fields in our records; sends nothing to the state. 404 if none yet (trigger_irp_extraction). Re-extraction overwrites.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "irp_account_number": "The carrier's IRP account number as printed on the registration.",
+            "registered_weight_lbs": "Registered gross weight in pounds, e.g. 80000.",
+            "registered_states": "Two-letter codes of the jurisdictions the apportioned plate is registered in, e.g. ['TX','OK'].",
+            "cab_card_number": "Cab card number from the IRP cab card.",
+            "effective_date": "Registration start, ISO 8601 date-time.",
+            "expiry_date": "Registration expiry, ISO 8601 date-time.",
+            "fleet_number": "IRP fleet number from the registration.",
+            "usdot_number": "USDOT number on the registration, digits only.",
+        },
+    ),
 )
 async def update_vehicle_irp_data(
     vehicle_id: int,
@@ -507,7 +596,14 @@ async def update_vehicle_irp_data(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="trigger_irp_extraction",
-    openapi_extra=agent_action("spend_credits"),
+    openapi_extra=agent_action(
+        "spend_credits",
+        brief="SPENDS AI credits: re-reads a vehicle's IRP document in the background and OVERWRITES its IRP fields, incl. hand edits. Sends nothing to the state.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "document_id": "Id of the IRP document filed under this vehicle. Optional if one is already linked to its IRP data; otherwise upload the document first.",
+        },
+    ),
 )
 async def trigger_irp_extraction(
     vehicle: VehicleDep,

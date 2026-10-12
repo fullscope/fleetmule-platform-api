@@ -2,24 +2,22 @@
 
 ``agent_runner`` was the only headless caller, so everything a headless run
 needs lived inside it: resolving whose identity the run acts under, checking
-that identity still has access, checking the carrier's credit, building the
-orchestrator, and guarding against a reply that reads as though somebody is
-sitting there. Event-driven runs need all of it and none of the scheduling
-around it, so it lives here.
+that identity still has access and the carrier's credit, and building the deps.
+Event-driven runs need all of it and none of the scheduling around it, so it
+lives here.
 
 What stayed behind in ``agent_runner`` is what is genuinely about a *scheduled*
 run: the Celery task, the run-row lifecycle with its zombie reclaim, and the
 delivery of the output to the carrier's channels. Splitting it that way means
 the two callers cannot drift on the questions that matter — who is this running
-as, may it run at all, and what counts as a usable answer — while each keeps its
-own answer to when.
+as, may it run at all — while each keeps its own answer to when.
 
-**The output guard is the half that is easy to leave behind.** An unattended run
-that comes back with "Would you like me to open a task for that?" has produced
-nothing, and there is nobody to reply: without the guard it is recorded as a
-successful summary and, on the scheduled path, delivered to a customer. It is
-one corrective turn and then a failure, and it belongs to *every* headless
-caller rather than to whichever one was written first.
+**Running the model is not here.** An unattended run is one call to
+``Molly.run_unattended`` (CS-20, ``workers/unattended_run.py``): the chat turn
+runner's retries, wrap-up at the usage budget and error table, with the
+structured outcome (``Done`` / ``NeedsHuman`` / ``Proposed``) defined in
+``fleetmule_agents.unattended``. ``headless_outcome`` turns a ``NeedsHuman``
+into an owned task.
 
 **Identity is the interesting one.** A scheduled automation runs as the person
 who saved it, which is a real answer with a real audit trail. An event-driven
@@ -34,8 +32,6 @@ both callers ask :func:`resolve_molly_actor` the same way.
 
 from __future__ import annotations
 
-import asyncio
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -69,28 +65,6 @@ class HeadlessPreflightError(RuntimeError):
     ours. The message lands in ``ScheduledTaskRun.error_message`` and is shown
     in the automations UI, so it says what to do rather than what went wrong.
     """
-
-
-class HeadlessOutputError(RuntimeError):
-    """The run finished but produced nothing worth recording.
-
-    Deliberately *not* a :class:`HeadlessPreflightError`: both end the run with
-    a message the carrier reads, but one means the run never started and the
-    other means it ran, was paid for, and came back asking a question. A caller
-    that reports the second as the first tells an operator the preflight
-    refused a run that in fact made two model calls.
-    """
-
-
-@dataclass
-class HeadlessRunResult:
-    """What one orchestrator run produced."""
-
-    output: str
-    input_tokens: int = 0
-    output_tokens: int = 0
-    turn_note: dict = field(default_factory=dict)
-    trace_id: str | None = None
 
 
 async def resolve_system_run_identity(
@@ -414,10 +388,10 @@ def build_headless_deps(
     # ``APP_AGENTS_CONFIG`` honours container networking and localhost would be
     # wrong from a separate worker container; the localhost fallback is for
     # unit tests that stub the preflight so ``configure()`` never ran.
-    from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
+    from fleetmule_agents import current_config  # noqa: PLC0415
 
     try:
-        api_base_url = _current_config().api_base_url
+        api_base_url = current_config().api_base_url
     except Exception:
         api_base_url = f"http://localhost:{settings.API_PORT or 8000}"
 
@@ -435,217 +409,4 @@ def build_headless_deps(
         user=user,
         system_role=getattr(user, "role", None),
         surface="web",
-    )
-
-
-# ── The one-shot output guard ────────────────────────────────────────────────
-# A headless run has nobody to answer a clarifying question, confirm an
-# assumption or reply "yes". Output that solicits a reply is not a short report,
-# it is no report — and on the scheduled path it would be delivered to a
-# customer's Telegram or email as though it were one.
-
-_MIN_REPORT_LENGTH = 40
-
-_INTERACTIVE_PHRASES = (
-    "would you like",
-    "let me know",
-    "shall i",
-    "do you want",
-    "which company",
-    "please confirm",
-    "please clarify",
-)
-
-# Routing markers ``fleetmule_agents`` emits when a sub-agent call could not be
-# completed (see ``fleetmule_agents.core.delegation``) — internal state, not a
-# finished report.
-_DELEGATION_SENTINELS = (
-    "[SUB_AGENT_NO_CLIENT",
-    "[SUB_AGENT_UNAVAILABLE",
-    "[SUB_AGENT_QUOTA",
-)
-
-# A run that asked for something a person has to approve has finished its work:
-# the proposal *is* the report, and it says the action is awaiting approval
-# rather than claiming it done. A corrective turn would only make it retry the
-# request or say otherwise. "awaiting approval" is the wording the agents are
-# taught; "waiting for approval" is how a model says it unprompted.
-_AWAITING_APPROVAL_PHRASES = (
-    "awaiting approval",
-    "waiting for approval",
-    "[pending_approval:",
-)
-
-_CORRECTIVE_MESSAGE = (
-    "There is no human in this conversation and nobody can reply. Do not ask "
-    "questions or offer options. Proceed with reasonable assumptions (state "
-    "them) and produce the complete final report now."
-)
-
-#: Gemini answers a burst of concurrent runs with 429/RESOURCE_EXHAUSTED. Each
-#: wait is longer than the last so Celery workers spread out rather than
-#: retrying in step.
-_GEMINI_MAX_RETRIES = 3
-_GEMINI_BACKOFF_BASE = 3.0  # seconds — doubles each attempt: 3s, 6s, 12s
-
-
-def _looks_interactive(text: str) -> bool:
-    """Does this output look like it is waiting on a human reply?
-
-    True when it is empty or very short, ends with a question mark, contains a
-    phrase that solicits a reply, or is mostly a delegation sentinel rather
-    than a finished report. False for a report that says an action is waiting
-    for approval, whatever else it contains.
-    """
-    stripped = (text or "").strip()
-    if len(stripped) < _MIN_REPORT_LENGTH:
-        return True
-    lowered = stripped.lower()
-    if any(phrase in lowered for phrase in _AWAITING_APPROVAL_PHRASES):
-        return False
-    if stripped.endswith("?"):
-        return True
-    if any(phrase in lowered for phrase in _INTERACTIVE_PHRASES):
-        return True
-    if any(sentinel in stripped for sentinel in _DELEGATION_SENTINELS):
-        return True
-    return False
-
-
-async def _run_agent_with_retry(agent, prompt: str, *, deps, **run_kwargs):
-    """Run a pydantic-ai agent, backing off on Gemini 429s.
-
-    Only a rate limit is retried; anything else propagates on the spot so the
-    caller records the real failure rather than one three waits later.
-    ``**run_kwargs`` is forwarded verbatim to ``agent.run()``.
-    """
-    last_exc: Exception | None = None
-    for attempt in range(_GEMINI_MAX_RETRIES):
-        try:
-            return await agent.run(prompt, deps=deps, **run_kwargs)
-        except Exception as exc:
-            last_exc = exc
-            exc_str = str(exc)
-            is_rate_limit = "429" in exc_str and "RESOURCE_EXHAUSTED" in exc_str
-            is_last_attempt = attempt >= _GEMINI_MAX_RETRIES - 1
-
-            if is_rate_limit and not is_last_attempt:
-                delay = _GEMINI_BACKOFF_BASE * (2**attempt)
-                logger.warning(
-                    "gemini_rate_limited_retrying",
-                    attempt=attempt + 1,
-                    max_retries=_GEMINI_MAX_RETRIES,
-                    delay_seconds=delay,
-                )
-                await asyncio.sleep(delay)
-                continue
-
-            raise
-
-    # Unreachable: the loop either returns or raises.
-    raise last_exc  # type: ignore[misc]
-
-
-async def run_headless_orchestrator(
-    *,
-    prompt: str,
-    system_prompt_prefix: str,
-    deps: Any,
-    model: Any,
-    span_name: str,
-    client_id: int,
-    log_context: dict[str, Any] | None = None,
-    telemetry: dict[str, Any] | None = None,
-) -> HeadlessRunResult:
-    """Run the orchestrator unattended and return an answer fit to record.
-
-    Raises :class:`HeadlessOutputError` when the model will not produce one —
-    after a single corrective turn, because a run that has already been told
-    there is nobody to talk to and asked again anyway is not going to be talked
-    round by a third attempt.
-
-    *span_name* separates the two callers in Logfire and is a fixed string per
-    call site, never a value off the run: it is what the backend groups on.
-
-    *telemetry*, when given, is filled in as the run proceeds — ``trace_id``
-    before the first model call and ``turn_note`` after each turn. It is how a
-    caller keeps the correlation for a run that **raised**, which is the run
-    that most needs one: the return value never arrives, and a usage row
-    written without a trace cannot be tied back to the turn that failed.
-    """
-    from fleetmule_agents.core.limits import default_usage_limits  # noqa: PLC0415
-    from fleetmule_agents.core.turn_note import (  # noqa: PLC0415
-        build_turn_note,
-        current_trace_id,
-        molly_turn_span,
-    )
-    from fleetmule_agents.orchestrator import build_orchestrator  # noqa: PLC0415
-
-    progress = telemetry if telemetry is not None else {}
-
-    orchestrator, _subs = build_orchestrator(
-        user_id=None,
-        surface_tools=None,
-        system_prompt_prefix=system_prompt_prefix,
-        surface="web",
-    )
-
-    # Built inside the span so the note carries the run's trace id. An empty
-    # history is what makes ``all_messages()`` right here: everything it
-    # returns is this run's own work.
-    with molly_turn_span(span_name, client_id=client_id):
-        # Read first — if the run raises, this is the only correlation the
-        # failure row will have.
-        trace_id = current_trace_id()
-        progress["trace_id"] = trace_id
-        result = await _run_agent_with_retry(
-            orchestrator,
-            prompt,
-            deps=deps,
-            model=model,
-            message_history=[],
-            usage_limits=default_usage_limits(),
-        )
-        turn_note = build_turn_note(result.all_messages())
-        progress["turn_note"] = turn_note
-
-    usage = result.usage()
-    input_tokens = usage.input_tokens or 0
-    output_tokens = usage.output_tokens or 0
-
-    if _looks_interactive(result.output or ""):
-        logger.warning("headless_run_corrective_turn", **(log_context or {}))
-        with molly_turn_span(span_name, client_id=client_id):
-            result = await _run_agent_with_retry(
-                orchestrator,
-                _CORRECTIVE_MESSAGE,
-                deps=deps,
-                model=model,
-                message_history=result.all_messages(),
-                usage_limits=default_usage_limits(),
-            )
-            turn_note = build_turn_note(result.all_messages())
-            progress["turn_note"] = turn_note
-
-        # Both turns were paid for, so both are charged.
-        usage = result.usage()
-        input_tokens += usage.input_tokens or 0
-        output_tokens += usage.output_tokens or 0
-
-        if _looks_interactive(result.output or ""):
-            # Says what happened, not what happens next: a scheduled run is
-            # retried on its next interval and an event-driven one is not, and
-            # this message is read by both.
-            raise HeadlessOutputError(
-                "The assistant asked a question instead of producing a report, "
-                "and did so again when told nobody could answer. Nothing was "
-                "recorded from this run."
-            )
-
-    return HeadlessRunResult(
-        output=result.output or "",
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        turn_note=turn_note,
-        trace_id=trace_id,
     )

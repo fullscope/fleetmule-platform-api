@@ -21,6 +21,8 @@ column of ``usage_records``; the count-based ones rely on the row count.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import structlog
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.services.usage import compute_credits, record_usage
@@ -251,6 +253,7 @@ async def track_call_summary_tokens(
     inbox_id: int | None,
     call_sid: str | None,
     model_spec: str | None = None,
+    cost_usd: Decimal | None = None,
     user_id: int | None = None,
     message_id: int | None = None,
 ) -> None:
@@ -268,6 +271,7 @@ async def track_call_summary_tokens(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         model_spec=model_spec,
+        cost_usd=cost_usd,
         metadata={
             "inbox_id": inbox_id,
             "message_id": message_id,
@@ -286,6 +290,7 @@ async def track_conversation_analysis_tokens(
     conversation_id: int | None,
     driver_id: int | None,
     model_spec: str | None = None,
+    cost_usd: Decimal | None = None,
     user_id: int | None = None,
     message_id: int | None = None,
 ) -> None:
@@ -304,6 +309,7 @@ async def track_conversation_analysis_tokens(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         model_spec=model_spec,
+        cost_usd=cost_usd,
         metadata={
             "inbox_id": inbox_id,
             "conversation_id": conversation_id,
@@ -323,6 +329,7 @@ async def track_autopilot_triage_tokens(
     conversation_id: int | None,
     message_id: int | None,
     model_spec: str | None = None,
+    cost_usd: Decimal | None = None,
     user_id: int | None = None,
 ) -> None:
     """Record the autopilot classifier's LLM tokens for one message.
@@ -346,6 +353,7 @@ async def track_autopilot_triage_tokens(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         model_spec=model_spec,
+        cost_usd=cost_usd,
         metadata={
             "inbox_id": inbox_id,
             "conversation_id": conversation_id,

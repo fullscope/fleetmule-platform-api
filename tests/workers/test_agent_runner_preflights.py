@@ -1,5 +1,5 @@
-"""Unit tests for _execute_cron_agent_async(): preflights, Molly orchestrator
-wiring, and the one-shot output guard.
+"""Unit tests for _execute_cron_agent_async(): preflights, the one
+``Molly.run_unattended`` call, and the outcomes it records.
 
 Strategy mirrors tests/workers/test_automation_runner_unit.py — pure mock/patch
 testing against a mocked AsyncSession, no real DB/Redis/LLM calls.
@@ -10,7 +10,17 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from fleetmule_agents import NeedsHuman, Proposed
+from fleetmule_agents.unattended import Done as DoneOutcome
+
 from tests.conftest import AGENT_POLICY_IN_CORE
+from tests.workers.unattended_stub import (
+    REPORT,
+    fake_molly,
+    request_of,
+    turn_done,
+    turn_failed,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -66,19 +76,6 @@ def _make_client(client_id: int = 10, name: str = "Acme Trucking"):
     client.id = client_id
     client.name = name
     return client
-
-
-def _make_agent_result(
-    output_text: str, input_tokens: int = 10, output_tokens: int = 20
-):
-    result = MagicMock()
-    result.output = output_text
-    usage = MagicMock()
-    usage.input_tokens = input_tokens
-    usage.output_tokens = output_tokens
-    result.usage.return_value = usage
-    result.all_messages.return_value = ["<prior turn messages>"]
-    return result
 
 
 def _async_db_ctx(mock_db):
@@ -356,10 +353,7 @@ class TestPausedMolly:
                 "fleetmule_core.services.usage.usage_service.check_credit_limit",
                 new_callable=AsyncMock,
             ) as credit,
-            patch(
-                "src.workers.tasks.agent_runner._record_usage_and_deliver",
-                new_callable=AsyncMock,
-            ) as usage_and_delivery,
+            patch("src.workers.tasks.agent_runner.get_unattended_molly") as get_molly,
         ):
             from src.workers.tasks.agent_runner import _execute_cron_agent_async
 
@@ -377,7 +371,7 @@ class TestPausedMolly:
         assert mock_db.commit.await_count == 1
         configured.assert_not_called()
         credit.assert_not_awaited()
-        usage_and_delivery.assert_not_awaited()
+        get_molly.assert_not_called()
 
     async def test_a_check_that_fails_closes_the_run_instead_of_starting_it(self):
         """Starting it would run Molly straight through a pause.
@@ -454,28 +448,28 @@ class TestPausedMolly:
 
 
 # ---------------------------------------------------------------------------
-# Success path — orchestrator wiring, delivery, usage recording
+# Success path - the one Molly call, delivery
 # ---------------------------------------------------------------------------
 
 
+_MOLLY = "src.workers.tasks.agent_runner.get_unattended_molly"
+_DELIVER = "fleetmule_core.services.tasks_service.deliver_output"
+_CREDIT = "fleetmule_core.services.usage.usage_service.check_credit_limit"
+
+
 class TestSuccessPath:
-    async def test_success_calls_deliver_output_and_records_usage(self):
+    async def test_success_runs_molly_once_and_delivers(self):
         from fleetmule_core.models.scheduled_task import RunStatus
+
+        from src.workers.unattended_run import BILLED_USER_KEY, RUN_BUDGET_SECONDS
 
         task = _make_task(client_id=10, agent_prompt="List expiring CDLs")
         run = _make_run()
         user = _make_user()
         client = _make_client(client_id=10, name="Acme Trucking")
         mock_db = _make_mock_db(task=task, run=run, user=user, client=client)
-
-        mock_orchestrator = MagicMock()
-        clean_result = _make_agent_result(
-            "Driver report: all CDLs current, no expirations found this period."
-        )
-        mock_orchestrator.run = AsyncMock(return_value=clean_result)
-
+        molly = fake_molly(turn_done(input_tokens=10, output_tokens=20))
         mock_deliver = AsyncMock()
-        mock_record_usage = AsyncMock()
 
         with (
             patch(
@@ -483,104 +477,64 @@ class TestSuccessPath:
                 return_value=_async_db_ctx(mock_db),
             ),
             patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
-            patch(
-                "fleetmule_core.services.usage.usage_service.check_credit_limit",
-                new_callable=AsyncMock,
-                return_value=(True, 0, 500_000),
-            ),
-            patch(
-                "fleetmule_agents.orchestrator.build_orchestrator",
-                return_value=(mock_orchestrator, {}),
-            ) as mock_build_orchestrator,
-            patch(
-                "src.workers.tasks.agent_runner.build_unattended_run_model",
-                return_value=MagicMock(name="run_model"),
-            ) as mock_build_run_model,
-            patch(
-                "fleetmule_agents.core.limits.default_usage_limits",
-                return_value=MagicMock(name="usage_limits"),
-            ),
-            patch(
-                "fleetmule_core.services.tasks_service.deliver_output",
-                mock_deliver,
-            ),
-            patch(
-                "fleetmule_core.services.usage.usage_service.record_usage",
-                mock_record_usage,
-            ),
+            patch(_CREDIT, new_callable=AsyncMock, return_value=(True, 0, 500_000)),
+            patch(_MOLLY, return_value=molly) as get_molly,
+            patch(_DELIVER, mock_deliver),
         ):
             from src.workers.tasks.agent_runner import _execute_cron_agent_async
 
             await _execute_cron_agent_async(task_id=1, run_id=100)
 
+        get_molly.assert_called_once_with("cron_agent")
+        molly.run_unattended.assert_awaited_once()
         assert run.status == RunStatus.success
-        assert (
-            run.output_text
-            == "Driver report: all CDLs current, no expirations found this period."
-        )
+        assert run.output_text == REPORT
+        assert run.output_data["outcome"] == "done"
         assert run.input_tokens == 10
         assert run.output_tokens == 20
 
-        # build_orchestrator receives the cron prefix (not the web chat one).
-        _, build_kwargs = mock_build_orchestrator.call_args
-        prefix = build_kwargs["system_prompt_prefix"]
-        assert "UNATTENDED" in prefix
-        assert "Acme Trucking" in prefix
-        assert "client_id=10" in prefix
-        assert build_kwargs["surface"] == "web"
-        assert build_kwargs["user_id"] is None
+        request = request_of(molly)
+        assert request.task == "List expiring CDLs"
+        # The cron prefix, not the web chat one.
+        assert "UNATTENDED" in request.instructions
+        assert "Acme Trucking" in request.instructions
+        assert "client_id=10" in request.instructions
+        assert request.budget_seconds == RUN_BUDGET_SECONDS
+        assert request.conversation_key == f"run:{run.id}"
+        # The usage row is booked to the automation's author.
+        assert request.usage_metadata[BILLED_USER_KEY] == task.created_by
+        assert request.usage_metadata["run_id"] == run.id
 
-        # orchestrator.run() receives the model= override built for this run.
-        _, run_kwargs = mock_orchestrator.run.call_args
-        assert run_kwargs["model"] is mock_build_run_model.return_value
-        assert run_kwargs["message_history"] == []
-
-        # Tenant isolation: the PlatformDeps handed to the orchestrator must
-        # scope the run to the task's carrier, the creator's identity, and the
-        # worker DB session — this is what the delegation hard-guard and every
-        # direct-DB sub-agent tool key off.
-        run_deps = run_kwargs["deps"]
+        # Tenant isolation: the deps scope the run to the task's carrier, the
+        # creator's identity and the worker DB session - what the delegation
+        # hard-guard and every direct-DB sub-agent tool key off.
+        run_deps = request.deps
         assert run_deps.client_id == task.client_id
         assert run_deps.db is mock_db
         assert run_deps.external_user_id == str(user.id)
         assert run_deps.user is user
         # No Molly service user exists for this carrier, so the run keeps
-        # acting as the automation's creator — the behaviour every carrier
-        # that has not enabled the autonomy policy must keep.
+        # acting as the automation's creator.
         assert run_deps.metadata["requested_by_user_id"] is None
-        # ...and it got there the right way for the core this repo is pinned
-        # to. With the identity service installed the resolver has to *ask* —
-        # a lookup that never ran would mean an exception swallowed on the way.
-        # Without it the resolver must bail at the import, before looking her up:
-        # asserting a lookup there would fail on exactly the pin that is
-        # correct to skip it.
         molly_lookups = [
             call
             for call in mock_db.exec.await_args_list
             if _selects_users(call.args[0])
         ]
         assert bool(molly_lookups) is AGENT_POLICY_IN_CORE
-        assert run_deps.surface == "web"
-        assert run_deps.progress_callback is None
         assert run_deps.metadata["scheduled_task_id"] == task.id
         assert run_deps.metadata["run_id"] == run.id
+        assert run_deps.metadata["unattended"] is True
 
         mock_deliver.assert_awaited_once()
         deliver_args = mock_deliver.await_args.args
         assert deliver_args[1] is task
         assert deliver_args[2] is run
 
-        mock_record_usage.assert_awaited_once()
-        _, record_kwargs = mock_record_usage.call_args
-        assert record_kwargs["source"] == "cron_agent"
-        assert record_kwargs["carrier_id"] == 10
-        assert record_kwargs["input_tokens"] == 10
-        assert record_kwargs["output_tokens"] == 20
-
     async def test_a_failed_run_started_over_keeps_nothing_of_its_failure(self):
         """A trigger that could not confirm its run was queued closes it failed,
         and a runner can still receive it. Run to success, it carries no
-        failure message — which the read schema would show as a failure."""
+        failure message - which the read schema would show as a failure."""
         from datetime import UTC, datetime, timedelta
 
         from fleetmule_core.models.scheduled_task import RunStatus
@@ -606,12 +560,6 @@ class TestSuccessPath:
             )
 
         mock_db.commit = AsyncMock(side_effect=_commit)
-        orchestrator = MagicMock()
-        orchestrator.run = AsyncMock(
-            return_value=_make_agent_result(
-                "Driver report: all CDLs current, no expirations found this period."
-            )
-        )
 
         with (
             patch(
@@ -619,31 +567,9 @@ class TestSuccessPath:
                 return_value=_async_db_ctx(mock_db),
             ),
             patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
-            patch(
-                "fleetmule_core.services.usage.usage_service.check_credit_limit",
-                new_callable=AsyncMock,
-                return_value=(True, 0, 500_000),
-            ),
-            patch(
-                "fleetmule_agents.orchestrator.build_orchestrator",
-                return_value=(orchestrator, {}),
-            ),
-            patch(
-                "src.workers.tasks.agent_runner.build_unattended_run_model",
-                return_value=MagicMock(name="run_model"),
-            ),
-            patch(
-                "fleetmule_agents.core.limits.default_usage_limits",
-                return_value=MagicMock(name="usage_limits"),
-            ),
-            patch(
-                "fleetmule_core.services.tasks_service.deliver_output",
-                new_callable=AsyncMock,
-            ),
-            patch(
-                "fleetmule_core.services.usage.usage_service.record_usage",
-                new_callable=AsyncMock,
-            ),
+            patch(_CREDIT, new_callable=AsyncMock, return_value=(True, 0, 500_000)),
+            patch(_MOLLY, return_value=fake_molly(turn_done())),
+            patch(_DELIVER, new_callable=AsyncMock),
         ):
             from src.workers.tasks.agent_runner import _execute_cron_agent_async
 
@@ -656,40 +582,24 @@ class TestSuccessPath:
 
 
 # ---------------------------------------------------------------------------
-# One-shot output guard
+# Structured outcomes
 # ---------------------------------------------------------------------------
 
 
-class TestOutputGuard:
-    async def test_interactive_first_turn_triggers_one_corrective_turn(self):
-        """An interactive first turn triggers exactly one corrective turn with
-        message_history continuation, then succeeds with the clean output."""
-        from fleetmule_core.models.scheduled_task import RunStatus
+class TestStructuredOutcomes:
+    """One run, one outcome - the model chooses it, the runner records it."""
 
-        from src.workers.tasks.agent_runner import _CORRECTIVE_MESSAGE
+    async def _drive(self, end, *, open_task=None):
+        from src.workers.tasks.agent_runner import _execute_cron_agent_async
 
         task = _make_task()
         run = _make_run()
-        user = _make_user()
-        client = _make_client()
-        mock_db = _make_mock_db(task=task, run=run, user=user, client=client)
-
-        mock_orchestrator = MagicMock()
-        interactive_result = _make_agent_result(
-            "Would you like me to include archived drivers too?",
-            input_tokens=5,
-            output_tokens=8,
+        mock_db = _make_mock_db(
+            task=task, run=run, user=_make_user(), client=_make_client()
         )
-        clean_result = _make_agent_result(
-            "Final report: 3 drivers need attention this week, see details above.",
-            input_tokens=7,
-            output_tokens=15,
-        )
-        mock_orchestrator.run = AsyncMock(
-            side_effect=[interactive_result, clean_result]
-        )
-
+        molly = fake_molly(end)
         mock_deliver = AsyncMock()
+        mock_open = open_task or AsyncMock(return_value=77)
 
         with (
             patch(
@@ -697,139 +607,110 @@ class TestOutputGuard:
                 return_value=_async_db_ctx(mock_db),
             ),
             patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
-            patch(
-                "fleetmule_core.services.usage.usage_service.check_credit_limit",
-                new_callable=AsyncMock,
-                return_value=(True, 0, 500_000),
-            ),
-            patch(
-                "fleetmule_agents.orchestrator.build_orchestrator",
-                return_value=(mock_orchestrator, {}),
-            ),
-            patch(
-                "src.workers.tasks.agent_runner.build_unattended_run_model",
-                return_value=MagicMock(name="run_model"),
-            ),
-            patch(
-                "fleetmule_agents.core.limits.default_usage_limits",
-                return_value=MagicMock(name="usage_limits"),
-            ),
-            patch(
-                "fleetmule_core.services.tasks_service.deliver_output",
-                mock_deliver,
-            ),
-            patch(
-                "fleetmule_core.services.usage.usage_service.record_usage",
-                new_callable=AsyncMock,
-            ),
+            patch(_CREDIT, new_callable=AsyncMock, return_value=(True, 0, 500_000)),
+            patch(_MOLLY, return_value=molly),
+            patch(_DELIVER, mock_deliver),
+            patch("src.workers.tasks.agent_runner.open_question_task", mock_open),
         ):
-            from src.workers.tasks.agent_runner import _execute_cron_agent_async
-
             await _execute_cron_agent_async(task_id=1, run_id=100)
 
-        assert mock_orchestrator.run.await_count == 2
-        # Second (corrective) call continues message_history from the first result.
-        second_call_kwargs = mock_orchestrator.run.await_args_list[1].kwargs
-        first_call_args = mock_orchestrator.run.await_args_list[1].args
-        assert first_call_args[0] == _CORRECTIVE_MESSAGE
-        assert second_call_kwargs["message_history"] == ["<prior turn messages>"]
+        return molly, run, mock_deliver, mock_open
+
+    async def test_done_is_delivered_after_a_single_run(self):
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        report = "Final report: 3 drivers need attention this week, see below."
+        molly, run, deliver, open_task = await self._drive(
+            turn_done(DoneOutcome(report=report), input_tokens=5, output_tokens=8)
+        )
+
+        assert molly.run_unattended.await_count == 1
+        assert run.status == RunStatus.success
+        assert run.output_text == report
+        assert run.output_data["outcome"] == "done"
+        assert (run.input_tokens, run.output_tokens) == (5, 8)
+        deliver.assert_awaited_once()
+        open_task.assert_not_awaited()
+
+    async def test_needs_human_is_delivered_and_opens_an_owned_task(self):
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        outcome = NeedsHuman(
+            question="Which carrier contact should get the renewal notice?",
+            why="Two people are listed and the records disagree.",
+            suggested_assignee_role="driver_ops",
+            entity_type="driver",
+            entity_id=9,
+        )
+        molly, run, deliver, open_task = await self._drive(turn_done(outcome))
+
+        assert molly.run_unattended.await_count == 1
+        assert run.status == RunStatus.success
+        assert "Which carrier contact" in run.output_text
+        assert run.output_data == {"outcome": "needs_human", "task_id": 77}
+        open_task.assert_awaited_once()
+        assert open_task.await_args.kwargs["outcome"] is outcome
+        assert open_task.await_args.kwargs["source"] == "cron_agent"
+        deliver.assert_awaited_once()
+
+    async def test_proposed_records_the_action_ids(self):
+        outcome = Proposed(
+            action_ids=[4, 5],
+            report="Proposed two document requests; both await approval.",
+            held=["order_mvr"],
+        )
+        _, run, deliver, open_task = await self._drive(turn_done(outcome))
+
+        assert run.output_data == {
+            "outcome": "proposed",
+            "action_ids": [4, 5],
+            "held": ["order_mvr"],
+        }
+        open_task.assert_not_awaited()
+        deliver.assert_awaited_once()
+
+    async def test_a_run_stopped_at_budget_is_delivered_and_flagged(self):
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        _, run, deliver, _ = await self._drive(
+            turn_done(
+                DoneOutcome(report="Stopped at budget: partial report follows."),
+                stopped_at_budget=True,
+            )
+        )
 
         assert run.status == RunStatus.success
-        assert (
-            run.output_text
-            == "Final report: 3 drivers need attention this week, see details above."
-        )
-        # Tokens summed across both turns.
-        assert run.input_tokens == 5 + 7
-        assert run.output_tokens == 8 + 15
-        mock_deliver.assert_awaited_once()
+        assert run.output_data["stopped_at_budget"] is True
+        deliver.assert_awaited_once()
 
-    async def test_still_interactive_after_corrective_turn_fails_run_and_skips_delivery(
-        self,
-    ):
-        """If the corrective turn STILL looks interactive, the run fails and
-        deliver_output is never called — no junk is sent to any channel."""
+    async def test_a_failed_turn_fails_the_run_and_delivers_nothing(self):
         from fleetmule_core.models.scheduled_task import RunStatus
 
-        task = _make_task()
-        run = _make_run()
-        user = _make_user()
-        client = _make_client()
-        mock_db = _make_mock_db(task=task, run=run, user=user, client=client)
-
-        mock_orchestrator = MagicMock()
-        interactive_result_1 = _make_agent_result("Which company should I check?")
-        interactive_result_2 = _make_agent_result("Please confirm before I proceed.")
-        mock_orchestrator.run = AsyncMock(
-            side_effect=[interactive_result_1, interactive_result_2]
+        _, run, deliver, open_task = await self._drive(
+            turn_failed("model_error", "provider fell over")
         )
 
-        mock_deliver = AsyncMock()
-
-        with (
-            patch(
-                "src.workers.tasks.agent_runner.get_async_db",
-                return_value=_async_db_ctx(mock_db),
-            ),
-            patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
-            patch(
-                "fleetmule_core.services.usage.usage_service.check_credit_limit",
-                new_callable=AsyncMock,
-                return_value=(True, 0, 500_000),
-            ),
-            patch(
-                "fleetmule_agents.orchestrator.build_orchestrator",
-                return_value=(mock_orchestrator, {}),
-            ),
-            patch(
-                "src.workers.tasks.agent_runner.build_unattended_run_model",
-                return_value=MagicMock(name="run_model"),
-            ),
-            patch(
-                "fleetmule_agents.core.limits.default_usage_limits",
-                return_value=MagicMock(name="usage_limits"),
-            ),
-            patch(
-                "fleetmule_core.services.tasks_service.deliver_output",
-                mock_deliver,
-            ),
-            patch(
-                "fleetmule_core.services.usage.usage_service.record_usage",
-                new_callable=AsyncMock,
-            ) as mock_record_usage,
-        ):
-            from src.workers.tasks.agent_runner import _execute_cron_agent_async
-
-            await _execute_cron_agent_async(task_id=1, run_id=100)
-
-        assert mock_orchestrator.run.await_count == 2
         assert run.status == RunStatus.failed
-        assert "report" in run.error_message.lower()
-        mock_deliver.assert_not_called()
-        # A failed run books no tokens but must still leave a countable row —
-        # otherwise cron failures are invisible to per-carrier failure counts.
-        mock_record_usage.assert_awaited_once()
-        usage_kwargs = mock_record_usage.call_args.kwargs
-        assert usage_kwargs["input_tokens"] == 0
-        assert usage_kwargs["output_tokens"] == 0
-        assert usage_kwargs["metadata"]["error"] == "run_failed"
+        assert run.error_message == "model_error: provider fell over"
+        deliver.assert_not_awaited()
+        open_task.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
-# Preflight failures still book a usage row
+# Preflight failures never reach Molly
 # ---------------------------------------------------------------------------
 
 
-class TestPreflightUsageRow:
-    async def test_preflight_failure_books_zero_token_usage_row(self):
-        """A run that failed preflight — before the agent ever ran — still
-        books its zero-token usage row; unbooked failures are invisible to
-        per-carrier failure counts."""
+class TestPreflightNeverReachesMolly:
+    async def test_preflight_failure_runs_no_model_and_books_no_usage(self):
+        """The usage row is the turn's own, so a run that fails its preflight
+        before the model books nothing."""
         from fleetmule_core.models.scheduled_task import RunStatus
 
         task = _make_task(created_by=None)
         run = _make_run()
         mock_db = _make_mock_db(task=task, run=run, user=None)
+        molly = fake_molly(turn_done())
 
         with (
             patch(
@@ -837,6 +718,7 @@ class TestPreflightUsageRow:
                 return_value=_async_db_ctx(mock_db),
             ),
             patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
+            patch(_MOLLY, return_value=molly),
             patch(
                 "fleetmule_core.services.usage.usage_service.record_usage",
                 new_callable=AsyncMock,
@@ -847,8 +729,5 @@ class TestPreflightUsageRow:
             await _execute_cron_agent_async(task_id=1, run_id=100)
 
         assert run.status == RunStatus.failed
-        mock_usage.assert_awaited_once()
-        usage_kwargs = mock_usage.await_args.kwargs
-        assert usage_kwargs["input_tokens"] == 0
-        assert usage_kwargs["output_tokens"] == 0
-        assert usage_kwargs["metadata"]["error"] == "run_failed"
+        molly.run_unattended.assert_not_awaited()
+        mock_usage.assert_not_awaited()

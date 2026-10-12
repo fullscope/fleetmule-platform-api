@@ -149,13 +149,14 @@ async def test_delete_connector(client, test_user, test_token):
 
 
 class _FakeServer:
-    """Stands in for MCPServerStreamableHTTP in the test-connection route."""
+    """Stands in for MCPToolset in the test-connection route."""
 
     def __init__(self, tools: list[str] | None = None, fail: bool = False):
         self._tools = tools or []
         self._fail = fail
 
-    def __call__(self, **kwargs):
+    def __call__(self, *args, **kwargs):
+        self.args = args
         self.kwargs = kwargs
         return self
 
@@ -174,7 +175,7 @@ class _FakeServer:
 async def test_test_connection_lists_tools(client, test_user, test_token):
     created = await _create(client, test_token)
     fake = _FakeServer(tools=["get_load", "list_loads"])
-    with patch("src.api.v1.endpoints.mcp_connectors.MCPServerStreamableHTTP", new=fake):
+    with patch("src.api.v1.endpoints.mcp_connectors.MCPToolset", new=fake):
         response = await client.post(
             f"{_BASE}/{created['id']}/test", headers=_auth(test_token)
         )
@@ -185,13 +186,17 @@ async def test_test_connection_lists_tools(client, test_user, test_token):
     assert data["tools"] == ["get_load", "list_loads"]
     # The stored secret reached the wire headers, not the response.
     assert fake.kwargs["headers"] == {"Authorization": "Bearer tok-123"}
+    # MCPToolset takes the URL positionally and has no ``timeout`` kwarg.
+    assert fake.args and isinstance(fake.args[0], str)
+    assert "timeout" not in fake.kwargs
+    assert fake.kwargs["init_timeout"] == fake.kwargs["read_timeout"] == 15.0
     assert "tok-123" not in str(data)
 
 
 async def test_test_connection_reports_failure_inline(client, test_user, test_token):
     created = await _create(client, test_token)
     with patch(
-        "src.api.v1.endpoints.mcp_connectors.MCPServerStreamableHTTP",
+        "src.api.v1.endpoints.mcp_connectors.MCPToolset",
         new=_FakeServer(fail=True),
     ):
         response = await client.post(
