@@ -1635,6 +1635,7 @@ class ConversationAnalysisService:
                 input_tokens=usage["input_tokens"],
                 output_tokens=usage["output_tokens"],
                 model_spec=usage["model_spec"],
+                cost_usd=usage.get("cost_usd"),
                 inbox_id=conversation.inbox_id,
                 conversation_id=conversation.id,
                 driver_id=driver.id if driver else None,

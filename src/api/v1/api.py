@@ -316,6 +316,13 @@ api_router.include_router(
     prefix="/carriers/{client_id}/drivers",
     tags=["drivers", "agent:hiring", "agent:driver_ops"],
 )
+# archive_driver_post: the POST spelling of archive_driver, for the web app only
+# and deliberately NO ``agent:*`` tag (see ``drivers.untagged_router``).
+api_router.include_router(
+    drivers.untagged_router,
+    prefix="/carriers/{client_id}/drivers",
+    tags=["drivers"],
+)
 # Merging a second record into a driver or candidate: same prefixes,
 # deliberately NO ``agent:*`` tag. It archives a record and moves its whole
 # history for good, on a judgement that two records are one person — the
@@ -342,6 +349,13 @@ api_router.include_router(
     candidates.internal_router,
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
+)
+# create_medstop_test_request: legacy alias of order_medstop_drug_test, web app
+# only, deliberately NO ``agent:*`` tag (see ``candidates.legacy_router``).
+api_router.include_router(
+    candidates.legacy_router,
+    prefix="/carriers/{client_id}/candidates",
+    tags=["candidates"],
 )
 # candidate PDF exports: same prefix, deliberately NO ``agent:*`` tag.
 #
@@ -521,6 +535,13 @@ api_router.include_router(
     incidents.router,
     prefix="/carriers/{client_id}/compliance",
     tags=["incidents", "agent:compliance", "agent:driver_ops", "agent:fleet"],
+)
+# presign_incident_attachment_upload: web-app only, deliberately NO ``agent:*``
+# tag (see ``incidents.untagged_router``).
+api_router.include_router(
+    incidents.untagged_router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["incidents"],
 )
 # claim pipeline: events, stakeholders, estimates per claim
 api_router.include_router(

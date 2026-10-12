@@ -25,7 +25,7 @@ from sqlalchemy import case, func, or_
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
-from src.api.agent_action import NO_SIDE_EFFECT, agent_action
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -300,6 +300,19 @@ async def _ensure_task_visible(
     response_model=FleetPage[TaskRead],
     dependencies=[Depends(require_carrier_permission("tasks.view"))],
     operation_id="list_tasks",
+    openapi_extra=agent_brief(
+        "Lists the carrier's tasks, newest first, with subtask counts. Non-admins see only tasks they created or are assigned to. One task in full: get_task.",
+        params={
+            "status_filter": "Only tasks in this status: todo, in_progress, done or removed.",
+            "priority": "Only tasks of this priority: low, normal, high or urgent.",
+            "assignee_id": "Only tasks this user is assigned to; a user id from list_carrier_users.",
+            "module": "Only tasks of this area, e.g. 'general' (manual tasks), 'hiring' or 'compliance'.",
+            "linked_entity_type": "Only tasks linked to this kind of record: driver, candidate, dispute, pev_request or insurance_notification. Pair with linked_entity_id.",
+            "linked_entity_id": "Only tasks linked to this record id; use with linked_entity_type.",
+            "overdue": "true returns only open tasks (todo or in_progress) whose due_date has passed.",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_tasks(
     db: AsyncSessionDep,
@@ -403,7 +416,22 @@ async def list_tasks(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.create"))],
     operation_id="create_task",
-    openapi_extra=agent_action("create_task"),
+    openapi_extra=agent_action(
+        "create_task",
+        brief="Creates a task on the carrier's task board. Each assignee except you gets an in-app notification. Subtasks are create_subtask; edit later with update_task.",
+        params={
+            "title": "Short task title, up to 500 characters.",
+            "description": "Longer details of what needs doing, free text.",
+            "priority": "low, normal (default), high or urgent.",
+            "status": "Starting status: todo (default), in_progress, done or removed. Use todo unless the work is already under way.",
+            "assignee_ids": "User ids of the carrier members who own the task (several allowed); ids come from list_carrier_users. Omit for unassigned.",
+            "due_date": "Due date as ISO YYYY-MM-DD (no time).",
+            "module": "Area the task belongs to, up to 50 characters: 'general' (default), 'hiring', 'compliance', ...",
+            "linked_entity_type": "Kind of record the task is about: driver, candidate (a candidate id is a driver id), dispute, pev_request or insurance_notification. Pair with linked_entity_id.",
+            "linked_entity_id": "Id of the record named by linked_entity_type (driver or candidate id, dispute id, ...).",
+            "notes": "Working notes kept apart from the description, free text.",
+        },
+    ),
 )
 async def create_task(
     db: AsyncSessionDep,
@@ -492,6 +520,10 @@ async def create_task(
     response_model=TaskDetailRead,
     dependencies=[Depends(require_carrier_permission("tasks.view"))],
     operation_id="get_task",
+    openapi_extra=agent_brief(
+        "Returns one task with its attachments, subtasks and linked-record details. Edit history is get_task_history; the board is list_tasks.",
+        params={"task_id": "Id of the task; find it with list_tasks."},
+    ),
 )
 async def get_task(
     db: AsyncSessionDep,
@@ -528,7 +560,23 @@ async def get_task(
     response_model=TaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="update_task",
-    openapi_extra=agent_action("update_task"),
+    openapi_extra=agent_action(
+        "update_task",
+        brief="Edits a task; only fields sent change. New assignees are notified. status=done ticks all subtasks and notifies the team. Reassigning: creator or admin only.",
+        params={
+            "task_id": "Id of the task; find it with list_tasks.",
+            "title": "New title, up to 500 characters.",
+            "description": "New description; replaces the old text.",
+            "priority": "New priority: low, normal, high or urgent.",
+            "status": "New status: todo, in_progress, done or removed. done records who completed it and when; any other status clears that.",
+            "assignee_ids": "Full replacement list of assignee user ids (from list_carrier_users), not an addition. Only users newly added are notified.",
+            "due_date": "New due date as ISO YYYY-MM-DD.",
+            "module": "New area, up to 50 characters, e.g. 'general', 'hiring', 'compliance'.",
+            "linked_entity_type": "Kind of record the task is about: driver, candidate (a candidate id is a driver id), dispute, pev_request or insurance_notification. Pair with linked_entity_id.",
+            "linked_entity_id": "Id of the record named by linked_entity_type (driver or candidate id, dispute id, ...).",
+            "notes": "New working notes; replaces the old text.",
+        },
+    ),
 )
 async def update_task(
     db: AsyncSessionDep,
@@ -684,7 +732,11 @@ async def update_task(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="delete_task",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes a task and its subtasks (creator or task admin only). Finishing a task is complete_task. No undo.",
+        params={"task_id": "Id of the task; list_tasks."},
+    ),
 )
 async def delete_task(
     db: AsyncSessionDep,
@@ -748,7 +800,11 @@ async def delete_task(
     response_model=TaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="complete_task",
-    openapi_extra=agent_action("close_task"),
+    openapi_extra=agent_action(
+        "close_task",
+        brief="Marks a task done, ticks its open subtasks, notifies the carrier team. A PEV/insurance reply task also accepts the emailed answer. Reopen: update_task.",
+        params={"task_id": "Id of the task; find it with list_tasks."},
+    ),
 )
 async def complete_task(
     db: AsyncSessionDep,
@@ -835,7 +891,14 @@ async def complete_task(
     response_model=TaskBulkStatusResponse,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="bulk_update_task_status",
-    openapi_extra=agent_action("update_task"),
+    openapi_extra=agent_action(
+        "update_task",
+        brief="Moves up to 200 tasks to one status at once; unseen or unknown ids are skipped and returned. done ticks subtasks. One task: update_task or complete_task.",
+        params={
+            "task_ids": "Ids of the tasks to move, 1 to 200; find them with list_tasks.",
+            "status": "Status for all of them: todo, in_progress, done or removed.",
+        },
+    ),
 )
 async def bulk_update_task_status(
     db: AsyncSessionDep,
@@ -947,7 +1010,14 @@ async def bulk_update_task_status(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="upload_task_attachment",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Uploads a file (max 25 MB; PDF, image, Office, text or csv) onto a task. Remove it with delete_task_attachment, which keeps the stored file.",
+        params={
+            "task_id": "Id of the task; find it with list_tasks.",
+            "file": "The file to attach, as a multipart upload.",
+        },
+    ),
 )
 async def upload_task_attachment(
     db: AsyncSessionDep,
@@ -1047,7 +1117,15 @@ async def upload_task_attachment(
     "/{task_id}/attachments/presign",
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="presign_task_attachment",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Returns a one-time storage URL for a browser upload to a task; attaches nothing until record_task_attachment. Sends no message. Agents: upload_task_attachment.",
+        params={
+            "task_id": "Id of the task; find it with list_tasks.",
+            "filename": "Name of the file to upload, with extension.",
+            "content_type": "MIME type of the file, e.g. 'application/pdf' or 'image/jpeg'; only PDF, images, Office files, text/plain, csv and octet-stream are accepted.",
+        },
+    ),
 )
 async def presign_task_attachment(
     db: AsyncSessionDep,
@@ -1096,7 +1174,17 @@ async def presign_task_attachment(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="record_task_attachment",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Registers a file already uploaded through presign_task_attachment as an attachment on the task. Remove it with delete_task_attachment (record only).",
+        params={
+            "task_id": "Id of the task; find it with list_tasks.",
+            "s3_key": "The 'key' returned by presign_task_attachment; must be under this task's attachment path.",
+            "filename": "File name shown on the task, with extension.",
+            "mime_type": "MIME type of the uploaded file, as sent to presign_task_attachment.",
+            "size_bytes": "Size of the uploaded file in bytes.",
+        },
+    ),
 )
 async def record_task_attachment(
     db: AsyncSessionDep,
@@ -1177,6 +1265,14 @@ async def record_task_attachment(
     "/{task_id}/attachments/{attachment_id}/download",
     dependencies=[Depends(require_carrier_permission("tasks.view"))],
     operation_id="download_task_attachment",
+    openapi_extra=agent_brief(
+        "Returns a temporary download link for one task attachment; nothing is changed or sent. Attachment ids are on get_task.",
+        params={
+            "task_id": "Id of the task; find it with list_tasks.",
+            "attachment_id": "Id of the attachment; listed on get_task.",
+            "disposition": "'attachment' (default) downloads the file; 'inline' previews it in a browser where the type is safe.",
+        },
+    ),
 )
 async def download_task_attachment(
     db: AsyncSessionDep,
@@ -1219,7 +1315,14 @@ async def download_task_attachment(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="delete_task_attachment",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="Removes an attachment from a task (record only; the stored file is kept). No undo through chat.",
+        params={
+            "task_id": "Id of the task; list_tasks.",
+            "attachment_id": "Id of the attachment on that task.",
+        },
+    ),
 )
 async def delete_task_attachment(
     db: AsyncSessionDep,
@@ -1328,6 +1431,10 @@ async def _notify_subtask_assignee(
     response_model=list[SubtaskRead],
     dependencies=[Depends(require_carrier_permission("tasks.view"))],
     operation_id="list_subtasks",
+    openapi_extra=agent_brief(
+        "Lists a task's subtasks (checklist items) in display order, with who completed each. Fuller task view: get_task.",
+        params={"task_id": "Id of the task; find it with list_tasks."},
+    ),
 )
 async def list_subtasks(
     db: AsyncSessionDep,
@@ -1352,7 +1459,15 @@ async def list_subtasks(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="create_subtask",
-    openapi_extra=agent_action("update_task"),
+    openapi_extra=agent_action(
+        "update_task",
+        brief="Adds a checklist item to a task; reopens the task if it was done and notifies the subtask's assignee. Not a new task: create_task.",
+        params={
+            "task_id": "Id of the task; find it with list_tasks.",
+            "title": "Subtask text, 1-500 characters.",
+            "assignee_id": "User id of the one person responsible, from list_carrier_users. They are notified; omit for unassigned.",
+        },
+    ),
 )
 async def create_subtask(
     db: AsyncSessionDep,
@@ -1440,7 +1555,17 @@ async def create_subtask(
     response_model=SubtaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="update_subtask",
-    openapi_extra=agent_action("update_task"),
+    openapi_extra=agent_action(
+        "update_task",
+        brief="Edits a subtask's title, assignee or done flag. The last one ticked completes the parent task; unticking reopens it. New assignee notified. See toggle_subtask.",
+        params={
+            "task_id": "Id of the parent task; find it with list_tasks.",
+            "subtask_id": "Id of the subtask; find it with list_subtasks.",
+            "title": "New subtask text, up to 500 characters.",
+            "is_completed": "true marks it done, false reopens it.",
+            "assignee_id": "User id of the new owner, from list_carrier_users; they are notified. Omit to leave unchanged.",
+        },
+    ),
 )
 async def update_subtask(
     db: AsyncSessionDep,
@@ -1521,7 +1646,14 @@ async def update_subtask(
     response_model=SubtaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="toggle_subtask",
-    openapi_extra=agent_action("update_task"),
+    openapi_extra=agent_action(
+        "update_task",
+        brief="Flips one subtask between done and open. The last one done completes the parent task; reopening one reopens it. To set an exact state use update_subtask.",
+        params={
+            "task_id": "Id of the parent task; find it with list_tasks.",
+            "subtask_id": "Id of the subtask; find it with list_subtasks.",
+        },
+    ),
 )
 async def toggle_subtask(
     db: AsyncSessionDep,
@@ -1591,7 +1723,14 @@ async def toggle_subtask(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="delete_subtask",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes one subtask from a task. No undo.",
+        params={
+            "task_id": "Id of the parent task; list_tasks.",
+            "subtask_id": "Id of the subtask; list_subtasks.",
+        },
+    ),
 )
 async def delete_subtask(
     db: AsyncSessionDep,
@@ -1620,7 +1759,14 @@ async def delete_subtask(
     response_model=list[SubtaskRead],
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="reorder_subtasks",
-    openapi_extra=agent_action("update_task"),
+    openapi_extra=agent_action(
+        "update_task",
+        brief="Sets the display order of a task's subtasks. Must list every subtask id exactly once; changes nothing else and sends nothing.",
+        params={
+            "task_id": "Id of the parent task; find it with list_tasks.",
+            "subtask_ids": "Every subtask id of this task, once each, in the new top-to-bottom order; ids from list_subtasks.",
+        },
+    ),
 )
 async def reorder_subtasks(
     db: AsyncSessionDep,
@@ -1680,6 +1826,10 @@ async def reorder_subtasks(
     response_model=list[AuditLogRead],
     dependencies=[Depends(require_carrier_permission("tasks.view"))],
     operation_id="get_task_history",
+    openapi_extra=agent_brief(
+        "Returns the audit trail of one task: creation, edits with before/after values, completion, subtasks and attachments, with who and when.",
+        params={"task_id": "Id of the task; find it with list_tasks."},
+    ),
 )
 async def get_task_history(
     db: AsyncSessionDep,

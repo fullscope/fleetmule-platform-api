@@ -104,10 +104,11 @@ from fleetmule_core.services.binder import (
     store_share_qr,
     vehicle_required_types,
 )
+from fleetmule_core.services.binder.readiness import UnknownBinderDocumentType
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser, VehicleDep
 from src.deps.rbac import require_carrier_permission
 from src.schemas.binder import (
@@ -497,6 +498,9 @@ class _BinderTarget:
 #: Which slice of the carrier's configured types each layer is allowed to fill,
 #: named in the refusal so a caller sending a driver type on the truck layer is
 #: told which list it was checked against.
+#: How many configured types a refused upload names, so one retry can succeed.
+_UPLOAD_TYPES_SHOWN = 20
+
 _LAYER_LIST_NAMES: dict[str, str] = {
     "truck": "carrier's trucks",
     "trailer": "carrier's trailers",
@@ -608,13 +612,19 @@ async def _resolve_binder_target(
             target_type, target_id = EntityType.vehicle, vehicle.id
             subject = f"Unit {vehicle.unit_number}"
 
-    matched = match_document_type(available, wanted)
+    # ``allow_contained``: "Cab Card" resolves to the one configured type that
+    # contains it (SUP-329) rather than failing the upload.
+    matched = match_document_type(available, wanted, allow_contained=True)
     if matched is None:
+        shown = ", ".join(available[:_UPLOAD_TYPES_SHOWN])
+        more = len(available) - _UPLOAD_TYPES_SHOWN
+        listed = f"{shown}, and {more} more" if more > 0 else shown
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 f"{wanted!r} is not a document type configured for the "
-                f"{_LAYER_LIST_NAMES[folded]}."
+                f"{_LAYER_LIST_NAMES[folded]}. Configured types: "
+                f"{listed or 'none'}."
             ),
         )
     return _BinderTarget(
@@ -652,6 +662,12 @@ def _require_layer(layer: str) -> str:
     response_model=FleetReadinessRead,
     dependencies=[Depends(require_carrier_permission("binder.view"))],
     operation_id="get_fleet_binder_readiness",
+    openapi_extra=agent_brief(
+        "Ranks every active tractor (inactive, archived excluded) by binder completeness, worst first. Filter by status or document_type. One truck: get_vehicle_binder.",
+        params={
+            "document_type": "Only trucks missing or expired on this document type; each row keeps only that gap. An unknown type lists the valid ones.",
+        },
+    ),
 )
 async def get_fleet_binder_readiness(
     db: AsyncSessionDep,
@@ -662,13 +678,33 @@ async def get_fleet_binder_readiness(
         alias="status",
         description="Filter to complete | gaps | expiring.",
     ),
+    document_type: str | None = Query(
+        default=None,
+        description=(
+            "Only trucks missing or expired on this document type; each row "
+            "keeps only that gap."
+        ),
+    ),
 ) -> Any:
     """Binder readiness for every active tractor, worst first.
 
     This is the "fix it before an officer does" view — it extends the existing
     ``permits_ready`` counter from permit portals to full binder coverage.
     """
-    result = await fleet_readiness(db, carrier=client)
+    try:
+        result = await fleet_readiness(
+            db,
+            carrier=client,
+            document_type=(document_type or "").strip() or None,
+        )
+    except UnknownBinderDocumentType as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"{exc.requested!r} is not a required binder document type. "
+                f"Configured types: {', '.join(exc.available[:_UPLOAD_TYPES_SHOWN]) or 'none'}."
+            ),
+        ) from exc
     payload = result.to_dict()
 
     if status_filter:
@@ -679,6 +715,11 @@ async def get_fleet_binder_readiness(
                 detail="status must be one of: complete, gaps, expiring",
             )
         payload["vehicles"] = [v for v in payload["vehicles"] if v["status"] == wanted]
+        # The totals describe the rows returned, not the fleet.
+        rows = payload["vehicles"]
+        payload["total"] = len(rows)
+        for key in ("complete", "gaps", "expiring"):
+            payload[key] = sum(1 for v in rows if v["status"] == key)
 
     return payload
 
@@ -693,6 +734,9 @@ async def get_fleet_binder_readiness(
     response_model=BinderSettingsRead,
     dependencies=[Depends(require_carrier_permission("binder.view"))],
     operation_id="get_binder_settings",
+    openapi_extra=agent_brief(
+        "Shows the carrier's binder policy: which document types form a binder, share-link lifetime in hours, and cover page. Read-only; the web app edits it."
+    ),
 )
 async def get_binder_settings(
     db: AsyncSessionDep, current_user: CurrentUser, client: ClientDep
@@ -917,6 +961,12 @@ async def get_binder_cover_logo(
     response_model=BinderRead,
     dependencies=[Depends(require_carrier_permission("binder.view"))],
     operation_id="get_vehicle_binder",
+    openapi_extra=agent_brief(
+        "Composes a tractor's binder as an inspector would see it: documents on file and gaps. Read-only, no link made. To send it use deliver_vehicle_binder.",
+        params={
+            "vehicle_id": "Id of the tractor (trailers are refused); find it with list_vehicles.",
+        },
+    ),
 )
 async def get_vehicle_binder(
     db: AsyncSessionDep,
@@ -974,6 +1024,12 @@ async def download_vehicle_binder_pdf(
     response_model=BinderVehicleDocumentsRead,
     dependencies=[Depends(require_carrier_permission("binder.view"))],
     operation_id="list_vehicle_binder_documents",
+    openapi_extra=agent_brief(
+        "Lists every binder slot for a truck (filled, empty, switched on or off) with document ids and expired copies. Use before toggling or uploading.",
+        params={
+            "vehicle_id": "Id of the tractor (trailers are refused); find it with list_vehicles.",
+        },
+    ),
 )
 async def list_vehicle_binder_documents(
     db: AsyncSessionDep,
@@ -1087,7 +1143,16 @@ def _binder_file_payload(f) -> dict:
     response_model=BinderVehicleDocumentsRead,
     dependencies=[Depends(require_carrier_permission("binder.manage"))],
     operation_id="set_vehicle_binder_document_enabled",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Shows or hides one document type in ONE truck's binder. Deletes no file and sends nothing; call again with the opposite enabled to undo.",
+        params={
+            "vehicle_id": "Id of the tractor (trailers are refused); find it with list_vehicles.",
+            "document_type": "Binder document type as this carrier names it, e.g. 'Cab Card' or 'IFTA License'. list_vehicle_binder_documents shows the valid names for each layer.",
+            "layer": "Which part of the binder the type belongs to: truck, trailer (the linked trailer), carrier (company-wide) or driver (primary driver). Default truck.",
+            "enabled": "true shows the type in the binder, false hides it. Hiding does not delete any file.",
+        },
+    ),
 )
 async def set_vehicle_binder_document_enabled(
     db: AsyncSessionDep,
@@ -1121,7 +1186,16 @@ async def set_vehicle_binder_document_enabled(
     response_model=BinderBulkToggleResult,
     dependencies=[Depends(require_carrier_permission("binder.manage"))],
     operation_id="set_binder_documents_enabled_bulk",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Shows or hides one document type in MANY trucks' binders at once (up to 500). Deletes no file, sends nothing; repeat with opposite enabled to undo.",
+        params={
+            "vehicle_ids": "Ids of the tractors to change, 1-500; find them with list_vehicles. Trailers and other carriers' units are skipped.",
+            "document_type": "Binder document type as this carrier names it, e.g. 'Cab Card' or 'IFTA License'. list_vehicle_binder_documents shows the valid names for each layer.",
+            "layer": "Which part of the binder the type belongs to: truck, trailer (the linked trailer), carrier (company-wide) or driver (primary driver). Default truck.",
+            "enabled": "true shows the type in the binder, false hides it. Hiding does not delete any file.",
+        },
+    ),
 )
 async def set_binder_documents_enabled_bulk(
     db: AsyncSessionDep,
@@ -1181,7 +1255,15 @@ async def set_binder_documents_enabled_bulk(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="upload_vehicle_binder_document",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Files an uploaded document in ONE truck's binder (any layer), pending Safety review. Sends nothing. Many trucks: upload_binder_document_bulk.",
+        params={
+            "vehicle_id": "Id of the tractor (trailers are refused); find it with list_vehicles.",
+            "document_type": "Binder document type as this carrier names it, e.g. 'Cab Card' or 'IFTA License'. list_vehicle_binder_documents shows the valid names for each layer.",
+            "notes": "Free-text note kept on the document, e.g. 'renewed Sept 2026'. Optional.",
+        },
+    ),
 )
 async def upload_vehicle_binder_document(
     db: AsyncSessionDep,
@@ -1261,7 +1343,15 @@ async def upload_vehicle_binder_document(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="upload_binder_document_bulk",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Files ONE uploaded document against many trucks' binders, pending Safety review. Sends nothing. Confirm the unit list first. Per-truck results returned.",
+        params={
+            "file": "The document to file (PDF or image), at most 25 MB, taken from the user's attachment.",
+            "document_type": "Binder document type as this carrier names it, e.g. 'Cab Card' or 'IFTA License'. list_vehicle_binder_documents shows the valid names for each layer.",
+            "notes": "Free-text note kept on each document created. Optional.",
+        },
+    ),
 )
 async def upload_binder_document_bulk(
     db: AsyncSessionDep,
@@ -1436,6 +1526,13 @@ async def upload_binder_document_bulk(
     response_model=BinderDocumentDeliveryRead,
     dependencies=[Depends(require_carrier_permission("binder.view"))],
     operation_id="deliver_vehicle_binder_document",
+    openapi_extra=agent_brief(
+        "Looks up one document in a truck's binder: file key, name, expiry, ready to send. Sends nothing itself. Whole binder: deliver_vehicle_binder.",
+        params={
+            "vehicle_id": "Id of the tractor (trailers are refused); find it with list_vehicles.",
+            "document_id": "Id of a document that is in this truck's binder, from list_vehicle_binder_documents or get_vehicle_binder.",
+        },
+    ),
 )
 async def deliver_vehicle_binder_document(
     db: AsyncSessionDep,
@@ -1565,7 +1662,14 @@ async def download_vehicle_binder_document_file(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="create_vehicle_binder_share_link",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Mints an expiring public link to a frozen copy of a truck's binder for an inspector. Sends nothing; anyone with the link sees it. May alert staff to gaps.",
+        params={
+            "vehicle_id": "Id of the tractor (trailers are refused); find it with list_vehicles.",
+            "body": "Optional. {'channel': ...} only records where the request came from for the audit trail; leave it out.",
+        },
+    ),
 )
 async def create_vehicle_binder_share_link(
     db: AsyncSessionDep,
@@ -1609,6 +1713,13 @@ async def create_vehicle_binder_share_link(
     response_model=list[ShareLinkRead],
     dependencies=[Depends(require_carrier_permission("binder.view"))],
     operation_id="list_vehicle_binder_share_links",
+    openapi_extra=agent_brief(
+        "Lists the share links made for one truck's binder, newest first, with expiry, revoked state and view counts. Never returns the link URL itself.",
+        params={
+            "vehicle_id": "Id of the vehicle; find it with list_vehicles.",
+            "live_only": "true returns only links that are still valid (not expired or revoked). Default false.",
+        },
+    ),
 )
 async def list_vehicle_binder_share_links(
     db: AsyncSessionDep,
@@ -1629,6 +1740,13 @@ async def list_vehicle_binder_share_links(
     response_model=list[ShareLinkRead],
     dependencies=[Depends(require_carrier_permission("binder.view"))],
     operation_id="list_carrier_binder_share_links",
+    openapi_extra=agent_brief(
+        "Audit list of every binder share link the carrier has made, across all trucks, newest first. Never returns the link URL itself.",
+        params={
+            "live_only": "true returns only links that are still valid (not expired or revoked). Default false.",
+            "limit": "Maximum links to return, up to 500 (default 100).",
+        },
+    ),
 )
 async def list_carrier_binder_share_links(
     db: AsyncSessionDep,
@@ -1653,6 +1771,12 @@ async def list_carrier_binder_share_links(
     # ones trusted to read who used it.
     dependencies=[Depends(require_carrier_permission("binder.revoke"))],
     operation_id="get_binder_share_link",
+    openapi_extra=agent_brief(
+        "Shows one binder share link with who opened it (time, IP prefix, device). Needs revoke permission. Cannot revoke; the web app does that.",
+        params={
+            "share_id": "Id of the share link, from list_vehicle_binder_share_links or list_carrier_binder_share_links.",
+        },
+    ),
 )
 async def get_binder_share_link(
     db: AsyncSessionDep,
@@ -1813,7 +1937,13 @@ async def _live_or_fresh_link(
     response_model=BinderQrCardRead,
     dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="get_vehicle_binder_qr_card",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Returns a truck's in-cab QR card (file keys, share URL), reusing its live QR link or minting one if none. Sends nothing; made to be printed.",
+        params={
+            "vehicle_id": "Id of the tractor (trailers are refused); find it with list_vehicles.",
+        },
+    ),
 )
 async def get_vehicle_binder_qr_card(
     db: AsyncSessionDep,
@@ -1929,7 +2059,13 @@ async def download_binder_qr_card(
     response_model=BinderDeliveryRead,
     dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="deliver_driver_binder",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="Builds a driver's truck binder for sending: mints an expiring public share link, PDF and QR file keys, gap notice; may alert staff. Sends nothing itself.",
+        params={
+            "driver_id": "Id of the driver asking for their binder; find it with list_drivers. Must be assigned to a tractor.",
+        },
+    ),
 )
 async def deliver_driver_binder(
     db: AsyncSessionDep,
@@ -2017,7 +2153,13 @@ async def deliver_driver_binder(
     response_model=BinderDeliveryRead,
     dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="deliver_vehicle_binder",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="Builds a truck's binder for sending by unit: mints an expiring public share link, PDF and QR file keys, gap notice; may alert staff. Sends nothing itself.",
+        params={
+            "vehicle_id": "Id of the tractor (trailers are refused); find it with list_vehicles.",
+        },
+    ),
 )
 async def deliver_vehicle_binder(
     db: AsyncSessionDep,
