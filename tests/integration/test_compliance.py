@@ -2089,6 +2089,7 @@ class TestUnlinkDriverFromInspection:
         assert data["link_method"] is None
         assert data["linked_at"] is None
 
+    @pytest.mark.usefixtures("broker_dispatch_inline")
     @pytest.mark.asyncio
     async def test_unlink_driver_dispatches_score_recompute_for_previous_driver(
         self,

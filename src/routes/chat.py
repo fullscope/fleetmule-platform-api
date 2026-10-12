@@ -1638,6 +1638,21 @@ async def _build_deps(
         "conversation_id": str(conversation_id),
         FILE_OFFERS_KEY: {o.reference: o for o in offers if o is not None},
     }
+    # Tell Molly this is not the conversation's first turn, so a company the
+    # user already confirmed stays confirmed even if the stored history comes
+    # back empty. An earlier assistant row is the proof of an earlier turn.
+    from sqlalchemy import exists, select  # noqa: PLC0415
+
+    has_turns = await db.scalar(
+        select(
+            exists().where(
+                ChatMessage.conversation_id == conversation_id,
+                ChatMessage.role == "assistant",
+            )
+        )
+    )
+    if has_turns:
+        metadata["conversation_has_turns"] = True
     return PlatformDeps(
         external_user_id=str(user.id),
         api_base_url=f"http://localhost:{settings.API_PORT or 8000}",
