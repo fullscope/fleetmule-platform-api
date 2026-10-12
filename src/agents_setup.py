@@ -140,12 +140,6 @@ def configure_agents() -> bool:
         # bootstrap already applied and this configure() is a no-op for Logfire.
         for key, value in logfire_defaults(s).items():
             config_dict.setdefault(key, value)
-        # The access log's ``path`` is already credential-redacted
-        # (``logging_middleware._SECRET_PATH_SEGMENTS``) and carries no query
-        # string; without this Logfire's scrubber rewrites every /auth/* and
-        # /credentials path to "[Scrubbed due to 'auth']" (ENG-1034). Ignored by
-        # a fleetmule-agents release that predates the field.
-        config_dict.setdefault("logfire_unscrubbed_attributes", ("path",))
 
         # Coerce empty-string optional secrets to None so pydantic sees an
         # absent secret rather than a truthy empty string at read time.
