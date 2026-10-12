@@ -134,6 +134,10 @@ async def finish_ingest(
             return
 
     if _STEP_EVENTS in (pending.get("steps") or []):
+        # The row stays locked by ``_lock`` until the commit below, while every
+        # listener runs inline. They only read it, ``send_task`` or publish; one
+        # that wrote this row through its own session would wait on this lock
+        # while we await it: a deadlock the database cannot see.
         await dispatch_events(
             IngestFacts(
                 conversation_created=bool(pending.get("conversation_created")),
