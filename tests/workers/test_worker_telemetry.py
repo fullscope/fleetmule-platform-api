@@ -137,14 +137,21 @@ class TestInitTelemetry:
         assert defaults["logfire_service_name"] == applied.logfire_service_name
         assert defaults["logfire_token"] == applied.logfire_token
 
-    def test_request_path_exemption_is_a_process_default(self, recorder):
-        """ENG-1034: the path exemption is one of the shared defaults, which
-        init_telemetry builds from too, not only configure_agents()."""
+    @pytest.mark.parametrize(
+        ("service", "expected"),
+        [("fm-api", ("path",)), ("fm-worker", ())],
+    )
+    def test_only_the_api_exempts_the_request_path_from_scrubbing(
+        self, recorder, service, expected
+    ):
+        """ENG-1034: the exemption sits in the shared defaults, so the
+        process bootstrap and configure_agents() build the same config."""
         stub = recorder["use"]()
+        telemetry.init_telemetry(service)
 
-        assert telemetry.logfire_defaults(stub)["logfire_unscrubbed_attributes"] == (
-            "path",
-        )
+        defaults = telemetry.logfire_defaults(stub)
+
+        assert defaults["logfire_unscrubbed_attributes"] == expected
 
 
 class TestInstrumentationExtraGuard:
