@@ -1676,6 +1676,20 @@ class _FakeResult:
         return SimpleNamespace(input_tokens=10, output_tokens=5)
 
 
+class TestSummaryNeverGuessesGender:
+    """B7-45: the summary is shown as Molly's "live update" on the driver page,
+    and one read "…which allows him to access…" for a driver whose gender
+    nobody recorded — a pronoun guessed from the first name."""
+
+    @pytest.mark.parametrize(
+        "prompt_name", ["_SYSTEM_PROMPT", "_SUMMARY_ONLY_SYSTEM_PROMPT"]
+    )
+    def test_both_prompts_forbid_inferring_gender_from_a_name(self, prompt_name):
+        prompt = getattr(analysis_mod, prompt_name)
+        assert "they/them" in prompt
+        assert "never infer gender from a name" in prompt
+
+
 class TestAnalyseConversationSummaryOnly:
     """``analyse_conversation(tasks_enabled=False)`` uses the lean summary-only
     agent and never emits a task — this is where the token saving happens."""
