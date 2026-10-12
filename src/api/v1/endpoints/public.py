@@ -111,10 +111,13 @@ from src.services.esign_package_turns import (
     recipient_for_token,
     recipients_now_due,
 )
+from src.services.esign_storage_keys import (
+    is_readable_agreement_attachment,
+    safe_template_key,
+)
 from src.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import sanitize_filename
-from src.utils.s3_keys import names_other_carrier
 
 if TYPE_CHECKING:
     from fleetmule_core.services.docs.documents import (
@@ -2715,24 +2718,6 @@ def _strip_client_signature_dates(
         field_values.pop(key, None)
 
 
-def _template_pdf_key(template) -> str | None:
-    """The template's PDF key, or ``None`` when it names another carrier's object.
-
-    A carrier template's key came from a request body, and one stored before
-    the template routes checked it can name any object in the bucket; signing
-    would then serve that object to whoever holds the link.
-    """
-    key = template.s3_key
-    if (
-        key
-        and template.client_id is not None
-        and names_other_carrier(key, template.client_id)
-    ):
-        logger.warning("esign_template_foreign_s3_key", template_id=template.id)
-        return None
-    return key
-
-
 async def _generate_signed_document_pdf(
     template: "EsignTemplate",
     agreement: "EsignAgreement",
@@ -2771,14 +2756,15 @@ async def _generate_signed_document_pdf(
 
         # Download base PDF from S3 if template has s3_key
         base_pdf_bytes = None
-        if base_pdf_key := _template_pdf_key(template):
+        base_key = safe_template_key(template)
+        if base_key:
             from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
             base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 s3_svc.download_file,
-                base_pdf_key,
+                base_key,
             )
 
         # Generate overlaid PDF (fields + signature stamped on base PDF)
@@ -2892,16 +2878,18 @@ async def _generate_pdf_type_signed_document(
 
     s3_service = get_s3_service()
 
-    # Download original PDF from S3 (sync call, safe in executor context via run_in_executor)
-    original_pdf_key = _template_pdf_key(template)
-    original_pdf_bytes = (
-        await asyncio.get_running_loop().run_in_executor(
-            None,
-            s3_service.download_file,
-            original_pdf_key,
+    template_key = safe_template_key(template)
+    if template_key is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to generate document. The template PDF could not be retrieved.",
         )
-        if original_pdf_key
-        else None
+
+    # Download original PDF from S3 (sync call, safe in executor context via run_in_executor)
+    original_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
+        None,
+        s3_service.download_file,
+        template_key,
     )
     if not original_pdf_bytes:
         raise HTTPException(
@@ -3014,16 +3002,16 @@ async def get_esign_document(
     s3_service = get_s3_service()
     download_url = None
     preview_url = None
-    template_pdf_key = _template_pdf_key(template)
-    if template_pdf_key and s3_service.object_exists(template_pdf_key):
+    template_key = safe_template_key(template)
+    if template_key and s3_service.object_exists(template_key):
         download_url = s3_service.get_presigned_download_url(
-            object_name=template_pdf_key,
+            object_name=template_key,
             expiration=3600,
             filename=f"{template.name}.pdf",
         )
         # Inline preview URL (no Content-Disposition: attachment)
         preview_url = s3_service.get_presigned_download_url(
-            object_name=template_pdf_key,
+            object_name=template_key,
             expiration=3600,
         )
 
@@ -3032,7 +3020,14 @@ async def get_esign_document(
     if agreement.attachments:
         for att in agreement.attachments:
             att_s3_key = att.get("s3_key")
-            if names_other_carrier(att_s3_key, agreement.client_id):
+            if att_s3_key and not is_readable_agreement_attachment(
+                att_s3_key, agreement.client_id
+            ):
+                logger.warning(
+                    "esign_attachment_foreign_s3_key_skipped",
+                    client_id=agreement.client_id,
+                    source="signing_view",
+                )
                 continue
             if att_s3_key and s3_service.object_exists(att_s3_key):
                 att_url = s3_service.get_presigned_download_url(
@@ -3227,14 +3222,15 @@ async def preview_esign_pdf(
 
         # Download base PDF from S3 if template has s3_key
         base_pdf_bytes = None
-        if base_pdf_key := _template_pdf_key(template):
+        base_key = safe_template_key(template)
+        if base_key:
             from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
             base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 s3_svc.download_file,
-                base_pdf_key,
+                base_key,
             )
 
         try:
@@ -3886,7 +3882,7 @@ async def sign_esign_document(
             db.add(doc_artifact)
             await db.flush()
             signed_pdf_bytes = document_pdf_bytes
-        elif template and template.s3_key:
+        elif template and safe_template_key(template):
             # PDF-type template: merge original PDF + signatures page
             document_pdf_bytes = await _generate_pdf_type_signed_document(
                 template=template,
