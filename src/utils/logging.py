@@ -37,6 +37,37 @@ def strip_leading_icon(logger, log_method, event_dict):
     return event_dict
 
 
+class DropEventFilter(logging.Filter):
+    """Drop records whose structlog event name is in ``events``.
+
+    With ``wrap_for_formatter`` the record's ``msg`` is the event dict; plain
+    stdlib records carry a string, so both are matched.
+    """
+
+    def __init__(self, events: set[str]):
+        super().__init__()
+        self.events = frozenset(events)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.msg
+        if isinstance(msg, dict):
+            return msg.get("event") not in self.events
+        if isinstance(msg, str):
+            return not any(e in msg for e in self.events)
+        return True
+
+
+def silence_core_diagnostics():
+    """Keep fleetmule-core's per-entity ``missing_doc_type_mismatch`` INFO out
+    of exported logs (thousands a minute per scan, with driver names in it).
+
+    TODO: core should log this at debug; remove this filter when it does.
+    """
+    target = logging.getLogger("fleetmule_core.services.compliance_service")
+    if not any(isinstance(f, DropEventFilter) for f in target.filters):
+        target.addFilter(DropEventFilter({"missing_doc_type_mismatch"}))
+
+
 def setup_global_logging():
     log_level_str = settings.LOG_LEVEL.upper()
     numeric_level = getattr(logging, log_level_str, logging.INFO)
@@ -112,6 +143,7 @@ def setup_global_logging():
     # AccessLogMiddleware redacts the credentials in a path it logs; uvicorn and
     # slowapi log the same path again through loggers of their own.
     redact_library_paths()
+    silence_core_diagnostics()
 
     # ── File handlers (optional) ──
     if settings.LOG_FILE_ENABLED:
