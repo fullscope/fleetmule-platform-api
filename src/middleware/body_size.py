@@ -35,9 +35,10 @@ class BodySizeLimitMiddleware:
     A declared ``Content-Length`` over the limit is answered before the app
     runs. A body sent without one (chunked) is counted as it is read, and the
     read that crosses the limit raises out of ``receive``. Whatever reads the
-    body (a route, or the agent-policy middleware, which drains it outside
-    FastAPI's exception handling), the exception unwinds to here and the 413 is
-    sent directly, unless the response has already started.
+    body (a route, or the agent-policy and agent-input middlewares, which drain
+    it outside FastAPI's exception handling), the exception unwinds to here and
+    the 413 is sent directly, unless the response has already started. So it
+    must be added after every middleware that reads a body.
     """
 
     def __init__(self, app: ASGIApp, max_bytes: int) -> None:

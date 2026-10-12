@@ -260,6 +260,88 @@ class TestBodySizeLimit:
         assert resp.json() == {"detail": "Request body too large"}
         assert reached == []
 
+    @pytest.mark.asyncio
+    async def test_a_streamed_body_through_the_agent_input_check_is_a_413(
+        self, monkeypatch
+    ):
+        """The agent-input check drains a bot-key JSON body itself, like the
+        policy gate; the refusal must still be a 413 that the route never sees."""
+        from types import SimpleNamespace
+
+        from pydantic import SecretStr
+
+        from src.api.agent_action import agent_action
+        from src.middleware import agent_input
+
+        inner = FastAPI()
+        reached: list[int] = []
+
+        @inner.patch(
+            "/people/{person_id}",
+            openapi_extra=agent_action(
+                "update_driver", server_owned={"status": {"reason": "no"}}
+            ),
+        )
+        async def people(person_id: int) -> dict:
+            reached.append(person_id)
+            return {}
+
+        inner.add_middleware(agent_input.AgentInputMiddleware)
+        inner.add_middleware(BodySizeLimitMiddleware, max_bytes=10)
+
+        monkeypatch.setattr(
+            agent_input,
+            "get_settings",
+            lambda: SimpleNamespace(BOT_API_KEY=SecretStr("k")),
+        )
+        drained: list[bool] = []
+        real_read_body = agent_input._read_body
+
+        async def spy(receive):
+            drained.append(True)
+            return await real_read_body(receive)
+
+        monkeypatch.setattr(agent_input, "_read_body", spy)
+
+        async def chunks():
+            for _ in range(5):
+                yield b"x" * 5
+
+        async with AsyncClient(
+            transport=ASGITransport(app=inner), base_url="http://t"
+        ) as c:
+            resp = await c.patch(
+                "/people/1",
+                content=chunks(),
+                headers={"x-bot-api-key": "k", "content-type": "application/json"},
+            )
+
+        assert drained == [True]
+        assert resp.status_code == 413, resp.text
+        assert resp.json() == {"detail": "Request body too large"}
+        assert reached == []
+
+    def test_the_limit_wraps_every_middleware_that_reads_a_body(self):
+        """``user_middleware[0]`` is the outermost layer; a body reader added
+        after the limit would read past it uncounted."""
+        from src.main import app
+        from src.middleware.agent_input import AgentInputMiddleware
+
+        readers: list[type] = [AgentInputMiddleware]
+        try:
+            from src.middleware.agent_policy import AgentPolicyMiddleware
+        except ImportError:  # pragma: no cover - core without agent actions
+            pass
+        else:
+            readers.append(AgentPolicyMiddleware)
+
+        classes = [m.cls for m in app.user_middleware]
+        limit = classes.index(BodySizeLimitMiddleware)
+        present = [r for r in readers if r in classes]
+        assert AgentInputMiddleware in present
+        for reader in present:
+            assert classes.index(reader) > limit, reader.__name__
+
     def test_the_app_registers_the_limit_from_settings(self):
         from src.main import app
         from src.settings import settings
