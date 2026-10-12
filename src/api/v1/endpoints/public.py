@@ -545,6 +545,21 @@ def _build_app_response(driver, app):
     return res
 
 
+#: The consents the screening orders wait on — what candidate readiness
+#: (``fleetmule_core.services.candidate_readiness_service``) and the driver
+#: portal's submit read as "consents signed".
+_SCREENING_CONSENT_FIELDS = ("fcra_consent", "psp_consent", "drug_alcohol_consent")
+
+
+def _consents_are_signed(app) -> bool:
+    """The application carries a signature and the screening consents."""
+    return bool(
+        app.signature_name
+        and app.signature_name.strip()
+        and all(getattr(app, name) is True for name in _SCREENING_CONSENT_FIELDS)
+    )
+
+
 async def _persist_progress(driver, app, db: AsyncSession) -> None:
     """Recalculate application progress and persist it on the driver."""
     progress, _, _ = app.get_progress()
@@ -660,6 +675,25 @@ async def get_consent_values(
     }
 
 
+def _consent_values(driver: Driver, app) -> dict:
+    """What ``PATCH /apply/{token}/consents`` answers with."""
+    return {
+        "fcra_consent": app.fcra_consent,
+        "psp_consent": app.psp_consent,
+        "drug_alcohol_consent": app.drug_alcohol_consent,
+        "clearinghouse_consent": app.clearinghouse_consent,
+        "electronic_signature_consent": app.electronic_signature_consent,
+        "mvr_release_consent": app.mvr_release_consent,
+        "license_compliance_consent": app.license_compliance_consent,
+        "other_compensated_work_consent": app.other_compensated_work_consent,
+        "investigation_release_consent": app.investigation_release_consent,
+        "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
+        "sms_consent": app.sms_consent,
+        "signature_name": app.signature_name,
+        "phone": driver.phone or app.phone,
+    }
+
+
 @router.patch("/apply/{token}/consents")
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def patch_consents(
@@ -724,6 +758,11 @@ async def patch_consents(
         )
 
     for field, value in data.items():
+        # A null is a field left out, not an answer. Written through, it
+        # cleared a consent already given — the one thing the rule below
+        # exists to prevent — or blanked the signature.
+        if value is None:
+            continue
         if field in CONSENT_FIELDS and getattr(app, field) is True and value is False:
             continue  # irrevocable: True cannot go back to False
         setattr(app, field, value)
@@ -733,11 +772,17 @@ async def patch_consents(
     _was_consents_submitted = (
         driver.application_consent_status == ApplicationConsentStatus.submitted
     )
-    driver.application_consent_status = ApplicationConsentStatus.submitted
+    # "Submitted" tells the recruiter the consents are signed, notifies them
+    # and can advance the candidate's stage. It used to be set on any request
+    # that reached this line, an empty body included.
+    signed = _consents_are_signed(app)
+    if signed:
+        driver.application_consent_status = ApplicationConsentStatus.submitted
     await _persist_progress(driver, app, db)
+    newly_signed = signed and not _was_consents_submitted
 
     # --- Notification: Consents Completed (only on first submission) ---
-    if not _was_consents_submitted:
+    if newly_signed:
         try:
             from fleetmule_core.services.notification_service import (
                 notify_consents_completed,
@@ -756,7 +801,7 @@ async def patch_consents(
             )
 
     # Auto-advance stage after consent submitted (only on first submission)
-    if not _was_consents_submitted:
+    if newly_signed:
         try:
             from fleetmule_core.services import hiring_service as _hiring_service
 
@@ -945,21 +990,7 @@ async def patch_consents(
 
     background_tasks.add_task(_upload_consent_documents)
 
-    return {
-        "fcra_consent": app.fcra_consent,
-        "psp_consent": app.psp_consent,
-        "drug_alcohol_consent": app.drug_alcohol_consent,
-        "clearinghouse_consent": app.clearinghouse_consent,
-        "electronic_signature_consent": app.electronic_signature_consent,
-        "mvr_release_consent": app.mvr_release_consent,
-        "license_compliance_consent": app.license_compliance_consent,
-        "other_compensated_work_consent": app.other_compensated_work_consent,
-        "investigation_release_consent": app.investigation_release_consent,
-        "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
-        "sms_consent": app.sms_consent,
-        "signature_name": app.signature_name,
-        "phone": driver.phone or app.phone,
-    }
+    return _consent_values(driver, app)
 
 
 @router.patch("/apply/{token}/application")

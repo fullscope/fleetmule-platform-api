@@ -1,7 +1,14 @@
 from datetime import date, datetime
 from typing import Annotated, Any
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+)
 
 _SIGNATURE_DATA_MAX_LENGTH = 500_000
 _SIGNATURE_DATA_PREFIX = "data:image/"
@@ -308,8 +315,17 @@ class ConsentSubmission(BaseModel):
     sms_consent: bool | None = None
     signature_name: str | None = Field(default=None, max_length=255)
     signature_data: str | None = None
-    send_copy_email: str | None = None
+    #: Where the signed forms are emailed, SSN included — so an address, not
+    #: whatever string arrived.
+    send_copy_email: EmailStr | None = None
     phone: str | None = Field(default=None, max_length=20)
+
+    @field_validator("send_copy_email", mode="before")
+    @classmethod
+    def blank_copy_email_is_none(cls, v: object) -> object:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
     @field_validator("signature_data")
     @classmethod
