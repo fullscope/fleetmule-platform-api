@@ -58,7 +58,7 @@ class TestBuildCronPromptPrefix:
 class TestLooksInteractive:
     def test_a_report_of_a_proposal_waiting_for_approval_is_final(self):
         """The proposal is the report; a question in it does not make it junk."""
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         text = (
             "I asked to order an MVR for Jane Doe. It is waiting for approval "
@@ -67,7 +67,7 @@ class TestLooksInteractive:
         assert _looks_interactive(text) is False
 
     def test_the_taught_wording_counts_as_a_proposal_report(self):
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         text = (
             "The MVR order for Jane Doe is awaiting approval, so nothing has "
@@ -76,35 +76,35 @@ class TestLooksInteractive:
         assert _looks_interactive(text) is False
 
     def test_the_tag_alone_counts_as_a_proposal_report(self):
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         text = "[PENDING_APPROVAL:12] Order an MVR for candidate 5 — shall I wait?"
         assert _looks_interactive(text) is False
 
     def test_an_empty_answer_is_still_interactive_whatever_it_says(self):
         """The whitelist runs after the length check, not before it."""
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         assert _looks_interactive("waiting for approval") is True
 
     def test_empty_string_is_interactive(self):
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         assert _looks_interactive("") is True
 
     def test_very_short_output_is_interactive(self):
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         assert _looks_interactive("OK") is True
 
     def test_question_mark_ending_is_interactive(self):
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         text = "Which carrier would you like me to check for CDL expirations"
         assert _looks_interactive(text + "?") is True
 
     def test_would_you_like_phrase_is_interactive(self):
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         text = (
             "I found several expiring documents. Would you like me to list "
@@ -113,7 +113,7 @@ class TestLooksInteractive:
         assert _looks_interactive(text) is True
 
     def test_please_confirm_phrase_is_interactive(self):
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         text = (
             "I am about to archive 5 vehicles that appear unused. Please "
@@ -122,19 +122,19 @@ class TestLooksInteractive:
         assert _looks_interactive(text) is True
 
     def test_delegation_sentinel_is_interactive(self):
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         text = "[SUB_AGENT_NO_CLIENT:hiring] Cannot delegate without a client_id."
         assert _looks_interactive(text) is True
 
     def test_quota_sentinel_is_interactive(self):
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         text = "[SUB_AGENT_QUOTA:fleet] The Fleet agent hit its usage limit."
         assert _looks_interactive(text) is True
 
     def test_clean_report_is_not_interactive(self):
-        from src.workers.tasks.agent_runner import _looks_interactive
+        from src.workers.tasks.agent_digests import _looks_interactive
 
         text = (
             "Driver Status Report for Acme Trucking\n\n"
@@ -228,20 +228,3 @@ class TestZombieThresholdSharedWithAutomationRunner:
 
         assert _ZOMBIE_THRESHOLD_SECONDS is shared_threshold
         assert _ZOMBIE_THRESHOLD_SECONDS > 1800
-
-
-# ---------------------------------------------------------------------------
-# TestGeminiRetryConstants
-# ---------------------------------------------------------------------------
-
-
-class TestGeminiRetryConstants:
-    def test_max_retries_is_3(self):
-        from src.workers.tasks.agent_runner import _GEMINI_MAX_RETRIES
-
-        assert _GEMINI_MAX_RETRIES == 3
-
-    def test_backoff_base_is_3_seconds(self):
-        from src.workers.tasks.agent_runner import _GEMINI_BACKOFF_BASE
-
-        assert _GEMINI_BACKOFF_BASE == 3.0

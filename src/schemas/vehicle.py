@@ -115,3 +115,12 @@ class VehicleRead(SQLModel):
     equipment_types: list[str] | None = None
 
     current_driver: DriverRead | None = None
+
+
+class VehicleMoveRead(VehicleAssignmentRead):
+    """The new assignment, plus what ``replace_current`` ended to make room.
+
+    ``ended_assignments`` is additive: empty unless the request moved a driver.
+    """
+
+    ended_assignments: list[VehicleAssignmentRead] = Field(default_factory=list)

@@ -350,7 +350,9 @@ class TestTheModelCall:
         assert record["needs_review"] is True
         assert record["transcript"] == "Mashina buzildi"
         assert usage["input_tokens"] > 0
-        assert usage["model_spec"] == vt.TRANSCRIPTION_MODEL_SPEC
+        # The model that answered (here the stand-in names itself), no longer a
+        # constant: after a fallback the configured model is the wrong one.
+        assert usage["model_spec"] == "test:test"
 
         audio = [
             item
