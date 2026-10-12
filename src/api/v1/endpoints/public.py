@@ -196,6 +196,21 @@ class ConsentType(StrEnum):
 # ──────────────────────────────────────────────
 
 
+async def _require_live_carrier(db: AsyncSession, driver: Driver) -> None:
+    """410 when the record's carrier has been archived or deleted.
+
+    The per-candidate links — consent requests, document requests — belong to
+    a carrier, and leaving the platform closes none of them: a driver could
+    still sign consents and upload documents into a tenant nobody opens. Same
+    rule as the carrier's own apply link (``_get_carrier_by_public_token``).
+    """
+    deleted_at = (
+        await db.exec(select(Carrier.deleted_at).where(Carrier.id == driver.client_id))
+    ).first()
+    if deleted_at is not None:
+        raise HTTPException(status_code=410, detail="This link is no longer available.")
+
+
 async def _get_carrier_by_public_token(db: AsyncSession, carrier_token: str) -> Carrier:
     """Look up a live carrier by its public_application_token.
 
@@ -306,6 +321,7 @@ async def get_application(
     # Only block if driver is truly invalid
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -358,6 +374,7 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
 
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -724,6 +741,7 @@ async def get_consent_info(
 
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
+    await _require_live_carrier(db, driver)
     _require_consent_request_standing(driver)
 
     # Check token expiry
@@ -765,6 +783,7 @@ async def get_consent_values(
 
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
+    await _require_live_carrier(db, driver)
     _require_consent_request_standing(driver)
 
     # Check token expiry
@@ -850,6 +869,7 @@ async def patch_consents(
 
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
+    await _require_live_carrier(db, driver)
     _require_consent_request_standing(driver)
 
     # Check token expiry
@@ -4346,6 +4366,7 @@ async def chat_with_agent(
 
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -4441,6 +4462,7 @@ async def link_telegram_account(
 
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -4491,6 +4513,7 @@ async def export_public_consent_pdf(
 
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -4739,6 +4762,7 @@ async def get_document_request(
         raise HTTPException(status_code=404, detail="Application not found")
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
     if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 

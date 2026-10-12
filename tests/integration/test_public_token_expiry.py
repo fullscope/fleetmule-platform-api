@@ -274,3 +274,69 @@ class TestAnArchivedRecordsLinkIsClosed:
 
         await db.refresh(driver)
         assert driver.application_consent_status is None
+
+
+class TestALinkOfACarrierThatLeftIsClosed:
+    """ENG-1110: a consent or upload link does not outlive its carrier."""
+
+    async def _candidate(self, db: AsyncSession, *, left: str | None) -> Driver:
+        now = _naive_utc_now()
+        carrier = Client(
+            name="Gone Carrier Co",
+            usdot_number="9990005",
+            driver_count=1,
+            vehicle_count=0,
+            deleted_at=now if left else None,
+            archived_at=now if left == "archived" else None,
+        )
+        await carrier.save(db)
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Still",
+            last_name="Applying",
+            status=DriverStatus.screening,
+            application_token_expires_at=now + timedelta(days=20),
+            application_consent_last_sent_at=now - timedelta(hours=1),
+            application_link_last_sent_at=now - timedelta(hours=1),
+        )
+        await driver.save(db)
+        return driver
+
+    @pytest.mark.parametrize("left", ["archived", "deleted"])
+    @pytest.mark.parametrize(
+        ("method", "suffix", "kwargs"),
+        [*_TOKEN_ROUTES, ("get", "/documents/request", {})],
+        ids=[
+            *(f"{m.upper()} {s or '/'}" for m, s, _ in _TOKEN_ROUTES),
+            "GET /documents/request",
+        ],
+    )
+    async def test_every_token_route_answers_410(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        method: str,
+        suffix: str,
+        kwargs: dict,
+        left: str,
+    ):
+        driver = await self._candidate(db, left=left)
+
+        response = await client.request(
+            method,
+            f"/api/v1/public/apply/{driver.application_token}{suffix}",
+            **kwargs,
+        )
+
+        assert response.status_code == 410, response.text
+
+    async def test_a_live_carriers_link_still_opens(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        driver = await self._candidate(db, left=None)
+
+        response = await client.get(
+            f"/api/v1/public/apply/{driver.application_token}/consents"
+        )
+
+        assert response.status_code == 200, response.text
