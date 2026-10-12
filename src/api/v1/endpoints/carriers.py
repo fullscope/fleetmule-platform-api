@@ -20,7 +20,10 @@ from fastapi import (
     Query,
     status,
 )
-from fleetmule_core.constants.required_documents import new_carrier_settings
+from fleetmule_core.constants.required_documents import (
+    get_configured_required_documents,
+    new_carrier_settings,
+)
 from fleetmule_core.exceptions import Conflict
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import (
@@ -71,7 +74,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import col, select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     CarrierDep,
@@ -167,6 +170,28 @@ def _resolve_telegram_bot_settings(raw: dict) -> dict:
         block = raw.get("telegram_bot")
         return dict(block) if isinstance(block, dict) else {}
     return dict(resolve_telegram_bot_settings(raw))
+
+
+def _merge_candidate_list(
+    settings: dict, lists: dict, candidate: list[str] | None
+) -> None:
+    """Fold a deprecated ``candidate`` list into ``driver`` in *lists*.
+
+    A candidate is a driver (ENG-947), so there is one list for both. A client
+    built when there were two sends both: an addition to each, a removal from
+    each. Merging what it sent for candidates into the driver list it sent —
+    or, when it sent none, the carrier's current one — keeps either edit. A
+    ``candidate`` key left in storage from before the migration goes too.
+    """
+    lists.pop("candidate", None)
+    if not candidate:
+        return
+    driver = lists.get("driver")
+    if driver is None:
+        driver = get_configured_required_documents(
+            {**settings, "required_documents": lists}
+        )["driver"]
+    lists["driver"] = [*driver, *(d for d in candidate if d not in driver)]
 
 
 def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
@@ -351,6 +376,13 @@ async def _build_carrier_read_bulk(
     response_model=FleetPage[CarrierRead],
     tags=["agent:settings", "agent:hiring"],
     operation_id="list_carriers",
+    openapi_extra=agent_brief(
+        "Lists carriers the user belongs to (USDOT/MC, counts). Membership is not access from every chat: a Telegram DM reaches only carriers that allowed it.",
+        params={
+            "search": "Case-insensitive text matched against the carrier name or USDOT number.",
+            "size": "Rows per page, 1-100 (default 50). Ask for the next page with page.",
+        },
+    ),
 )
 async def list_carriers(
     db: AsyncSessionDep,
@@ -576,6 +608,10 @@ async def create_carrier(
     response_model=CarrierRead,
     tags=["agent:settings"],
     operation_id="get_carrier",
+    openapi_extra=agent_brief(
+        "Returns one carrier's company profile: name, USDOT/MC, address, authority status, owner, active counts and raw settings. Typed settings: get_carrier_settings.",
+        params={"carrier_id": "Id of the carrier (the current carrier)."},
+    ),
 )
 async def get_carrier(
     db: AsyncSessionDep,
@@ -601,7 +637,24 @@ async def get_carrier(
     dependencies=[Depends(require_carrier_permission("carriers.edit"))],
     tags=["agent:settings"],
     operation_id="update_carrier",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Edits the carrier-wide company profile (name, USDOT/MC, address, phone, authority status) for everyone; sends nothing. Settings blocks: update_carrier_settings.",
+        params={
+            "carrier_id": "Id of the carrier (the current carrier).",
+            "name": "Company legal or trade name.",
+            "usdot_number": "USDOT number, digits only. Changing it repoints this carrier's FMCSA lookups; it must be unique.",
+            "mc_number": "Motor carrier (MC) docket number, e.g. 'MC123456'.",
+            "address": "Street address of the carrier's main office.",
+            "city": "City of the main office.",
+            "state": "State of the main office, two-letter code, e.g. 'TX'.",
+            "zip_code": "ZIP code of the main office.",
+            "phone": "Main office phone number, up to 32 characters.",
+            "authority_status": "Operating authority status: active, pending or inactive.",
+            "driver_count": "Declared number of drivers on the carrier profile; not the live active count.",
+            "vehicle_count": "Declared number of vehicles on the carrier profile; not the live active count.",
+        },
+    ),
 )
 async def update_carrier(
     db: AsyncSessionDep,
@@ -948,6 +1001,9 @@ async def _teardown_billing_on_delete(
     "/hiring/pipeline-defaults",
     tags=["agent:settings"],
     operation_id="get_pipeline_defaults",
+    openapi_extra=agent_brief(
+        "Returns the platform's default hiring pipeline steps (id, label, enabled, order), not this carrier's own. Carrier's pipeline: get_carrier_settings."
+    ),
 )
 async def get_pipeline_defaults(current_user: CurrentUser) -> Any:
     """Return the platform default hiring pipeline step configuration.
@@ -983,6 +1039,10 @@ async def get_pipeline_defaults(current_user: CurrentUser) -> Any:
     dependencies=[Depends(require_carrier_permission("settings.view"))],
     tags=["agent:settings"],
     operation_id="get_carrier_settings",
+    openapi_extra=agent_brief(
+        "Returns this carrier's carrier-wide settings: required documents, hiring pipeline, screening vendors, score weights, Molly, chains. Profile: get_carrier.",
+        params={"carrier_id": "Id of the carrier (the current carrier)."},
+    ),
 )
 async def get_carrier_settings(
     db: AsyncSessionDep,
@@ -999,7 +1059,23 @@ async def get_carrier_settings(
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     tags=["agent:settings"],
     operation_id="update_carrier_settings",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Changes carrier-wide settings for every member; only blocks sent change. Chains can text drivers and permit_auto_enroll spends money. Confirm first.",
+        params={
+            "carrier_id": "Id of the carrier (the current carrier).",
+            "required_documents": "Required document types per entity: keys driver, candidate, vehicle, truck, trailer, global_driver, global_vehicle, carrier, each a list of document type names. Only the keys sent replace their list; null resets all to defaults.",
+            "telegram_bot": "Telegram bot behaviour: {read_all_messages: bool}. true (default) lets Molly read every message in connected groups; false only messages addressed to her.",
+            "hiring_pipeline": "Hiring pipeline: {steps: [{id, enabled, position}], enforce_order: bool, auto_advance: {enabled, rules}}. Replaces the whole block. Step ids: cdl_review, clearinghouse, psp, mvr, background, drug_test, contracts, orientation, road_test, insurance_notification; positions unique. null resets to default.",
+            "hiring_requirements": "The carrier's written criteria the AI review applies to each hiring step: {step_id: text up to 5000 characters}. Step ids: cdl_review, mvr, clearinghouse, psp, insurance_notification. Replaces the whole block; null clears it.",
+            "insurance_notification": "Insurance-agent notice for candidates: {trigger_point: after_mvr|after_cdl, requirement_level: required|optional|disabled, auto_send: bool, include_mvr_report: bool, include_cdl_info: bool, custom_message}. Replaces the block. auto_send emails the insurer without asking.",
+            "driver_score_weights": "Driver score weighting: {samsara_weight, mvr_weight, psp_weight, roadside_weight}, integers 0-100 that must add up to 100 (default 60/10/10/20). Replaces the block.",
+            "default_providers": "Default screening vendor per service; only keys sent change. mvr: tazworks, quest, accusource, starpoint or disabled. drug_test: medstop, quest, accusource, i3screen or disabled. disabled stops ordering that service.",
+            "assistant": "Molly behaviour for the whole carrier; only keys sent change: alert_nudge_enabled (reply ends with an alert heads-up), proactive_followups_enabled (Molly may message people unprompted), event_agents_enabled.",
+            "winter_chains": "Winter-chain compliance: {enabled, applies_to: [tractor|trailer], pre_season_lead_days 0-120, states: [{state, start_month, start_day, end_month, end_day}], notify_staff, notify_drivers}. Replaces the block; notify_drivers texts or emails drivers.",
+            "permit_auto_enroll": "Permit auto-enrollment: {enabled: bool (default false), notify_roles: [carrier_owner|carrier_admin|fleet_manager], min_missing: 1-1000}. enabled=true enrols missing units at portals that charge per unit. Replaces the block; null clears it.",
+        },
+    ),
 )
 async def update_carrier_settings(
     db: AsyncSessionDep,
@@ -1008,6 +1084,11 @@ async def update_carrier_settings(
     settings_in: ClientSettingsUpdate,
 ) -> Any:
     """Update carrier settings (partial merge)."""
+    # Re-read under a row lock: the merge below is read-modify-write of the whole
+    # JSON blob, so two overlapping PATCHes (UI + Molly, two tabs) would each
+    # write back a copy that lacks the other's keys and silently revert them
+    # (e.g. ``assistant.alert_nudge_enabled``).
+    await db.refresh(carrier, with_for_update=True)
     current_settings = dict(carrier.settings or {})
     update_data = settings_in.model_dump(exclude_unset=True)
 
@@ -1020,6 +1101,13 @@ async def update_carrier_settings(
             for entity_type, doc_list in rd_update.items():
                 if doc_list is not None:
                     existing_rd[entity_type] = doc_list
+            _merge_candidate_list(
+                current_settings,
+                existing_rd,
+                settings_in.required_documents.candidate
+                if settings_in.required_documents is not None
+                else None,
+            )
             current_settings["required_documents"] = existing_rd
 
     if "telegram_bot" in update_data:
@@ -1166,7 +1254,11 @@ async def update_carrier_settings(
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     tags=["agent:settings"],
     operation_id="reset_required_documents",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Resets this carrier's required-document lists to platform defaults (carrier-wide setting); custom lists are lost. One list: update_carrier_settings.",
+        params={"carrier_id": "Id of the carrier (the current carrier)."},
+    ),
 )
 async def reset_required_documents(
     db: AsyncSessionDep,
@@ -1193,6 +1285,10 @@ async def reset_required_documents(
     dependencies=[Depends(require_carrier_permission("users.view"))],
     tags=["agent:settings"],
     operation_id="list_members",
+    openapi_extra=agent_brief(
+        "Lists this carrier's members with their carrier roles and whether their Telegram link works. Paged user records for pickers: list_carrier_members.",
+        params={"carrier_id": "Id of the carrier (the current carrier)."},
+    ),
 )
 async def list_members(
     db: AsyncSessionDep,
@@ -1547,6 +1643,10 @@ def _derive_category(key: str) -> str:
     dependencies=[Depends(require_carrier_permission("users.view"))],
     tags=["agent:settings"],
     operation_id="list_roles",
+    openapi_extra=agent_brief(
+        "Lists this carrier's roles, built-in and custom, with each one's permission keys. Carrier-wide. Keys available: list_permissions_catalog.",
+        params={"carrier_id": "Id of the carrier (the current carrier)."},
+    ),
 )
 async def list_roles(
     db: AsyncSessionDep,
@@ -1578,6 +1678,10 @@ async def list_roles(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="list_permissions_catalog",
+    openapi_extra=agent_brief(
+        "Lists every permission key a custom role can hold, with description and category. Needed for create_role and update_role; needs roles.manage.",
+        params={"carrier_id": "Id of the carrier (the current carrier)."},
+    ),
 )
 async def list_permissions_catalog(
     db: AsyncSessionDep,
@@ -1632,7 +1736,16 @@ async def _refuse_keys_beyond_actor(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="create_role",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Creates a custom carrier-wide role with the given permissions; assigned to nobody yet. Name clash gives 409. Undo: delete_role. Confirm permissions first.",
+        params={
+            "carrier_id": "Id of the carrier (the current carrier).",
+            "name": "Role name; must not match a built-in or existing custom role.",
+            "description": "What the role is for, free text.",
+            "permission_keys": "Permission keys the role grants; keys from list_permissions_catalog, e.g. 'drivers.read'. Unknown keys are refused.",
+        },
+    ),
 )
 async def create_role(
     db: AsyncSessionDep,
@@ -1705,7 +1818,16 @@ async def create_role(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="update_role",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Changes a custom role's description and permission set; everyone holding it gains or loses access at once. Built-in roles refuse. Carrier-wide. Confirm first.",
+        params={
+            "carrier_id": "Id of the carrier (the current carrier).",
+            "role_id": "Id of the custom role; find it with list_roles.",
+            "description": "New description of the role; replaces the old text.",
+            "permission_keys": "The full permission set the role should have afterwards (replaces, does not add); keys from list_permissions_catalog.",
+        },
+    ),
 )
 async def update_role(
     db: AsyncSessionDep,
@@ -1717,10 +1839,24 @@ async def update_role(
     """Update the description and/or permission set of a custom role.
 
     Returns 403 if the role is built-in or belongs to a different carrier, or
-    a key is one the caller does not hold themselves; 404 if the role does
-    not exist; 422 on unknown permission keys.
+    a key being *added* is one the caller does not hold themselves (keys the
+    role already carries stay, so a description edit is never refused); 404 if
+    the role does not exist; 422 on unknown permission keys.
     """
-    await _refuse_keys_beyond_actor(db, current_user, carrier_id, data.permission_keys)
+    existing = next(
+        (
+            set(keys)
+            for r, keys in await list_carrier_roles(db, carrier_id)
+            if r.id == role_id
+        ),
+        set(),
+    )
+    await _refuse_keys_beyond_actor(
+        db,
+        current_user,
+        carrier_id,
+        [k for k in data.permission_keys if k not in existing],
+    )
     try:
         role = await update_custom_carrier_role(
             db,
@@ -1777,7 +1913,14 @@ async def update_role(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="delete_role",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="PERMANENTLY deletes a custom carrier-wide role (refused for built-in roles or one with members). No undo. Confirm with the user first.",
+        params={
+            "carrier_id": "Id of the carrier whose role it is (the current carrier).",
+            "role_id": "Id of the custom role; list_roles.",
+        },
+    ),
 )
 async def delete_role(
     db: AsyncSessionDep,

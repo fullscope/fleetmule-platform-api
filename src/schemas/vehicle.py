@@ -35,6 +35,9 @@ class VehicleListItem(SQLModel):
     model: str | None = None
     status: VehicleStatus
     odometer_miles: int | None = None
+    # The list's Plate column reads these; without them every row is blank.
+    license_plate: str | None = None
+    license_plate_state: str | None = None
     # On the list and not only VehicleRead: the list is what ``search`` and
     # ``has_notes`` answer, and a row that matched on its note without
     # carrying it gives the caller no way to see why it came back.
@@ -112,3 +115,12 @@ class VehicleRead(SQLModel):
     equipment_types: list[str] | None = None
 
     current_driver: DriverRead | None = None
+
+
+class VehicleMoveRead(VehicleAssignmentRead):
+    """The new assignment, plus what ``replace_current`` ended to make room.
+
+    ``ended_assignments`` is additive: empty unless the request moved a driver.
+    """
+
+    ended_assignments: list[VehicleAssignmentRead] = Field(default_factory=list)

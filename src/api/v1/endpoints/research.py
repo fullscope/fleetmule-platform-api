@@ -5,6 +5,7 @@ import structlog
 from fastapi import APIRouter, HTTPException
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 
+from src.api.agent_action import agent_brief
 from src.api.deps import CurrentUser
 from src.schemas.research import CarrierDossier
 from src.utils.fmcsa_errors import redact_webkey
@@ -46,6 +47,13 @@ def _log_fmcsa_failure(event: str, exc: Exception, **extra: Any) -> None:
     response_model=CarrierDossier,
     tags=["agent:compliance"],
     operation_id="research_carrier_by_dot",
+    openapi_extra=agent_brief(
+        "Looks up any motor carrier in the public FMCSA registry by DOT or MC number: status, fleet, safety stats, contact. Send one. By name: research_carriers_by_name.",
+        params={
+            "dot": "USDOT number, digits only, e.g. '1234567'. Used when both are sent.",
+            "mc": "MC (docket) number, digits only, e.g. '123456'. Used only when dot is omitted.",
+        },
+    ),
 )
 async def get_carrier(
     current_user: CurrentUser, dot: str | None = None, mc: str | None = None
@@ -76,6 +84,12 @@ async def get_carrier(
     response_model=list[CarrierDossier],
     tags=["agent:compliance"],
     operation_id="research_carriers_by_name",
+    openapi_extra=agent_brief(
+        "Searches the public FMCSA registry for motor carriers by company name; returns possible matches with DOT numbers. To pin one down use research_carrier_by_dot.",
+        params={
+            "name": "Company name or part of it, e.g. 'Acme Trucking'.",
+        },
+    ),
 )
 async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
     """
@@ -126,6 +140,12 @@ async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
     response_model=Any,
     tags=["agent:compliance"],
     operation_id="research_carrier_basics",
+    openapi_extra=agent_brief(
+        "Public FMCSA SMS BASIC scores for ANY carrier by DOT number. For this carrier's own scores and totals use get_basic_scores.",
+        params={
+            "dot": "USDOT number of the carrier to look up, digits only, e.g. '1234567'.",
+        },
+    ),
 )
 async def get_carrier_basics(current_user: CurrentUser, dot: str) -> Any:
     """

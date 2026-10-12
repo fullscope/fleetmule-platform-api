@@ -19,6 +19,7 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.email_oauth import EmailOAuthReconnectRequired
 from src.services.unifiedchat_service.inbox_channels import (
     MAILBOX_TRANSPORT_GMAIL_API,
     MAILBOX_TRANSPORT_GRAPH_API,
@@ -200,6 +201,8 @@ class SendEmailService:
             )
         except HTTPException:
             raise
+        except EmailOAuthReconnectRequired as exc:
+            raise self._reconnect_required(exc) from None
         except Exception:
             logger.exception(
                 "email_send_failed",
@@ -325,6 +328,8 @@ class SendEmailService:
             )
         except HTTPException:
             raise
+        except EmailOAuthReconnectRequired as exc:
+            raise self._reconnect_required(exc) from None
         except Exception:
             logger.exception(
                 "email_file_send_failed",
@@ -392,6 +397,31 @@ class SendEmailService:
             file_count=len(files),
         )
         return message
+
+    def _reconnect_required(self, exc: EmailOAuthReconnectRequired) -> HTTPException:
+        """Build the 502 for a mailbox whose OAuth grant is gone.
+
+        Spelled out rather than folded into "Failed to send email" because a
+        retry can never fix it — every send fails until someone reconnects the
+        mailbox. Compliance sends store this detail on the failed notice, so it
+        is what the recruiter sees next to the recipient that didn't get it.
+        """
+        logger.warning(
+            "email_send_mailbox_reconnect_required",
+            conversation_id=self.conversation.id,
+            inbox_id=self.transport_inbox.id,
+            error=str(exc),
+        )
+        mailbox = (
+            f"The {self.transport_inbox.email} mailbox"
+            if self.transport_inbox.email
+            else "This mailbox"
+        )
+        return HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"{mailbox} needs to be reconnected — its sign-in was revoked or "
+            "has expired. Reconnect it under Settings → Inbox.",
+        )
 
     def _use_own_mailbox(self) -> bool:
         """Return True when this inbox sends from the carrier's own mailbox.

@@ -14,7 +14,7 @@ from fleetmule_core.services import safety_event_service
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import and_, select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.endpoints.integrations import _get_integration
 from src.deps.rbac import require_carrier_permission
@@ -33,6 +33,12 @@ logger = structlog.get_logger(__name__)
     response_model=list[DriverMappingRead],
     dependencies=[Depends(require_carrier_permission("integrations.view"))],
     operation_id="list_driver_mappings",
+    openapi_extra=agent_brief(
+        "Lists the links between this integration's telematics drivers and Fleetmule drivers. Read-only. To match unlinked ones use auto_match_drivers.",
+        params={
+            "integration_id": "Id of the telematics integration (Samsara, Motive, ...); find it with list_integrations.",
+        },
+    ),
 )
 async def list_driver_mappings(
     db: AsyncSessionDep,
@@ -57,7 +63,16 @@ async def list_driver_mappings(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     operation_id="create_driver_mapping",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Manually links one telematics driver to a Fleetmule driver so their safety events attach to them. Sends nothing; delete_driver_mapping undoes it.",
+        params={
+            "integration_id": "Id of the telematics integration (Samsara, Motive, ...); find it with list_integrations.",
+            "driver_id": "Id of the Fleetmule driver (not a candidate) who owns this telematics driver; find it with list_drivers.",
+            "external_driver_id": "The driver's id inside the telematics system (Samsara or Motive), as text. Must not already be mapped on this integration (409).",
+            "external_driver_name": "The driver's name as the telematics system shows it. Optional, for display only.",
+        },
+    ),
 )
 async def create_driver_mapping(
     db: AsyncSessionDep,
@@ -114,7 +129,14 @@ async def create_driver_mapping(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     operation_id="delete_driver_mapping",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Deletes the link between a telematics driver and a Fleetmule driver; that driver's data stops matching. Re-create to undo.",
+        params={
+            "integration_id": "Id of the integration; list_integrations.",
+            "mapping_id": "Id of the driver mapping on that integration.",
+        },
+    ),
 )
 async def delete_driver_mapping(
     db: AsyncSessionDep,
@@ -155,7 +177,13 @@ async def delete_driver_mapping(
     response_model=AutoMatchResult,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     operation_id="auto_match_drivers",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Pulls the telematics driver list and links drivers to Fleetmule drivers by license number or name; back-fills their past events. Sends nothing.",
+        params={
+            "integration_id": "Id of the telematics integration (Samsara, Motive, ...); find it with list_integrations.",
+        },
+    ),
 )
 async def auto_match_drivers(
     db: AsyncSessionDep,

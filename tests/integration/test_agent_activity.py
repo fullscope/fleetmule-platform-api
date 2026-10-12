@@ -515,10 +515,11 @@ class TestWhoMayRead:
 
 class TestFilters:
     @pytest.mark.asyncio
-    async def test_a_person_is_found_under_the_name_the_page_asks_by(
+    async def test_a_candidate_page_asking_by_the_old_name_finds_the_driver(
         self, client: AsyncClient, db: AsyncSession
     ):
-        """Hiring filed the task as a candidate; a driver route filed the action."""
+        """A person is filed as ``driver`` whatever their status (ENG-947), and
+        ``candidate`` is still accepted when asking."""
         carrier = await _carrier(db, "AV300001")
         owner = await _member(db, carrier, "carrier_owner", "owner-av31@av.test")
         about_them = await _action(
@@ -530,7 +531,7 @@ class TestFilters:
             entity_id=31,
         )
         task_about_them = await _ai_task(
-            db, carrier, linked_entity_type="candidate", linked_entity_id=31
+            db, carrier, linked_entity_type="driver", linked_entity_id=31
         )
         await _action(
             db,

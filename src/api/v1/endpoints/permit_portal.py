@@ -41,7 +41,7 @@ from fleetmule_core.services.permit_enrollment_service import (
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -109,6 +109,9 @@ _PORTAL_REQUIRED_FIELDS: dict[str, list[str]] = {
     response_model=list[PortalInfoRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="list_portals",
+    openapi_extra=agent_brief(
+        "Lists every supported state permit portal with its capabilities, cost model (free/fixed/variable) and renewal term. Per-carrier setup is list_permit_configs."
+    ),
     tags=["agent:fleet"],
 )
 async def list_portals(current_user: CurrentUser) -> Any:
@@ -132,6 +135,12 @@ async def list_portals(current_user: CurrentUser) -> Any:
     response_model=PortalInfoRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_portal_capabilities",
+    openapi_extra=agent_brief(
+        "One portal's capabilities, access mode, cost model and renewal term. Check before ordering or cancelling to learn what it supports and whether it costs money.",
+        params={
+            "permit_type": "State portal: oregon, new_mexico, new_york, kentucky, california_ctc, lease_agreement or irp."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def get_portal_capabilities(
@@ -165,6 +174,9 @@ async def get_portal_capabilities(
     response_model=list[CarrierPermitConfigRead],
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="list_permit_configs",
+    openapi_extra=agent_brief(
+        "Lists the carrier's saved state-portal setups: linked login id, active, verified, auto-sync and last sync result. Shows no passwords. Needs permits.credentials."
+    ),
     tags=["agent:fleet"],
 )
 async def list_permit_configs(
@@ -183,6 +195,9 @@ async def list_permit_configs(
     response_model=AssignedPermitCardRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_assigned_permit_card",
+    openapi_extra=agent_brief(
+        "Shows which payment card (label and last four only) this carrier's permit fees are charged to, and whether it is the owner's fallback card."
+    ),
     tags=["agent:fleet"],
 )
 async def get_assigned_permit_card(
@@ -216,7 +231,18 @@ async def get_assigned_permit_card(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="create_permit_config",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Connects the carrier to one state portal (login link, auto-sync). One per state, 409 if it exists. Costs and sends nothing; test with verify_portal_credentials.",
+        params={
+            "permit_type": "State portal to connect: kentucky, oregon, new_mexico, new_york or california_ctc. One config per state.",
+            "credential_id": "Id of the saved portal login (Settings > Credentials) to use for this state. Null leaves it unlinked.",
+            "config_data": "Portal-specific options as a JSON object. Leave {} unless the user gives portal options.",
+            "is_active": "Whether the portal is in use; portal calls need an active config. Default true.",
+            "auto_sync": "Whether inventory is synced from the portal on a schedule. Default false.",
+            "sync_interval_minutes": "Minutes between automatic syncs when auto_sync is on. Default 60.",
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def create_permit_config(
@@ -311,7 +337,18 @@ async def create_permit_config(
     response_model=CarrierPermitConfigRead,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="update_permit_config",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Edits a state-portal setup (login link, active, auto-sync, interval). Changing credential_id marks it unverified. Never touches the portal; no delete tool.",
+        params={
+            "config_id": "Id of the portal config; find it with list_permit_configs.",
+            "credential_id": "Id of the saved portal login (Settings > Credentials) to use. Changing it resets verified to false; re-run verify_portal_credentials.",
+            "config_data": "Portal-specific options as a JSON object; replaces the stored object.",
+            "is_active": "Whether the portal is in use; portal calls need an active config.",
+            "auto_sync": "Whether inventory is synced from the portal on a schedule.",
+            "sync_interval_minutes": "Minutes between automatic syncs when auto_sync is on.",
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def update_permit_config(
@@ -418,7 +455,13 @@ async def delete_permit_config(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="trigger_sync",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Starts a background reconcile of one state portal's vehicle list into our permit records. Free. 404 where unsupported; then use start_inventory_fetch.",
+        params={
+            "permit_type": "State portal to sync: kentucky or california_ctc (the only ones that support it). Defaults to kentucky when omitted, so always pass the state."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def trigger_sync(
@@ -477,6 +520,12 @@ async def trigger_sync(
     responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_portal_inventory",
+    openapi_extra=agent_brief(
+        "Reads the LIVE vehicle list from a state portal; browser portals answer 202 with a task_id for get_permit_task_status. Saved copy: get_inventory_snapshot.",
+        params={
+            "permit_type": "State portal: oregon, new_mexico, new_york, kentucky or california_ctc. Defaults to kentucky when omitted, so always pass the state the user means."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def get_portal_inventory(
@@ -574,7 +623,14 @@ async def get_portal_inventory(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="start_inventory_fetch",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Starts a background pull of every vehicle and permit document from one state portal into the saved snapshot. Free. 409 if running; 429 within 10 min of last.",
+        params={
+            "permit_type": "State portal: oregon, new_mexico, new_york, kentucky or california_ctc. Defaults to kentucky when omitted, so always pass the state the user means.",
+            "notify_on_complete": "Raise an in-app alert for the requester when the run finishes. Default false.",
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def start_inventory_fetch(
@@ -658,6 +714,12 @@ async def start_inventory_fetch(
     response_model=PermitInventoryFetchRead | None,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_latest_inventory_fetch",
+    openapi_extra=agent_brief(
+        "Status and counts of the newest inventory fetch for a portal; null if never run. A specific run: get_inventory_fetch. Saved units: get_inventory_snapshot.",
+        params={
+            "permit_type": "State portal: oregon, new_mexico, new_york, kentucky or california_ctc. Defaults to kentucky when omitted, so always pass the state the user means."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def get_latest_inventory_fetch(
@@ -684,6 +746,12 @@ async def get_latest_inventory_fetch(
     response_model=PermitInventoryFetchRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_inventory_fetch",
+    openapi_extra=agent_brief(
+        "Status, progress and counts of one inventory fetch run by id, to poll after start_inventory_fetch. Newest run without the id: get_latest_inventory_fetch.",
+        params={
+            "fetch_id": "Id of the fetch run, from start_inventory_fetch or get_latest_inventory_fetch."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def get_inventory_fetch(
@@ -706,7 +774,13 @@ async def get_inventory_fetch(
     response_model=PermitInventoryFetchRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="cancel_inventory_fetch",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Stops a queued or running inventory fetch at once (marked cancelled). Nothing is billed; start_inventory_fetch runs it again. No effect on a finished run.",
+        params={
+            "fetch_id": "Id of the fetch run to stop, from start_inventory_fetch or get_latest_inventory_fetch."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def cancel_inventory_fetch(
@@ -794,6 +868,12 @@ async def cancel_inventory_fetch(
     response_model=PermitInventorySnapshotRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_inventory_snapshot",
+    openapi_extra=agent_brief(
+        "Reads the SAVED result of the last inventory fetch: portal units (unmatched first), their fleet match, tractors missing. Live: get_portal_inventory.",
+        params={
+            "permit_type": "State portal: oregon, new_mexico, new_york, kentucky or california_ctc. Defaults to kentucky when omitted, so always pass the state the user means."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def get_inventory_snapshot(
@@ -917,7 +997,18 @@ async def get_inventory_snapshot(
     "/portal/add-vehicle",
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="add_vehicle_to_portal",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Enrols a vehicle with a state portal; PAID where the state charges (NM $10/yr, NY $1.50, CA varies; KY, OR free). Confirm. Cancel: remove_vehicle_from_portal.",
+        params={
+            "permit_type": "State portal: oregon, new_mexico, new_york, kentucky or california_ctc. Defaults to kentucky when omitted, so always pass the state the user means.",
+            "vehicle_id": "Id of the fleet vehicle to enrol (needs a VIN); find it with list_vehicles.",
+            "unit_number": "Unit number to send the portal; defaults to the vehicle's own.",
+            "plate_number": "License plate number to register, e.g. 'ABC1234'. Give it when the user has it; the vehicle record's plate is not used.",
+            "registered_state": "Two-letter state the plate is registered in, e.g. 'TX'; defaults to the vehicle's plate state.",
+            "combined_gross_weight": "Combined gross weight in pounds, e.g. 80000 (80000 when omitted).",
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def add_vehicle_to_portal(
@@ -1187,7 +1278,16 @@ _PORTALS_NEEDING_A_DISPLAY: frozenset[PermitType] = frozenset({PermitType.new_yo
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="remove_vehicle_from_portal",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="CANCELS a vehicle's permit at the state portal (NM, OR, KY). Irreversible, usually no refund. Confirm vehicle and state first. Not delete_permit (record only).",
+        params={
+            "permit_type": "State portal to cancel on: oregon, new_mexico or kentucky (new_york is currently refused with 503; california_ctc has no cancel). Required: use the state the user named.",
+            "vehicle_id": "Id of the fleet vehicle whose permit to cancel; its VIN is read from the record. Give this or vin.",
+            "vin": "17-character VIN of the vehicle; use when there is no vehicle_id.",
+            "portal_vehicle_guid": "Kentucky's own vehicle id. Usually omit it: it is read from the last inventory fetch. On VIN-keyed portals it can carry the unit number as a fallback.",
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def remove_vehicle_from_portal(
@@ -1365,7 +1465,14 @@ async def remove_vehicle_from_portal(
     response_model=EntityDocumentRead | None,
     responses={202: {"model": PermitDocumentDispatchRead}},
     operation_id="get_permit_document",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="ORDERS a vehicle's permit: enrols it at the state and PAYS the fee if unregistered (NM $10, NY $1.50, CA varies). Not a lookup: list_permits_by_vehicle.",
+        params={
+            "permit_type": "State portal: oregon, new_mexico, new_york, kentucky or california_ctc. Defaults to kentucky when omitted, so always pass the state the user means.",
+            "vehicle_id": "Id of the vehicle to get the permit for; it needs a VIN and the portal's required fields (year, make, plate...). Find it with list_vehicles.",
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def get_permit_document(
@@ -1721,7 +1828,13 @@ async def get_permit_document(
     responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="verify_portal_credentials",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Test-signs in to a state portal with the saved login and marks it verified. Free; changes nothing at the state. Browser portals return a task_id to poll.",
+        params={
+            "permit_type": "State portal: oregon, new_mexico, new_york, kentucky or california_ctc. Defaults to kentucky when omitted, so always pass the state the user means."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def verify_portal_credentials(
@@ -1836,7 +1949,14 @@ async def verify_portal_credentials(
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     responses={202: {"model": SyncResultRead}},
     operation_id="pay_past_due_fee",
-    openapi_extra=agent_action("commit_payment"),
+    openapi_extra=agent_action(
+        "commit_payment",
+        brief="PAYS a California CTC past-due compliance fee on the card, then re-fetches the certificate. Real money, no undo. Only after a non_compliant result; confirm.",
+        params={
+            "permit_type": "Must be california_ctc (the default); any other value is rejected with 404.",
+            "vehicle_id": "Id of the non-compliant vehicle (needs a VIN); find it with list_vehicles.",
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def pay_past_due_fee(
@@ -1908,6 +2028,12 @@ async def pay_past_due_fee(
     response_model=PermitTaskStatusResponse,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_permit_task_status",
+    openapi_extra=agent_brief(
+        "Polls a background permit task (sync, fetch, enrol, cancel, verify, order, pay) for its state and user-safe result. Use the task_id the starting call returned.",
+        params={
+            "task_id": "The task_id returned by the call that started the job (trigger_sync, get_permit_document, remove_vehicle_from_portal ...)."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def get_permit_task_status(
@@ -2240,6 +2366,12 @@ async def schedule_permit_retry(
     response_model=list[PermitRunRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="list_permit_runs",
+    openapi_extra=agent_brief(
+        "Lists permit orders (get_permit_document) running now. Check before ordering; empty does not mean the portal is idle (enrol, cancel and pay are not listed).",
+        params={
+            "vehicle_id": "Only runs for this vehicle; the carrier-wide list caps at 200, this one is complete."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def list_permit_runs(
@@ -2275,6 +2407,12 @@ async def list_permit_runs(
     response_model=list[PermitRetryJobRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="list_permit_retries",
+    openapi_extra=agent_brief(
+        "Lists scheduled retries of failed permit requests that are pending, plus those dispatched in the last two hours. Withdraw one with cancel_permit_retry.",
+        params={
+            "vehicle_id": "Only retries for this vehicle; find it with list_vehicles."
+        },
+    ),
     tags=["agent:fleet"],
 )
 async def list_permit_retries(
@@ -2299,7 +2437,11 @@ async def list_permit_retries(
     response_model=PermitRetryJobRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="cancel_permit_retry",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Withdraws a pending scheduled retry so it won't run; one already running finishes. Charges nothing. Find ids with list_permit_retries.",
+        params={"job_id": "Id of the scheduled retry, from list_permit_retries."},
+    ),
     tags=["agent:fleet"],
 )
 async def cancel_permit_retry(

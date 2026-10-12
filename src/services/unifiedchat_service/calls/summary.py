@@ -21,11 +21,14 @@ from functools import lru_cache
 from typing import Any
 
 import structlog
+from fleetmule_core.services.llm_models import profile_model
+from fleetmule_core.services.usage.llm_usage import (
+    LlmUsage,
+    llm_usage_from_result,
+)
 from fleetmule_core.settings import get_settings
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.providers.google import GoogleProvider
 
 from src.services.unifiedchat_service.calls.summary_actions import (
     CALL_SUMMARY_ACTION_BY_CODE,
@@ -75,9 +78,10 @@ def _create_summary_agent() -> Agent[None, CallSummaryOutput]:
     s = get_settings()
     if not s.GOOGLE_API_KEY:
         raise RuntimeError("APP_GOOGLE_API_KEY must be set to use Google AI agents")
-    provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
     return Agent(
-        GoogleModel("gemini-2.5-flash", provider=provider),
+        profile_model(
+            "call_summary", provider_keys={"google_api_key": s.GOOGLE_API_KEY}
+        ),
         output_type=CallSummaryOutput,
         system_prompt=(
             "You are an analyst summarising a recorded phone call between a "
@@ -184,7 +188,8 @@ async def summarise_dialogue(dialogue: str) -> tuple[dict, dict]:
     ``usage`` is the token usage from the LLM call so the caller can record
     a ``uc_call_summary`` usage row::
 
-        {"input_tokens": int, "output_tokens": int, "model_spec": str}
+        {"input_tokens": int, "output_tokens": int, "model_spec": str,
+        "cost_usd": Decimal | None}
 
     Raises whatever the underlying agent call raises so the caller can
     decide whether to mark the summary as failed or fail the whole task.
@@ -200,14 +205,11 @@ async def summarise_dialogue(dialogue: str) -> tuple[dict, dict]:
     result = await _summary_agent.run(prompt)
     output = result.output
 
-    input_tokens = 0
-    output_tokens = 0
     try:
-        usage = result.usage()
-        input_tokens = getattr(usage, "input_tokens", 0) or 0
-        output_tokens = getattr(usage, "output_tokens", 0) or 0
+        usage = llm_usage_from_result(result, SUMMARY_MODEL_SPEC)
     except Exception:
         logger.warning("call_summary_usage_extract_failed", exc_info=True)
+        usage = LlmUsage(0, 0, SUMMARY_MODEL_SPEC, cost=None)
 
     blob = {
         "status": "ready",
@@ -217,7 +219,9 @@ async def summarise_dialogue(dialogue: str) -> tuple[dict, dict]:
         "completed_at": datetime.now(UTC).isoformat(),
     }
     return blob, {
-        "input_tokens": int(input_tokens),
-        "output_tokens": int(output_tokens),
-        "model_spec": SUMMARY_MODEL_SPEC,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        # The leg that answered, not the profile's primary.
+        "model_spec": usage.model_spec,
+        "cost_usd": usage.cost,
     }

@@ -17,7 +17,7 @@ from fleetmule_core.services.agent_identity_service import MOLLY_DISPLAY_NAME
 from fleetmule_core.services.uc_inbox_defaults import get_carrier_default_inbox
 from pydantic import BaseModel, Field
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.endpoints.vehicles import require_chains_enabled
 from src.deps.rbac import require_carrier_permission
@@ -156,7 +156,13 @@ def _summary(result: chains_outreach_service.OutreachResult) -> str:
     response_model=ChainsOutreachStarted,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="start_chains_outreach",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="Texts/emails drivers asking if their unit has winter chains; a clear yes tags it. Messages real drivers: confirm. Answers: get_chains_outreach_results.",
+        params={
+            "channels": 'How to ask: ["sms"], ["email"] or both. Default ["sms"]. Refused if the Inbox has no number or address for a channel.'
+        },
+    ),
 )
 async def start_chains_outreach(
     client: ClientDep,
@@ -279,6 +285,9 @@ async def start_chains_outreach(
     response_model=ChainsOutreachResults,
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
     operation_id="get_chains_outreach_results",
+    openapi_extra=agent_brief(
+        "Winter-chains replies for the latest (or given) outreach batch: a row per unit with status and driver reply, plus counts. To ask: start_chains_outreach."
+    ),
 )
 async def get_chains_outreach_results(
     client: ClientDep,

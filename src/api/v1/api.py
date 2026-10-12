@@ -83,6 +83,7 @@ from src.api.v1.endpoints import (
     uc_inboxes,
     uc_messages,
     uc_ringcentral_voice,
+    uc_sender_rules,
     uc_twilio_voice,
     uc_webhook_agentmail,
     uc_webhook_calls,
@@ -328,6 +329,13 @@ api_router.include_router(
     prefix="/carriers/{client_id}/drivers",
     tags=["drivers", "agent:hiring", "agent:driver_ops"],
 )
+# archive_driver_post: the POST spelling of archive_driver, for the web app only
+# and deliberately NO ``agent:*`` tag (see ``drivers.untagged_router``).
+api_router.include_router(
+    drivers.untagged_router,
+    prefix="/carriers/{client_id}/drivers",
+    tags=["drivers"],
+)
 # Merging a second record into a driver or candidate: same prefixes,
 # deliberately NO ``agent:*`` tag. It archives a record and moves its whole
 # history for good, on a judgement that two records are one person — the
@@ -354,6 +362,13 @@ api_router.include_router(
     candidates.internal_router,
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
+)
+# create_medstop_test_request: legacy alias of order_medstop_drug_test, web app
+# only, deliberately NO ``agent:*`` tag (see ``candidates.legacy_router``).
+api_router.include_router(
+    candidates.legacy_router,
+    prefix="/carriers/{client_id}/candidates",
+    tags=["candidates"],
 )
 # candidate PDF exports: same prefix, deliberately NO ``agent:*`` tag.
 #
@@ -419,6 +434,14 @@ api_router.include_router(
     documents.router,
     prefix="/carriers/{client_id}/documents",
     tags=["documents", "agent:docs_esign", "agent:driver_ops"],
+)
+# documents: correcting the licence number read off a CDL. Untagged, so off
+# the agent tool surface — it rewrites what the ENG-952 licence check compares
+# paid orders against; see ``correct_cdl_license_number``.
+api_router.include_router(
+    documents.cdl_correction_router,
+    prefix="/carriers/{client_id}/documents",
+    tags=["documents"],
 )
 api_router.include_router(
     document_templates.generate_router,
@@ -525,6 +548,13 @@ api_router.include_router(
     incidents.router,
     prefix="/carriers/{client_id}/compliance",
     tags=["incidents", "agent:compliance", "agent:driver_ops", "agent:fleet"],
+)
+# presign_incident_attachment_upload: web-app only, deliberately NO ``agent:*``
+# tag (see ``incidents.untagged_router``).
+api_router.include_router(
+    incidents.untagged_router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["incidents"],
 )
 # claim pipeline: events, stakeholders, estimates per claim
 api_router.include_router(
@@ -956,6 +986,16 @@ api_router.include_router(
     uc_inboxes.router,
     prefix="/unifiedchat/inboxes",
     tags=["unifiedchat-inboxes"],
+    dependencies=_uc_gate,
+)
+# uc_sender_rules: which email senders a carrier files away without AI follow-up
+# (ENG-945). Carrier-scoped path rather than under /inboxes/{inbox_id}: the
+# rules apply to every inbox the carrier owns. Deliberately NO ``agent:*`` tag —
+# see the module docstring.
+api_router.include_router(
+    uc_sender_rules.router,
+    prefix="/carriers/{client_id}/unifiedchat/sender-rules",
+    tags=["unifiedchat-sender-rules"],
     dependencies=_uc_gate,
 )
 api_router.include_router(
