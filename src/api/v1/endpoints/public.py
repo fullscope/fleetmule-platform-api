@@ -19,6 +19,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fleetmule_core.constants.required_documents import CDL_FRONT_DOC_TYPE
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.searchmule import search_employer_carriers
 from fleetmule_core.models.application import ApplicationSignature
@@ -29,6 +30,10 @@ from fleetmule_core.models.document import (
     EntityDocument,
     EntityDocumentFile,
     EntityType,
+)
+from fleetmule_core.models.document_request import (
+    DocumentRequest,
+    DocumentRequestStatus,
 )
 from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
@@ -361,16 +366,133 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
     return driver
 
 
-def _application_documents_open(driver: Driver) -> bool:
-    """Whether an application link reaches the record's documents: only while
-    the record is a candidate.
+#: What the recruiter's "Request documents" dialog calls a document, and the
+#: name its upload is filed under so it lands in that document's own slot on
+#: the Documents tab instead of "Other". Ids not listed are filed as sent.
+_REQUESTED_DOC_TYPE_NAMES: dict[str, str] = {
+    "cdl": CDL_FRONT_DOC_TYPE,
+    "medical_card": "Medical card",
+    "w9": "W-9 tax form",
+    "road_test": "Road Test Certificate",
+}
 
-    A candidate's documents are filed under ``driver`` with everything else
-    about the person (ENG-947), so after hire the same rows are the driver's
-    compliance file, which a link that never expires on hire must not reach —
-    the old ``candidate`` filter kept it out the same way.
+#: ``entity_documents.document_type`` is fifty characters wide.
+_DOCUMENT_TYPE_MAX_LENGTH = 50
+
+
+def _filed_document_type(document_type: str) -> str:
+    """The name a document of this type is stored under."""
+    from fleetmule_core.constants.required_documents import APPLICATION_DOC_TYPE_MAP
+
+    key = document_type.strip()
+    return _REQUESTED_DOC_TYPE_NAMES.get(
+        key.lower(), APPLICATION_DOC_TYPE_MAP.get(key, key)
+    )
+
+
+async def _live_document_requests(
+    db: AsyncSession, driver: Driver
+) -> list[DocumentRequest]:
+    """The carrier's document requests this link still answers.
+
+    A completed one stays on the list: the driver who has just sent the last
+    document still sees what was asked for and can replace a wrong file.
     """
-    return driver.status in driver_archive.HIRING_STATUSES
+    now = datetime.now(UTC).replace(tzinfo=None)
+    rows = (
+        await db.exec(
+            select(DocumentRequest)
+            .where(
+                DocumentRequest.driver_id == driver.id,
+                DocumentRequest.client_id == driver.client_id,
+                DocumentRequest.status != DocumentRequestStatus.cancelled,
+            )
+            .order_by(DocumentRequest.id)
+        )
+    ).all()
+    return [
+        row
+        for row in rows
+        if row.expires_at is None or row.expires_at.replace(tzinfo=None) > now
+    ]
+
+
+def _documents_open(driver: Driver, requests: list[DocumentRequest]) -> bool:
+    """Whether this link reaches the record's documents at all.
+
+    While the record is a candidate — the application's own uploads — or while
+    the carrier has asked for documents through it. A candidate's documents
+    are filed under ``driver`` with everything else about the person
+    (ENG-947), so after hire the same rows are the driver's compliance file,
+    which a link that does not expire on hire must not reach unasked.
+
+    Upload and scan used to skip this and take a file for any record the
+    token resolved to.
+    """
+    return driver.status in driver_archive.HIRING_STATUSES or bool(requests)
+
+
+def _is_applicants_upload(doc: EntityDocument) -> bool:
+    """A file that came in through the link, not one the carrier filed.
+
+    Nobody on the carrier's side uploaded it, and it is either still waiting
+    for review or a person has reviewed it. That last part is what tells it
+    from a form the system generated — a signed consent, a screening report —
+    which is born valid with no reviewer and no uploader either.
+    """
+    if any(f.uploaded_by_id is not None for f in doc.files):
+        return False
+    return doc.status == DocumentStatus.pending_review or bool(doc.reviewed_by_id)
+
+
+async def _applicants_uploads(db: AsyncSession, driver: Driver) -> list[EntityDocument]:
+    result = await db.execute(
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == driver.client_id,
+            EntityDocument.entity_type == EntityType.driver,
+            EntityDocument.entity_id == driver.id,
+        )
+        .options(selectinload(EntityDocument.files))
+        .order_by(EntityDocument.created_at.desc())
+    )
+    return [doc for doc in result.scalars().all() if _is_applicants_upload(doc)]
+
+
+async def _settle_document_requests(db: AsyncSession, driver: Driver) -> None:
+    """Mark each request completed once everything it asked for has arrived.
+
+    Nothing did this: a request stayed "sent" however many files the driver
+    uploaded. Only an upload made after the request counts toward it, and a
+    request whose upload the driver has since removed goes back to open.
+    """
+    requests = await _live_document_requests(db, driver)
+    if not requests:
+        return
+    uploads = await _applicants_uploads(db, driver)
+    now = datetime.now(UTC)
+    for request in requests:
+        asked_at = request.created_at.replace(tzinfo=None)
+        arrived = {
+            doc.document_type
+            for doc in uploads
+            if doc.status != DocumentStatus.rejected
+            and doc.created_at.replace(tzinfo=None) >= asked_at
+        }
+        wanted = {_filed_document_type(t) for t in request.document_types if t}
+        complete = bool(wanted) and wanted <= arrived
+        if complete and request.status != DocumentRequestStatus.completed:
+            request.status = DocumentRequestStatus.completed
+            request.completed_at = now
+            await request.save(db)
+        elif not complete and request.status == DocumentRequestStatus.completed:
+            request.status = (
+                DocumentRequestStatus.sent
+                if request.sent_at
+                else DocumentRequestStatus.pending
+            )
+            request.completed_at = None
+            await request.save(db)
 
 
 async def _get_app_by_token(db: AsyncSessionDep, token):
@@ -4575,6 +4697,46 @@ async def export_public_application_pdf(
     )
 
 
+@router.get("/apply/{token}/documents/request")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
+async def get_document_request(
+    request: Request,
+    token: str,
+    db: AsyncSessionDep,
+) -> dict:
+    """What the carrier has asked this driver to upload.
+
+    Read by the upload page a document request links to. ``uploads_open`` is
+    false when nothing is being asked for through this link — the page says
+    so instead of offering an upload the API would refuse.
+    """
+    result = await db.exec(
+        select(Driver)
+        .where(Driver.application_token == token)
+        .options(selectinload(Driver.client))
+    )
+    driver = result.one_or_none()
+    if not driver:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if driver.status in _LINK_CLOSED_STATUSES:
+        raise HTTPException(status_code=410, detail="Application link expired")
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
+
+    requests = await _live_document_requests(db, driver)
+    requested: list[str] = []
+    for row in requests:
+        for document_type in row.document_types:
+            if document_type and document_type not in requested:
+                requested.append(document_type)
+    return {
+        "driver_name": f"{driver.first_name} {driver.last_name}".strip(),
+        "client_name": driver.client.name if driver.client else "",
+        "requested_document_types": requested,
+        "uploads_open": _documents_open(driver, requests),
+    }
+
+
 @router.get("/apply/{token}/documents")
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def list_application_documents(
@@ -4582,32 +4744,39 @@ async def list_application_documents(
     token: str,
     db: AsyncSessionDep,
 ) -> list[dict]:
-    """List documents attached to an application."""
+    """List the documents sent in through this link.
+
+    Only those: the record's other documents are the carrier's — screening
+    reports, signed forms, a returning driver's file — and this used to list
+    every one of them, with the carrier's notes. A requested document is
+    named the way the request named it, so the page can tick it off.
+    """
     driver = await _get_driver_by_token(db, token)
-    if not _application_documents_open(driver):
+    requests = await _live_document_requests(db, driver)
+    if not _documents_open(driver, requests):
         return []
-    result = await db.execute(
-        select(EntityDocument)
-        .where(
-            EntityDocument.client_id == driver.client_id,
-            EntityDocument.entity_type == EntityType.driver,
-            EntityDocument.entity_id == driver.id,
-        )
-        .options(selectinload(EntityDocument.files))
-        .order_by(EntityDocument.created_at.desc())
-    )
-    docs = result.scalars().all()
+    requested_as = {
+        _filed_document_type(t): t for row in requests for t in row.document_types if t
+    }
     return [
         {
             "id": d.id,
-            "document_type": d.document_type,
-            "notes": d.notes,
+            "document_type": requested_as.get(d.document_type, d.document_type),
             "status": d.status,
             "created_at": d.created_at.isoformat(),
             "filename": d.files[0].filename if d.files else None,
         }
-        for d in docs
+        for d in await _applicants_uploads(db, driver)
     ]
+
+
+async def _require_documents_open(db: AsyncSession, driver: Driver) -> None:
+    """403 unless this link is taking documents (see ``_documents_open``)."""
+    if not _documents_open(driver, await _live_document_requests(db, driver)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No documents are being requested through this link right now.",
+        )
 
 
 async def _store_application_document(
@@ -4621,13 +4790,12 @@ async def _store_application_document(
 ) -> EntityDocument:
     """Persist an applicant-uploaded file to S3 and record it as a candidate
     document. Returns the created EntityDocument (with its file)."""
-    from fleetmule_core.constants.required_documents import APPLICATION_DOC_TYPE_MAP
-
     # Translate the application form's short codes (mvr/psp/clearinghouse_query)
-    # into the canonical required-document type names so the file lands in its
-    # proper tab on the driver profile instead of "Other". Unknown
-    # values (e.g. "other") pass through unchanged.
-    document_type = APPLICATION_DOC_TYPE_MAP.get(document_type, document_type)
+    # and the request dialog's ids (cdl/medical_card/…) into the canonical
+    # required-document type names so the file lands in its proper tab on the
+    # driver profile instead of "Other". Unknown values (e.g. "other") pass
+    # through unchanged.
+    document_type = _filed_document_type(document_type)
 
     safe_filename = sanitize_filename(filename or "upload")
     safe_doc_type = re.sub(r"[^\w-]", "_", document_type.strip().lower())
@@ -4690,8 +4858,14 @@ async def upload_application_document(
     file: UploadFile = File(...),
     document_type: str = Form("other"),
 ) -> dict:
-    """Upload a document for an application."""
+    """Upload a document for an application or a document request."""
     driver = await _get_driver_by_token(db, token)
+    await _require_documents_open(db, driver)
+    if len(_filed_document_type(document_type)) > _DOCUMENT_TYPE_MAX_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"document_type is longer than {_DOCUMENT_TYPE_MAX_LENGTH} characters",
+        )
 
     MAX_BYTES = 25 * 1024 * 1024  # 25 MB
     file_content = await file.read()
@@ -4715,6 +4889,7 @@ async def upload_application_document(
         content_type,
         document_type,
     )
+    await _settle_document_requests(db, driver)
 
     return {
         "id": doc.id,
@@ -4806,6 +4981,7 @@ async def scan_application_document(
     pre-fills them for the applicant to confirm.
     """
     driver = await _get_driver_by_token(db, token)
+    await _require_documents_open(db, driver)
 
     if doc_kind not in ("cdl", "medical_card"):
         raise HTTPException(
@@ -4919,6 +5095,7 @@ async def scan_application_document(
             back_content_type or "application/octet-stream",
             "CDL Back",
         )
+    await _settle_document_requests(db, driver)
 
     return ApplicationScanResult(
         document_id=doc.id,
@@ -4953,7 +5130,7 @@ async def delete_application_document(
     ).scalar_one_or_none()
     if (
         not doc
-        or not _application_documents_open(driver)
+        or not _documents_open(driver, await _live_document_requests(db, driver))
         or doc.entity_type != EntityType.driver
         or doc.entity_id != driver.id
         or doc.client_id != driver.client_id
@@ -4965,4 +5142,5 @@ async def delete_application_document(
             detail="Document not found",
         )
     await doc.delete(db)
+    await _settle_document_requests(db, driver)
     return {"status": "ok"}
