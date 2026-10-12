@@ -763,3 +763,15 @@ requires_domain_events = pytest.mark.skipif(
     not _core_has("fleetmule_core.models.domain_event"),
     reason="fleetmule-core pin predates the domain-event outbox",
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_telemetry_state():
+    """init_telemetry records the process service name globally (a worker
+    signal handler under test would otherwise leak ``fm-worker`` into later
+    configure_agents assertions)."""
+    import src.telemetry as telemetry
+
+    telemetry._reset_for_tests()
+    yield
+    telemetry._reset_for_tests()

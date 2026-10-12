@@ -989,7 +989,10 @@ class TestSendSmsEndpoint:
             )
 
         assert resp.status_code == 503
-        assert "not configured" in resp.json()["detail"].lower()
+        assert (
+            "available for this account yet. Contact Fleetmule support."
+            in (resp.json()["detail"])
+        )
 
     @pytest.mark.asyncio
     async def test_send_sms_invalid_number_returns_422(
@@ -1250,7 +1253,10 @@ class TestClearinghouseCheckEndpoints:
             )
 
         assert resp.status_code == 503
-        assert "not configured" in resp.json()["detail"].lower()
+        assert (
+            "available for this account yet. Contact Fleetmule support."
+            in (resp.json()["detail"])
+        )
 
     @pytest.mark.asyncio
     async def test_clearinghouse_check_dispatch_success(
@@ -1558,7 +1564,10 @@ class TestClearinghouseCheckEndpoints:
             )
 
         assert resp.status_code == 503
-        assert "not configured" in resp.json()["detail"].lower()
+        assert (
+            "available for this account yet. Contact Fleetmule support."
+            in (resp.json()["detail"])
+        )
 
     @pytest.mark.asyncio
     async def test_clearinghouse_retry_error_status_dispatches(
@@ -3081,3 +3090,107 @@ class TestCandidateRouteActsOnItsPathRecord:
 
         assert resp.status_code == 404
         assert resp.json()["detail"] == "Candidate not found"
+
+
+def _bearer_for(user: User) -> dict[str, str]:
+    from datetime import timedelta
+
+    from src.core.security import create_access_token
+
+    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    return {"Authorization": f"Bearer {token}"}
+
+
+class TestApplicationSsnBlankKeepsStored:
+    """A blank or null ssn on the manager edit keeps the one on file."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("blank", ["", None])
+    async def test_blank_ssn_keeps_stored_value(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        blank,
+    ):
+        import fleetmule_core.db.encryption as _enc_mod
+        from fleetmule_core.db.encryption import EncryptionService
+
+        enc = EncryptionService(_TEST_FERNET_KEY)
+        c = await _make_client_with_membership_app(
+            db, admin_user, usdot="SSNB1001" if blank == "" else "SSNB2001"
+        )
+        driver, app = await _make_candidate_with_application(db, c.id)
+        app.ssn_encrypted = enc.encrypt("123-45-6789")
+        await app.save(db)
+
+        _enc_mod._encryption_service = enc
+        try:
+            resp = await client.patch(
+                f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"ssn": blank, "first_name": "Kept"},
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["ssn_last_four"] == "6789"
+            await db.refresh(app)
+            assert app.ssn_decrypted == "123-45-6789"
+        finally:
+            _enc_mod._encryption_service = None
+
+    @pytest.mark.asyncio
+    async def test_real_ssn_updates_stored_value(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        import fleetmule_core.db.encryption as _enc_mod
+        from fleetmule_core.db.encryption import EncryptionService
+
+        enc = EncryptionService(_TEST_FERNET_KEY)
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SSNB3001")
+        driver, app = await _make_candidate_with_application(db, c.id)
+        app.ssn_encrypted = enc.encrypt("123-45-6789")
+        await app.save(db)
+
+        _enc_mod._encryption_service = enc
+        try:
+            resp = await client.patch(
+                f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"ssn": "987-65-4321"},
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["ssn_last_four"] == "4321"
+        finally:
+            _enc_mod._encryption_service = None
+
+
+class TestCandidateReadsNeedHiringView:
+    """list/get candidate sit behind hiring.view; fleet_manager lacks it."""
+
+    @pytest.mark.asyncio
+    async def test_fleet_manager_is_refused_recruiter_is_served(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        c = await _make_client_with_membership_app(db, admin_user, usdot="HV100001")
+        cand = await _make_candidate(db, c.id)
+        fm = await _make_member_user(
+            db, admin_user, c, "hv-fm@example.com", role="fleet_manager"
+        )
+        rec = await _make_member_user(
+            db, admin_user, c, "hv-rec@example.com", role="recruiter"
+        )
+        base = f"/api/v1/carriers/{c.id}/candidates"
+
+        r = await client.get(f"{base}/", headers=_bearer_for(fm))
+        assert r.status_code == 403
+        r = await client.get(f"{base}/{cand.id}", headers=_bearer_for(fm))
+        assert r.status_code == 403
+        r = await client.get(f"{base}/", headers=_bearer_for(rec))
+        assert r.status_code == 200
+        r = await client.get(f"{base}/{cand.id}", headers=_bearer_for(rec))
+        assert r.status_code == 200

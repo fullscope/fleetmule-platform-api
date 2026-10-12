@@ -14,16 +14,18 @@ from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2
 import mcp.types as mt
 import pytest
+from fastapi import FastAPI, Request
+from fastmcp import Client, FastMCP
 from fastmcp.server.dependencies import AccessToken
 from fastmcp.server.middleware import MiddlewareContext
-from fastmcp.tools.tool import ToolResult
+from fastmcp.tools import ToolResult
 from pydantic import SecretStr
 
 # ---------------------------------------------------------------------------
-# Helpers — build real httpx.Request objects
+# Helpers — build real httpx2.Request objects
 # ---------------------------------------------------------------------------
 
 
@@ -31,9 +33,9 @@ def _make_request(
     headers: dict[str, str] | None = None,
     method: str = "GET",
     url: str = "http://testserver/api/v1/drivers",
-) -> httpx.Request:
-    """Build a real httpx.Request (mutable headers supported)."""
-    return httpx.Request(method, url, headers=headers or {})
+) -> httpx2.Request:
+    """Build a real httpx2.Request (mutable headers supported)."""
+    return httpx2.Request(method, url, headers=headers or {})
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +201,48 @@ class TestForwardBotAuthToInternalCall:
             await forward_bot_auth_to_internal_call(request)
 
         assert request.headers["x-bot-api-key"] == "super-secret-bot-key"
+
+    async def test_hook_receives_httpx2_request_from_fastmcp_client(self):
+        """The real type fastmcp 4 passes to the hook is ``httpx2.Request``.
+
+        Builds the proxy via ``FastMCP.from_fastapi`` exactly as ``src.main``
+        does. A first hook stands in for the bot's inbound headers (an
+        in-memory ``Client`` has no HTTP request to forward them from), then
+        the real hook runs and the internal route must see the injected key.
+        """
+        from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call
+
+        seen_types: list[type] = []
+
+        async def add_bot_headers(request: httpx2.Request) -> None:
+            seen_types.append(type(request))
+            request.headers["x-fleetmule-user-id"] = "1"
+            request.headers["x-fleetmule-surface"] = "tgbot"
+
+        api = FastAPI()
+
+        @api.get("/ping", tags=["agent:x"], operation_id="ping")
+        async def ping(request: Request):
+            return {"key": request.headers.get("x-bot-api-key")}
+
+        mcp_server = FastMCP.from_fastapi(
+            api,
+            name="hook-test",
+            httpx_client_kwargs={
+                "event_hooks": {
+                    "request": [add_bot_headers, forward_bot_auth_to_internal_call]
+                }
+            },
+        )
+        mock_settings = MagicMock()
+        mock_settings.BOT_API_KEY = SecretStr("proxy-key")
+
+        with patch(f"{_PROXY_AUTH_MODULE}.get_settings", return_value=mock_settings):
+            async with Client(mcp_server) as client:
+                result = await client.call_tool("ping", {})
+
+        assert seen_types == [httpx2.Request]
+        assert result.data == {"key": "proxy-key"}
 
     async def test_success_path_injects_correct_key_value(self):
         """Injected key value exactly matches the secret value from settings."""

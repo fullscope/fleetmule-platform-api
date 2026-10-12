@@ -22,6 +22,17 @@ from fastapi.routing import APIRoute
 
 CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
     {
+        # archive_driver_post — the POST twin of archive_driver (DELETE). It is
+        # the same action under a second name, so an agent holding both has two
+        # spellings of "archive" to choose between (CA-02).
+        "archive_driver_post",
+        # create_medstop_test_request — legacy alias of order_medstop_drug_test:
+        # a second PAID order tool for one action (CA-01).
+        "create_medstop_test_request",
+        # presign_incident_attachment_upload — a browser-direct S3 upload form
+        # for the web app. A model cannot POST to S3; it attaches a file with
+        # upload_incident_attachment (CA-01).
+        "presign_incident_attachment_upload",
         # credentials — reads leak MFA-bypassing secrets; writes plant them.
         "get_credential_totp",
         "get_credential",
