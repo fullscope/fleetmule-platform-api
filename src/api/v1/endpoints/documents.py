@@ -49,7 +49,7 @@ from fleetmule_core.models.document_request import (
     DocumentRequest,
     DocumentRequestStatus,
 )
-from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
 from fleetmule_core.services.telegram_share_service import TelegramShareService
 from sqlalchemy import distinct, func
@@ -1229,6 +1229,31 @@ async def request_documents_from_driver(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Driver not found",
+        )
+
+    # The upload link is the record's own, which the public pages refuse for
+    # a record that is closed — and sending used to re-open it for thirty
+    # days, on a merged-away duplicate too.
+    if driver.merged_into_driver_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "This record was merged into record "
+                f"#{driver.merged_into_driver_id}; request the documents from "
+                "that record"
+            ),
+        )
+    if driver.status in (
+        DriverStatus.archived,
+        DriverStatus.terminated,
+        DriverStatus.inactive,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"This driver is {driver.status.value}; documents cannot be "
+                "requested through a link"
+            ),
         )
 
     settings = get_settings()

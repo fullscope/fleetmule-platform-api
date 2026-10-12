@@ -8,8 +8,9 @@ driver-by-token lookups in public.py.
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, DriverStatus
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -178,3 +179,98 @@ class TestPublicEndpointTokenExpiry:
             f"/api/v1/public/apply/{driver.application_token}/consents"
         )
         assert response.status_code != 410
+
+
+async def _make_archived_driver(db: AsyncSession, *, merged: bool = False) -> Driver:
+    """An archived record whose link is otherwise live.
+
+    What every record archived before ENG-1106 looks like: the token was never
+    expired, so the status is the only thing that can close the link.
+    """
+    carrier = Client(
+        name="Archive Test Co",
+        usdot_number="9990004",
+        driver_count=1,
+        vehicle_count=0,
+    )
+    await carrier.save(db)
+
+    survivor = None
+    if merged:
+        survivor = Driver(client_id=carrier.id, first_name="Kept", last_name="Record")
+        await survivor.save(db)
+    driver = Driver(
+        client_id=carrier.id,
+        first_name="Archived",
+        last_name="Candidate",
+        status=DriverStatus.archived,
+        merged_into_driver_id=survivor.id if survivor else None,
+        application_token_expires_at=_naive_utc_now() + timedelta(days=20),
+        application_consent_last_sent_at=_naive_utc_now() - timedelta(hours=1),
+        application_link_last_sent_at=_naive_utc_now() - timedelta(hours=1),
+    )
+    await driver.save(db)
+    return driver
+
+
+_TOKEN_ROUTES = [
+    ("get", "", {}),
+    ("get", "/consents", {}),
+    ("get", "/consents/values", {}),
+    ("patch", "/consents", {"json": {"fcra_consent": True}}),
+    ("get", "/consents/export-pdf", {"params": {"consent_type": "all"}}),
+    ("get", "/application", {}),
+    ("patch", "/application", {"json": {"city": "Roswell"}}),
+    ("post", "/sign", {"json": {"signer_name": "A Candidate"}}),
+    ("post", "/chat", {"data": {"message": "hello"}}),
+    ("post", "/telegram/link", {"json": {"telegram_chat_id": 12345}}),
+    ("get", "/application/export-pdf", {}),
+    ("get", "/documents", {}),
+    (
+        "post",
+        "/documents",
+        {"files": {"file": ("a.pdf", b"%PDF-1.4", "application/pdf")}},
+    ),
+]
+
+
+class TestAnArchivedRecordsLinkIsClosed:
+    """ENG-1106: archiving closes the link, whatever the token's expiry says."""
+
+    @pytest.mark.parametrize("merged", [False, True], ids=["archived", "merged"])
+    @pytest.mark.parametrize(
+        ("method", "suffix", "kwargs"),
+        _TOKEN_ROUTES,
+        ids=[f"{m.upper()} {s or '/'}" for m, s, _ in _TOKEN_ROUTES],
+    )
+    async def test_every_token_route_answers_410(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        method: str,
+        suffix: str,
+        kwargs: dict,
+        merged: bool,
+    ):
+        driver = await _make_archived_driver(db, merged=merged)
+
+        response = await client.request(
+            method,
+            f"/api/v1/public/apply/{driver.application_token}{suffix}",
+            **kwargs,
+        )
+
+        assert response.status_code == 410, response.text
+
+    async def test_a_signed_consent_does_not_land_on_an_archived_record(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        driver = await _make_archived_driver(db)
+
+        await client.patch(
+            f"/api/v1/public/apply/{driver.application_token}/consents",
+            json={"fcra_consent": True, "signature_name": "Archived Candidate"},
+        )
+
+        await db.refresh(driver)
+        assert driver.application_consent_status is None

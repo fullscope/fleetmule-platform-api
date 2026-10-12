@@ -147,6 +147,16 @@ def _token_is_expired(expires_at: datetime | None) -> bool:
     return expires_naive < now_naive
 
 
+#: A record in one of these is no longer reached by its own link. ``archived``
+#: was missing: an archived candidate could still sign consents and upload,
+#: and a duplicate merged away could take a signature meant for the record
+#: that survived it. The status is checked as well as the token's expiry
+#: because records archived before archiving expired the token still hold a
+#: live one.
+_LINK_CLOSED_STATUSES = frozenset(
+    {DriverStatus.terminated, DriverStatus.inactive, DriverStatus.archived}
+)
+
 MAX_CHAT_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 # Log-only guardrail for signed/final PDFs (ENG-387). No hard cap — a
@@ -457,7 +467,7 @@ async def get_application(
         raise HTTPException(status_code=404, detail="Application not found")
 
     # Only block if driver is truly invalid
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -509,7 +519,7 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -734,7 +744,7 @@ async def get_consent_info(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
@@ -774,7 +784,7 @@ async def get_consent_values(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
@@ -839,7 +849,7 @@ async def patch_consents(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
@@ -4462,7 +4472,7 @@ async def chat_with_agent(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -4557,7 +4567,7 @@ async def link_telegram_account(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -4607,7 +4617,7 @@ async def export_public_consent_pdf(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
