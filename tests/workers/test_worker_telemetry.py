@@ -137,6 +137,15 @@ class TestInitTelemetry:
         assert defaults["logfire_service_name"] == applied.logfire_service_name
         assert defaults["logfire_token"] == applied.logfire_token
 
+    def test_request_path_exemption_is_a_process_default(self, recorder):
+        """ENG-1034: the path exemption is one of the shared defaults, which
+        init_telemetry builds from too, not only configure_agents()."""
+        stub = recorder["use"]()
+
+        assert telemetry.logfire_defaults(stub)["logfire_unscrubbed_attributes"] == (
+            "path",
+        )
+
 
 class TestInstrumentationExtraGuard:
     def test_missing_extra_logs_once_and_keeps_everything_else(

@@ -36,7 +36,7 @@ Usage in main.py::
         _mcp_http_app_with_bot_auth,
         mode=settings.MCP_RATE_LIMIT_MODE,
         limit_string=settings.MCP_RATE_LIMIT,
-        redis_url=settings.REDIS_URL,
+        redis_url=settings.rate_limit_storage_uri,
     )
     app.mount(settings.MCP_PATH, _mcp_http_app_with_rate_limit)
 """
