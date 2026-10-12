@@ -1759,7 +1759,7 @@ async def rename_document_file(
 @router.delete(
     "/{document_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    dependencies=[Depends(require_carrier_permission("documents.delete"))],
     operation_id="delete_document",
     openapi_extra=agent_action(
         "delete_record",

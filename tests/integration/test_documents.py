@@ -3443,3 +3443,71 @@ class TestUploadKeysAreUniquePerUpload:
         assert all(k.endswith("/cdl.pdf") for k in keys)
 
 
+# ---------------------------------------------------------------------------
+# B7-03: deleting a document is gated on documents.delete, not documents.upload
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteDocumentPermission:
+    @staticmethod
+    async def _member(
+        db: AsyncSession, carrier: Client, role: str, email: str, actor: User
+    ) -> str:
+        from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
+
+        user = User(
+            email=email,
+            first_name="Role",
+            last_name="Tester",
+            hashed_password=get_password_hash("x"),
+            is_active=True,
+        )
+        await user.save(db)
+        await UserClientMembership(
+            user_id=user.id, client_id=carrier.id, access_scope="full"
+        ).save(db)
+        await assign_carrier_role(
+            db, user=user, carrier_id=carrier.id, role_name=role, actor=actor
+        )
+        return create_access_token(subject=str(user.id))
+
+    @pytest.mark.asyncio
+    async def test_recruiter_cannot_delete(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        """Recruiter holds documents.upload but not documents.delete."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7300006"
+        )
+        token = await self._member(
+            db, c, "recruiter", "b703-rec@example.com", admin_user
+        )
+        doc = await _make_unlinked_doc(db, c.id)
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 403, resp.text
+        assert await EntityDocument.find(db, doc.id) is not None
+
+    @pytest.mark.asyncio
+    async def test_driver_ops_can_delete(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7300007"
+        )
+        token = await self._member(
+            db, c, "driver_ops", "b703-ops@example.com", admin_user
+        )
+        doc = await _make_unlinked_doc(db, c.id)
+
+        with patch("src.workers.tasks.driver_post_save.run_compliance_scan"):
+            resp = await client.delete(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert resp.status_code == 204, resp.text
