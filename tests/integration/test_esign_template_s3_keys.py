@@ -405,3 +405,117 @@ class TestUploadThenCreateEndToEnd:
             )
         assert dl.status_code == 200
         assert dl.json()["url"] == "https://signed/"
+
+
+class _FakeS3:
+    """Just enough of the storage service: a dict of objects and a copy."""
+
+    def __init__(self, objects: dict[str, bytes], fail_copy: bool = False):
+        self.objects = dict(objects)
+        self.fail_copy = fail_copy
+
+    def copy_object(self, source_key: str, dest_key: str) -> bool:
+        if self.fail_copy or source_key not in self.objects:
+            return False
+        self.objects[dest_key] = self.objects[source_key]
+        return True
+
+
+class TestCopiedTemplatesGetTheirOwnFile:
+    async def _src(self, db, carrier, key, **kw) -> EsignTemplate:
+        t = EsignTemplate(
+            client_id=carrier.id if not kw.get("is_global") else None,
+            name="Src",
+            category="contract",
+            s3_key=key,
+            fields_definition={},
+            status=EsignStatus.active,
+            **kw,
+        )
+        await t.save(db)
+        return t
+
+    @pytest.mark.asyncio
+    async def test_import_global_copies_file_into_carrier_prefix(
+        self, client: AsyncClient, db, two_carriers, admin_token
+    ):
+        mine, _ = two_carriers
+        src_key = "esign/templates/global/u1/lib.pdf"
+        g = await self._src(db, mine, src_key, is_global=True, is_importable=True)
+        fake = _FakeS3({src_key: b"pdf"})
+        with patch(_S3, return_value=fake):
+            resp = await client.post(
+                f"/api/v1/carriers/{mine.id}/esign/templates/import/{g.id}",
+                headers=_auth(admin_token),
+            )
+        assert resp.status_code in (200, 201), resp.text
+        new_key = resp.json()["s3_key"]
+        assert new_key.startswith(f"esign/attachments/{mine.id}/")
+        assert new_key.endswith("-lib.pdf") and new_key != src_key
+        assert fake.objects[new_key] == b"pdf" and src_key in fake.objects
+
+    @pytest.mark.asyncio
+    async def test_copy_own_template_reuses_own_file(
+        self, client: AsyncClient, db, two_carriers, admin_token
+    ):
+        mine, _ = two_carriers
+        key = f"esign/attachments/{mine.id}/u/a.pdf"
+        t = await self._src(db, mine, key)
+        fake = _FakeS3({key: b"x"})
+        with patch(_S3, return_value=fake):
+            resp = await client.post(
+                f"/api/v1/carriers/{mine.id}/esign/templates/{t.id}/copy",
+                headers=_auth(admin_token),
+            )
+        assert resp.status_code in (200, 201), resp.text
+        assert resp.json()["s3_key"] == key
+        assert len(fake.objects) == 1
+
+    @pytest.mark.asyncio
+    async def test_copy_global_template_gets_own_file(
+        self, client: AsyncClient, db, two_carriers, admin_token
+    ):
+        mine, _ = two_carriers
+        key = "esign/templates/global/u2/g.pdf"
+        g = await self._src(db, mine, key, is_global=True)
+        fake = _FakeS3({key: b"g"})
+        with patch(_S3, return_value=fake):
+            resp = await client.post(
+                f"/api/v1/carriers/{mine.id}/esign/templates/{g.id}/copy",
+                headers=_auth(admin_token),
+            )
+        assert resp.status_code in (200, 201), resp.text
+        assert resp.json()["s3_key"].startswith(f"esign/attachments/{mine.id}/")
+
+    @pytest.mark.asyncio
+    async def test_failed_copy_stores_nothing_and_never_keeps_source_key(
+        self, client: AsyncClient, db, two_carriers, admin_token
+    ):
+        mine, _ = two_carriers
+        key = "esign/templates/global/u3/g.pdf"
+        g = await self._src(db, mine, key, is_global=True, is_importable=True)
+        before = len((await db.exec(select(EsignTemplate))).all())
+        with patch(_S3, return_value=_FakeS3({key: b"g"}, fail_copy=True)):
+            resp = await client.post(
+                f"/api/v1/carriers/{mine.id}/esign/templates/import/{g.id}",
+                headers=_auth(admin_token),
+            )
+        assert resp.status_code == 502
+        assert len((await db.exec(select(EsignTemplate))).all()) == before
+
+    def test_foreign_source_key_is_never_copied(self):
+        from src.services.esign_storage_keys import (
+            TemplateFileCopyError,
+            copy_template_file_for_carrier,
+        )
+
+        fake = _FakeS3({"clients/9/secret.pdf": b"s"})
+        with pytest.raises(TemplateFileCopyError):
+            copy_template_file_for_carrier(
+                fake, "clients/9/secret.pdf", source_client_id=5, dest_client_id=5
+            )
+        with pytest.raises(TemplateFileCopyError):
+            copy_template_file_for_carrier(
+                fake, "clients/9/../x.pdf", source_client_id=9, dest_client_id=5
+            )
+        assert len(fake.objects) == 1

@@ -113,6 +113,8 @@ from src.services.esign_package_turns import (
     waiting_recipients,
 )
 from src.services.esign_storage_keys import (
+    TemplateFileCopyError,
+    copy_template_file_for_carrier,
     require_own_key,
     require_own_template_keys,
     safe_attachments,
@@ -1799,6 +1801,29 @@ async def lock_template(
         ) from exc
 
 
+async def _copy_file_for_carrier(
+    template: EsignTemplate, dest_client_id: int
+) -> str | None:
+    """Give a template copied into a carrier its own copy of the PDF file."""
+    if not template.s3_key:
+        return None
+    from fleetmule_core.integrations.s3 import get_s3_service
+
+    try:
+        return await asyncio.to_thread(
+            copy_template_file_for_carrier,
+            get_s3_service(),
+            template.s3_key,
+            source_client_id=template.client_id,
+            dest_client_id=dest_client_id,
+        )
+    except TemplateFileCopyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not copy the template file. Try again later.",
+        ) from exc
+
+
 @router.post(
     "/templates/{template_id}/copy",
     response_model=EsignTemplateRead,
@@ -1836,6 +1861,7 @@ async def copy_template(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
             )
 
+        new_s3_key = await _copy_file_for_carrier(template, client.id)
         new_template = EsignTemplate(
             client_id=client.id,
             # Copies are always client-scoped; see docstring. Prevents a holder of
@@ -1846,7 +1872,7 @@ async def copy_template(
             name=f"{template.name} (Copy)",
             description=template.description,
             category=template.category,
-            s3_key=template.s3_key,
+            s3_key=new_s3_key,
             status=EsignStatus.active,
             content_html=template.content_html,
             fields_definition=copy.deepcopy(template.fields_definition),
@@ -2059,12 +2085,13 @@ async def import_global_template(
                 detail="Global template not found",
             )
 
+        new_s3_key = await _copy_file_for_carrier(template, client.id)
         new_template = EsignTemplate(
             client_id=client.id,
             name=template.name,
             description=template.description,
             category=template.category,
-            s3_key=template.s3_key,
+            s3_key=new_s3_key,
             content_html=template.content_html,
             fields_definition=template.fields_definition,
             renderer_type=template.renderer_type,

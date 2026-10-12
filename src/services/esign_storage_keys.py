@@ -153,3 +153,39 @@ def safe_attachments(
             source=source,
         )
     return kept
+
+
+class TemplateFileCopyError(Exception):
+    """The template's file could not be copied into the destination carrier."""
+
+
+def copy_template_file_for_carrier(
+    s3_service: Any,
+    source_key: str | None,
+    *,
+    source_client_id: int | None,
+    dest_client_id: int,
+) -> str | None:
+    """The key a copied template should store for *dest_client_id*.
+
+    A file the destination carrier already owns is reused. A global template's
+    file, or any other readable one, is copied server-side into
+    ``esign/attachments/{dest}/{uuid}-{name}`` so the new template never points
+    at a file outside its own company. The source object is left untouched.
+    """
+    if not source_key:
+        return source_key
+    if is_own_key(source_key, dest_client_id):
+        return source_key
+    if not is_readable_key(source_key, source_client_id):
+        logger.warning("esign_template_copy_source_key_refused", dest=dest_client_id)
+        raise TemplateFileCopyError("source file is not readable")
+    from uuid import uuid4
+
+    from src.utils.filenames import sanitize_filename
+
+    name = sanitize_filename(source_key.rsplit("/", 1)[-1] or "template.pdf")
+    new_key = f"esign/attachments/{dest_client_id}/{uuid4()}-{name}"
+    if not s3_service.copy_object(source_key, new_key):
+        raise TemplateFileCopyError("copy failed")
+    return new_key
