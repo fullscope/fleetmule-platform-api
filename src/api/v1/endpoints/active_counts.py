@@ -15,6 +15,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep
 from src.deps.rbac import require_carrier_permission
 from src.schemas.active_counts import ActiveCountsOnDate, ActiveCountsResponse
@@ -38,6 +39,9 @@ MAX_DATES = 31
         Depends(require_carrier_permission("drivers.read")),
     ],
     operation_id="get_active_counts",
+    openapi_extra=agent_brief(
+        "Active drivers, tractors and trailers on given dates, up to 31. Past dates are estimates; today is exact. The roster itself: list_drivers, list_vehicles."
+    ),
 )
 async def get_active_counts(
     db: AsyncSessionDep,

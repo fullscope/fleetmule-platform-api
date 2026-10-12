@@ -6,7 +6,7 @@ from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.bot_allowed_dm import (
@@ -28,6 +28,9 @@ router = APIRouter()
     response_model=list[BotAllowedDMRead],
     dependencies=[Depends(require_carrier_permission("clients.view"))],
     operation_id="list_bot_dms",
+    openapi_extra=agent_brief(
+        "Lists the Telegram users allowed to DM Molly for this carrier, with the linked Fleetmule user when known. A carrier-wide setting. Groups: list_bot_groups."
+    ),
 )
 async def list_bot_dms(
     db: AsyncSessionDep,
@@ -89,7 +92,14 @@ async def list_bot_dms(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="add_bot_dm",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Allows one Telegram user id to DM Molly for this carrier (carrier-wide setting); sends nothing. Undo: delete_bot_dm. Team member: add_bot_dm_from_member.",
+        params={
+            "telegram_user_id": "Numeric Telegram user id of the person, as text, e.g. '123456789'. Not a username or phone number.",
+            "display_name": "Optional label shown in the list, e.g. the person's name.",
+        },
+    ),
 )
 async def add_bot_dm(
     db: AsyncSessionDep,
@@ -156,7 +166,13 @@ async def add_bot_dm(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="add_bot_dm_from_member",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Allows a carrier team member's linked Telegram to DM Molly (carrier-wide setting); needs their Telegram connected. No message sent. Undo: delete_bot_dm.",
+        params={
+            "user_id": "Fleetmule user id of an active member of this carrier; find it with list_carrier_members."
+        },
+    ),
 )
 async def add_bot_dm_from_member(
     db: AsyncSessionDep,
@@ -242,7 +258,15 @@ async def add_bot_dm_from_member(
     response_model=BotAllowedDMRead,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="update_bot_dm",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Renames or switches off/on one allowed Telegram DM user (carrier-wide setting); is_active=false blocks their DMs without deleting. Remove fully: delete_bot_dm.",
+        params={
+            "dm_id": "Id of the whitelisted Telegram user; find it with list_bot_dms.",
+            "display_name": "New label shown in the list.",
+            "is_active": "false blocks this person's DMs to Molly, true allows them again.",
+        },
+    ),
 )
 async def update_bot_dm(
     db: AsyncSessionDep,
@@ -302,7 +326,13 @@ async def update_bot_dm(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="delete_bot_dm",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Carrier-wide setting: removes a Telegram user from Molly's allowed DM list; they lose bot access. Undo: add_bot_dm.",
+        params={
+            "dm_id": "Id of the whitelisted Telegram user; find it with list_bot_dms."
+        },
+    ),
 )
 async def delete_bot_dm(
     db: AsyncSessionDep,

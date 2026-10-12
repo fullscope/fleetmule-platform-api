@@ -871,6 +871,7 @@ class TestDriversUpdateEndpoint:
         assert data["email"] == "updated@example.com"
         assert data["status"] == "inactive"
 
+    @pytest.mark.usefixtures("broker_dispatch_inline")
     @pytest.mark.asyncio
     async def test_update_compliance_field_dispatches_compliance_scan(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
@@ -920,6 +921,7 @@ class TestDriversUpdateEndpoint:
         mock_scan.delay.assert_called_once_with(test_client.id)
         mock_relink.delay.assert_not_called()
 
+    @pytest.mark.usefixtures("broker_dispatch_inline")
     @pytest.mark.asyncio
     async def test_update_cdl_field_dispatches_both_tasks(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
@@ -2394,3 +2396,85 @@ class TestDriverPossibleDuplicates:
 
         assert response.status_code == 200
         assert response.json() == []
+
+
+class TestGetDriverActivitiesGate:
+    """The hiring activity log in get_driver needs hiring.view."""
+
+    @staticmethod
+    async def _carrier_with_lead(db: AsyncSession, owner: User, usdot: str):
+        from fleetmule_core.models.candidate import CandidateActivity
+
+        carrier = Client(
+            name="Act Gate Carrier",
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        await UserClientMembership(
+            user_id=owner.id, client_id=carrier.id, access_scope="full"
+        ).save(db)
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Act",
+            last_name="Gate",
+            status=DriverStatus.lead,
+        )
+        await driver.save(db)
+        await CandidateActivity(
+            driver_id=driver.id, type="note", description="Rejected: felony"
+        ).save(db)
+        return carrier, driver
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("role", "sees_activities"),
+        [("fleet_manager", False), ("viewer", True), ("recruiter", True)],
+    )
+    async def test_activities_only_with_hiring_view(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        role: str,
+        sees_activities: bool,
+    ):
+        from datetime import timedelta
+
+        from src.core.security import create_access_token
+
+        carrier, driver = await self._carrier_with_lead(
+            db, admin_user, f"ACTG{role[:3].upper()}1"
+        )
+        member = await _make_carrier_member(
+            db, admin_user, carrier, f"act-{role}@example.com", role=role
+        )
+        token = create_access_token(subject=member.id, expires_delta=timedelta(hours=1))
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200, resp.text
+        acts = resp.json()["activities"]
+        if sees_activities:
+            assert [a["description"] for a in acts] == ["Rejected: felony"]
+        else:
+            assert acts == []
+
+    @pytest.mark.asyncio
+    async def test_owner_gets_activities(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier, driver = await self._carrier_with_lead(db, admin_user, "ACTOWN1")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert [a["description"] for a in resp.json()["activities"]] == [
+            "Rejected: felony"
+        ]

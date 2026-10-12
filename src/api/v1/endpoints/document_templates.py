@@ -17,7 +17,7 @@ from fleetmule_core.services.docs.templates import (
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -220,6 +220,13 @@ async def get_template_placeholders(
     tags=["agent:docs_esign"],
     dependencies=[Depends(require_carrier_permission("templates.view"))],
     operation_id="list_carrier_document_templates",
+    openapi_extra=agent_brief(
+        "Lists active templates that generate_document_from_template can fill (leases, policies, forms), by name. E-sign templates are separate: list_esign_templates.",
+        params={
+            "category": "Only templates of this category: employment, independent_contractor, owner_operator_lease, equipment_lease, trailer_interchange, safety_acknowledgment, drug_alcohol_policy, vehicle_use, fuel_card, payroll_deduction, direct_deposit, escrow_reserve or other.",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_carrier_templates(
     db: AsyncSessionDep,
@@ -272,7 +279,17 @@ async def list_carrier_templates(
     tags=["agent:docs_esign"],
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="generate_document_from_template",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Fills a carrier document template (lease, policy...) with driver/vehicle/company data and files the PDF on the driver, else vehicle, else carrier. Sends nothing",
+        params={
+            "template_id": "Id of the document template; find it with list_carrier_document_templates.",
+            "driver_id": "Driver whose data fills the {{driver.*}} placeholders; the PDF is then filed on this driver. Find it with list_drivers.",
+            "vehicle_id": "Vehicle whose data fills the {{vehicle.*}} placeholders; the PDF is filed on it when no driver_id is given. Find it with list_vehicles.",
+            "financial_fields": "Values for the template's {{financial.<name>}} placeholders, such as rates or deductions: {name: text}.",
+            "custom_fields": "Values for the template's {{custom.<name>}} placeholders: {name: text}. Keep values short; markup is escaped.",
+        },
+    ),
 )
 async def generate_document(
     db: AsyncSessionDep,

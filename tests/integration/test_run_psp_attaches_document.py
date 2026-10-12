@@ -194,7 +194,7 @@ class TestRunPspAttachesDocument:
         assert doc is not None
         assert doc.document_type == "PSP report"
         assert doc.entity_id == candidate.id
-        assert doc.entity_type.value == "candidate"
+        assert doc.entity_type.value == "driver"
         assert doc.id == candidate.psp_report_document_id
 
         # Verify EntityDocumentFile row

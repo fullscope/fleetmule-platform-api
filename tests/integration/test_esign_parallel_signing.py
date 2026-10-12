@@ -59,6 +59,20 @@ def _mock_s3():
     return s3
 
 
+@pytest.fixture(autouse=True)
+def _no_real_s3():
+    """``sign_esign_document`` builds the S3 service before it knows whether the
+    signature completes the agreement, and the real one probes the bucket in its
+    constructor. Partial-signing tests never reach an upload, but still need a
+    stand-in or they fail with ``NoCredentialsError`` wherever AWS credentials
+    are absent (CI). Tests that assert on the upload patch it again themselves.
+    """
+    with patch(
+        "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+    ):
+        yield
+
+
 def _mock_pdf():
     pdf = MagicMock()
     pdf.generate_esign_pdf.return_value = _MINIMAL_PDF

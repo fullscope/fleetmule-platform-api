@@ -738,6 +738,22 @@ async def get_vehicle(
 VehicleDep = Annotated[Vehicle, Depends(get_vehicle)]
 
 
+async def get_vehicle_any(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    vehicle_id: int,
+) -> Vehicle:
+    """The ``{vehicle_id}`` unit of the carrier, archived or not.
+
+    ``VehicleDep`` without its archived refusal, for a clean-up that must still
+    reach an archived unit (ending a driver's assignment on it).
+    """
+    return await _carrier_vehicle(db, client, vehicle_id)
+
+
+AnyVehicleDep = Annotated[Vehicle, Depends(get_vehicle_any)]
+
+
 async def _carrier_vehicle(
     db: AsyncSession, client: Client, vehicle_id: int
 ) -> Vehicle:

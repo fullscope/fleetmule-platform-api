@@ -94,7 +94,7 @@ class TestMergeCandidate:
         )
         await EntityDocument(
             client_id=carrier.id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=twin.id,
             document_type="CDL Front",
         ).save(db)

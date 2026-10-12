@@ -1026,6 +1026,7 @@ async def _track_usage(
             input_tokens=usage["input_tokens"],
             output_tokens=usage["output_tokens"],
             model_spec=usage["model_spec"],
+            cost_usd=usage.get("cost_usd"),
             inbox_id=inbox_id,
             conversation_id=conversation_id,
             message_id=message_id,

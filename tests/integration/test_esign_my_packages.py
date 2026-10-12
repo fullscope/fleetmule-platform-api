@@ -690,6 +690,60 @@ class TestMyPackagesEndpoint:
         assert pkg_a.id in returned_ids
         assert pkg_b.id not in returned_ids
 
+    @pytest.mark.asyncio
+    async def test_search_ignores_stray_punctuation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A mistyped "hamza[" still finds what "hamza" finds."""
+        carrier = await _make_carrier(db, name="Punct Pkg Co", usdot="PKG16001")
+        user, token = await _make_user(db, email="pkg_search_punct@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        matching = await _make_package(db, carrier.id, name="Hamza Onboarding")
+        non_matching = await _make_package(db, carrier.id, name="Regular Package")
+
+        resp = await client.get(
+            "/api/v1/esign/my-packages",
+            params={"search": "hamza["},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        returned_ids = {item["id"] for item in resp.json()["items"]}
+        assert matching.id in returned_ids
+        assert non_matching.id not in returned_ids
+
+    @pytest.mark.asyncio
+    async def test_search_requires_every_term_across_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Each term may match a different field, but every term must match."""
+        carrier = await _make_carrier(db, name="Terms Pkg Co", usdot="PKG17001")
+        user, token = await _make_user(db, email="pkg_search_terms@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        matching = await _make_package(
+            db, carrier.id, name="Onboarding", signer_name="Hamza Driver"
+        )
+        partial = await _make_package(
+            db, carrier.id, name="Onboarding", signer_name="Jane Doe"
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-packages",
+            params={"search": "onboarding hamza"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        returned_ids = {item["id"] for item in resp.json()["items"]}
+        assert matching.id in returned_ids
+        assert partial.id not in returned_ids
+
     # ------------------------------------------------------------------
     # signer_token must NOT appear in response
     # ------------------------------------------------------------------

@@ -41,6 +41,7 @@ from fleetmule_core.services.screening_account_service import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.endpoints.auth import limiter
 from src.deps.rbac import require_carrier_permission
@@ -363,6 +364,9 @@ async def test_screening_account_login(
     dependencies=[Depends(require_carrier_permission("credentials.view"))],
     tags=["agent:compliance"],
     operation_id="get_screening_account_status",
+    openapi_extra=agent_brief(
+        "Says whether the screening integration (Starpoint MVR) is set up and connected: keys entered, last login, fix. Never returns the password.",
+    ),
 )
 async def get_screening_account_status(
     db: AsyncSessionDep,

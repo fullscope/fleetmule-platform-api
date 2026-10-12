@@ -40,8 +40,14 @@ from fleetmule_core.models.notification import (  # noqa: E402
 from fleetmule_core.models.task import Task, TaskStatus  # noqa: E402
 from fleetmule_core.models.user import User  # noqa: E402
 from fleetmule_core.models.user_carrier_role import UserCarrierRole  # noqa: E402
+from fleetmule_core.rbac.carrier_role_service import (  # noqa: E402
+    has_carrier_permission,
+)
 from fleetmule_core.services import audit_service  # noqa: E402
 from fleetmule_core.services.agent_actions import service  # noqa: E402
+from fleetmule_core.services.agent_identity_service import (  # noqa: E402
+    ensure_molly_membership,
+)
 from fleetmule_core.services.agent_policy.taxonomy import is_tier_b  # noqa: E402
 from fleetmule_core.settings import get_settings as get_core_settings  # noqa: E402
 from httpx import AsyncClient  # noqa: E402
@@ -467,13 +473,16 @@ class TestTheGate:
     async def test_an_unattended_run_proposes_for_days_on_behalf_of_its_author(
         self, client: AsyncClient, db: AsyncSession, govern
     ):
-        carrier, owner = await _setup(db, govern, "AA100008")
+        carrier, _owner = await _setup(db, govern, "AA100008")
         author = await _member(db, carrier, "recruiter", "author-aa100008@aa.test")
+        # Acting as Molly: she is the only identity whose requester header is
+        # honoured (see TestWhoAnUnattendedRunAsksFor for everyone else).
+        molly = await ensure_molly_membership(db, carrier.id)
 
         response = await client.post(
             _tasks(carrier),
             headers=_as_bot(
-                owner,
+                molly,
                 **{
                     "X-Fleetmule-Agent-Source": "cron_agent",
                     "X-Fleetmule-Requested-By": str(author.id),
@@ -486,7 +495,7 @@ class TestTheGate:
         [row] = await _rows(db, carrier)
         assert row.mode is DecisionMode.queued
         assert row.source_kind.value == "cron_agent"
-        assert (row.requested_by_user_id, row.acting_user_id) == (author.id, owner.id)
+        assert (row.requested_by_user_id, row.acting_user_id) == (author.id, molly.id)
         assert row.expires_at.replace(tzinfo=UTC) - datetime.now(UTC) > timedelta(
             days=1
         )
@@ -510,6 +519,226 @@ class TestTheGate:
         [entry] = await _audit(db, "agent_action.create_task")
         assert entry.actor_user_id is None
         assert entry.actor_name == audit_service.AGENT_ACTOR_NAME
+
+
+class TestWhoAnUnattendedRunAsksFor:
+    """Molly has thin permissions, so an unattended run is held on behalf of the
+    person who owns the automation. The header naming them is the client's own,
+    so it counts only from Molly and only for a member of the carrier."""
+
+    async def _molly_carrier(self, db, govern, usdot: str):
+        carrier, owner = await _setup(db, govern, usdot)
+        molly = await ensure_molly_membership(db, carrier.id)
+        candidate = Driver(client_id=carrier.id, first_name="Jane", last_name="Doe")
+        await candidate.save(db)
+        return carrier, owner, molly, candidate
+
+    def _run_mvr(self, carrier: Client, candidate: Driver) -> str:
+        return f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-mvr"
+
+    def _cron(self, requester: User | None) -> dict[str, str]:
+        headers = {"X-Fleetmule-Agent-Source": "cron_agent"}
+        if requester is not None:
+            headers["X-Fleetmule-Requested-By"] = str(requester.id)
+        return headers
+
+    @pytest.mark.asyncio
+    async def test_molly_cannot_order_an_mvr_herself(self, db: AsyncSession, govern):
+        """The premise: checked as herself, this would be a 403, not a proposal."""
+        carrier, _owner, molly, _candidate = await self._molly_carrier(
+            db, govern, "AA400001"
+        )
+
+        assert not await has_carrier_permission(db, molly, carrier.id, "hiring.manage")
+
+    @pytest.mark.asyncio
+    async def test_molly_acting_for_a_member_proposes_instead_of_a_403(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        carrier, _owner, molly, candidate = await self._molly_carrier(
+            db, govern, "AA400002"
+        )
+        author = await _member(db, carrier, "carrier_admin", "admin-aa400002@aa.test")
+
+        response = await client.post(
+            self._run_mvr(carrier, candidate),
+            headers=_as_bot(molly, **self._cron(author)),
+        )
+
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"]["code"] == "AGENT_APPROVAL_REQUIRED"
+        [row] = await _rows(db, carrier)
+        assert row.status is AgentActionStatus.proposed
+        assert row.action_type.value == "order_mvr"
+        assert row.source_kind.value == "cron_agent"
+        assert (row.requested_by_user_id, row.acting_user_id) == (author.id, molly.id)
+        await db.refresh(candidate)
+        assert candidate.mvr_ordered_at is None
+
+    @pytest.mark.asyncio
+    async def test_a_requester_without_the_permission_is_left_to_rbac(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        carrier, _owner, molly, candidate = await self._molly_carrier(
+            db, govern, "AA400003"
+        )
+        viewer = await _member(db, carrier, "viewer", "viewer-aa400003@aa.test")
+
+        response = await client.post(
+            self._run_mvr(carrier, candidate),
+            headers=_as_bot(molly, **self._cron(viewer)),
+        )
+
+        assert response.status_code == 403
+        assert await _rows(db, carrier) == []
+
+    @pytest.mark.asyncio
+    async def test_a_requester_who_is_not_a_member_is_ignored(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        """Naming the owner of *another* carrier lends no permission here."""
+        carrier, _owner, molly, candidate = await self._molly_carrier(
+            db, govern, "AA400004"
+        )
+        elsewhere = await _carrier(db, "AA400005")
+        stranger = await _member(db, elsewhere, "carrier_owner", "o-aa400005@aa.test")
+
+        response = await client.post(
+            self._run_mvr(carrier, candidate),
+            headers=_as_bot(molly, **self._cron(stranger)),
+        )
+
+        assert response.status_code == 403  # Molly's own permissions decide
+        assert await _rows(db, carrier) == []
+
+    @pytest.mark.asyncio
+    async def test_an_inactive_requester_is_ignored(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        carrier, owner, molly, candidate = await self._molly_carrier(
+            db, govern, "AA400006"
+        )
+        owner.is_active = False
+        await owner.save(db)
+
+        response = await client.post(
+            self._run_mvr(carrier, candidate),
+            headers=_as_bot(molly, **self._cron(owner)),
+        )
+
+        assert response.status_code == 403
+        assert await _rows(db, carrier) == []
+
+    @pytest.mark.asyncio
+    async def test_the_service_user_cannot_be_named_as_a_requester(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        carrier, _owner, molly, candidate = await self._molly_carrier(
+            db, govern, "AA400009"
+        )
+
+        response = await client.post(
+            self._run_mvr(carrier, candidate),
+            headers=_as_bot(molly, **self._cron(molly)),
+        )
+
+        assert response.status_code == 403
+        assert await _rows(db, carrier) == []
+
+    @pytest.mark.asyncio
+    async def test_a_forged_header_from_a_person_buys_no_permission(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        """A viewer on the bot key names the owner: the owner's rights are not
+        lent, so the request is judged exactly as the viewer's own."""
+        carrier, owner, _molly, candidate = await self._molly_carrier(
+            db, govern, "AA400007"
+        )
+        recruiter = await _member(db, carrier, "viewer", "view-aa400007@aa.test")
+        assert not await has_carrier_permission(
+            db, recruiter, carrier.id, "hiring.manage"
+        )
+
+        forged = await client.post(
+            self._run_mvr(carrier, candidate),
+            headers=_as_bot(recruiter, **self._cron(owner)),
+        )
+        own = await client.post(
+            self._run_mvr(carrier, candidate), headers=_as_bot(recruiter)
+        )
+
+        assert (forged.status_code, own.status_code) == (403, 403)
+        assert await _rows(db, carrier) == []
+
+    @pytest.mark.asyncio
+    async def test_a_forged_header_does_not_attribute_a_proposal_to_someone_else(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        carrier, owner, _molly, _candidate = await self._molly_carrier(
+            db, govern, "AA400008"
+        )
+        recruiter = await _member(db, carrier, "recruiter", "rec-aa400008@aa.test")
+
+        response = await client.post(
+            _tasks(carrier),
+            headers=_as_bot(recruiter, **self._cron(owner)),
+            json={"title": "Chase"},
+        )
+
+        assert response.status_code == 409
+        [row] = await _rows(db, carrier)
+        assert row.requested_by_user_id == recruiter.id
+
+    @pytest.mark.asyncio
+    async def test_approving_runs_it_as_the_approver(
+        self, client: AsyncClient, db: AsyncSession, govern, enqueued
+    ):
+        carrier, owner, molly, candidate = await self._molly_carrier(
+            db, govern, "AA400010"
+        )
+        author = await _member(db, carrier, "carrier_admin", "admin-aa400010@aa.test")
+        held = await client.post(
+            self._run_mvr(carrier, candidate),
+            headers=_as_bot(molly, **self._cron(author)),
+        )
+        action_id = held.json()["detail"]["action_id"]
+        recruiter = await _member(db, carrier, "recruiter", "rec-aa400010@aa.test")
+
+        refused = await client.post(
+            _actions(carrier, f"/{action_id}/approve"), headers=_auth(recruiter)
+        )
+        approved = await client.post(
+            _actions(carrier, f"/{action_id}/approve"), headers=_auth(owner)
+        )
+
+        assert refused.status_code == 403
+        assert approved.status_code == 200
+        action = await executors.run_action(db, action_id)
+        assert action.decided_by_user_id == owner.id
+        # The replay reached the route under the owner's token, not Molly's.
+        assert action.result["status_code"] != 403
+
+    @pytest.mark.asyncio
+    async def test_rejecting_a_headless_proposal_orders_nothing(
+        self, client: AsyncClient, db: AsyncSession, govern, enqueued
+    ):
+        carrier, owner, molly, candidate = await self._molly_carrier(
+            db, govern, "AA400011"
+        )
+        held = await client.post(
+            self._run_mvr(carrier, candidate),
+            headers=_as_bot(molly, **self._cron(owner)),
+        )
+        action_id = held.json()["detail"]["action_id"]
+
+        rejected = await client.post(
+            _actions(carrier, f"/{action_id}/reject"), headers=_auth(owner)
+        )
+
+        assert rejected.json()["status"] == "rejected"
+        assert await executors.run_action(db, action_id) is None
+        await db.refresh(candidate)
+        assert candidate.mvr_ordered_at is None
 
 
 class TestDescribingTheRequest:

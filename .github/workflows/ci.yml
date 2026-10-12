@@ -68,19 +68,27 @@ jobs:
           uv run ruff format --check src/ tests/ scripts/
 
   test:
-    name: Test
-    # Disabled for one more release, and the condition is exact: the four
-    # `test_list_drivers_search_by_date_of_birth` /
-    # `test_list_drivers_search_by_unmatched_date_of_birth` cases in
-    # tests/integration/test_drivers.py fail on SQLite against the pinned
-    # fleetmule-core, whose driver search still builds the full name with
-    # `func.concat`. They pass against the core branch that replaces it with
-    # `||`. Remove this line in the commit that moves the `fleetmule-core` pin;
-    # `pytest tests/integration/test_drivers.py -k date_of_birth` going green
-    # locally is the signal that it can go.
-    if: false
+    # The suite is ~9.7k tests, ~15 min serial on a loaded workstation, so it is
+    # split into shards that each finish well inside the timeout (no
+    # pytest-xdist in the dev dependencies). Every test file must fall in
+    # exactly one shard: `integration-*` take tests/integration/test_<letter>*
+    # by first letter, `rest` takes everything else. When adding a test file
+    # whose name starts outside a-w, or a new tests/ subdirectory, add it here.
+    name: Test (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: rest
+            paths: tests/test_settings.py tests/unit tests/workers tests/e2e
+          - shard: integration-a-c
+            paths: tests/integration/test_[a-c]*.py
+          - shard: integration-d-p
+            paths: tests/integration/test_[d-p]*.py
+          - shard: integration-q-z
+            paths: tests/integration/test_[q-z]*.py
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -127,8 +135,13 @@ jobs:
           GIT_CONFIG_VALUE_1: "git@github.com:"
 
       - name: Test
-        run: uv run pytest tests/ -v --tb=short --cov=src --cov-report=term-missing
+        # Ends the step itself (a failure, with its log kept) before the job's
+        # 15-minute limit cancels everything and the log is lost. The suite
+        # also dumps every thread's stack at 11 minutes (tests/conftest.py).
+        timeout-minutes: 13
+        run: uv run pytest ${{ matrix.paths }} -v --tb=short --durations=15 --cov=src --cov-report=term-missing
         env:
+          PYTHONUTF8: "1"
           APP_ENV: test
           APP_SECRET_KEY: test-secret-key-minimum-32-bytes-long
           APP_DATABASE_URL: "sqlite+aiosqlite://"

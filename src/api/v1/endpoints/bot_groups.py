@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
 from sqlmodel import select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.bot_allowed_group import (
@@ -21,6 +21,9 @@ router = APIRouter()
     response_model=list[BotAllowedGroupRead],
     dependencies=[Depends(require_carrier_permission("clients.view"))],
     operation_id="list_bot_groups",
+    openapi_extra=agent_brief(
+        "Lists the Telegram groups where Molly is allowed to answer for this carrier, with active flag. A carrier-wide setting. DM users: list_bot_dms."
+    ),
 )
 async def list_bot_groups(
     db: AsyncSessionDep,
@@ -43,7 +46,14 @@ async def list_bot_groups(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="add_bot_group",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Allows Molly in one Telegram group for this carrier (carrier-wide setting); sends no message. Also makes it a valid alert destination. Undo: delete_bot_group.",
+        params={
+            "telegram_group_id": "Telegram group chat id as text, usually negative, e.g. '-1001234567890'.",
+            "telegram_group_title": "Optional label for the group shown in the list.",
+        },
+    ),
 )
 async def add_bot_group(
     db: AsyncSessionDep,
@@ -98,7 +108,15 @@ async def add_bot_group(
     response_model=BotAllowedGroupRead,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="update_bot_group",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Renames or switches off/on one allowed Telegram group (carrier-wide setting); is_active=false stops Molly answering there. Remove fully: delete_bot_group.",
+        params={
+            "group_id": "Id of the whitelisted group record; find it with list_bot_groups.",
+            "telegram_group_title": "New label for the group.",
+            "is_active": "false makes Molly ignore the group, true re-enables it.",
+        },
+    ),
 )
 async def update_bot_group(
     db: AsyncSessionDep,
@@ -128,7 +146,13 @@ async def update_bot_group(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="delete_bot_group",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Carrier-wide setting: removes a Telegram group from Molly's allowed list; she stops answering there. Undo: add_bot_group.",
+        params={
+            "group_id": "Id of the whitelisted Telegram group; find it with list_bot_groups."
+        },
+    ),
 )
 async def delete_bot_group(
     db: AsyncSessionDep,

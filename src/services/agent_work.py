@@ -290,7 +290,7 @@ async def sync_blocked_candidate_tasks(
                 title=f"{_display_name(candidate)}: {reason.next_action}",
                 description=_blocked_description(candidate, reason),
                 module=_BLOCKED_TASK_MODULE,
-                linked_entity_type="candidate",
+                linked_entity_type="driver",
                 linked_entity_id=candidate.id,
                 assignee_ids=assignee_ids,
                 source_row=f"driver:{candidate.id}",
@@ -383,7 +383,7 @@ async def create_flagged_screening_task(
             or f"The {screening_type.upper()} review flagged this result for a human."
         ),
         module=_SCREENING_TASK_MODULE,
-        linked_entity_type="candidate",
+        linked_entity_type="driver",
         linked_entity_id=driver.id,
         assignee_ids=assignee_ids,
         source_row=f"document:{document_id}",
