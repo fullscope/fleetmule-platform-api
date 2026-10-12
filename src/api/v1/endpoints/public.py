@@ -1,6 +1,6 @@
 import html as html_module
 import re
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -35,7 +35,6 @@ from fleetmule_core.models.driver import (
     ApplicationStatus,
     Driver,
     DriverStatus,
-    HiringSource,
 )
 from fleetmule_core.models.esign import (
     EsignAgreement,
@@ -49,7 +48,7 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
     RendererType,
 )
-from fleetmule_core.services import driver_archive, referral_service
+from fleetmule_core.services import driver_archive
 from fleetmule_core.services.docs.esign import (
     apply_signed_dates,
     is_signature_date_field,
@@ -85,7 +84,6 @@ from src.api.v1.endpoints.auth import limiter
 from src.schemas.application import ApplicationSignatureCreate
 from src.schemas.application_link import (
     PublicApplyConfig,
-    UniversalApplicationStart,
     UniversalLandingInfo,
 )
 from src.schemas.driver_application import (
@@ -123,8 +121,6 @@ if TYPE_CHECKING:
 
 router = APIRouter()
 logger = structlog.get_logger()
-
-MAX_MEDIA_SIZE = 25 * 1024 * 1024  # 25 MB
 
 # Matches ISO 8601 date strings produced by HTML date inputs (YYYY-MM-DD).
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
@@ -246,201 +242,31 @@ async def get_universal_application_landing(
     return UniversalLandingInfo(client_name=carrier.name)
 
 
-@router.post("/apply/start/{carrier_token}", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/apply/start/{carrier_token}",
+    status_code=status.HTTP_410_GONE,
+    include_in_schema=False,
+)
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
-async def start_universal_application(
-    request: Request,
-    db: AsyncSessionDep,
-    carrier_token: str,
-    body: UniversalApplicationStart,
-) -> Any:
-    """Create a new lead via the universal application link.
+async def start_universal_application(request: Request, carrier_token: str) -> Any:
+    """Retired: applications start on the driver portal.
 
-    Creates a Driver in the ``lead`` stage tagged ``source=universal_link``,
-    sets the fields required for the existing ``GET /apply/{token}`` gate to
-    pass, checks for duplicates, and returns the driver's application_token
-    so the frontend can redirect into the standard application flow.
+    This used to create a lead from a name and an email or phone that nobody
+    had verified, and hand back an application token for it. The carrier app
+    stopped calling it when ``/apply/start/<token>`` became a forward to the
+    portal, where a driver signs in before anything is created, but the route
+    stayed open to anyone holding a carrier's public link: leads no person
+    stood behind, each with a token that could fill, sign and submit an
+    application without the portal's checks. Answered rather than removed so
+    a stale client is told where applications went.
     """
-    carrier = await _get_carrier_by_public_token(db, carrier_token)
-
-    now = datetime.now(UTC)
-    notes_lines: list[str] = []
-
-    # ── Duplicate detection ──────────────────────────────────────────────
-    active_hiring_stages = {
-        DriverStatus.lead,
-        DriverStatus.screening,
-        DriverStatus.background_check,
-        DriverStatus.offer,
-        DriverStatus.onboarding,
-    }
-
-    duplicate_ids: list[int] = []
-    if body.email:
-        result = await db.exec(
-            select(Driver).where(
-                Driver.client_id == carrier.id,
-                Driver.email == body.email,
-                Driver.status.in_(active_hiring_stages),  # type: ignore[attr-defined]
-            )
-        )
-        for dup in result.all():
-            if dup.id not in duplicate_ids:
-                duplicate_ids.append(dup.id)
-
-    if body.phone:
-        result = await db.exec(
-            select(Driver).where(
-                Driver.client_id == carrier.id,
-                Driver.phone == body.phone,
-                Driver.status.in_(active_hiring_stages),  # type: ignore[attr-defined]
-            )
-        )
-        for dup in result.all():
-            if dup.id not in duplicate_ids:
-                duplicate_ids.append(dup.id)
-
-    if duplicate_ids:
-        ids_str = ", ".join(f"#{did}" for did in duplicate_ids)
-        notes_lines.append(
-            f"Possible duplicate of candidate {ids_str} (email/phone match)"
-        )
-
-    # ── Create the new lead ──────────────────────────────────────────────
-    driver = Driver(
-        client_id=carrier.id,
-        first_name=body.first_name,
-        last_name=body.last_name,
-        email=body.email,
-        phone=body.phone,
-        status=DriverStatus.lead,
-        source=HiringSource.universal_link,
-        application_status=ApplicationStatus.not_started,
-        application_token_expires_at=now + timedelta(days=30),
-        application_link_last_sent_at=now,
-        application_link_sent_count=1,
-        application_link_last_sent_via="universal_link",
-        notes="\n".join(notes_lines) if notes_lines else None,
-    )
-
-    # Where they came from, as the link said. Stamped before the first save so
-    # it lands in the same row rather than as a follow-up write, and so the
-    # coarse ``source`` bucket above is corrected from `universal_link` to
-    # `job_board`/`referral` where the tags say so.
-    attribution = await referral_service.resolve_attribution(
-        db, body.attribution_params()
-    )
-    referral_service.stamp(driver, attribution)
-
-    # Handle IntegrityError on the unique application_token defensively:
-    # regenerate and retry once.
-    import secrets
-
-    for attempt in range(2):
-        try:
-            await driver.save(db)
-            break
-        except IntegrityError:
-            await db.rollback()
-            if attempt == 0:
-                driver.application_token = secrets.token_urlsafe(32)
-            else:
-                raise HTTPException(
-                    status_code=500,
-                    detail="Failed to generate a unique application token. Please try again.",
-                ) from None
-
-    # ── Activity: applied via universal link ──────────────────────────────
-    safe_first = html_module.escape(driver.first_name)
-    safe_last = html_module.escape(driver.last_name)
-
-    candidate_activity = CandidateActivity(
-        driver_id=driver.id,
-        type="applied_via_universal_link",
-        description=(
-            f"Applied via universal application link: <b>{safe_first} {safe_last}</b>"
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail=(
+            "Applications are no longer started here. Open the carrier's "
+            "application link to apply through the driver portal."
         ),
-        metadata_={
-            "source": "universal_link",
-            "carrier_token": carrier_token,
-            "email": body.email,
-            "phone": body.phone,
-            "sms_consent": body.sms_consent,
-        },
     )
-    await candidate_activity.save(db)
-
-    # Client-wide activity
-    client_activity = Activity(
-        client_id=carrier.id,
-        text=(f"New application via universal link: {safe_first} {safe_last}"),
-        type="universal_link_application",
-        category="hiring",
-        severity=AlertSeverity.info,
-        entity_type="driver",
-        entity_id=driver.id,
-        entity_name=f"{safe_first} {safe_last}",
-        metadata_={
-            "source": "universal_link",
-            "email": body.email,
-            "phone": body.phone,
-        },
-    )
-    await client_activity.save(db)
-
-    # ── Duplicate flag activity ──────────────────────────────────────────
-    if duplicate_ids:
-        ids_str = ", ".join(f"#{did}" for did in duplicate_ids)
-        dup_activity = CandidateActivity(
-            driver_id=driver.id,
-            type="possible_duplicate_detected",
-            description=(
-                f"Possible duplicate of candidate {ids_str} "
-                f"(email/phone match via universal link)"
-            ),
-            metadata_={
-                "duplicate_candidate_ids": duplicate_ids,
-                "match_type": "email/phone",
-            },
-        )
-        await dup_activity.save(db)
-
-    await _announce_new_lead(db, driver)
-
-    return {"application_token": driver.application_token}
-
-
-async def _announce_new_lead(db: AsyncSession, driver: Driver) -> None:
-    """Tell the carrier's hiring team a lead started an application.
-
-    Best-effort, after the lead has committed, and in a savepoint: the lead
-    exists whatever happens here, and a failed notice rolls back only itself —
-    it must neither 500 the request nor take anything else with it.
-    """
-    from fleetmule_core.services import notification_service
-
-    driver_id = driver.id
-    client_id = driver.client_id
-    try:
-        async with db.begin_nested():
-            await notification_service.notify_lead_created(
-                client_id=client_id,
-                candidate_id=driver_id,
-                candidate_name=f"{driver.first_name} {driver.last_name}",
-                db=db,
-                intake="universal_link",
-                # This form asks no pre-qualification questions.
-                prequal_summary=None,
-                prequal_mismatch_count=None,
-            )
-        await db.commit()
-    except Exception:
-        logger.warning(
-            "lead_created_notification_failed",
-            driver_id=driver_id,
-            client_id=client_id,
-            exc_info=True,
-        )
 
 
 @router.get("/apply/{token}")
@@ -4320,131 +4146,6 @@ async def sign_esign_document(
                 )
 
     return {"status": "success"}
-
-
-@router.post("/process-media")
-@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
-async def process_media_endpoint(
-    request: Request,
-    file: UploadFile = File(...),
-) -> Any:
-    """Unified endpoint for processing documents and audio transcription."""
-    from fleetmule_core.services.docs.documents import (
-        process_document,
-        transcribe_audio,
-    )
-
-    try:
-        file_bytes = await file.read()
-        if len(file_bytes) > MAX_MEDIA_SIZE:
-            raise HTTPException(status_code=413, detail="File too large (max 25 MB)")
-
-        # Sniff magic bytes for audio
-        header = file_bytes[:12]
-        is_audio_magic = False
-        sniffed_mime = None
-
-        if header.startswith(b"OggS"):
-            is_audio_magic = True
-            sniffed_mime = "audio/ogg"
-        elif (
-            header.startswith(b"ID3")
-            or header.startswith(b"\xff\xfb")
-            or header.startswith(b"\xff\xf3")
-            or header.startswith(b"\xff\xf2")
-        ):
-            is_audio_magic = True
-            sniffed_mime = "audio/mpeg"
-        elif b"ftyp" in header[4:12]:
-            is_audio_magic = True
-            sniffed_mime = "audio/mp4"
-        elif header.startswith(b"RIFF") and header[8:12] == b"WAVE":
-            is_audio_magic = True
-            sniffed_mime = "audio/wav"
-
-        content_type = file.content_type or ""
-        is_audio_mime = any(
-            t in content_type.lower()
-            for t in [
-                "audio/ogg",
-                "audio/mpeg",
-                "audio/mp4",
-                "audio/wav",
-                "audio/x-wav",
-            ]
-        )
-
-        is_audio = is_audio_mime or is_audio_magic
-
-        if is_audio:
-            # Use sniffed mime if available, else content_type, fallback to ogg
-            audio_mime = sniffed_mime or (
-                content_type if is_audio_mime else "audio/ogg"
-            )
-            transcript = await transcribe_audio(file_bytes, media_type=audio_mime)
-            if transcript:
-                return {
-                    "extracted_text": f"[Voice Transcription]: {transcript}",
-                    "media_type": "audio",
-                    "document_type": "audio",
-                }
-            return {
-                "extracted_text": "",
-                "media_type": "audio",
-                "document_type": "audio",
-            }
-
-        # Handle as document
-        result = await process_document(file_bytes)
-
-        if isinstance(result, dict) and "error" in result:
-            return {
-                "extracted_text": "",
-                "media_type": "document",
-                "document_type": "unknown",
-                "error": result.get("error", "Unknown error"),
-            }
-
-        extracted_data = {}
-        document_type = "unknown"
-
-        if hasattr(result, "model_dump"):
-            extracted_data = result.model_dump(exclude_none=True)
-            raw_doc_type = result.__class__.__name__.replace("Extracted", "").replace(
-                "Data", ""
-            )
-            # Map to contracted values: CDL | Passport | unknown
-            if raw_doc_type in ["CDL", "Passport"]:
-                document_type = raw_doc_type
-            else:
-                document_type = "unknown"
-        elif isinstance(result, dict):
-            extracted_data = result
-
-        extracted_text = ", ".join(
-            [
-                f"{k}: {v}"
-                for k, v in extracted_data.items()
-                if v is not None
-                and k != "confidence_score"
-                and str(k).find("confidence") == -1
-            ]
-        )
-
-        return {
-            "extracted_text": f"I have uploaded a document. Extracted data: {extracted_text}",
-            "media_type": "document",
-            "document_type": document_type,
-        }
-
-    except Exception:
-        logger.exception("process_media_failed")
-        return {
-            "extracted_text": "",
-            "media_type": "unknown",
-            "document_type": "unknown",
-            "error": "Processing failed",
-        }
 
 
 # --- Chat Agent & Telegram ---
