@@ -1,51 +1,38 @@
 """Tier 2 — AI cron agent runner.
 
-Runs the Molly orchestrator (``fleetmule_agents.orchestrator.build_orchestrator``,
-all 7 platform sub-agents) headlessly on a schedule, using the ``agent_prompt``
-configured on a ``cron_agent`` ``ScheduledTask``. This is the same engine used
-by Molly web chat — no bespoke tool registry, no per-task tool selection.
+Runs the Molly orchestrator headlessly on a schedule, using the ``agent_prompt``
+configured on a ``cron_agent`` ``ScheduledTask``. This is the same engine as
+Molly web chat — no bespoke tool registry, no per-task tool selection — and the
+run itself is one ``Molly.run_unattended`` call (CS-20, ``unattended_run``); what
+stays here is the run row, the idempotency and zombie reclaim around it, and the
+delivery of the output.
 """
 
 from datetime import UTC, datetime
 
 import structlog
+from fleetmule_agents import Done, NeedsHuman, Proposed, UnattendedRequest
+from fleetmule_agents.unattended import kind_of
 
-from src.workers.agent_support import (
-    build_unattended_run_model,
-    ensure_worker_agents_configured,
-)
+from src.workers.agent_support import ensure_worker_agents_configured
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
+from src.workers.headless_outcome import open_question_task
 from src.workers.headless_run import (
     HeadlessPreflightError,
     build_headless_deps,
     close_run_while_paused,
     preflight_headless_run,
     resolve_molly_actor,
-    run_headless_orchestrator,
-)
-
-# Re-exported: these were defined here before ``headless_run`` existed, and the
-# event-driven runner needs the same answers. Kept importable under the old
-# names because three test modules still reach for them *here* —
-# ``tests/unit/test_agent_runner.py`` (``_run_agent_with_retry``,
-# ``_GEMINI_MAX_RETRIES``, ``_GEMINI_BACKOFF_BASE``),
-# ``tests/workers/test_agent_runner_celery.py`` (``_looks_interactive`` and the
-# two constants) and ``tests/workers/test_agent_runner_preflights.py``
-# (``_CORRECTIVE_MESSAGE``). Named rather than left as "nothing has to know
-# where they moved", because that sentence reads like the block is unused: a
-# grep for the symbols lands on their definitions in ``headless_run`` and on
-# this import, and the consumers only show up if you grep for
-# ``from src.workers.tasks.agent_runner import``. Dropping the block is a
-# collection error in all three.
-from src.workers.headless_run import (  # noqa: F401  isort:skip
-    _CORRECTIVE_MESSAGE,
-    _GEMINI_BACKOFF_BASE,
-    _GEMINI_MAX_RETRIES,
-    _looks_interactive,
-    _run_agent_with_retry,
 )
 from src.workers.tasks.automation_runner import _ZOMBIE_THRESHOLD_SECONDS
+from src.workers.unattended_run import (
+    BILLED_USER_KEY,
+    RUN_BUDGET_SECONDS,
+    UnattendedRunFailed,
+    failure_message,
+    get_unattended_molly,
+)
 
 logger = structlog.get_logger()
 
@@ -53,9 +40,9 @@ logger = structlog.get_logger()
 def _build_cron_prompt_prefix(client_name: str, client_id: int) -> str:
     """Surface-specific orchestrator prompt prefix for unattended cron runs.
 
-    Prepended ahead of the shared fleetmule-agents common prompt (delegation
-    routing, sentinel handling, etc.) inside ``build_orchestrator()``. Mirrors
-    the role ``WEB_CHAT_PROMPT_PREFIX`` plays for the web chat surface.
+    Passed as the run's ``instructions``, added after the orchestrator's shared
+    prompt (delegation routing, sentinel handling, etc.). Mirrors the role
+    ``WEB_CHAT_PROMPT_PREFIX`` plays for the web chat surface.
     """
     return (
         f"UNATTENDED SCHEDULED RUN — the active company is client_id={client_id} "
@@ -242,13 +229,6 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
         db.add(run)
         await db.commit()
 
-        # Bound before the try so the usage-row write after it can never hit
-        # an unbound name — a preflight failure raises before the run block
-        # (re)assigns these, and that failed run still books a usage row.
-        # Filled in by ``run_headless_orchestrator`` as it goes, so the usage
-        # row keeps its correlation even for a run that raised.
-        telemetry: dict = {}
-
         try:
             # ── Preflight: fleetmule_agents configured on this worker ──────
             ensure_worker_agents_configured()
@@ -282,13 +262,6 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 charge_credits=True,
             )
 
-            # ── Run it ──────────────────────────────────────────────────────
-            # Everything about *how* an unattended run executes — the Gemini
-            # backoff, the one-shot output guard, the turn note — lives in
-            # ``headless_run``. What is scheduled-specific is the prefix and
-            # the surface name.
-            from src.settings import get_settings  # noqa: PLC0415
-
             # ── Who this run acts as ───────────────────────────────────────
             # Historically: the automation's *creator*. An owner who saved an
             # automation in March was lending Molly owner-level authority,
@@ -308,35 +281,73 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 acting_user = molly
                 requested_by_user_id = task.created_by
 
-            result = await run_headless_orchestrator(
-                prompt=task.agent_prompt or "Generate a report.",
-                system_prompt_prefix=_build_cron_prompt_prefix(
-                    client_name, task.client_id
-                ),
-                deps=build_headless_deps(
-                    user=acting_user,
-                    client_id=task.client_id,
-                    db=db,
-                    surface_name="cron_agent",
-                    metadata={
+            # ── Run it: one Molly call ──────────────────────────────────────
+            # The usage row is the turn's own (``UnattendedUsageSink``), booked
+            # to the automation's author whoever the run acted as.
+            end = await get_unattended_molly("cron_agent").run_unattended(
+                UnattendedRequest(
+                    task=task.agent_prompt or "Generate a report.",
+                    instructions=_build_cron_prompt_prefix(client_name, task.client_id),
+                    deps=build_headless_deps(
+                        user=acting_user,
+                        client_id=task.client_id,
+                        db=db,
+                        surface_name="cron_agent",
+                        metadata={
+                            "scheduled_task_id": task.id,
+                            "run_id": run.id,
+                            "requested_by_user_id": requested_by_user_id,
+                        },
+                    ),
+                    budget_seconds=RUN_BUDGET_SECONDS,
+                    usage_metadata={
                         "scheduled_task_id": task.id,
                         "run_id": run.id,
-                        "requested_by_user_id": requested_by_user_id,
+                        BILLED_USER_KEY: task.created_by,
                     },
-                ),
-                model=build_unattended_run_model(get_settings().CRON_AGENT_MODEL),
-                span_name="cron",
-                client_id=task.client_id,
-                log_context={"task_id": task_id, "run_id": run_id},
-                # Filled in as the run proceeds, so a run that raises still has
-                # its trace on the usage row below.
-                telemetry=telemetry,
+                    conversation_key=f"run:{run.id}",
+                )
+            )
+            if not isinstance(end, Done):  # a ``Failed``: no outcome to record
+                raise UnattendedRunFailed(failure_message(end))
+            outcome = end.output
+            kind = kind_of(outcome)
+            logger.info(
+                "headless_run_outcome",
+                outcome=kind,
+                stopped_at_budget=end.stopped_at_budget,
+                task_id=task_id,
+                run_id=run_id,
             )
 
+            output_data = {**(run.output_data or {}), "outcome": kind}
+            if end.stopped_at_budget:
+                # Delivered as a partial report (marked in its text); flagged
+                # here so the automations UI and reports can tell it apart.
+                output_data["stopped_at_budget"] = True
+            if isinstance(outcome, NeedsHuman):
+                # The question is delivered like any report, and is also owned
+                # work for a person — flushed here, committed with the run.
+                question_task_id = await open_question_task(
+                    db,
+                    outcome=outcome,
+                    client_id=task.client_id,
+                    automation_id=task.id,
+                    run_id=run.id,
+                    source="cron_agent",
+                )
+                output_data["task_id"] = question_task_id
+            elif isinstance(outcome, Proposed):
+                output_data["action_ids"] = outcome.action_ids
+                # Paid orders an unattended run was refused (SR-02): shown to the
+                # person who reads the run, who has to place them.
+                output_data["held"] = list(outcome.held)
+
             run.status = RunStatus.success
-            run.output_text = result.output
-            run.input_tokens = result.input_tokens
-            run.output_tokens = result.output_tokens
+            run.output_text = end.reply
+            run.output_data = output_data
+            run.input_tokens = end.usage.input_tokens or 0
+            run.output_tokens = end.usage.output_tokens or 0
 
         except Exception as exc:
             logger.error(
@@ -394,106 +405,37 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             raise
 
         if task is not None:
-            await _record_usage_and_deliver(
-                db,
-                task,
-                run,
-                turn_note=telemetry.get("turn_note", {}),
-                turn_trace=telemetry.get("trace_id"),
-            )
+            await _deliver(db, task, run)
 
 
-async def _record_usage_and_deliver(
-    db, task, run, *, turn_note: dict, turn_trace: str | None
-) -> None:
-    """Book the run's usage row, then deliver its output — both durably.
+async def _deliver(db, task, run) -> None:
+    """Deliver the run's output — durably, and only on success.
 
-    Usage is recorded for every run that started, success or not: a failed run
-    that books no row is invisible to per-carrier failure counts, the same
-    reason the chat surfaces write a zero-token row on their error paths.
-    Delivery still happens only on success — the one-shot guard guarantees
-    success means a clean, non-interactive report, never junk.
+    The turn booked the usage row itself (``UnattendedUsageSink``), for every run
+    that reached the model, success or not. Delivery still happens only on
+    success: the outcome's own checks guarantee success means a clean,
+    non-interactive report, never junk.
 
-    ``record_usage`` commits its own row, but ``deliver_output`` only
-    flushes — and the worker session's close rolls back anything
-    uncommitted, so delivery needs the explicit commit below. A failed
-    usage write must not take delivery down with it, and its rollback
-    expires every in-session object (reading an expired attribute in an
-    async context raises MissingGreenlet) — hence the re-fetch between
-    the two steps.
+    ``deliver_output`` only flushes, and the worker session's close rolls back
+    anything uncommitted, so delivery needs the explicit commit below.
     """
-    from fleetmule_core.models.scheduled_task import (  # noqa: PLC0415
-        RunStatus,
-        ScheduledTask,
-        ScheduledTaskRun,
-    )
+    from fleetmule_core.models.scheduled_task import RunStatus  # noqa: PLC0415
 
+    if run.status != RunStatus.success:
+        return
     task_id, run_id = task.id, run.id
-    succeeded = run.status == RunStatus.success
     try:
-        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
-            CATEGORY_MOLLY_AGENT,
-        )
-        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
-            record_usage,
+        from fleetmule_core.services.tasks_service import (  # noqa: PLC0415
+            deliver_output,
         )
 
-        from src.settings import get_settings  # noqa: PLC0415
-
-        usage_metadata: dict = {
-            "scheduled_task_id": task.id,
-            "run_id": run.id,
-            **turn_note,
-        }
-        if not succeeded:
-            usage_metadata["error"] = "run_failed"
-            # turn_note is empty when the very first run raised, so
-            # fall back to the trace captured at span entry.
-            if turn_trace is not None:
-                usage_metadata.setdefault("trace", turn_trace)
-
-        await record_usage(
-            db=db,
-            carrier_id=task.client_id,
-            user_id=task.created_by,
-            category=CATEGORY_MOLLY_AGENT,
-            source="cron_agent",
-            input_tokens=run.input_tokens or 0 if succeeded else 0,
-            output_tokens=run.output_tokens or 0 if succeeded else 0,
-            model_spec=get_settings().CRON_AGENT_MODEL if succeeded else None,
-            metadata=usage_metadata,
-        )
+        await deliver_output(db, task, run)
+        await db.commit()
     except Exception:
-        logger.warning(
-            "cron_agent_usage_record_failed",
+        logger.error(
+            "cron_agent_delivery_error",
             task_id=task_id,
             run_id=run_id,
             exc_info=True,
         )
         await db.rollback()
-        run = await db.get(ScheduledTaskRun, run_id)
-        task = await db.get(ScheduledTask, task_id)
-        if run is None or task is None:
-            logger.error(
-                "cron_agent_finalize_missing_after_rollback",
-                task_id=task_id,
-                run_id=run_id,
-            )
-            return
-
-    if succeeded:
-        try:
-            from fleetmule_core.services.tasks_service import (  # noqa: PLC0415
-                deliver_output,
-            )
-
-            await deliver_output(db, task, run)
-            await db.commit()
-        except Exception:
-            logger.error(
-                "cron_agent_delivery_error",
-                task_id=task_id,
-                run_id=run_id,
-                exc_info=True,
-            )
-            await db.rollback()

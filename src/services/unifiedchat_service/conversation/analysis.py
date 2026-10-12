@@ -37,7 +37,6 @@ carrier.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date
@@ -46,12 +45,17 @@ from typing import Literal
 import structlog
 from fleetmule_core.models.carrier_memory import CarrierMemoryCategory
 from fleetmule_core.models.task import TaskPriority
+from fleetmule_core.schemas.task import LinkedEntityType
+from fleetmule_core.services.llm_errors import unwrap_fallback_error
+from fleetmule_core.services.llm_models import profile_model
+from fleetmule_core.services.usage.llm_usage import (
+    LlmUsage,
+    llm_usage_from_result,
+)
 from fleetmule_core.settings import get_settings
 from pydantic import BaseModel, Field, ValidationError
 from pydantic_ai import Agent, AgentRunResult, ModelRetry, RunContext, Tool
 from pydantic_ai.messages import ModelResponse, ToolCallPart
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 
@@ -59,10 +63,6 @@ logger = structlog.get_logger(__name__)
 
 
 ANALYSIS_MODEL_SPEC = "gemini-2.5-flash"
-
-# Gemini 429 retry configuration (mirrors src/workers/tasks/agent_runner.py).
-_GEMINI_MAX_RETRIES = 1
-_GEMINI_BACKOFF_BASE = 3
 
 # Hard cap on the number of model requests per analysis run: request 1 may call
 # the roster tools (offered on that request only), the next emits the structured
@@ -109,6 +109,8 @@ def _sanitize_model_error(exc: Exception) -> str:
     the exception class name — never ``str(exc)``, which includes the body for
     ``ModelHTTPError``.
     """
+    # A chain whose every leg failed raises a group; read the leg, not the group.
+    exc = unwrap_fallback_error(exc)
     parts: list[str] = []
     status = getattr(exc, "status_code", None)
     if status is not None:
@@ -170,11 +172,12 @@ class ProposedTask(BaseModel):
         ),
     )
     priority: TaskPriority = Field(default=TaskPriority.normal)
-    linked_entity_type: str | None = Field(
+    linked_entity_type: LinkedEntityType = Field(
         default=None,
         description=(
-            "One of 'driver', 'candidate', 'carrier' — the kind of platform "
-            "entity this task is about. Null if no entity could be resolved."
+            "One of 'driver' (a hiring candidate is a driver too), 'carrier' — "
+            "the kind of platform entity this task is about. Null if no entity "
+            "could be resolved."
         ),
     )
     linked_entity_id: int | None = Field(
@@ -475,9 +478,10 @@ _SYSTEM_PROMPT = (
     "no tasks at all), do not call the tools. To link a task, find the person "
     "in the returned roster — match on the name (and email/phone when the "
     "message gives one) — then copy that entry's id, using "
-    "linked_entity_type='driver' for a roster driver, 'candidate' for a roster "
-    "candidate, and 'carrier' for carrier-level work. When the message just "
-    "refers to the contact generically, use the linked default entity. If the "
+    "linked_entity_type='driver' for a roster driver or candidate (a candidate "
+    "is a driver still being hired), and 'carrier' for carrier-level work. When "
+    "the message just refers to the contact generically, use the linked default "
+    "entity. If the "
     "named person is NOT in the roster, or several entries match and you "
     "cannot tell which, leave linked_entity_id null (still create the task and "
     "name the person in the description) — NEVER guess an id.\n"
@@ -592,8 +596,8 @@ async def _list_carrier_candidates(ctx: RunContext[AnalysisDeps]) -> str:
     """List the carrier's hiring-pipeline candidates for entity linking.
 
     Returns one line per candidate with id, name, email, phone, and status. Use
-    a returned id as linked_entity_id (with linked_entity_type='candidate') when
-    a task is about that candidate. Call this together with list_carrier_drivers
+    a returned id as linked_entity_id (with linked_entity_type='driver' — a
+    candidate is a driver still being hired) when a task is about that candidate. Call this together with list_carrier_drivers
     in your single tool-calling step if you need to look anyone up — you cannot
     call tools again after that step.
     """
@@ -610,12 +614,11 @@ def _get_agent() -> Agent[AnalysisDeps, ConversationAnalysisOutput]:
     s = get_settings()
     if not s.GOOGLE_API_KEY:
         raise RuntimeError("APP_GOOGLE_API_KEY must be set to use Google AI agents")
-    provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
     # The carrier roster is exposed as two tools rather than dumped into the
     # prompt, so the model only fetches it when a task needs an entity link. The
     # run is capped at _MAX_AGENT_REQUESTS (see _run_agent_with_retry).
     agent = Agent(
-        GoogleModel(ANALYSIS_MODEL_SPEC, provider=provider),
+        profile_model("analysis", provider_keys={"google_api_key": s.GOOGLE_API_KEY}),
         deps_type=AnalysisDeps,
         output_type=ConversationAnalysisOutput,
         tools=[
@@ -679,9 +682,8 @@ def _get_summary_agent() -> Agent[None, ConversationSummaryOutput]:
     s = get_settings()
     if not s.GOOGLE_API_KEY:
         raise RuntimeError("APP_GOOGLE_API_KEY must be set to use Google AI agents")
-    provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
     _summary_agent_singleton = Agent(
-        GoogleModel(ANALYSIS_MODEL_SPEC, provider=provider),
+        profile_model("analysis", provider_keys={"google_api_key": s.GOOGLE_API_KEY}),
         output_type=ConversationSummaryOutput,
         system_prompt=_SUMMARY_ONLY_SYSTEM_PROMPT,
     )
@@ -695,42 +697,24 @@ async def _run_agent_with_retry(
     deps=None,
     request_limit: int = _MAX_AGENT_REQUESTS,
 ):
-    """Run the agent with exponential backoff on Gemini 429 rate-limit errors.
+    """Run the agent once, wrapping any failure in a sanitized error.
 
-    Mirrors ``src/workers/tasks/agent_runner.py``: retries on
-    RESOURCE_EXHAUSTED (429) with increasing delay, otherwise propagates. The
-    run is capped at ``request_limit`` model requests — ``_MAX_AGENT_REQUESTS``
+    No whole-run retry: each model leg already retries a 429 (honouring
+    ``Retry-After``) through its retrying HTTP client. The run is capped at ``request_limit`` model requests — ``_MAX_AGENT_REQUESTS``
     for the combined agent (one optional tool-call round, the output, and one
     corrective retry), or 1 for the tool-free summary-only agent.
     """
-    last_exc: Exception | None = None
-    for attempt in range(_GEMINI_MAX_RETRIES):
-        try:
-            return await agent.run(
-                prompt,
-                deps=deps,
-                usage_limits=UsageLimits(request_limit=request_limit),
-            )
-        except Exception as exc:
-            last_exc = exc
-            exc_str = str(exc)
-            is_rate_limit = "429" in exc_str and "RESOURCE_EXHAUSTED" in exc_str
-            is_last_attempt = attempt >= _GEMINI_MAX_RETRIES - 1
-            if is_rate_limit and not is_last_attempt:
-                delay = _GEMINI_BACKOFF_BASE * (2**attempt)
-                logger.warning(
-                    "conversation_analysis_rate_limited_retrying",
-                    attempt=attempt + 1,
-                    max_retries=_GEMINI_MAX_RETRIES,
-                    delay_seconds=delay,
-                )
-                await asyncio.sleep(delay)
-                continue
-            # Re-raise as a sanitized error with the chain broken (``from None``)
-            # so the original ModelHTTPError — whose message embeds the echoed
-            # request prompt in its body — never reaches the logs.
-            raise ConversationAnalysisError(_sanitize_model_error(exc)) from None
-    raise ConversationAnalysisError(_sanitize_model_error(last_exc)) from None  # type: ignore[arg-type]
+    try:
+        return await agent.run(
+            prompt,
+            deps=deps,
+            usage_limits=UsageLimits(request_limit=request_limit),
+        )
+    except Exception as exc:
+        # Re-raise as a sanitized error with the chain broken (``from None``)
+        # so the original ModelHTTPError — whose message embeds the echoed
+        # request prompt in its body — never reaches the logs.
+        raise ConversationAnalysisError(_sanitize_model_error(exc)) from None
 
 
 def _format_prompt(
@@ -872,19 +856,20 @@ def _format_summary_only_prompt(
 
 
 def _extract_usage(result) -> dict:
-    """Pull the LLM token-usage dict from an agent result (never raises)."""
-    input_tokens = 0
-    output_tokens = 0
+    """Pull the LLM usage dict (tokens, framework cost, answering model) off an
+    agent result (never raises)."""
     try:
-        usage = result.usage()
-        input_tokens = getattr(usage, "input_tokens", 0) or 0
-        output_tokens = getattr(usage, "output_tokens", 0) or 0
+        usage = llm_usage_from_result(result, ANALYSIS_MODEL_SPEC)
     except Exception:
         logger.warning("conversation_analysis_usage_extract_failed", exc_info=True)
+        usage = LlmUsage(0, 0, ANALYSIS_MODEL_SPEC, cost=None)
     return {
-        "input_tokens": int(input_tokens),
-        "output_tokens": int(output_tokens),
-        "model_spec": ANALYSIS_MODEL_SPEC,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        # The leg that answered, not the profile's primary.
+        "model_spec": usage.model_spec,
+        # Priced by the framework; None when any response was unpriced.
+        "cost_usd": usage.cost,
     }
 
 
@@ -977,7 +962,8 @@ async def analyse_conversation(
 
     ``usage`` is the LLM token usage dict::
 
-        {"input_tokens": int, "output_tokens": int, "model_spec": str}
+        {"input_tokens": int, "output_tokens": int, "model_spec": str,
+     "cost_usd": Decimal | None}
 
     Raises whatever the underlying agent call raises so the caller can decide
     whether to retry or fail the task.

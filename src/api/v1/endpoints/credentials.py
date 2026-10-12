@@ -7,6 +7,7 @@ from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 from sqlmodel import select
 
+from src.api.agent_action import agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -55,6 +56,9 @@ def _sanitize_base32_secret(secret: str | None) -> str | None:
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:compliance"],
     operation_id="get_medstop_credentials_status",
+    openapi_extra=agent_brief(
+        "Says whether the MedStop integration is set up (login key entered): configured true/false. Never returns the credentials.",
+    ),
 )
 async def get_medstop_credentials_status(
     db: AsyncSessionDep,
@@ -75,6 +79,9 @@ async def get_medstop_credentials_status(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:compliance"],
     operation_id="get_accusource_credentials_status",
+    openapi_extra=agent_brief(
+        "Says whether the AccuSource integration is set up and connected (keys entered), with service ids. Calls AccuSource live; no secrets.",
+    ),
 )
 async def get_accusource_credentials_status(
     db: AsyncSessionDep,
@@ -143,6 +150,9 @@ async def get_accusource_credentials_status(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:compliance"],
     operation_id="get_quest_esp_credentials_status",
+    openapi_extra=agent_brief(
+        "Says whether Quest ESP drug testing is set up for the carrier: lab account, unit codes, environment, and a suggested fix if not. Never returns passwords.",
+    ),
 )
 async def get_quest_esp_credentials_status(
     db: AsyncSessionDep,
@@ -182,6 +192,13 @@ async def get_quest_esp_credentials_status(
     dependencies=[Depends(require_carrier_permission("credentials.view"))],
     tags=["agent:compliance"],
     operation_id="list_credentials",
+    openapi_extra=agent_brief(
+        "Lists the carrier's stored portal logins (portal, username, status), no passwords. MedStop, AccuSource, Quest setup: the *_credentials_status reads.",
+        params={
+            "status": "Only credentials in this status: missing, submitted, verified or rejected.",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_credentials(
     db: AsyncSessionDep,

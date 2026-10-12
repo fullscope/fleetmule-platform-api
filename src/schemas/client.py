@@ -17,6 +17,7 @@ from fleetmule_core.services.assistant_settings import (
     DEFAULT_PROACTIVE_FOLLOWUPS_ENABLED,
 )
 from pydantic import ConfigDict, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from sqlmodel import Field, SQLModel
 
 # ``telegram_bot_settings`` arrives in a ``fleetmule-core`` release later than
@@ -97,8 +98,13 @@ class ClientRead(SQLModel):
 class RequiredDocumentsSettings(SQLModel):
     """Per-entity-type required document type lists."""
 
+    #: A candidate is a driver, so this list is theirs too (ENG-947).
     driver: list[str] | None = None
-    candidate: list[str] | None = None
+    #: Deprecated input alias, accepted for one release and never stored or
+    #: returned: ``update_carrier_settings`` merges it into ``driver``, which
+    #: is what a client built when candidates had their own list still sends
+    #: next to it.
+    candidate: SkipJsonSchema[list[str] | None] = Field(default=None, exclude=True)
     vehicle: list[str] | None = None
     truck: list[str] | None = None
     trailer: list[str] | None = None

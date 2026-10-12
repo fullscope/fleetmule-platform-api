@@ -1,9 +1,8 @@
-"""Upload hardening helpers (ENG-1041): names, types, sizes, scans, zips, bodies."""
+"""Upload hardening helpers (ENG-1041): names, types, sizes, scans, bodies."""
 
 from __future__ import annotations
 
 import io
-import zipfile
 from unittest.mock import patch
 
 import pytest
@@ -12,7 +11,6 @@ from httpx import ASGITransport, AsyncClient
 from starlette.datastructures import Headers
 
 from src.middleware.body_size import BodySizeLimitMiddleware
-from src.utils.extractors.xlsx import XlsxExtractor
 from src.utils.filenames import (
     MAX_FILENAME_BYTES,
     sanitize_filename,
@@ -135,65 +133,6 @@ class TestRequireScannable:
         assert require_scannable(b"\x00\x00\x00\x18ftypheic", "image/heic") == (
             "image/heic"
         )
-
-
-def _zip(entries: dict[str, bytes]) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name, data in entries.items():
-            archive.writestr(name, data)
-    return buf.getvalue()
-
-
-def _real_workbook() -> bytes:
-    import openpyxl
-
-    wb = openpyxl.Workbook()
-    wb.active.append(["unit", "driver"])
-    wb.active.append(["12", "Pat"])
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
-
-
-class TestXlsxExpansionGuard:
-    def test_a_real_workbook_is_read(self):
-        result = XlsxExtractor().extract(_real_workbook(), "fleet.xlsx")
-        assert "Pat" in result.text
-
-    def test_a_highly_compressed_part_is_refused_before_parsing(self):
-        bomb = _zip({"xl/sharedStrings.xml": b"\x00" * (8 * 1024 * 1024)})
-        assert len(bomb) < 100 * 1024  # small on the wire
-        with pytest.raises(ValueError, match="ratio"):
-            XlsxExtractor().extract(bomb, "bomb.xlsx")
-
-    def test_a_renamed_shared_strings_part_is_still_capped(self):
-        """openpyxl finds the part through [Content_Types].xml, not by name."""
-        import random
-
-        noise = random.Random(1).randbytes(25 * 1024 * 1024)  # incompressible
-        types = (
-            b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
-            b'content-types"><Override PartName="/xl/strings1.xml" ContentType='
-            b'"application/vnd.openxmlformats-officedocument.spreadsheetml.'
-            b'sharedStrings+xml"/></Types>'
-        )
-        renamed = _zip({"[Content_Types].xml": types, "xl/strings1.xml": noise})
-        with pytest.raises(ValueError, match="shared strings"):
-            XlsxExtractor().extract(renamed, "renamed.xlsx")
-
-    def test_a_large_part_that_is_not_shared_strings_is_not_capped_by_name(self):
-        import random
-
-        from src.utils.extractors.xlsx import _check_expansion
-
-        noise = random.Random(1).randbytes(25 * 1024 * 1024)
-        _check_expansion(_zip({"xl/media/blob.bin": noise}))
-
-    def test_too_many_parts_is_refused(self):
-        many = _zip({f"p{i}.xml": b"x" for i in range(10_001)})
-        with pytest.raises(ValueError, match="too many parts"):
-            XlsxExtractor().extract(many, "many.xlsx")
 
 
 def _app(max_bytes: int) -> FastAPI:

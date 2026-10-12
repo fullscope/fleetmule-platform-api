@@ -68,8 +68,8 @@ def _require_google_oauth_configured() -> None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
-                "Google OAuth is not configured on this server "
-                "(GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET)"
+                "Google sign-in isn't available for this account yet. "
+                "Contact Fleetmule support."
             ),
         )
 

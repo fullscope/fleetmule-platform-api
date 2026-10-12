@@ -148,7 +148,10 @@ async def _run_extraction(
                 # Proceed with empty bytes — extraction will return low confidence.
 
         # ── Run AI extraction ──────────────────────────────────────────────────
-        extraction_result = await extract_irp_data(document_bytes, content_type)
+        usages: list = []
+        extraction_result = await extract_irp_data(
+            document_bytes, content_type, on_usage=usages.append
+        )
 
         # ── Persist results ────────────────────────────────────────────────────
         irp_data.document_id = document_id
@@ -165,6 +168,8 @@ async def _run_extraction(
         irp_data.raw_extracted_data = extraction_result.raw_extracted_data
 
         await irp_data.save(db)
+
+        await _record_extraction_usage(db, client_id, vehicle_id, usages)
 
         logger.info(
             "irp_extraction_persisted",
@@ -183,6 +188,44 @@ async def _run_extraction(
             "irp_data_id": irp_data.id,
             "confidence": extraction_result.extraction_confidence,
         }
+
+
+async def _record_extraction_usage(
+    db, client_id: int, vehicle_id: int, usages: list
+) -> None:
+    """Book the extraction's tokens against the carrier, stamped with the model
+    that answered.  The extraction ran without recording anything before; a
+    failed write is logged and never fails the task."""
+    if not usages:
+        return
+    try:
+        from fleetmule_core.services.usage.llm_usage import (
+            CATEGORY_IRP_EXTRACTION,
+        )
+        from fleetmule_core.services.usage.usage_service import record_usage
+
+        usage = usages[-1]
+        if not (usage.input_tokens or usage.output_tokens):
+            return
+        await record_usage(
+            db=db,
+            carrier_id=client_id,
+            user_id=None,
+            category=CATEGORY_IRP_EXTRACTION,
+            source="irp_extraction",
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            model_spec=usage.model_spec,
+            cost_usd=usage.cost,
+            metadata={"vehicle_id": vehicle_id},
+        )
+    except Exception:
+        logger.warning(
+            "irp_extraction_usage_record_failed",
+            vehicle_id=vehicle_id,
+            client_id=client_id,
+            exc_info=True,
+        )
 
 
 async def _fetch_document_bytes(document) -> tuple[bytes, str]:

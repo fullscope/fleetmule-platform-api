@@ -1,14 +1,29 @@
 """Chat endpoints for the web AI assistant.
 
-Routes:
-  POST   /api/v1/carriers/{client_id}/chat/conversations
-  GET    /api/v1/carriers/{client_id}/chat/conversations
-  GET    /api/v1/carriers/{client_id}/chat/conversations/{conversation_id}
+Routes (canonical, user-scoped; the carrier is conversation state, see below).
+The messages endpoint returns, per assistant message, ``attachments`` (files),
+``action_cards``, ``carrier_switches`` (``[{id, name}]``, in turn order) and
+``guides`` (the ``data-guide`` payloads); the last two are stored in the row's
+``attachments`` like the cards and split out on read.
+
+  POST   /api/v1/chat/conversations                      (optional ``carrier_id`` hint)
+  GET    /api/v1/chat/conversations                      (all the user's carriers)
+  GET    /api/v1/chat/conversations/{conversation_id}
+  GET    /api/v1/chat/conversations/{conversation_id}/messages
+  POST   /api/v1/chat/conversations/{conversation_id}/stream
+  POST   /api/v1/chat/conversations/{conversation_id}/stop  (204)
+  DELETE /api/v1/chat/conversations/{conversation_id}
+
+Aliases for one release (same handlers' contract; the path carrier is a
+membership check and, on create / list, a hint / filter -- never an ownership
+test on the conversation):
+  POST|GET /api/v1/carriers/{client_id}/chat/conversations
+  GET|DELETE /api/v1/carriers/{client_id}/chat/conversations/{conversation_id}
   GET    /api/v1/carriers/{client_id}/chat/conversations/{conversation_id}/messages
   POST   /api/v1/carriers/{client_id}/chat/conversations/{conversation_id}/stream
-  DELETE /api/v1/carriers/{client_id}/chat/conversations/{conversation_id}
+  POST   /api/v1/carriers/{client_id}/chat/conversations/{conversation_id}/stop  (204)
 
-  GET    /api/v1/chat/models           (global — no client_id needed)
+  GET    /api/v1/chat/models
   GET    /api/v1/users/me/chat-preferences
   PATCH  /api/v1/users/me/chat-preferences
 
@@ -19,42 +34,64 @@ Registering unconditionally is necessary so that the routes exist in the test
 application instance (which is created at import time before test fixtures
 can override settings).
 
-Streaming uses ``pydantic_ai.ui.vercel_ai.VercelAIAdapter`` which produces
-Vercel AI SDK–compatible SSE frames.  The orchestrator Agent is a
-process-global singleton (built once in ``ChatService``) — it is stateless
-between runs and can serve N concurrent requests.  Per-request state
-(db, user, client_id) is injected via ``run(deps=platform_deps)`` at
-call time.  The producer/consumer queue pattern is retained so that
-the streaming generator remains isolated inside its own asyncio.Task.
+A turn is ``fleetmule_agents.Molly`` (one per process, ``services/chat/molly.py``):
+``open_web_stream`` -> ``StreamingResponse``. Credit check, history, files,
+retries, usage limits, cost and usage rows are the facade's, and so is the stream
+(task, queue, ack/keepalive, disconnect, Stop, screening, Vercel AI encoding);
+this module is auth, the 404/409/429/503 checks, the run claim and the rows a
+turn leaves (``TurnRecorder``'s ``on_done`` / ``on_failed`` hooks).
 
 Concurrency across requests is N conversations, not N runs per conversation:
 a ``/stream`` on a conversation whose previous turn is still running is
-answered 409 (see ``_ConversationRunRegistry``).  A conversation is only ever
+answered 409 (see ``_ConversationRunRegistry``: a Redis claim, so it holds across
+API tasks).  A conversation is only ever
 addressed by the id in the path — there is no id-less stream route and no
 "most recent conversation" fallback on the server; that selection is the
-client's, and ``POST .../conversations`` always inserts a fresh row.
+client's. ``POST .../conversations`` inserts a fresh row, except that a user's
+newest non-archived conversation with no messages is reused (title, carrier and
+``updated_at`` refreshed) instead of piling up one empty row per ``/chat`` visit;
+the response is the same shape either way, always 201.
+
+The carrier is the conversation's state, not the URL's: ``chat_conversations.client_id``
+is the carrier Molly is working in, ``carrier_confirmed_at`` when the user last
+named it. ``_build_deps`` restores both each turn (and picks a start carrier for an older
+conversation that has none), ``use_carrier`` may move it mid-turn, and
+``TurnRecorder`` writes the carrier the turn ended in back to the row.
+
+Contract: a conversation is created already carrying its start carrier, so the
+create and read responses show ``carrier_id`` / ``carrier_name`` /
+``carrier_confirmed`` before the first reply. Resolution at create time: the
+``carrier_id`` hint (confirmed); else the user's only carrier (confirmed); else
+the carrier of their most recently active conversation (stored, NOT confirmed --
+``carrier_confirmed_at`` stays NULL, so the first write still asks once); else
+none. Rows created before this change keep ``client_id`` NULL and are resolved
+at turn time by ``_resolve_turn_carrier`` exactly as before.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
-import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, TypedDict, assert_never
-from uuid import UUID, uuid4
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Annotated, Any
+from uuid import UUID
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from fleetmule_core.integrations.s3 import get_s3_service
+from fleetmule_core.models.carrier import Carrier
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
 from fleetmule_core.models.user import SystemRoleEnum
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.models.user_chat_preference import UserChatPreference
+from fleetmule_core.services.chat import history_key
 from fleetmule_core.services.chat.chat_service import ChatService
 from fleetmule_core.services.chat.models_registry import get_model_info
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
@@ -63,126 +100,193 @@ import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.services.chat.attachments import (
     ChatFileOffer,
-    build_attached_file_resolver,
-    note_block,
-    offer_chat_files,
+    build_chat_file_offers,
+    persist_chat_file_offers,
 )
-from src.utils.extractors import (
-    ExtractBudget,
-    Extracted,
-    ExtractOutcome,
-    Rejected,
-    Summarized,
-    extract_for_chat,
-    is_extractable,
+from src.services.chat.wire import (
+    ACTION_CARD_KIND,
+    CARRIER_SWITCH_KIND,
+    GUIDE_KIND,
+    LEGACY_SUGGESTED_ACTIONS_KIND,
+    TURN_ENTRY_KIND,
 )
+from src.settings.chat import CHAT_MAX_FILES_PER_TURN
 from src.utils.filenames import is_inline_unsafe
 
 if TYPE_CHECKING:
-    # Runtime-only pydantic-ai types used solely as type annotations. Kept
-    # under TYPE_CHECKING so the module import cost stays low and the
-    # ``from __future__ import annotations`` stringification handles the
-    # forward reference.
-    from fleetmule_core.services.chat.chat_service import PreparedRun
-    from pydantic_ai.ui.vercel_ai.request_types import SubmitMessage
+    from fleetmule_agents import WebStream
 
 logger = structlog.get_logger(__name__)
 
-# ── SSE streaming tuning knobs ────────────────────────────────────────────────
-# pydantic_ai.ui.vercel_ai.VercelAIAdapter emits the Vercel AI SDK v5
-# UIMessageStream protocol on the wire: proper SSE with JSON payloads shaped
-# ``data: {"type":"text-delta",...}\n\n``. Every custom frame we push through
-# the same StreamingResponse must be SSE-compatible; otherwise the client's
-# EventSourceParserStream misinterprets our chunks and Zod-validates the
-# adapter's real chunks against the wrong parsed line boundary.
-#
-# SSE comments (``: text\n\n``) are universally ignored by SSE parsers per
-# the HTML Living Standard's event-stream algorithm — perfect vehicle for
-# instant-ack and keepalive because they touch the wire without producing
-# a parseable event on the client.
-_INSTANT_ACK_FRAME = ": ack\n\n"
-_HEARTBEAT_FRAME = ": keepalive\n\n"
-
-# Client-facing ``errorText`` for the v5 ``error`` chunk. Never the exception's
-# own text: a pydantic-ai ``UserError`` or a provider ``ModelHTTPError`` reads
-# as gibberish in a toast at best and echoes a response body at worst.
-_USAGE_LIMIT_ERROR_TEXT = (
-    "Usage limit reached for this session. Please start a new conversation."
-)
-_GENERIC_ERROR_TEXT = "An unexpected error occurred. Please try again."
-
-# Idle timeout after which the consumer emits a keepalive. Chosen to sit well
-# below common ALB/CloudFront idle-timeout defaults (60s) without adding
-# meaningful traffic.
+#: Idle seconds before the stream sends a ``: keepalive`` comment. Well below
+#: common ALB/CloudFront idle-timeout defaults (60s); agents' default is 15.
 _KEEPALIVE_INTERVAL_SECONDS = 10.0
 
-# Producer→consumer queue cap. Applies backpressure on the model stream if the
-# consumer stalls (e.g. slow client) so memory doesn't balloon on long runs.
-_STREAM_QUEUE_MAX = 100
-
-# Max chars per narration frame. Sub-agent text deltas can arrive as long
-# sentences; UI chip only needs a snippet. Longer buffers get truncated
-# with an ellipsis so we don't ship kilobytes over SSE for a status hint.
-_NARRATION_MAX_CHARS = 400
-
-# Hard upper bound on decoded attachment size in bytes. Protects the request
-# path from memory blow-ups on huge uploads independently of any per-format
-# extractor cap.
-_EXTRACT_HARD_BYTES_CAP = 10 * 1024 * 1024
-
-# Max files processed in parallel per request. ``StreamRequest.files``
-# caps input at 10, so worst-case fan-out without this bound would be:
-# 10 asyncio threadpool workers held by xlsx/csv parsers, 10 concurrent
-# summarizer LLM calls (provider rate limits + cost spike), and — most
-# importantly — 10 concurrent writes on the request's AsyncSession, which
-# SQLAlchemy explicitly disallows.
-_EXTRACT_CONCURRENCY = 3
+#: conversation id -> its running web stream (this process), for the explicit Stop
+#: and for "is a turn running here". Removed when the turn ends.
+_live_streams: dict[UUID, WebStream] = {}
 
 
-class _StreamMetrics(TypedDict):
-    """Timing counters shared between the producer and consumer.
-
-    Written by both nested coroutines and read once by the terminal
-    ``chat_stream_completed`` log line, so the fields need to be a plain
-    mutable mapping — a ``TypedDict`` keeps the assignment sites checkable
-    without pulling in a full dataclass.
-    """
-
-    first_frame_ms: int | None
-    first_model_frame_ms: int | None
-    heartbeat_count: int
-    disconnected: bool
+def _stop_conversation_turn(conversation_id: UUID) -> bool:
+    """Cancel the conversation's running turn (this process). Idempotent."""
+    stream = _live_streams.get(conversation_id)
+    if stream is None or not stream.cancel():
+        return False
+    logger.info("chat_turn_stopped", conversation_id=str(conversation_id))
+    return True
 
 
 # ── Per-conversation run guard ────────────────────────────────────────────────
 #
-# One conversation, one live run. ``prepare_run()`` loads the history and
-# persists the user message *before* the model is called, so two overlapping
-# streams on one conversation each build a history that lacks the other's
-# turn and then persist assistant rows that interleave in ``chat_messages``.
-# QA sweep gs-e2e-6 hit exactly this: two browser sessions of one user landed
-# on the same conversation and the second ``/stream`` was accepted seven
-# seconds into the first. The second caller now gets 409 instead of a silent
-# merge. Queueing was rejected: it would pin an HTTP connection for the whole
-# of a turn the caller cannot see, while the web client already serialises
-# turns per tab and can render a 409.
+# One conversation, one live run. A turn's history is a snapshot that the next
+# turn builds on, so two overlapping streams on one conversation would each start
+# from a history that lacks the other's turn and one of them would be lost. QA
+# sweep gs-e2e-6 hit exactly this: two browser sessions of one user landed on the
+# same conversation and the second ``/stream`` was accepted seven seconds into the
+# first. The second caller gets 409 instead. Queueing was rejected: it would pin
+# an HTTP connection for the whole of a turn the caller cannot see, while the web
+# client already serialises turns per tab and can render a 409.
 #
-# In-process on purpose. The run itself is in-process — a producer task tied
-# to the request, cancelled with it, one worker per container — so the claim
-# lives exactly as long as that task and needs no TTL. Several API tasks
-# behind a load balancer would need the same claim in Redis (``SET NX EX``);
-# this registry is the single place to swap.
+# The claim is a Redis ``SET NX EX`` (production runs several API tasks behind a
+# load balancer, so a process-local registry only guards one of them). Its TTL is
+# short and renewed (owner-checked) while the run lives, so a killed task frees the
+# conversation within a minute instead of never. Redis unset, slow or unreachable
+# falls back to this process's own registry, which is how the API treats Redis
+# elsewhere (a fail-open lock beats a chat that is down): the client has short
+# connect/socket timeouts and the whole acquire is capped, so a black-holed
+# endpoint never hangs ``/stream``.
 
 _STREAM_CONFLICT_DETAIL = (
     "A response is already streaming in this conversation. "
     "Wait for it to finish before sending another message."
 )
 
+#: How long a claim lives without being renewed, and how often a live run renews
+#: (TTL >= 3x the interval, so two missed renewals still keep the claim).
+_RUN_CLAIM_TTL_SECONDS = 60
+_RUN_CLAIM_RENEW_SECONDS = 20
+#: Connect / socket timeout of the claim's Redis client, and the cap on one
+#: acquire (the client's own retries included).
+_RUN_CLAIM_REDIS_TIMEOUT_SECONDS = 2
+_RUN_CLAIM_ACQUIRE_TIMEOUT_SECONDS = 4
+#: Delete the key only if this claim still holds it.
+_RELEASE_IF_OWNER = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('del', KEYS[1]) else return 0 end"
+)
+#: Extend the key only if this claim still holds it.
+_RENEW_IF_OWNER = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end"
+)
+#: Release tasks in flight (a task with no reference can be collected).
+_claim_tasks: set[asyncio.Task[None]] = set()
+#: One client per (URL, event loop), shared by every claim; never closed per claim.
+_shared_redis: tuple[str, asyncio.AbstractEventLoop, Any] | None = None
+
+
+def _run_claim_key(conversation_id: UUID) -> str:
+    return f"chat:run:{conversation_id}"
+
+
+def _claim_redis(redis_url: str) -> Any:
+    """The shared Redis client of the run claims, with short timeouts."""
+    global _shared_redis
+    from redis.asyncio import Redis as AsyncRedis  # noqa: PLC0415
+
+    loop = asyncio.get_running_loop()
+    cached = _shared_redis
+    if cached is not None and cached[0] == redis_url and cached[1] is loop:
+        return cached[2]
+    client = AsyncRedis.from_url(
+        redis_url,
+        socket_connect_timeout=_RUN_CLAIM_REDIS_TIMEOUT_SECONDS,
+        socket_timeout=_RUN_CLAIM_REDIS_TIMEOUT_SECONDS,
+    )
+    _shared_redis = (redis_url, loop, client)
+    return client
+
+
+# ── Cross-process Stop ────────────────────────────────────────────────────────
+#
+# A Stop can land on a different API task than the one running the turn. When
+# this process has no live stream for the conversation, the request leaves a
+# short-lived ``chat:stop:{id}`` key in Redis; the owning task polls for it while
+# the turn streams and cancels through the same ``stream.cancel()``. Redis unset
+# or unreachable keeps the process-local behaviour.
+
+_STOP_KEY_TTL_SECONDS = 30
+_STOP_POLL_SECONDS = 1.5
+_stop_watchers: set[asyncio.Task[None]] = set()
+
+
+def _stop_key(conversation_id: UUID) -> str:
+    return f"chat:stop:{conversation_id}"
+
+
+def _stop_redis() -> Any | None:
+    redis_url = _settings_module.get_settings().REDIS_URL
+    return _claim_redis(redis_url) if redis_url else None
+
+
+async def _request_stop(conversation_id: UUID) -> None:
+    """Stop the conversation's turn here, or ask the task that runs it to."""
+    if _stop_conversation_turn(conversation_id):
+        return
+    try:
+        client = _stop_redis()
+        if client is not None:
+            await asyncio.wait_for(
+                client.set(_stop_key(conversation_id), "1", ex=_STOP_KEY_TTL_SECONDS),
+                timeout=_RUN_CLAIM_ACQUIRE_TIMEOUT_SECONDS,
+            )
+    except Exception:
+        logger.debug("chat_stop_flag_failed", exc_info=True)
+
+
+async def _watch_for_stop(conversation_id: UUID, stream: WebStream) -> None:
+    """Cancel *stream* when another task leaves a stop flag for it."""
+    key = _stop_key(conversation_id)
+    try:
+        client = _stop_redis()
+        if client is None:
+            return
+        # A flag left while nothing ran must not stop this new turn.
+        await client.delete(key)
+    except Exception:
+        logger.debug("chat_stop_watch_unavailable", exc_info=True)
+        return
+    while True:
+        await asyncio.sleep(_STOP_POLL_SECONDS)
+        try:
+            if await client.delete(key):
+                if stream.cancel():
+                    logger.info(
+                        "chat_turn_stopped", conversation_id=str(conversation_id)
+                    )
+                return
+        except Exception:
+            logger.debug("chat_stop_poll_failed", exc_info=True)
+
+
+def _start_stop_watcher(conversation_id: UUID, stream: WebStream) -> asyncio.Task[None]:
+    task = asyncio.create_task(_watch_for_stop(conversation_id, stream))
+    _stop_watchers.add(task)
+    task.add_done_callback(_stop_watchers.discard)
+    return task
+
 
 class _RunClaim:
     """Ownership of one conversation's live run. ``release`` is idempotent."""
 
-    __slots__ = ("_registry", "_released", "conversation_id")
+    __slots__ = (
+        "_redis",
+        "_registry",
+        "_released",
+        "_renewer",
+        "_token",
+        "conversation_id",
+    )
 
     def __init__(
         self, conversation_id: UUID, registry: _ConversationRunRegistry
@@ -190,30 +294,127 @@ class _RunClaim:
         self.conversation_id = conversation_id
         self._registry = registry
         self._released = False
+        self._redis: Any = None
+        self._renewer: asyncio.Task[None] | None = None
+        self._token = uuid.uuid4().hex
+
+    async def _acquire_remote(self) -> bool:
+        """Take the Redis claim. ``False`` only when another task holds it."""
+        redis_url = _settings_module.get_settings().REDIS_URL
+        if not redis_url:
+            return True
+        try:
+            client = _claim_redis(redis_url)
+            # Remembered before the SET: a cancel while it is in flight may have
+            # landed it, and ``abandon`` must then clear the key.
+            self._redis = client
+            took = await asyncio.wait_for(
+                client.set(
+                    _run_claim_key(self.conversation_id),
+                    self._token,
+                    nx=True,
+                    ex=_RUN_CLAIM_TTL_SECONDS,
+                ),
+                timeout=_RUN_CLAIM_ACQUIRE_TIMEOUT_SECONDS,
+            )
+        except Exception:  # includes TimeoutError and connection errors
+            logger.warning("chat_run_claim_redis_unavailable", exc_info=True)
+            # A timed-out SET may still have landed: clear it if it is ours.
+            self.abandon()
+            return True  # this process's registry still guards this process
+        if not took:
+            self._redis = None
+            return False
+        self._renewer = asyncio.create_task(self._renew())
+        return True
+
+    async def _renew(self) -> None:
+        key = _run_claim_key(self.conversation_id)
+        while True:
+            await asyncio.sleep(_RUN_CLAIM_RENEW_SECONDS)
+            try:
+                await self._redis.eval(
+                    _RENEW_IF_OWNER,
+                    1,
+                    key,
+                    self._token,
+                    _RUN_CLAIM_TTL_SECONDS * 1000,
+                )
+            except Exception:
+                logger.debug("chat_run_claim_renew_failed", exc_info=True)
+
+    async def _release_remote(
+        self, client: Any, renewer: asyncio.Task[None] | None
+    ) -> None:
+        if renewer is not None:
+            renewer.cancel()
+        try:
+            await asyncio.wait_for(
+                client.eval(
+                    _RELEASE_IF_OWNER,
+                    1,
+                    _run_claim_key(self.conversation_id),
+                    self._token,
+                ),
+                timeout=_RUN_CLAIM_ACQUIRE_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            logger.debug("chat_run_claim_release_failed", exc_info=True)
+
+    def _release_in_background(self) -> None:
+        client, renewer = self._redis, self._renewer
+        self._redis = self._renewer = None
+        if client is None:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(
+                self._release_remote(client, renewer)
+            )
+        except RuntimeError:  # no loop: the TTL frees the key
+            if renewer is not None:
+                renewer.cancel()
+            return
+        _claim_tasks.add(task)
+        task.add_done_callback(_claim_tasks.discard)
+
+    def abandon(self) -> None:
+        """Best-effort owner-checked release of a key an interrupted or timed-out
+        acquire may have written. Does not touch the local registry."""
+        self._release_in_background()
 
     def release(self) -> None:
         if self._released:
             return
         self._released = True
         self._registry._drop(self)
+        self._release_in_background()
 
 
 class _ConversationRunRegistry:
-    """Which conversations have a run in flight in this process.
+    """Which conversations have a run in flight: here, and on any API task.
 
-    Single-threaded asyncio: ``claim`` has no await between the check and the
-    insert, so two requests cannot both win.
+    The local check and insert have no await between them, so two requests of
+    this process cannot both win; the Redis claim settles it across processes.
     """
 
     def __init__(self) -> None:
         self._active: dict[UUID, _RunClaim] = {}
 
-    def claim(self, conversation_id: UUID) -> _RunClaim | None:
+    async def claim(self, conversation_id: UUID) -> _RunClaim | None:
         """Take the conversation's slot, or ``None`` if a run already holds it."""
         if conversation_id in self._active:
             return None
         claim = _RunClaim(conversation_id, self)
         self._active[conversation_id] = claim
+        try:
+            held_elsewhere = not await claim._acquire_remote()
+        except BaseException:
+            self._drop(claim)
+            claim.abandon()  # a cancelled SET may have landed
+            raise
+        if held_elsewhere:
+            self._drop(claim)
+            return None
         return claim
 
     def is_active(self, conversation_id: UUID) -> bool:
@@ -229,14 +430,14 @@ class _ConversationRunRegistry:
 _active_runs = _ConversationRunRegistry()
 
 
-def _claim_conversation_run(conversation_id: UUID) -> _RunClaim:
+async def _claim_conversation_run(conversation_id: UUID) -> _RunClaim:
     """Claim the conversation for this request or raise 409.
 
     Call after the ownership check (a non-owner keeps seeing 404, never a
-    hint that someone is streaming) and before ``prepare_run`` (a rejected
-    turn must leave no user message behind).
+    hint that someone is streaming) and before the user's row is stored (a
+    rejected turn must leave no user message behind).
     """
-    claim = _active_runs.claim(conversation_id)
+    claim = await _active_runs.claim(conversation_id)
     if claim is None:
         logger.warning("chat_stream_conflict", conversation_id=str(conversation_id))
         raise HTTPException(
@@ -244,135 +445,6 @@ def _claim_conversation_run(conversation_id: UUID) -> _RunClaim:
             detail=_STREAM_CONFLICT_DETAIL,
         )
     return claim
-
-
-def _encode_ui_message_chunk(payload: dict[str, Any]) -> str:
-    """Encode a Vercel AI SDK v5 UIMessageStream chunk as an SSE ``data:`` frame.
-
-    Payload must validate against ``uiMessageChunkSchema`` in the ai@6 client;
-    otherwise the client's Zod parse throws. Known shapes we emit:
-        - ``{"type":"error","errorText":"..."}``
-        - ``{"type":"data-<name>","data":{...},"transient":bool}``
-
-    ``ensure_ascii=False`` keeps user-visible unicode (ellipsis, accents,
-    emoji, non-ASCII driver names) as real UTF-8 bytes instead of
-    ``\\uXXXX`` escapes — smaller payloads and readable in devtools /
-    tcpdump. Compact separators skip cosmetic whitespace on every frame.
-    """
-    return (
-        "data: "
-        + json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-        + "\n\n"
-    )
-
-
-def _outcome_to_text(fname: str, outcome: ExtractOutcome) -> str:
-    """Format an ``ExtractOutcome`` as a text block for the SubmitMessage."""
-    if isinstance(outcome, Extracted):
-        return f'[File: "{fname}"]\n{outcome.text}'
-    if isinstance(outcome, Summarized):
-        return (
-            f'[File: "{fname}" — summarized from '
-            f"{outcome.original_chars} to {outcome.summary_chars} chars]\n"
-            f"{outcome.summary}"
-        )
-    if isinstance(outcome, Rejected):
-        return f'[File: "{fname}" — {outcome.reason}]'
-    assert_never(outcome)
-
-
-def _outcome_to_metadata(outcome: ExtractOutcome) -> dict[str, Any]:
-    """Serialize an outcome to the JSON blob persisted on ``attachments[i]``."""
-    if isinstance(outcome, Extracted):
-        return {
-            "outcome": "extracted",
-            "extractor": outcome.extractor,
-            "original_chars": outcome.original_chars,
-        }
-    if isinstance(outcome, Summarized):
-        return {
-            "outcome": "summarized",
-            "extractor": outcome.extractor,
-            "original_chars": outcome.original_chars,
-            "summary_chars": outcome.summary_chars,
-            "model": outcome.model,
-        }
-    if isinstance(outcome, Rejected):
-        return {
-            "outcome": "rejected",
-            "extractor": outcome.extractor,
-            "reason": outcome.reason,
-        }
-    assert_never(outcome)
-
-
-async def _attach_extraction_metadata(
-    db: AsyncSession,
-    user_message_id: UUID,
-    per_file_metadata: list[dict[str, Any] | None],
-    offers: list[ChatFileOffer | None] | None = None,
-) -> None:
-    """Merge per-file extraction outcomes and file offers into the user message.
-
-    Index correspondence with ``attachments`` is by construction: all three are
-    built from the same request-side ``files`` list. No-op when there is
-    nothing to merge or the message has no attachments.
-
-    The offer's reference and S3 key are written here, before the agent runs,
-    because this row is how a *later* turn resolves the same file — the model
-    is allowed to act on an attachment several messages after it arrived, and
-    by then the bytes this request holds are gone.
-    """
-    offers = offers or [None] * len(per_file_metadata)
-    if not any(m is not None for m in per_file_metadata) and not any(offers):
-        return
-
-    msg = await ChatMessage.find(db, user_message_id)
-    if msg is None or not msg.attachments:
-        return
-
-    if len(msg.attachments) != len(per_file_metadata):
-        # Invariant broken — count mismatch would silently drop extraction
-        # data. Log and skip rather than corrupt the message.
-        logger.warning(
-            "chat_extraction_metadata_length_mismatch",
-            user_message_id=str(user_message_id),
-            attachments_len=len(msg.attachments),
-            metadata_len=len(per_file_metadata),
-        )
-        return
-
-    if len(offers) != len(msg.attachments):
-        # Same invariant as above, for the same reason — a mismatch here would
-        # attach one file's reference to another file's row.
-        logger.warning(
-            "chat_offer_metadata_length_mismatch",
-            user_message_id=str(user_message_id),
-            attachments_len=len(msg.attachments),
-            offers_len=len(offers),
-        )
-        offers = [None] * len(msg.attachments)
-
-    updated: list[dict[str, Any]] = []
-    for att, extraction, offer in zip(
-        msg.attachments, per_file_metadata, offers, strict=True
-    ):
-        merged = dict(att)
-        if extraction is not None:
-            merged["extraction"] = extraction
-        if offer is not None:
-            # Under their own keys: ``filename`` and ``mediaType`` are what the
-            # browser renders the attachment chip from, and the stored copy has
-            # been sanitized for an S3 key. Overwriting them would rename the
-            # user's file in the transcript to make a storage detail fit.
-            merged["reference"] = offer.reference
-            merged["s3_key"] = offer.s3_key
-            merged["stored_filename"] = offer.filename
-            merged["stored_mime"] = offer.mime
-        updated.append(merged)
-
-    msg.attachments = updated
-    await msg.save(db)
 
 
 # Short-lived: the transcript is re-fetched on every page load, so a link only
@@ -446,121 +518,6 @@ def _with_attachment_urls(
     return out
 
 
-async def _build_submit_message(
-    run: PreparedRun,
-    file_parts: list[FilePartInput] | None,
-    *,
-    on_progress: Callable[[str], Awaitable[None]] | None = None,
-    db: AsyncSession | None = None,
-    client_id: int | None = None,
-    user_id: int | None = None,
-) -> tuple[SubmitMessage, list[dict[str, Any] | None], list[ChatFileOffer | None]]:
-    """Build a Vercel AI ``SubmitMessage`` carrying the user prompt + files.
-
-    Returns the message, a parallel list of per-file extraction metadata dicts
-    (``None`` when the file was passed through as a ``FileUIPart``), and a
-    parallel list of file offers — the references the agent's upload tools
-    resolve back to bytes.
-
-    Reading a file and *sending* it are two different capabilities and both are
-    served here: the extraction below puts a file's text in front of the model,
-    while the offer gives it a handle it can pass to a tool. A model that has
-    read a scanned cab card still cannot reproduce the file, which is why the
-    note matters even for an attachment that extracted cleanly.
-
-    ``db`` / ``client_id`` / ``user_id`` are forwarded to ``extract_for_chat``
-    so the big-file summarizer's LLM tokens land in ``usage_records`` under
-    the carrier's Molly credit budget. Global (client_id=None) conversations
-    skip the billing side-effect.
-    """
-    # pydantic_ai.ui is a heavy import chain — defer to call time so the
-    # module load cost stays out of the FastAPI startup path.
-    from pydantic_ai.ui.vercel_ai.request_types import (  # noqa: PLC0415
-        FileUIPart,
-        SubmitMessage,
-        TextUIPart,
-        UIMessage,
-    )
-
-    settings = _settings_module.get_settings()
-    budget = ExtractBudget(
-        char_budget=settings.CHAT_EXTRACT_BUDGET_CHARS,
-        summary_target_chars=settings.CHAT_SUMMARY_TARGET_CHARS,
-        hard_bytes_cap=_EXTRACT_HARD_BYTES_CAP,
-    )
-
-    parts: list[Any] = []
-    if run.iter_message:
-        parts.append(TextUIPart(text=run.iter_message))
-
-    per_file_metadata: list[dict[str, Any] | None] = []
-    offers: list[ChatFileOffer | None] = []
-    if file_parts:
-        offers = await offer_chat_files(
-            file_parts,
-            client_id=client_id,
-            conversation_id=run.conversation_id,
-        )
-        extract_sem = asyncio.Semaphore(_EXTRACT_CONCURRENCY)
-
-        async def _run_one(fp: FilePartInput) -> ExtractOutcome | None:
-            # Skip semaphore for pass-through files (images, PDFs) — they
-            # return immediately without holding a slot.
-            if not is_extractable(fp.mediaType):
-                return None
-            async with extract_sem:
-                return await extract_for_chat(
-                    url=fp.url,
-                    mime=fp.mediaType,
-                    filename=fp.filename or "file",
-                    budget=budget,
-                    question_hint=run.user_message or None,
-                    on_progress=on_progress,
-                    db=db,
-                    carrier_id=client_id,
-                    user_id=user_id,
-                )
-
-        outcomes = await asyncio.gather(*(_run_one(fp) for fp in file_parts))
-
-        for fp, outcome, offer in zip(file_parts, outcomes, offers, strict=True):
-            fname = fp.filename or "file"
-            if offer is not None:
-                # Before the file's own part, so the reference reads as
-                # belonging to what follows it.
-                parts.append(TextUIPart(text=note_block(offer)))
-            if outcome is None:
-                parts.append(
-                    FileUIPart(
-                        media_type=fp.mediaType,
-                        url=fp.url,
-                        filename=fp.filename,
-                    )
-                )
-                per_file_metadata.append(None)
-                continue
-
-            parts.append(TextUIPart(text=_outcome_to_text(fname, outcome)))
-            per_file_metadata.append(_outcome_to_metadata(outcome))
-
-    # Fallback: if somehow both are empty, send empty text to avoid an
-    # empty parts list (the request validator should already prevent this).
-    if not parts:
-        parts.append(TextUIPart(text=""))
-
-    submit = SubmitMessage(
-        id=str(uuid4()),
-        messages=[
-            UIMessage(
-                id=str(uuid4()),
-                role="user",
-                parts=parts,
-            )
-        ],
-    )
-    return submit, per_file_metadata, offers
-
-
 # ── Feature-gate dependency ───────────────────────────────────────────────────
 
 
@@ -616,7 +573,32 @@ class ConversationCreate(BaseModel):
     title: str | None = None
 
 
-class ConversationRead(BaseModel):
+class ConversationRename(BaseModel):
+    """Body of ``PATCH .../conversations/{id}``: trimmed, 1-120 characters."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    title: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
+    ]
+
+
+class _CarrierFields(BaseModel):
+    """The carrier a conversation is working in, as the web badge reads it.
+
+    ``carrier_id`` / ``carrier_name`` are ``None`` until a carrier is known (and
+    when the user no longer belongs to the stored one). ``carrier_confirmed`` is
+    whether writes may go ahead without asking which company: the user named it
+    within the confirmation window, or it is their only one.
+    """
+
+    carrier_id: int | None = None
+    carrier_name: str | None = None
+    carrier_confirmed: bool = False
+    carrier_confirmed_at: datetime | None = None
+
+
+class ConversationRead(_CarrierFields):
     id: UUID
     #: The title it was given, else the start of the first thing the user
     #: asked — the web client never names a conversation, so without the
@@ -644,20 +626,31 @@ class MessageRead(BaseModel):
     attachments: list[dict[str, Any]] | None = None
     #: Approval cards for what Molly asked a person to decide in this turn.
     action_cards: list[dict[str, Any]] | None = None
-
-
-#: ``kind`` of an approval card stored in ``ChatMessage.attachments`` beside the
-#: files a turn handed over; ``_message_read`` returns the two apart.
-ACTION_CARD_KIND = "agent_action"
+    #: Carrier switches Molly made in this turn, in order (``{id, name}``).
+    carrier_switches: list[dict[str, Any]] | None = None
+    #: Guide cards shown in this turn (the ``data-guide`` chunk's payload).
+    guides: list[dict[str, Any]] | None = None
 
 
 def _message_read(m: ChatMessage) -> MessageRead:
-    """A stored message as the client reads it: its files and its approval cards."""
+    """A stored message as the client reads it: files, approval cards, and the
+    carrier switches and guide cards of its turn."""
     files: list[dict[str, Any]] = []
     cards: list[dict[str, Any]] = []
+    switches: list[dict[str, Any]] = []
+    guides: list[dict[str, Any]] = []
     for entry in m.attachments or []:
-        if isinstance(entry, dict) and entry.get("kind") == ACTION_CARD_KIND:
+        kind = entry.get("kind") if isinstance(entry, dict) else None
+        if kind == ACTION_CARD_KIND:
             cards.append({k: v for k, v in entry.items() if k != "kind"})
+        elif kind == CARRIER_SWITCH_KIND:
+            switches.append({"id": entry.get("id"), "name": entry.get("name")})
+        elif kind == GUIDE_KIND:
+            guides.append({k: v for k, v in entry.items() if k != "kind"})
+        elif kind in (TURN_ENTRY_KIND, LEGACY_SUGGESTED_ACTIONS_KIND):
+            # Bookkeeping for history, or chips stored before suggestions were
+            # dropped from web chat: not for the client.
+            continue
         else:
             files.append(entry)
     return MessageRead(
@@ -672,25 +665,29 @@ def _message_read(m: ChatMessage) -> MessageRead:
         created_at=m.created_at,
         attachments=_with_attachment_urls(files or None),
         action_cards=cards or None,
+        carrier_switches=switches or None,
+        guides=guides or None,
     )
 
 
 class FilePartInput(BaseModel):
     """A file attachment in Vercel AI SDK ``FileUIPart`` format.
 
-    Files are sent as base64 data-URLs (``data:<mediaType>;base64,…``) or
-    HTTP(S) URLs pointing to hosted assets.
+    Files are sent as base64 data-URLs (``data:<mediaType>;base64,…``), which is
+    what the AI SDK's ``sendMessage({files})`` produces. HTTP(S) URLs are refused
+    with a 422: the server never fetches a URL a caller names, and quietly
+    ignoring one would run a turn that never saw its file.
     """
 
     mediaType: str  # noqa: N815  — camelCase to match Vercel AI SDK convention
     filename: str | None = None
-    url: str  # data URL or HTTP URL
+    url: str = Field(pattern=r"^data:")  # a base64 data URL
 
 
 class PageContext(BaseModel):
     """Which page the web chat user is currently viewing.
 
-    Sent with every stream request so the support sub-agent can say "you're
+    Sent with every stream request so the app_ui_guide sub-agent can say "you're
     already on Settings → Team" instead of always sending a link. Only
     ``pathname`` is consumed in phase 1 (handed to
     ``PlatformDeps.current_path`` and matched against the packaged route
@@ -723,7 +720,7 @@ class StreamRequest(BaseModel):
     """
     files: list[FilePartInput] | None = Field(
         default=None,
-        max_length=10,
+        max_length=CHAT_MAX_FILES_PER_TURN,
         description="Optional file attachments (images, PDFs, text files).",
     )
     context: PageContext | None = Field(
@@ -767,9 +764,13 @@ class ChatPreferenceUpdate(BaseModel):
 class GlobalConversationCreate(BaseModel):
     title: str | None = None
     user_id: int | None = None
+    #: Where the conversation starts (the page the user opened it from). A hint:
+    #: it must be a carrier the user belongs to (403 otherwise) and counts as
+    #: confirmed. Without it the start carrier is resolved at creation.
+    carrier_id: int | None = None
 
 
-class GlobalConversationRead(BaseModel):
+class GlobalConversationRead(_CarrierFields):
     id: UUID
     user_id: int
     title: str | None
@@ -778,6 +779,151 @@ class GlobalConversationRead(BaseModel):
     created_at: datetime
     updated_at: datetime | None
     last_message_at: datetime | None = None
+
+
+# ── The conversation's carrier ────────────────────────────────────────────────
+#
+# One conversation can move between the carriers its user belongs to: the row's
+# ``client_id`` is the carrier Molly is working in now and ``carrier_confirmed_at``
+# when the user last named it. The URL never decides it.
+
+#: How long a stated carrier stays confirmed (plan Q3): after this a write asks
+#: the user to confirm the company again.
+CARRIER_CONFIRMATION_MAX_AGE_SECONDS = 24 * 60 * 60
+
+#: ``{carrier_id: (name, role names)}`` -- the carriers a user belongs to.
+_Carriers = dict[int, tuple[str, list[str]]]
+
+
+async def _user_carriers(db: AsyncSession, user_id: int) -> _Carriers:
+    """The user's live carriers, by ``user_carrier_roles`` membership.
+
+    There is no admin bypass. A soft-deleted carrier is left out: its membership
+    rows outlive it, and a chat resolved to one would read and write a tenant
+    somebody deleted.
+    """
+    rows = (
+        await db.exec(  # type: ignore[call-overload]
+            select(UserCarrierRole.carrier_id, Carrier.name, CarrierRole.name)
+            .join(Carrier, Carrier.id == UserCarrierRole.carrier_id)
+            .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+            .where(UserCarrierRole.user_id == user_id, Carrier.deleted_at.is_(None))
+            .order_by(UserCarrierRole.carrier_id)
+        )
+    ).all()
+    carriers: _Carriers = {}
+    for carrier_id, carrier_name, role_name in rows:
+        carriers.setdefault(carrier_id, (carrier_name or "", []))[1].append(role_name)
+    return carriers
+
+
+def _aware(moment: datetime | None) -> datetime | None:
+    """*moment* as UTC-aware (SQLite hands back naive datetimes)."""
+    if moment is not None and moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment
+
+
+def _carrier_fields(conv: ChatConversation, carriers: _Carriers) -> dict[str, Any]:
+    """The ``_CarrierFields`` values of *conv* for a user who belongs to *carriers*."""
+    if conv.client_id not in carriers:
+        return {}
+    confirmed_at = _aware(conv.carrier_confirmed_at)
+    fresh = confirmed_at is not None and datetime.now(UTC) - confirmed_at <= timedelta(
+        seconds=CARRIER_CONFIRMATION_MAX_AGE_SECONDS
+    )
+    return {
+        "carrier_id": conv.client_id,
+        "carrier_name": carriers[conv.client_id][0] or None,
+        "carrier_confirmed": fresh or len(carriers) == 1,
+        "carrier_confirmed_at": confirmed_at,
+    }
+
+
+def _conversation_read(
+    conv: ChatConversation,
+    carriers: _Carriers,
+    *,
+    title: str | None,
+    last_message_at: datetime | None = None,
+) -> GlobalConversationRead:
+    return GlobalConversationRead(
+        id=conv.id,
+        user_id=conv.user_id,
+        title=title,
+        model_spec=conv.model_spec,
+        archived_at=conv.archived_at,
+        created_at=conv.created_at,
+        updated_at=conv.updated_at,
+        last_message_at=last_message_at,
+        **_carrier_fields(conv, carriers),
+    )
+
+
+async def _last_used_carrier(
+    db: AsyncSession, user_id: int, carrier_ids: set[int], *, exclude: UUID
+) -> int | None:
+    """The carrier of the user's most recently active other conversation.
+
+    Only a carrier the user still belongs to counts; ``None`` when none of their
+    other conversations ever had a message in one.
+    """
+    if not carrier_ids:
+        return None
+    last_at = _last_message_at()
+    result = await db.exec(  # type: ignore[call-overload]
+        select(ChatConversation.client_id)
+        .where(
+            ChatConversation.user_id == user_id,
+            ChatConversation.id != exclude,
+            ChatConversation.client_id.in_(carrier_ids),
+            last_at.is_not(None),
+        )
+        .order_by(last_at.desc(), ChatConversation.created_at.desc())
+        .limit(1)
+    )
+    return result.first()
+
+
+@dataclass
+class _TurnCarrier:
+    """Where a turn starts: the carrier, since when it is confirmed, who is reachable."""
+
+    client_id: int | None
+    name: str | None
+    selected_at: datetime | None
+    carriers: _Carriers
+
+
+async def _resolve_turn_carrier(
+    db: AsyncSession, user_id: int, conv: ChatConversation
+) -> _TurnCarrier:
+    """The carrier a turn starts in, in order:
+
+    1. the conversation's own, restored with its confirmation, while the user
+       still belongs to it (a page-carrier hint was stamped confirmed when the
+       conversation was created);
+    2. the user's only carrier (confirmed);
+    3. the carrier of their most recently active conversation (NOT confirmed:
+       reads go ahead, the first write asks once, naming the company);
+    4. none -- Molly asks which company when a request needs one.
+
+    A user with exactly one carrier is always confirmed.
+    """
+    carriers = await _user_carriers(db, user_id)
+    client_id = conv.client_id if conv.client_id in carriers else None
+    selected_at = _aware(conv.carrier_confirmed_at) if client_id is not None else None
+    if client_id is None:
+        if len(carriers) == 1:
+            client_id = next(iter(carriers))
+        else:
+            client_id = await _last_used_carrier(
+                db, user_id, set(carriers), exclude=conv.id
+            )
+    if client_id is not None and len(carriers) == 1:
+        selected_at = datetime.now(UTC)
+    name = (carriers[client_id][0] or None) if client_id is not None else None
+    return _TurnCarrier(client_id, name, selected_at, carriers)
 
 
 # ── Conversation history ──────────────────────────────────────────────────────
@@ -889,7 +1035,12 @@ _TAIL_DESCRIPTION = (
 )
 
 
-# ── Conversation endpoints ────────────────────────────────────────────────────
+# ── Conversation endpoints (carrier-scoped aliases) ──────────────────────────
+#
+# Kept for one release for clients still on ``/carriers/{client_id}/chat/...``.
+# ``ClientDep`` checks the user belongs to the path carrier; the conversation
+# itself is found by id and owner only -- its carrier is state that may have
+# moved since the client last looked (``use_carrier``).
 
 
 @conversation_router.post("", response_model=ConversationRead, status_code=201)
@@ -899,24 +1050,18 @@ async def create_conversation(
     client: ClientDep,
     current_user: CurrentUser,
 ) -> Any:
-    """Create a new conversation thread for the current user."""
+    """Create a new conversation thread starting in the path carrier (confirmed)."""
     assert client.id is not None  # always populated for fetched rows
     assert current_user.id is not None
-    conv = ChatConversation(
-        client_id=client.id,
+    carriers = await _user_carriers(db, current_user.id)
+    conv = await _create_conversation(
+        db,
         user_id=current_user.id,
         title=body.title,
+        carrier_id=client.id,
+        carriers=carriers,
     )
-    await conv.save(db)
-    logger.info("chat_conversation_created", conversation_id=str(conv.id))
-    return ConversationRead(
-        id=conv.id,
-        title=conv.title,
-        model_spec=conv.model_spec,
-        archived_at=conv.archived_at,
-        created_at=conv.created_at,
-        updated_at=conv.updated_at,
-    )
+    return _conversation_read(conv, carriers, title=conv.title)
 
 
 @conversation_router.get("", response_model=list[ConversationRead])
@@ -927,9 +1072,10 @@ async def list_conversations(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
-    """List the current user's non-archived conversations for this client.
+    """List the current user's non-archived conversations now working in this client.
 
-    Only conversations with at least one message, newest activity first.
+    Only conversations with at least one message, newest activity first. The
+    canonical ``GET /api/v1/chat/conversations`` lists every carrier.
     """
     rows = await _conversation_rows(
         db,
@@ -940,16 +1086,9 @@ async def list_conversations(
         limit=limit,
         offset=offset,
     )
+    carriers = await _user_carriers(db, current_user.id)
     return [
-        ConversationRead(
-            id=c.id,
-            title=title,
-            model_spec=c.model_spec,
-            archived_at=c.archived_at,
-            created_at=c.created_at,
-            updated_at=c.updated_at,
-            last_message_at=last_at,
-        )
+        _conversation_read(c, carriers, title=title, last_message_at=last_at)
         for c, last_at, title in rows
     ]
 
@@ -962,24 +1101,19 @@ async def get_conversation(
     current_user: CurrentUser,
 ) -> Any:
     """Fetch a single conversation by ID."""
-    conv = await _get_conversation_or_404(
-        db, conversation_id, client.id, current_user.id
-    )
-    rows = await _conversation_rows(
-        db, ChatConversation.id == conv.id, only_with_messages=False
-    )
-    # Empty only if it was deleted between the two reads: answer from the row
-    # already held rather than raising.
-    _, last_at, title = rows[0] if rows else (conv, None, conv.title)
-    return ConversationRead(
-        id=conv.id,
-        title=title,
-        model_spec=conv.model_spec,
-        archived_at=conv.archived_at,
-        created_at=conv.created_at,
-        updated_at=conv.updated_at,
-        last_message_at=last_at,
-    )
+    return await _read_conversation(db, conversation_id, current_user.id)
+
+
+@conversation_router.patch("/{conversation_id}", response_model=ConversationRead)
+async def rename_conversation(
+    conversation_id: UUID,
+    body: ConversationRename,
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Rename a conversation (title 1-120 chars; 404 if not yours or archived)."""
+    return await _rename(db, conversation_id, current_user.id, body.title)
 
 
 @conversation_router.get(
@@ -995,7 +1129,7 @@ async def list_messages(
     tail: bool = Query(default=False, description=_TAIL_DESCRIPTION),
 ) -> Any:
     """List messages in a conversation, oldest first."""
-    await _get_conversation_or_404(db, conversation_id, client.id, current_user.id)
+    await _get_conversation_or_404(db, conversation_id, current_user.id)
     msgs = await _page_of_messages(
         db, conversation_id, limit=limit, offset=offset, tail=tail
     )
@@ -1014,72 +1148,29 @@ async def stream_conversation(
 
     Returns ``text/event-stream`` using the Vercel AI SSE protocol so the
     frontend can consume the stream with ``@ai-sdk/react``'s ``useChat`` hook.
-    Anti-buffering response headers are set inside
-    ``_build_streaming_response``.
+    Anti-buffering response headers come from the stream (``stream.headers``).
 
-    The orchestrator Agent is a process-global singleton — it is used directly
-    without any context manager.  The producer/consumer queue pattern is
-    retained so the streaming generator remains isolated inside its own task.
+    429 when the carrier's monthly Molly credit is spent, 409 while the
+    conversation's previous turn is still streaming.
     """
     # Only the streaming endpoint actually calls into fleetmule_agents.
     _require_agents_configured()
 
-    await _get_conversation_or_404(db, conversation_id, client.id, current_user.id)
+    conv = await _get_conversation_or_404(db, conversation_id, current_user.id)
 
-    # Enforce monthly AI chat credit limit before starting the agent run.
-    # Usage service is guarded: enforcement activates once the
-    # feat/usage-limits core branch is merged and the module is installed.
-    try:
-        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
-            CATEGORY_MOLLY_AGENT,
-        )
-        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
-            check_credit_limit,
-        )
+    return await _stream_turn(db=db, user=current_user, conv=conv, body=body)
 
-        allowed, _used, _limit = await check_credit_limit(
-            db, client.id, CATEGORY_MOLLY_AGENT
-        )
-        if not allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Monthly AI chat credit limit reached. Please contact your administrator.",
-            )
-    except ImportError:
-        pass  # Usage service not yet installed — skip enforcement.
 
-    run_claim = _claim_conversation_run(conversation_id)
-    try:
-        service = ChatService()
-        run = await service.prepare_run(
-            db=db,
-            client_id=client.id,
-            user=current_user,
-            conversation_id=conversation_id,
-            message=body.message,
-            files=[
-                {"filename": f.filename or "", "mediaType": f.mediaType}
-                for f in body.files
-            ]
-            if body.files
-            else None,
-        )
-
-        return _build_streaming_response(
-            db,
-            service,
-            run,
-            file_parts=body.files,
-            client_id=client.id,
-            user_id=current_user.id,
-            page_context=body.context,
-            run_claim=run_claim,
-        )
-    except BaseException:
-        # Nothing is streaming if we never got a response out the door — the
-        # producer task that would otherwise release the claim does not exist.
-        run_claim.release()
-        raise
+@conversation_router.post("/{conversation_id}/stop", status_code=204)
+async def stop_conversation(
+    conversation_id: UUID,
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+) -> None:
+    """Stop the conversation's running turn. 204 whether or not one is running."""
+    await _get_conversation_or_404(db, conversation_id, current_user.id)
+    await _request_stop(conversation_id)
 
 
 @conversation_router.delete("/{conversation_id}", status_code=204)
@@ -1090,12 +1181,7 @@ async def archive_conversation(
     current_user: CurrentUser,
 ) -> None:
     """Soft-archive a conversation (sets archived_at)."""
-    conv = await _get_conversation_or_404(
-        db, conversation_id, client.id, current_user.id
-    )
-    conv.archived_at = datetime.now(UTC)
-    await conv.save(db)
-    logger.info("chat_conversation_archived", conversation_id=str(conversation_id))
+    await _archive(db, conversation_id, current_user.id)
 
 
 # ── Models endpoint ───────────────────────────────────────────────────────────
@@ -1129,15 +1215,161 @@ async def list_models(current_user: CurrentUser) -> Any:
     return ModelsResponse(models=items, default=settings.CHAT_DEFAULT_MODEL)
 
 
-# ── Global conversation endpoints (any authenticated user) ───────────────────
+# ── Conversation endpoints (canonical, user-scoped) ──────────────────────────
 #
-# These are parallel to the client-scoped endpoints but require no client_id.
-# Conversations are scoped by user_id instead of client_id.
-# client_id IS NULL on all global conversations.
+# A conversation belongs to its user and works in one of the user's carriers at a
+# time (``client_id``, moved by ``use_carrier``); no carrier id is needed in the
+# path. Creating one may hint the carrier the user opened it from.
 #
-# All authenticated users may create and manage their own global conversations.
-# Specifying a ``user_id`` that differs from the requesting user returns 403 —
-# creating conversations on behalf of another user is not permitted.
+# Specifying a ``user_id`` that differs from the requesting user returns 403 for
+# non-admins -- creating conversations on behalf of another user is not permitted.
+
+
+async def _start_carrier(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    carriers: _Carriers,
+    hint: int | None,
+    exclude: UUID,
+) -> tuple[int | None, datetime | None]:
+    """``(carrier id, confirmed_at)`` a new conversation starts in.
+
+    The hint and the user's only carrier are confirmed; a carrier merely used
+    last is stored unconfirmed (the first write asks once). The same order as
+    ``_resolve_turn_carrier`` so the row and the turn agree.
+    """
+    now = datetime.now(UTC)
+    if hint is not None:
+        return hint, now
+    if len(carriers) == 1:
+        return next(iter(carriers)), now
+    return await _last_used_carrier(db, user_id, set(carriers), exclude=exclude), None
+
+
+async def _reusable_empty_conversation(
+    db: AsyncSession, user_id: int
+) -> ChatConversation | None:
+    """The user's newest non-archived conversation that has no messages.
+
+    One whose turn is running here is never reused (its user row may not be
+    stored yet).
+    """
+    result = await db.exec(  # type: ignore[call-overload]
+        select(ChatConversation)
+        .where(
+            ChatConversation.user_id == user_id,
+            ChatConversation.archived_at.is_(None),
+            _last_message_at().is_(None),
+        )
+        .order_by(ChatConversation.created_at.desc())
+        .limit(5)
+    )
+    for conv in result.all():
+        stream = _live_streams.get(conv.id)
+        if stream is None or stream.finished.done():
+            return conv
+    return None
+
+
+async def _create_conversation(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    title: str | None,
+    carrier_id: int | None,
+    carriers: _Carriers,
+) -> ChatConversation:
+    """Insert a conversation (or reuse the user's empty one) with its start carrier.
+
+    *carrier_id* is the hint (the caller has checked the owner belongs to it);
+    without one the start carrier is resolved by ``_start_carrier``.
+    """
+    reused = await _reusable_empty_conversation(db, user_id)
+    client_id, confirmed_at = await _start_carrier(
+        db,
+        user_id=user_id,
+        carriers=carriers,
+        hint=carrier_id,
+        exclude=reused.id if reused is not None else uuid.uuid4(),
+    )
+    if reused is not None:
+        conv = reused
+        conv.client_id = client_id
+        conv.carrier_confirmed_at = confirmed_at
+        if title is not None:
+            conv.title = title
+        conv.updated_at = datetime.now(UTC)
+        await conv.save(db)
+        logger.info(
+            "chat_conversation_reused",
+            conversation_id=str(conv.id),
+            user_id=user_id,
+            carrier_id=client_id,
+        )
+        return conv
+    conv = ChatConversation(
+        client_id=client_id,
+        carrier_confirmed_at=confirmed_at,
+        user_id=user_id,
+        title=title,
+    )
+    await conv.save(db)
+    logger.info(
+        "chat_conversation_created",
+        conversation_id=str(conv.id),
+        user_id=user_id,
+        carrier_id=client_id,
+    )
+    return conv
+
+
+async def _read_conversation(
+    db: AsyncSession, conversation_id: UUID, user_id: int | None
+) -> GlobalConversationRead:
+    """One conversation as the client reads it (ownership checked)."""
+    conv = await _get_conversation_or_404(db, conversation_id, user_id)
+    rows = await _conversation_rows(
+        db, ChatConversation.id == conv.id, only_with_messages=False
+    )
+    # Empty only if it was deleted between the two reads: answer from the row
+    # already held rather than raising.
+    _, last_at, title = rows[0] if rows else (conv, None, conv.title)
+    carriers = await _user_carriers(db, conv.user_id)
+    return _conversation_read(conv, carriers, title=title, last_message_at=last_at)
+
+
+async def _rename(
+    db: AsyncSession, conversation_id: UUID, user_id: int | None, title: str
+) -> GlobalConversationRead:
+    """Set a user-chosen title on the caller's own live conversation.
+
+    404 (never 403) when it is not theirs, is archived, or sits in a carrier they
+    no longer belong to. The ``last_message_at`` ordering is untouched: it is
+    read from the messages, not the conversation row.
+    """
+    conv = await _get_conversation_or_404(db, conversation_id, user_id)
+    if conv.archived_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    conv.title = title
+    await conv.save(db)
+    logger.info("chat_conversation_renamed", conversation_id=str(conversation_id))
+    return await _read_conversation(db, conversation_id, user_id)
+
+
+async def _archive(
+    db: AsyncSession, conversation_id: UUID, user_id: int | None
+) -> None:
+    conv = await _get_conversation_or_404(db, conversation_id, user_id)
+    conv.archived_at = datetime.now(UTC)
+    await conv.save(db)
+    # The model history holds tool results (driver PII the transcript never
+    # showed): it does not outlive the conversation's visible life.
+    await ChatService().clear_history(db, conversation_id)
+    logger.info("chat_conversation_archived", conversation_id=str(conversation_id))
 
 
 @global_conversation_router.post(
@@ -1148,10 +1380,14 @@ async def create_global_conversation(
     db: AsyncSessionDep,
     current_user: CurrentUser,
 ) -> Any:
-    """Create a new global (client-agnostic) conversation.
+    """Create a new conversation for the current user.
 
-    Available to any authenticated user. Users may only create conversations
-    for themselves — specifying a different ``user_id`` returns 403.
+    ``carrier_id`` (optional) is the carrier the user opened it from: it must be
+    one they belong to (403 otherwise), and the conversation starts there,
+    confirmed. Without it the start carrier is resolved here: the user's only
+    carrier (confirmed), else the carrier of their latest conversation (stored
+    unconfirmed). The user's newest empty conversation is reused rather than
+    adding another.
     """
     assert current_user.id is not None
     is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
@@ -1161,26 +1397,22 @@ async def create_global_conversation(
             detail="Cannot create conversations on behalf of other users",
         )
     target_user_id = body.user_id if body.user_id is not None else current_user.id
-    conv = ChatConversation(
-        client_id=None,
+    # Membership of the hint is the *owner's*: a carrier the target user does not
+    # belong to would start their conversation in a tenant they cannot reach.
+    carriers = await _user_carriers(db, target_user_id)
+    if body.carrier_id is not None and body.carrier_id not in carriers:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No access to this carrier",
+        )
+    conv = await _create_conversation(
+        db,
         user_id=target_user_id,
         title=body.title,
+        carrier_id=body.carrier_id,
+        carriers=carriers,
     )
-    await conv.save(db)
-    logger.info(
-        "global_chat_conversation_created",
-        conversation_id=str(conv.id),
-        user_id=target_user_id,
-    )
-    return GlobalConversationRead(
-        id=conv.id,
-        user_id=conv.user_id,
-        title=conv.title,
-        model_spec=conv.model_spec,
-        archived_at=conv.archived_at,
-        created_at=conv.created_at,
-        updated_at=conv.updated_at,
-    )
+    return _conversation_read(conv, carriers, title=conv.title)
 
 
 @global_conversation_router.get(
@@ -1190,34 +1422,36 @@ async def list_global_conversations(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     include_archived: bool = Query(default=False),
+    carrier_id: int | None = Query(
+        default=None, description="Only conversations now working in this carrier."
+    ),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
-    """List current user's global conversations (client_id IS NULL).
+    """List the current user's conversations across all their carriers.
 
-    Only conversations with at least one message, newest activity first.
-    Archived conversations are excluded unless ``include_archived=true`` is passed.
+    Each row carries ``carrier_id`` / ``carrier_name`` (the carrier it is working
+    in now). Only conversations with at least one message, newest activity
+    first. Archived ones are excluded unless ``include_archived=true``. A
+    conversation in a carrier the user no longer belongs to is not listed.
     """
+    carriers = await _user_carriers(db, current_user.id)
     where = [
-        ChatConversation.client_id.is_(None),
         ChatConversation.user_id == current_user.id,
+        or_(
+            ChatConversation.client_id.is_(None),
+            ChatConversation.client_id.in_(set(carriers)),
+        ),
     ]
+    if carrier_id is not None:
+        where.append(ChatConversation.client_id == carrier_id)
     if not include_archived:
         where.append(ChatConversation.archived_at.is_(None))
     rows = await _conversation_rows(
         db, *where, only_with_messages=True, limit=limit, offset=offset
     )
     return [
-        GlobalConversationRead(
-            id=c.id,
-            user_id=c.user_id,
-            title=title,
-            model_spec=c.model_spec,
-            archived_at=c.archived_at,
-            created_at=c.created_at,
-            updated_at=c.updated_at,
-            last_message_at=last_at,
-        )
+        _conversation_read(c, carriers, title=title, last_message_at=last_at)
         for c, last_at, title in rows
     ]
 
@@ -1230,24 +1464,21 @@ async def get_global_conversation(
     db: AsyncSessionDep,
     current_user: CurrentUser,
 ) -> Any:
-    """Fetch a single global conversation by ID."""
-    conv = await _get_global_conversation_or_404(db, conversation_id, current_user.id)
-    rows = await _conversation_rows(
-        db, ChatConversation.id == conv.id, only_with_messages=False
-    )
-    # Empty only if it was deleted between the two reads: answer from the row
-    # already held rather than raising.
-    _, last_at, title = rows[0] if rows else (conv, None, conv.title)
-    return GlobalConversationRead(
-        id=conv.id,
-        user_id=conv.user_id,
-        title=title,
-        model_spec=conv.model_spec,
-        archived_at=conv.archived_at,
-        created_at=conv.created_at,
-        updated_at=conv.updated_at,
-        last_message_at=last_at,
-    )
+    """Fetch a single conversation by ID, with its current carrier."""
+    return await _read_conversation(db, conversation_id, current_user.id)
+
+
+@global_conversation_router.patch(
+    "/conversations/{conversation_id}", response_model=GlobalConversationRead
+)
+async def rename_global_conversation(
+    conversation_id: UUID,
+    body: ConversationRename,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Rename a conversation (title 1-120 chars; 404 if not yours or archived)."""
+    return await _rename(db, conversation_id, current_user.id, body.title)
 
 
 @global_conversation_router.get(
@@ -1262,8 +1493,8 @@ async def list_global_messages(
     offset: int = Query(default=0, ge=0),
     tail: bool = Query(default=False, description=_TAIL_DESCRIPTION),
 ) -> Any:
-    """List messages in a global conversation, oldest first."""
-    await _get_global_conversation_or_404(db, conversation_id, current_user.id)
+    """List messages in a conversation, oldest first."""
+    await _get_conversation_or_404(db, conversation_id, current_user.id)
     msgs = await _page_of_messages(
         db, conversation_id, limit=limit, offset=offset, tail=tail
     )
@@ -1277,44 +1508,31 @@ async def stream_global_conversation(
     db: AsyncSessionDep,
     current_user: CurrentUser,
 ) -> StreamingResponse:
-    """SSE streaming endpoint for global conversations (Vercel AI SDK format).
+    """SSE streaming endpoint (Vercel AI SDK format) -- the canonical one.
 
-    Identical contract to the client-scoped stream endpoint but operates on
-    conversations with ``client_id IS NULL``.
+    The turn starts in the conversation's carrier (or the start-carrier rules
+    pick one) and Molly may switch it mid-turn; the carrier the turn ends in is
+    saved on the conversation. 429 when the start carrier's monthly credit is
+    spent, 409 while the previous turn is still streaming.
     """
     _require_agents_configured()
 
-    await _get_global_conversation_or_404(db, conversation_id, current_user.id)
+    conv = await _get_conversation_or_404(db, conversation_id, current_user.id)
 
-    run_claim = _claim_conversation_run(conversation_id)
-    try:
-        service = ChatService()
-        run = await service.prepare_run(
-            db=db,
-            client_id=None,
-            user=current_user,
-            conversation_id=conversation_id,
-            message=body.message,
-            files=[
-                {"filename": f.filename or "", "mediaType": f.mediaType}
-                for f in body.files
-            ]
-            if body.files
-            else None,
-        )
+    return await _stream_turn(db=db, user=current_user, conv=conv, body=body)
 
-        return _build_streaming_response(
-            db,
-            service,
-            run,
-            file_parts=body.files,
-            user_id=current_user.id,
-            page_context=body.context,
-            run_claim=run_claim,
-        )
-    except BaseException:
-        run_claim.release()
-        raise
+
+@global_conversation_router.post(
+    "/conversations/{conversation_id}/stop", status_code=204
+)
+async def stop_global_conversation(
+    conversation_id: UUID,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+) -> None:
+    """Stop a conversation's running turn. 204 even if none is running."""
+    await _get_conversation_or_404(db, conversation_id, current_user.id)
+    await _request_stop(conversation_id)
 
 
 @global_conversation_router.delete("/conversations/{conversation_id}", status_code=204)
@@ -1323,13 +1541,8 @@ async def archive_global_conversation(
     db: AsyncSessionDep,
     current_user: CurrentUser,
 ) -> None:
-    """Soft-archive a global conversation (sets archived_at)."""
-    conv = await _get_global_conversation_or_404(db, conversation_id, current_user.id)
-    conv.archived_at = datetime.now(UTC)
-    await conv.save(db)
-    logger.info(
-        "global_chat_conversation_archived", conversation_id=str(conversation_id)
-    )
+    """Soft-archive a conversation (sets archived_at)."""
+    await _archive(db, conversation_id, current_user.id)
 
 
 # ── User preferences endpoints ────────────────────────────────────────────────
@@ -1374,855 +1587,256 @@ async def update_chat_preferences(
     return ChatPreferenceRead(preferred_model=pref.preferred_model)
 
 
-# ── Streaming helpers ─────────────────────────────────────────────────────────
+# ── Streaming a turn ──────────────────────────────────────────────────────────
 
 
-def _build_streaming_response(
-    db: AsyncSession,
-    service: ChatService,
-    run: PreparedRun,
-    file_parts: list[FilePartInput] | None = None,
-    client_id: int | None = None,
-    user_id: int | None = None,
-    page_context: PageContext | None = None,
-    run_claim: _RunClaim | None = None,
-) -> StreamingResponse:
-    """Build a ``StreamingResponse`` that streams Vercel AI SSE frames.
+async def _credit_ok(deps: Any) -> bool:
+    """The monthly Molly credit check, asked about ``deps.client_id`` at the time.
 
-    Uses a producer/consumer queue pattern: the producer task runs the
-    ``VercelAIAdapter`` stream and pushes SSE frames into an asyncio.Queue;
-    the Starlette ``StreamingResponse`` consumer iterates from the queue.
-    The global orchestrator Agent does not require per-request enter/exit —
-    it is used directly without any context manager.
-
-    Args:
-        db: Async database session (shared with the producer task).
-        service: The ``ChatService`` instance for result persistence.
-        run: A ``PreparedRun`` dataclass from ``ChatService.prepare_run()``.
-        file_parts: Optional user-uploaded attachments to inline into the
-            first UI message (images, PDFs, spreadsheets).
-        client_id: Owning carrier id; forwarded to ``persist_result`` so
-            the assistant message is scoped correctly. ``None`` for global
-            (non-carrier) conversations.
-        user_id: Owning user id; forwarded to ``persist_result`` for the
-            same reason.
-        page_context: The page the web chat user is currently viewing, if
-            the client sent one. Backfilled onto
-            ``PlatformDeps.current_path`` (pathname only — never ``search``)
-            for older-pin safety.
-        run_claim: The conversation's run slot taken by the endpoint. Released
-            when the producer task ends, however it ends, so a follow-up turn
-            is accepted the moment this one is over and not before.
+    ``Molly.open_native`` runs it once for the carrier the turn starts in, before a
+    stream (``ChatRequest.credit_checked`` is then set); the agents' ``use_carrier``
+    asks the same hook, with the deps pointing at the target, before a switch. A
+    turn with no carrier is not checked.
     """
-    from pydantic_ai.exceptions import UsageLimitExceeded  # noqa: PLC0415
-    from pydantic_ai.ui.vercel_ai import VercelAIAdapter  # noqa: PLC0415
+    if deps.client_id is None:
+        return True
+    from fleetmule_core.db.session import AsyncSessionPool  # noqa: PLC0415
+    from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+        CATEGORY_MOLLY_AGENT,
+    )
+    from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+        check_credit_limit,
+    )
 
-    # Bounded queue: applies backpressure on the producer when the consumer
-    # stalls. Sentinel: None signals end-of-stream to the consumer.
-    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=_STREAM_QUEUE_MAX)
-    conversation_id = run.conversation_id
+    # A session of its own: ``open_native`` bounds this check with a timeout, and
+    # a cancel in the middle of a query must not leave the request's session
+    # (which stores the user's row next) unusable.
+    async with AsyncSessionPool() as credit_db:
+        allowed, _used, _limit = await check_credit_limit(
+            credit_db, deps.client_id, CATEGORY_MOLLY_AGENT
+        )
+    return allowed
 
-    stream_started = time.monotonic()
-    metrics: _StreamMetrics = {
-        "first_frame_ms": None,
-        "first_model_frame_ms": None,
-        "heartbeat_count": 0,
-        "disconnected": False,
+
+async def _build_deps(
+    db: AsyncSession,
+    user: Any,
+    turn_carrier: _TurnCarrier,
+    conversation_id: UUID,
+    page_context: PageContext | None,
+    offers: list[ChatFileOffer | None],
+) -> Any:
+    """The turn's ``PlatformDeps``: who is asking, which carriers they can reach,
+    which one the conversation is working in and whether the user confirmed it."""
+    from fleetmule_agents import CarrierSummary, PlatformDeps  # noqa: PLC0415
+
+    from src.services.chat.web_surface import FILE_OFFERS_KEY  # noqa: PLC0415
+
+    settings = _settings_module.get_settings()
+    metadata: dict[str, Any] = {
+        "surface": "web",
+        "conversation_id": str(conversation_id),
+        FILE_OFFERS_KEY: {o.reference: o for o in offers if o is not None},
     }
-
-    # Tracks the last snippet emitted so identical follow-up frames get
-    # dropped. Necessary because fleetmule_agents streams the *growing* accumulated
-    # text on every delta — once it exceeds the truncation cap, every
-    # subsequent frame produces the same truncated snippet.
-    last_narration_snippet = ""
-
-    # Merged onto the assistant message's ``attachments`` column at
-    # end-of-stream so a page reload re-renders the cards from the DB.
-    emitted_file_cards: list[dict[str, str]] = []
-
-    # Approval cards for actions Molly asked the person in this conversation to
-    # decide, one per action. Persisted beside the file cards.
-    emitted_action_cards: list[dict[str, Any]] = []
-
-    # Dedupe guard: ``get_task_guide`` may be called more than once for the
-    # same guide within a single turn (e.g. the model re-checks itself); the
-    # UI only needs the card once per stream. Persistence of the card is out
-    # of scope for phase 1 — the assistant message's markdown numbered steps
-    # (already required for Telegram) are what survives a page reload.
-    emitted_guide_cards: list[dict[str, Any]] = []
-
-    async def _emit_narration(text: str) -> None:
-        """Push a Vercel AI v5 ``data-narration`` UIMessageStream chunk.
-
-        Payload shape matches ``uiMessageChunkSchema`` in ai@6:
-            {"type":"data-narration","data":{"text":"..."},"transient":true}
-
-        ``transient=true`` tells the client not to persist the payload onto
-        the assistant message — the frontend renders it as a compact chip
-        that dissolves when the model's real content arrives.
-
-        Propagates ``CancelledError`` from ``queue.put`` so the outer
-        sub-agent run winds down alongside a cancelled client request.
-        """
-        nonlocal last_narration_snippet
-        snippet = text.strip()
-        if not snippet:
-            return
-        if len(snippet) > _NARRATION_MAX_CHARS:
-            snippet = snippet[: _NARRATION_MAX_CHARS - 1] + "…"
-        if snippet == last_narration_snippet:
-            return
-        last_narration_snippet = snippet
-        await queue.put(
-            _encode_ui_message_chunk(
-                {
-                    "type": "data-narration",
-                    "data": {"text": snippet},
-                    "transient": True,
-                }
-            )
-        )
-
-    async def _emit_file_card(payload: dict[str, Any]) -> None:
-        """Push a Vercel AI v5 ``data-file-card`` chunk with a downloadable file.
-
-        Payload must be a dict with non-empty string ``filename``, ``mime``
-        and ``signed_url``; anything else is logged and dropped so a
-        misbehaving tool can't sink the whole stream.
-
-        ``transient=True`` tells the SDK not to buffer the payload onto the
-        assistant ``UIMessage.data`` list — clients render mid-stream cards
-        from their own accumulator and reload the persisted copy from the
-        DB when the stream ends.
-        """
-        if not isinstance(payload, dict):
-            logger.warning(
-                "chat_file_card_invalid_payload",
-                conversation_id=str(conversation_id),
-                reason="not_a_dict",
-                payload_type=type(payload).__name__,
-            )
-            return
-        filename = payload.get("filename")
-        mime = payload.get("mime")
-        signed_url = payload.get("signed_url")
-        if not all(isinstance(v, str) and v for v in (filename, mime, signed_url)):
-            logger.warning(
-                "chat_file_card_invalid_payload",
-                conversation_id=str(conversation_id),
-                reason="missing_or_bad_fields",
-                keys=sorted(str(k) for k in payload),
-            )
-            return
-        card = {"filename": filename, "mime": mime, "signed_url": signed_url}
-        emitted_file_cards.append(card)
-        await queue.put(
-            _encode_ui_message_chunk(
-                {
-                    "type": "data-file-card",
-                    "data": card,
-                    "transient": True,
-                }
-            )
-        )
-
-    async def _emit_action_card(payload: dict[str, Any]) -> None:
-        """Push a Vercel AI v5 ``data-action-card`` chunk for an action awaiting approval.
-
-        ``fleetmule_agents`` calls ``deps.action_card_callback`` with the gate's
-        answer when a write Molly makes is held for approval — the body the
-        policy middleware answers with. ``action_id`` and ``carrier_id`` (ints)
-        and ``code``, ``status``, ``mode`` and ``summary`` (non-empty strings)
-        are required; anything else is logged and dropped so a misbehaving tool
-        can't sink the whole stream.
-
-        One card per action: the same proposal returned again replaces its
-        card. Persisted with the file cards (see ``_on_complete``) so a reload
-        shows it, while the browser reads the action's live state by id.
-        """
-        if not isinstance(payload, dict):
-            logger.warning(
-                "chat_action_card_invalid_payload",
-                conversation_id=str(conversation_id),
-                reason="not_a_dict",
-                payload_type=type(payload).__name__,
-            )
-            return
-        ids = [payload.get("action_id"), payload.get("carrier_id")]
-        texts = [payload.get(key) for key in ("code", "status", "mode", "summary")]
-        if not all(
-            isinstance(value, int) and not isinstance(value, bool) for value in ids
-        ) or not all(isinstance(value, str) and value for value in texts):
-            logger.warning(
-                "chat_action_card_invalid_payload",
-                conversation_id=str(conversation_id),
-                reason="missing_or_bad_fields",
-                keys=sorted(str(k) for k in payload),
-            )
-            return
-
-        def _optional_text(key: str) -> str | None:
-            value = payload.get(key)
-            return value if isinstance(value, str) else None
-
-        warning = payload.get("duplicate_warning")
-        card = {
-            "action_id": payload["action_id"],
-            "carrier_id": payload["carrier_id"],
-            "code": payload["code"],
-            "status": payload["status"],
-            "mode": payload["mode"],
-            "summary": payload["summary"],
-            "message": _optional_text("message") or "",
-            "expires_at": _optional_text("expires_at"),
-            "execute_after": _optional_text("execute_after"),
-            "duplicate_warning": warning if isinstance(warning, dict) else None,
-        }
-        emitted_action_cards[:] = [
-            c for c in emitted_action_cards if c["action_id"] != card["action_id"]
-        ]
-        emitted_action_cards.append(card)
-        await queue.put(
-            _encode_ui_message_chunk(
-                {
-                    "type": "data-action-card",
-                    "data": card,
-                    "transient": True,
-                }
-            )
-        )
-
-    async def _emit_credential_prompt(payload: dict[str, Any]) -> str:
-        """Push a ``data-credential-prompt`` chunk carrying a setup link.
-
-        Web chat has no bot layer to step in front of the model for one
-        message, so the single-use link *is* this surface's answer: the
-        password is typed into a page instead of into the conversation, and
-        never crosses the chat transport at all.
-
-        Returns the line the agent relays. Always transient and never persisted
-        onto the assistant message: a bearer capability to set this carrier's
-        portal password must not survive in a conversation anyone reloads —
-        unlike the file and action cards beside it, which are meant to.
-
-        A malformed payload is refused rather than dropped: every other emitter
-        here logs and returns, because losing a card costs a render. Losing
-        this one costs the person the only way they had to answer, while the
-        model tells them they were asked.
-        """
-        setup_url = payload.get("setup_url") if isinstance(payload, dict) else None
-        portal = payload.get("portal") if isinstance(payload, dict) else None
-        if not isinstance(setup_url, str) or not isinstance(portal, str) or not portal:
-            logger.warning(
-                "chat_credential_prompt_invalid_payload",
-                conversation_id=str(conversation_id),
-                keys=sorted(str(k) for k in payload)
-                if isinstance(payload, dict)
-                else [],
-            )
-            return (
-                "[ERROR:PROMPT_FAILED] I couldn't put a secure prompt in front "
-                "of them. Ask them to add the login under Settings → "
-                "Credentials."
-            )
-        await queue.put(
-            _encode_ui_message_chunk(
-                {
-                    "type": "data-credential-prompt",
-                    "data": {
-                        "portal": portal,
-                        "setup_url": setup_url,
-                        "fields": [str(f) for f in (payload.get("fields") or []) if f],
-                        "expires_at": payload.get("expires_at"),
-                    },
-                    "transient": True,
-                }
-            )
-        )
-        return (
-            f"I've put a secure {portal} sign-in form in this chat — it opens "
-            "once, expires shortly, and what they type goes straight to the "
-            "vault. I never see it. Tell them to use that rather than typing "
-            "it here."
-        )
-
-    async def _emit_guide_card(payload: dict[str, Any]) -> None:
-        """Push a Vercel AI v5 ``data-guide`` chunk for an interactive guide.
-
-        ``get_task_guide`` (support sub-agent, fleetmule-agents) calls
-        ``deps.guide_callback`` with a superset payload —
-        ``{guide_id, title, start_url, steps:[{n, screen_id, screen_title,
-        action_id, label, text, url|null, needs?, permission?}]}`` — which is
-        passed through unchanged after validation; this route never reshapes
-        it. Only ``guide_id`` (non-empty str), ``title`` (non-empty str) and
-        a non-empty ``steps`` list — each step a dict with an int ``n`` and a
-        str ``text`` — are required; anything else is logged and dropped so
-        a misbehaving tool can't sink the whole stream.
-
-        Deduped per stream on ``guide_id``: a guide already emitted this
-        turn is not re-sent, matching the file-card accumulator's shape.
-
-        ``transient=True`` — same rationale as ``_emit_file_card``: phase 1
-        persistence is the markdown numbered steps already required for
-        Telegram, not the card itself (deferred to a later core change).
-        """
-        if not isinstance(payload, dict):
-            logger.warning(
-                "chat_guide_card_invalid_payload",
-                conversation_id=str(conversation_id),
-                reason="not_a_dict",
-                payload_type=type(payload).__name__,
-            )
-            return
-        guide_id = payload.get("guide_id")
-        title = payload.get("title")
-        steps = payload.get("steps")
-        if not isinstance(guide_id, str) or not guide_id:
-            logger.warning(
-                "chat_guide_card_invalid_payload",
-                conversation_id=str(conversation_id),
-                reason="missing_or_bad_guide_id",
-                keys=sorted(str(k) for k in payload),
-            )
-            return
-        if not isinstance(title, str) or not title:
-            logger.warning(
-                "chat_guide_card_invalid_payload",
-                conversation_id=str(conversation_id),
-                reason="missing_or_bad_title",
-                guide_id=guide_id,
-            )
-            return
-        if not isinstance(steps, list) or not steps:
-            logger.warning(
-                "chat_guide_card_invalid_payload",
-                conversation_id=str(conversation_id),
-                reason="missing_or_empty_steps",
-                guide_id=guide_id,
-            )
-            return
-        for step in steps:
-            if (
-                not isinstance(step, dict)
-                or not isinstance(step.get("n"), int)
-                or not isinstance(step.get("text"), str)
-                or not step.get("text")
-            ):
-                logger.warning(
-                    "chat_guide_card_invalid_payload",
-                    conversation_id=str(conversation_id),
-                    reason="bad_step",
-                    guide_id=guide_id,
-                )
-                return
-        if any(c.get("guide_id") == guide_id for c in emitted_guide_cards):
-            return
-        emitted_guide_cards.append(payload)
-        await queue.put(
-            _encode_ui_message_chunk(
-                {
-                    "type": "data-guide",
-                    "data": payload,
-                    "transient": True,
-                }
-            )
-        )
-
-    # Wire the streaming callbacks onto PlatformDeps so fleetmule_agents can
-    # stream sub-agent narration and hand file cards back to the UI. Mutating
-    # in place is safe: prepare_run() constructs PlatformDeps with both
-    # callbacks unset and each request gets its own instance. Only overwrite
-    # when unset — respect any callback a future caller may install.
-    if run.platform_deps.progress_callback is None:
-        run.platform_deps.progress_callback = _emit_narration
-    if run.platform_deps.attachment_callback is None:
-        run.platform_deps.attachment_callback = _emit_file_card
-
-    # The Tier-2 REST tools refuse to run unless both an API base URL and a bot
-    # key are present. ``prepare_run()`` supplies only the URL, so on this path
-    # every one of them returns "the Fleetmule API connection is not configured"
-    # — and because those tools shadow in-process equivalents for drivers and
-    # documents, whether a turn works depends on which of the two the model
-    # happens to reach for. The scheduled-task runner already pairs the key with
-    # the URL for exactly this reason; supplying it here brings interactive chat
-    # in line. Left alone when already set, matching the callbacks above, and
-    # harmless when the deployment has no key configured: the tools then refuse
-    # as they do today rather than authenticating with an empty secret.
-    if not getattr(run.platform_deps, "bot_api_key", None):
-        bot_key = _settings_module.get_settings().BOT_API_KEY.get_secret_value()
-        if bot_key:
-            run.platform_deps.bot_api_key = bot_key
-
-    # get_app_link (support sub-agent) reads ``frontend_base_url`` straight
-    # off deps and refuses with BAD_REQUEST when it's empty. prepare_run()
-    # lives in fleetmule-core and does not supply it on this surface — the
-    # tgbot surface sets it explicitly and works, this one never did. Same
-    # backfill shape as bot_api_key above: only fill in when unset, so the
-    # core fix (once it lands) wins instead of being overwritten here.
-    if not getattr(run.platform_deps, "frontend_base_url", None):
-        frontend_base_url = _settings_module.get_settings().FRONTEND_BASE_URL
-        if frontend_base_url:
-            run.platform_deps.frontend_base_url = frontend_base_url
-
-    # Page-aware support: the web chat sends the pathname of the page the
-    # user is currently viewing (see ``PageContext``) so the support
-    # sub-agent's tools can say "you're already on Settings → Team" instead
-    # of always sending a link. Only the pathname (never ``search``) is
-    # handed to the agent; it is matched against the packaged route catalog
-    # and never echoed back to the client. ``current_path`` postdates the
-    # currently-pinned ``fleetmule-agents`` tag, so this is ``hasattr``-guarded
-    # like ``bot_api_key``/``frontend_base_url`` above — deploying this route
-    # before the agents pin bump lands is safe. Only fill in when unset, so
-    # a caller-supplied value (or a future core default) is never overwritten.
-    if (
-        page_context is not None
-        and hasattr(run.platform_deps, "current_path")
-        and getattr(run.platform_deps, "current_path", None) is None
-    ):
-        run.platform_deps.current_path = page_context.pathname
-
-    # Lets ``get_task_guide`` (support sub-agent) push an interactive
-    # ``data-guide`` card down the SSE stream instead of only returning
-    # numbered markdown steps. ``guide_callback`` postdates the
-    # currently-pinned ``fleetmule-agents`` tag — same ``hasattr`` guard and
-    # only-fill-when-unset rule as ``current_path`` above.
-    if (
-        hasattr(run.platform_deps, "guide_callback")
-        and getattr(run.platform_deps, "guide_callback", None) is None
-    ):
-        run.platform_deps.guide_callback = _emit_guide_card
-
-    # Lets a write Molly makes that waits on a person's approval put the card
-    # in front of the person in this conversation. ``action_card_callback``
-    # postdates the currently-pinned ``fleetmule-agents`` tag — same
-    # ``hasattr`` guard and only-fill-when-unset rule as ``guide_callback``.
-    if (
-        hasattr(run.platform_deps, "action_card_callback")
-        and getattr(run.platform_deps, "action_card_callback", None) is None
-    ):
-        run.platform_deps.action_card_callback = _emit_action_card
-
-    # Lets ``start_portal_login_setup`` collect a portal password without it
-    # entering the conversation: the link goes down the stream and the person
-    # types into a page. ``credential_prompt_callback`` postdates the currently
-    # pinned ``fleetmule-agents`` tag — same ``hasattr`` guard and
-    # only-fill-when-unset rule as ``action_card_callback`` above. Without it
-    # the tool is filtered off this surface entirely rather than offered and
-    # then failed.
-    if (
-        hasattr(run.platform_deps, "credential_prompt_callback")
-        and getattr(run.platform_deps, "credential_prompt_callback", None) is None
-    ):
-        run.platform_deps.credential_prompt_callback = _emit_credential_prompt
-
-    # Lets the orchestrator hand a long job to the background worker instead
-    # of making the user wait for it. Wired only with a known user and a
-    # configured Redis (which backs both the job store and the task broker);
-    # without the callback the tool returns a sentinel and the model does the
-    # work inline, so an unconfigured deployment degrades rather than breaks.
-    if (
-        getattr(run.platform_deps, "background_submit_callback", None) is None
-        and user_id is not None
-        and _settings_module.get_settings().REDIS_URL
-    ):
-
-        async def _submit_background_task(title: str, task: str) -> str:
-            from src.services.chat.background_tasks import (  # noqa: PLC0415
-                submit_background_task,
-            )
-
-            # client_id is read from the live deps rather than captured: a
-            # carrier chosen mid-turn (select_active_carrier mutates deps in
-            # place) has to be the one the job runs against.
-            return await submit_background_task(
-                user_id=user_id,
-                client_id=run.platform_deps.client_id,
-                conversation_id=str(conversation_id),
-                title=title,
-                task=task,
-            )
-
-        run.platform_deps.background_submit_callback = _submit_background_task
-
-    # Calendar connector: let delegate_to_calendar mint a short-lived Google
-    # access token for this user mid-run. The callback opens its OWN session —
-    # the run's session is owned by concurrently executing agent tools, and
-    # AsyncSession is not safe for two coroutines to share.
-    if (
-        user_id is not None
-        and getattr(run.platform_deps, "connector_token_provider", None) is None
-    ):
-
-        async def _mint_connector_token(provider: str) -> str | None:
-            from fleetmule_core.db.session import AsyncSessionPool  # noqa: PLC0415
-            from fleetmule_core.models.user_connection import (  # noqa: PLC0415
-                ConnectorProvider,
-            )
-
-            from src.services import connector_token_service  # noqa: PLC0415
-
-            try:
-                provider_enum = ConnectorProvider(provider)
-            except ValueError:
-                return None
-            async with AsyncSessionPool() as token_db:
-                token = await connector_token_service.get_access_token(
-                    token_db, user_id, provider_enum
-                )
-                await token_db.commit()
-                return token
-
-        run.platform_deps.connector_token_provider = _mint_connector_token
-
-    # Imported here, not at module scope: every fleetmule_agents import in
-    # this repo is deferred so the app stays importable when the pinned
-    # agents version predates a new module.
-    from fleetmule_agents.core.turn_note import (  # noqa: PLC0415
-        mark_turn_failed,
-        molly_turn_span,
+    return PlatformDeps(
+        external_user_id=str(user.id),
+        api_base_url=f"http://localhost:{settings.API_PORT or 8000}",
+        frontend_base_url=settings.FRONTEND_BASE_URL,
+        # The Tier-2 REST tools refuse to run without the bot key.
+        bot_api_key=settings.BOT_API_KEY.get_secret_value(),
+        client_id=turn_carrier.client_id,
+        # The carrier's name for Molly's prompt. Without it the orchestrator
+        # sees only "client_id=13" and calls the company "carrier 13".
+        active_carrier_name=turn_carrier.name,
+        # The reachable set: always every carrier the user belongs to, so Molly
+        # can ``use_carrier`` between them (offered when there are two or more).
+        available_carriers=[
+            CarrierSummary(id=cid, name=name, role_names=sorted(roles))
+            for cid, (name, roles) in turn_carrier.carriers.items()
+        ],
+        carrier_selected_at=turn_carrier.selected_at,
+        carrier_confirmation_max_age_seconds=CARRIER_CONFIRMATION_MAX_AGE_SECONDS,
+        metadata=metadata,
+        db=db,
+        user=user,
+        system_role=getattr(user, "role", None),
+        # Only the pathname (never ``search``), matched against the packaged
+        # route catalog and never echoed back to the client.
+        current_path=page_context.pathname if page_context is not None else None,
     )
 
-    async def _producer() -> None:
-        # The outer span covers the run, the persist, and both tombstone
-        # paths, so the trace id resolves at every usage-row write site and
-        # the model-request spans group under one turn.
-        with molly_turn_span("web", user_id=user_id, client_id=client_id):
-            await _producer_inner()
 
-    async def _producer_inner() -> None:
-        """Drive the ``VercelAIAdapter`` run and push SSE frames into the queue.
+async def _stream_turn(
+    *,
+    db: AsyncSession,
+    user: Any,
+    conv: ChatConversation,
+    body: StreamRequest,
+) -> StreamingResponse:
+    """Open a Molly web stream for ``/stream`` and wrap it in the SSE response.
 
-        Runs as its own ``asyncio.Task`` so the Starlette response generator
-        can cancel it cleanly on client disconnect. All exception paths write
-        a terminal frame + persist an error tombstone (``prepare_run()`` has
-        already persisted the user message) before signalling end-of-stream
-        via the ``None`` sentinel.
-        """
-        try:
-            # Instant-ack: get a first byte on the wire before any model call
-            # so proxies flush their buffers and the browser sees activity
-            # immediately. SSE comment is silently ignored by the client's
-            # EventSourceParserStream.
-            await queue.put(_INSTANT_ACK_FRAME)
-
-            submit_msg, extraction_metadata, file_offers = await _build_submit_message(
-                run,
-                file_parts,
-                on_progress=_emit_narration,
-                db=db,
-                client_id=client_id,
-                user_id=user_id,
-            )
-            # The other half of the offer. Without a resolver on deps the
-            # orchestrator hides every file-carrying tool
-            # (``build_file_upload_tools`` filters on exactly this), so a model
-            # told to file a document would have nothing to file it with.
-            # Installed even when this turn carried no files: the model may act
-            # on one from an earlier turn, which the resolver reads back out of
-            # the conversation.
-            if run.platform_deps.attached_file_resolver is None:
-                run.platform_deps.attached_file_resolver = build_attached_file_resolver(
-                    file_offers, conversation_id=conversation_id
-                )
-            # Persist extraction outcomes onto the user message's attachments
-            # column. Best-effort — a failure here must not sink the stream.
-            # On commit failure the async session is left in a faulted state,
-            # so rollback before continuing or the assistant-message persist
-            # in ``_on_complete`` would fail with the same error.
-            # Read the attribute outside the try so the except handler below
-            # can never itself raise (a handler-side AttributeError would
-            # escape and sink the whole stream — see the v0.29.6 core
-            # version-skew incident).
-            user_message_id = getattr(run, "user_message_id", None)
-            try:
-                if user_message_id is None:
-                    raise AttributeError(
-                        "PreparedRun has no user_message_id — pinned "
-                        "fleetmule-core version is missing the field"
-                    )
-                await _attach_extraction_metadata(
-                    db, user_message_id, extraction_metadata, file_offers
-                )
-            except Exception:
-                logger.warning(
-                    "chat_extraction_metadata_persist_failed",
-                    conversation_id=str(conversation_id),
-                    user_message_id=str(user_message_id),
-                    exc_info=True,
-                )
-                try:
-                    await db.rollback()
-                except Exception:
-                    logger.debug(
-                        "chat_extraction_metadata_rollback_error",
-                        conversation_id=str(conversation_id),
-                        exc_info=True,
-                    )
-
-            adapter = VercelAIAdapter(
-                agent=run.orchestrator,
-                run_input=submit_msg,
-                # The adapter's default, ``"server"``, installs pydantic-ai's
-                # ``ReinjectSystemPrompt(replace_existing=True)`` on the run.
-                # That capability drops every ``ModelRequest`` left with no
-                # parts — and pydantic-ai's own empty-response recovery
-                # re-enters the model with exactly such a request
-                # (``ModelRequest(parts=[])``) when a leg answers with zero
-                # parts, which gemini-2.5-flash does for some prompts
-                # (finish_reason STOP, no content). The processed history then
-                # ends in the empty ``ModelResponse`` and the run dies before
-                # any further model call with ``UserError("Processed history
-                # must end with a ModelRequest")`` — QA bug #7, "Where do I
-                # invite someone to my team?" from the dashboard.
-                #
-                # ``"client"`` skips the capability, and nothing is lost: the
-                # orchestrator carries its prompt as ``instructions`` (re-sent
-                # on every request regardless of history) and has no
-                # ``system_prompt`` to reinject; and the only UI message the
-                # adapter ever sees is the one ``_build_submit_message``
-                # composed from ``body.message`` — the browser's message list
-                # never reaches this endpoint, so there is no client-authored
-                # system prompt to strip either.
-                manage_system_prompt="client",
-            )
-
-            async def _on_complete(result: Any) -> None:
-                """Persist the assistant message + any emitted file cards."""
-                try:
-                    assistant_msg = await service.persist_result(
-                        db=db,
-                        conversation_id=conversation_id,
-                        result=result,
-                        client_id=client_id,
-                        user_id=user_id,
-                        platform_deps=run.platform_deps,
-                    )
-                except Exception:
-                    logger.warning(
-                        "chat_persist_result_failed",
-                        conversation_id=str(conversation_id),
-                        exc_info=True,
-                    )
-                    return
-
-                if not emitted_file_cards and not emitted_action_cards:
-                    return
-                # Stored shape matches the frontend ``ChatAttachment`` schema
-                # so the DB refetch replaces the in-flight cards seamlessly.
-                # Approval cards share the column, marked with ``kind``.
-                try:
-                    assistant_msg.attachments = [
-                        {
-                            "filename": c["filename"],
-                            "mediaType": c["mime"],
-                            "url": c["signed_url"],
-                        }
-                        for c in emitted_file_cards
-                    ] + [
-                        {**card, "kind": ACTION_CARD_KIND}
-                        for card in emitted_action_cards
-                    ]
-                    await assistant_msg.save(db)
-                except Exception:
-                    logger.warning(
-                        "chat_persist_attachments_failed",
-                        conversation_id=str(conversation_id),
-                        exc_info=True,
-                    )
-
-            event_stream = adapter.build_event_stream()
-
-            async def _on_run_error(error: Exception) -> AsyncIterator[Any]:
-                """Log, mark, and tombstone a failure raised inside the run.
-
-                ``UIEventStream.transform_stream`` catches every exception
-                the agent run raises and hands it to ``on_error`` to become
-                the client ``error`` chunk — so the ``except`` blocks below
-                only ever see failures from *outside* the adapter. Without
-                this hook a mid-run crash reached the browser as a toast
-                carrying the raw exception text, persisted no assistant row,
-                and left no server-side trace at all: the request logged
-                ``chat_stream_completed`` with HTTP 200. Replaces the
-                adapter's default (``ErrorChunk(str(error))``) so the wire
-                text matches the paths below and never echoes internals.
-                """
-                from pydantic_ai.ui.vercel_ai.response_types import (  # noqa: PLC0415
-                    ErrorChunk,
-                )
-
-                if isinstance(error, UsageLimitExceeded):
-                    logger.warning(
-                        "chat_usage_limit_exceeded",
-                        conversation_id=str(conversation_id),
-                    )
-                    mark_turn_failed("usage_limit")
-                    error_text = _USAGE_LIMIT_ERROR_TEXT
-                else:
-                    logger.error(
-                        "chat_stream_failed",
-                        conversation_id=str(conversation_id),
-                        error_type=type(error).__name__,
-                        exc_info=error,
-                    )
-                    mark_turn_failed("agent_run_error")
-                    error_text = _GENERIC_ERROR_TEXT
-                try:
-                    await service.persist_error_tombstone(
-                        db, conversation_id, client_id=client_id, user_id=user_id
-                    )
-                except Exception:
-                    logger.warning(
-                        "chat_error_tombstone_failed",
-                        conversation_id=str(conversation_id),
-                        exc_info=True,
-                    )
-                yield ErrorChunk(error_text=error_text)
-
-            # Instance override: ``transform_stream`` resolves ``self.on_error``
-            # at call time, so this shadows the class method for this stream.
-            event_stream.on_error = _on_run_error
-
-            native_stream = adapter.run_stream_native(
-                message_history=run.pydantic_history,
-                deps=run.platform_deps,
-                model=run.run_model,
-            )
-            transformed = event_stream.transform_stream(
-                native_stream,
-                on_complete=_on_complete,
-            )
-            async for chunk in event_stream.encode_stream(transformed):
-                if metrics["first_model_frame_ms"] is None:
-                    metrics["first_model_frame_ms"] = int(
-                        (time.monotonic() - stream_started) * 1000
-                    )
-                await queue.put(chunk)
-
-        except asyncio.CancelledError:
-            # Client disconnect propagates here via consumer.finally.
-            # Re-raise so the outer task ends in CANCELLED state.
-            metrics["disconnected"] = True
-            logger.info(
-                "chat_stream_client_disconnect",
-                conversation_id=str(conversation_id),
-                elapsed_ms=int((time.monotonic() - stream_started) * 1000),
-            )
-            raise
-        except UsageLimitExceeded:
-            logger.warning(
-                "chat_usage_limit_exceeded",
-                conversation_id=str(conversation_id),
-            )
-            # Handled here rather than raised, so the span would otherwise
-            # close green while the user saw a failure.
-            mark_turn_failed("usage_limit")
-            # v5 UIMessageStream error chunk; @ai-sdk/react surfaces the text
-            # via useChat().error / onError.
-            await queue.put(
-                _encode_ui_message_chunk(
-                    {"type": "error", "errorText": _USAGE_LIMIT_ERROR_TEXT}
-                )
-            )
-            await service.persist_error_tombstone(
-                db, conversation_id, client_id=client_id, user_id=user_id
-            )
-        except Exception:
-            logger.error(
-                "chat_stream_error",
-                conversation_id=str(conversation_id),
-                exc_info=True,
-            )
-            mark_turn_failed("stream_error")
-            await queue.put(
-                _encode_ui_message_chunk(
-                    {"type": "error", "errorText": _GENERIC_ERROR_TEXT}
-                )
-            )
-            await service.persist_error_tombstone(
-                db, conversation_id, client_id=client_id, user_id=user_id
-            )
-        finally:
-            # put_nowait can fail if the queue is full AND we were cancelled
-            # mid-stream — safe to swallow; the consumer's cancellation is
-            # what ends the stream in that case.
-            try:
-                queue.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
-
-    producer_task = asyncio.create_task(
-        _producer(), name=f"chat-producer-{conversation_id}"
+    The turn starts in the conversation's carrier (``_resolve_turn_carrier``).
+    Order: the per-conversation claim (409); then ``open_web_stream``, whose
+    credit check of that carrier answers 429 before any response or row exists.
+    A rejected turn leaves no message behind. The user's message is stored by
+    the stream's ``before_turn`` (first step; a failure ends the turn). The stream
+    is Molly's (queue, ack, keepalive, disconnect, Stop, screening, encoding);
+    the hooks of ``TurnRecorder`` store the rows.
+    """
+    from fleetmule_agents import (  # noqa: PLC0415
+        ChatRequest,
+        FileInput,
+        TurnFailedError,
     )
-    if run_claim is not None:
-        # The claim lives exactly as long as the run: completed, failed, or
-        # cancelled by a disconnect, the task's end is the run's end — the
-        # assistant row or tombstone is already written by then. The consumer
-        # releases synchronously once it has awaited the task (below); this
-        # callback covers a response body that is never iterated at all.
-        producer_task.add_done_callback(lambda _task: run_claim.release())
 
-    async def _event_generator() -> AsyncIterator[str]:
-        """Drain the queue to the client, emitting idle-keepalive SSE comments.
+    from src.services.chat.molly import get_molly  # noqa: PLC0415
+    from src.services.chat.turn_recorder import TurnRecorder  # noqa: PLC0415
+    from src.services.chat.turn_session import TurnDb  # noqa: PLC0415
 
-        On client disconnect Starlette closes this generator, which triggers
-        the ``finally`` block to cancel the producer task. That cancellation
-        propagates into pydantic-ai's ``encode_stream`` iterator and thereby
-        into the orchestrator run — no leaked DB session, no burnt tokens.
-        """
-        try:
-            while True:
-                # Idle keepalive: if no frame arrives within the interval,
-                # emit an SSE comment so proxies keep the connection open
-                # and the client's read loop doesn't hit a read-timeout.
-                # Comment lines are silently dropped by the client parser.
-                try:
-                    chunk = await asyncio.wait_for(
-                        queue.get(), timeout=_KEEPALIVE_INTERVAL_SECONDS
-                    )
-                except TimeoutError:
-                    metrics["heartbeat_count"] += 1
-                    yield _HEARTBEAT_FRAME
-                    continue
-                if chunk is None:
-                    break
-                if metrics["first_frame_ms"] is None:
-                    metrics["first_frame_ms"] = int(
-                        (time.monotonic() - stream_started) * 1000
-                    )
-                yield chunk
-        except asyncio.CancelledError:
-            metrics["disconnected"] = True
-            raise
-        finally:
-            if not producer_task.done():
-                producer_task.cancel()
-            try:
-                await producer_task
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                logger.debug("chat_producer_cleanup_error", error=str(exc))
-            if run_claim is not None:
-                run_claim.release()
+    assert user.id is not None
+    conversation_id = conv.id
+    turn_carrier = await _resolve_turn_carrier(db, user.id, conv)
+    # Nothing below reads the request's session: the turn has its own. FastAPI
+    # releases ``get_db`` only after the response is sent, i.e. after the whole
+    # stream, so close it here rather than hold a pooled connection idle for the
+    # turn. The loaded ``user`` and ``conv`` stay readable (no expire on close).
+    await db.close()
+    offers = build_chat_file_offers(
+        body.files or [],
+        client_id=turn_carrier.client_id,
+        conversation_id=conversation_id,
+    )
+    for part, offer in zip(body.files or [], offers, strict=True):
+        if offer is None:
             logger.info(
-                "chat_stream_completed",
+                "chat_attachment_not_offered",
                 conversation_id=str(conversation_id),
-                total_ms=int((time.monotonic() - stream_started) * 1000),
-                **metrics,
+                media_type=part.mediaType,
+            )
+    # The turn's own session (SR-17): in-process tool writes go through
+    # ``deps.db`` and must be committed when the turn ends, and the request's
+    # session is never committed and may be closed while the stream runs. It is
+    # settled by the hooks below and closed on every path out of this function.
+    turn_db = TurnDb(conversation_id)
+    try:
+        # The user row must belong to the turn's session too: a tool that
+        # relates a new row to ``deps.user`` would otherwise pull an object of
+        # the request's session into this one.
+        turn_user = await turn_db.session.get(type(user), user.id) or user
+        deps = await _build_deps(
+            turn_db.session,
+            turn_user,
+            turn_carrier,
+            conversation_id,
+            body.context,
+            offers,
+        )
+        # Setup reads are done: hand the connection back until a tool needs it.
+        await turn_db.release_connection()
+        # This turn's user row id exists before the turn does: the history key
+        # names it, so the turn's snapshot is saved on this row however late it
+        # is booked.
+        user_message_id = uuid.uuid4()
+        request = ChatRequest(
+            text=body.message,
+            conversation_key=history_key(conversation_id, user_message_id),
+            deps=deps,
+            files=[
+                FileInput(
+                    filename=o.filename, mime=o.mime, data=o.content, ref=o.reference
+                )
+                for o in offers
+                if o is not None
+            ],
+            credit_check=_credit_ok,
+            # Pass the user id unconditionally: an id with no model override
+            # shares the common orchestrator.
+            model_user_id=user.id,
+            usage_metadata={"conversation_id": str(conversation_id)},
+            # A web turn is bounded like any other: the facade's turn deadline,
+            # wrap-up and ``Failed`` path end it instead of an unbounded run.
+            budget_seconds=_settings_module.get_settings().CHAT_TURN_BUDGET_SECONDS,
+        )
+        recorder = TurnRecorder(ChatService(), conversation_id)
+        user_attachments = (
+            [
+                {"filename": f.filename or "", "mediaType": f.mediaType}
+                for f in body.files
+            ]
+            if body.files
+            else None
+        )
+
+        async def before_turn() -> None:
+            # The user's row first, on a session of its own. A failure here
+            # fails the turn (the stream sends the error chunk and the model
+            # never runs), so the assistant row can never precede the message it
+            # answers. Then the offers, best-effort (it catches its own errors).
+            await recorder.store_user_message(
+                body.message, message_id=user_message_id, attachments=user_attachments
+            )
+            await persist_chat_file_offers(
+                offers,
+                conversation_id=conversation_id,
+                user_message_id=user_message_id,
             )
 
+        async def on_done(result: Any) -> None:
+            # Commit first: the writes the reply may describe are durable
+            # whatever the row writes below do.
+            await turn_db.settle()
+            await recorder.on_done(result)
+
+        async def on_failed(failure: Any) -> None:
+            # A failed or stopped turn commits too: a tool that told the person
+            # "saved" must not roll back silently.
+            await turn_db.settle()
+            await recorder.on_failed(failure)
+
+        run_claim = await _claim_conversation_run(conversation_id)
+        try:
+            stream = await get_molly().open_web_stream(
+                request,
+                on_done=on_done,
+                on_failed=on_failed,
+                before_turn=before_turn,
+                keepalive_seconds=_KEEPALIVE_INTERVAL_SECONDS,
+                log_context={"conversation_id": str(conversation_id)},
+            )
+        except TurnFailedError as exc:
+            run_claim.release()
+            if exc.failed.tag == "credit_limit":
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Monthly AI chat credit limit reached. Please contact your administrator.",
+                ) from None
+            raise
+        except BaseException:
+            run_claim.release()
+            raise
+    except BaseException:
+        # No stream, so nothing else will close the turn's session.
+        await turn_db.aclose()
+        raise
+
+    # The claim lives exactly as long as the turn, not the HTTP response: a
+    # browser disconnect does not end the turn.
+    _live_streams[conversation_id] = stream
+    watcher = _start_stop_watcher(conversation_id, stream)
+
+    def _turn_over(_: object) -> None:
+        watcher.cancel()
+        if _live_streams.get(conversation_id) is stream:
+            del _live_streams[conversation_id]
+        run_claim.release()
+        # Backstop: the hooks settle and close the session, but a turn that ends
+        # without either (process shutdown, a cancel that was not a Stop) must
+        # not leave it open.
+        turn_db.close_soon()
+
+    stream.add_done_callback(_turn_over)
     return StreamingResponse(
-        _event_generator(),
-        media_type="text/event-stream",
-        headers={
-            # ``no-transform`` tells CDNs (CloudFront, etc.) not to gzip the
-            # stream — compression breaks progressive delivery because the
-            # gzip framer buffers before flushing.  ``no-cache`` plus
-            # ``X-Accel-Buffering: no`` covers nginx / ALB buffering.
-            "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
-        },
+        stream, media_type="text/event-stream", headers=stream.headers
     )
 
 
@@ -2232,37 +1846,15 @@ def _build_streaming_response(
 async def _get_conversation_or_404(
     db: AsyncSession,
     conversation_id: UUID,
-    client_id: int | None,
     user_id: int | None,
 ) -> ChatConversation:
-    """Fetch a conversation or raise 404.
+    """Fetch a conversation owned by *user_id* or raise 404.
 
-    Enforces tenant + user ownership. Accepts ``int | None`` for ergonomic
-    call sites (PK columns are typed as ``int | None`` in this codebase) but
-    a ``None`` argument is treated as "no match" rather than "no filter".
-    """
-    if client_id is None or user_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Conversation not found",
-        )
-    conv = await ChatConversation.find(db, conversation_id)
-    if conv is None or conv.client_id != client_id or conv.user_id != user_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Conversation not found",
-        )
-    return conv
-
-
-async def _get_global_conversation_or_404(
-    db: AsyncSession,
-    conversation_id: UUID,
-    user_id: int | None,
-) -> ChatConversation:
-    """Fetch a global (client_id IS NULL) conversation owned by user_id or raise 404.
-
-    Enforces user ownership. A ``None`` user_id is treated as "no match".
+    Ownership is the whole check. The conversation's carrier is mutable state
+    (``use_carrier`` moves it), so it is neither compared with a path carrier nor
+    required to be one: the carrier routes' ``ClientDep`` already checked the user
+    belongs to the path carrier, and a turn re-checks membership of the carrier it
+    starts in. A ``None`` *user_id* is treated as "no match" rather than "no filter".
     """
     if user_id is None:
         raise HTTPException(
@@ -2270,7 +1862,16 @@ async def _get_global_conversation_or_404(
             detail="Conversation not found",
         )
     conv = await ChatConversation.find(db, conversation_id)
-    if conv is None or conv.client_id is not None or conv.user_id != user_id:
+    if conv is None or conv.user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    # A user taken off the conversation's carrier no longer reaches its chats:
+    # the transcript and model history carry that carrier's data.
+    if conv.client_id is not None and conv.client_id not in await _user_carriers(
+        db, user_id
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",

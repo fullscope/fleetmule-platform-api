@@ -20,7 +20,7 @@ from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 
 from src.services import document_export as export
-from src.services.chat.background_tasks import make_redis
+from src.services.document_export import make_redis
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 

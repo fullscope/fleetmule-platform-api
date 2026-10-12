@@ -310,7 +310,7 @@ def _compare_digest_calls() -> tuple[tuple[str, str | None, ast.Call], ...]:
     for path in sorted(root.rglob("*.py")):
         visitor = Visitor()
         visitor.visit(ast.parse(path.read_text(), filename=str(path)))
-        rel = str(path.relative_to(root.parent))
+        rel = path.relative_to(root.parent).as_posix()
         calls += [(rel, holder, node) for holder, node in visitor.found]
     return tuple(calls)
 
