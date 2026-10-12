@@ -372,6 +372,26 @@ def _mock_celery_send_task(monkeypatch):
 
 
 @pytest.fixture
+def broker_dispatch_inline(monkeypatch):
+    """Run ``dispatch_off_request`` jobs on the calling thread.
+
+    Production hands the enqueue to a background pool so a slow broker never
+    holds the response; a test that patches the task and asserts ``.delay``
+    right after the request would race that pool (and the patch is gone by
+    the time the worker thread runs). Opt in with
+    ``@pytest.mark.usefixtures("broker_dispatch_inline")`` and only where the
+    task is patched: an unpatched ``.delay`` would reach for Redis inline.
+    """
+    from src.utils import broker_dispatch
+
+    class _InlineExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+
+    monkeypatch.setattr(broker_dispatch, "_executor", _InlineExecutor())
+
+
+@pytest.fixture
 def google_email_oauth_app(monkeypatch, test_settings):
     """Register a platform Google OAuth app for the duration of one test.
 

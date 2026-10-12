@@ -1879,6 +1879,7 @@ class TestRequiredDocumentTypesEndpoint:
 # background rescan for the owning carrier.
 
 
+@pytest.mark.usefixtures("broker_dispatch_inline")
 class TestDocumentComplianceRescanDispatch:
     """Document create/upload/update/delete dispatch a compliance rescan."""
 

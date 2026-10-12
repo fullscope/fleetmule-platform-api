@@ -2086,6 +2086,7 @@ class TestBinderUploadLayers:
         assert len(ids) == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("broker_dispatch_inline")
     async def test_filing_into_a_binder_rescans_the_carriers_alerts(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
@@ -2112,6 +2113,7 @@ class TestBinderUploadLayers:
         scan.delay.assert_called_once_with(carrier.id)
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("broker_dispatch_inline")
     async def test_a_bulk_filing_rescans_once_and_only_when_something_landed(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
