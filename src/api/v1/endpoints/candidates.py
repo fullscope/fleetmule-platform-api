@@ -2042,6 +2042,11 @@ async def add_psp_pev_employer(
     )
 
 
+def _has_digits(value: object) -> bool:
+    """True when *value* is a string holding at least one digit."""
+    return isinstance(value, str) and any(ch.isdigit() for ch in value)
+
+
 def _ssn_last_four(raw: str | None) -> str | None:
     """Return only the last 4 digits of an SSN string, or None."""
     if not raw:
@@ -2104,8 +2109,9 @@ async def update_candidate_application(
 
     data = body.model_dump(exclude_unset=True)
     data = {k: v for k, v in data.items() if k not in PROTECTED_FIELDS}
-    # A blank or null SSN keeps the one on file (the setter would erase it).
-    if "ssn" in data and not data["ssn"]:
+    # A blank, null, whitespace-only or digit-free SSN keeps the one on file
+    # (the setter would erase it). Dropped before the diff and apply loops.
+    if "ssn" in data and not _has_digits(data["ssn"]):
         del data["ssn"]
 
     if not data:

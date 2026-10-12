@@ -112,13 +112,20 @@ from src.services.esign_package_turns import (
     recipient_documents,
     waiting_recipients,
 )
+from src.services.esign_storage_keys import (
+    TemplateFileCopyError,
+    copy_template_file_for_carrier,
+    require_own_key,
+    require_own_template_keys,
+    safe_attachments,
+    safe_template_key,
+)
 from src.settings import settings
 from src.utils.filenames import (
     detect_content_type,
     sanitize_filename,
     sanitize_s3_segment,
 )
-from src.utils.s3_keys import is_esign_template_key
 from src.utils.search_terms import match_all_terms
 from src.utils.uploads import read_upload
 
@@ -974,7 +981,8 @@ async def preview_pdf(
 
         base_pdf_bytes = None
         if request.s3_key:
-            # Allow S3 keys from esign uploads and general document uploads
+            # Platform-staff endpoint (system permission, no carrier): any
+            # esign/ or clients/ key is allowed, traversal is not.
             _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
             if ".." in request.s3_key or not request.s3_key.startswith(
                 _ALLOWED_S3_PREFIXES
@@ -1471,10 +1479,11 @@ async def create_template(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Either s3_key (PDF upload), content_html (form-based), or overlay_config (PDF overlay) is required",
             )
-        if template_in.s3_key:
-            _require_template_key(template_in.s3_key, client.id)
-        for att in template_in.attachments or []:
-            _require_template_key(att.s3_key, client.id)
+        require_own_template_keys(
+            client.id,
+            s3_key=template_in.s3_key,
+            attachments=template_in.attachments,
+        )
         template = EsignTemplate(
             client_id=client.id,
             is_global=False,
@@ -1492,14 +1501,6 @@ async def create_template(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to create template: {exc}",
         ) from exc
-
-
-def _require_template_key(s3_key: str, client_id: int) -> None:
-    """Refuse a template or template-attachment key the carrier did not upload."""
-    if not is_esign_template_key(s3_key, client_id):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid file reference."
-        )
 
 
 @router.patch(
@@ -1548,17 +1549,13 @@ async def update_template(
                 detail="Template is locked and cannot be modified. Copy it first to make changes.",
             )
         changes = template_in.model_dump(exclude_unset=True)
-        # The key the template already has stays valid whatever its prefix: an
-        # imported global template keeps the global one.
-        new_key = changes.get("s3_key")
-        if new_key and new_key != template.s3_key:
-            _require_template_key(new_key, client.id)
-        # Attachments are presigned for every signer, so a new one is held to
-        # the same rule; one the template already carries is left alone.
-        held = {a.get("s3_key") for a in template.attachments or []}
-        for att in template_in.attachments or []:
-            if att.s3_key not in held:
-                _require_template_key(att.s3_key, client.id)
+        require_own_template_keys(
+            client.id,
+            s3_key=changes.get("s3_key"),
+            attachments=changes.get("attachments"),
+            existing_s3_key=template.s3_key,
+            existing_attachments=template.attachments,
+        )
         for key, value in changes.items():
             setattr(template, key, value)
         await template.save(db)
@@ -1601,25 +1598,28 @@ async def download_template(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
         )
 
-    # A stored key outside the carrier's prefixes is not handed out: rows
-    # written before the write-side check may hold one.
-    if not template.s3_key or not is_esign_template_key(template.s3_key, client.id):
+    # A row saved before the key check may hold another company's key. Answer
+    # exactly as for a missing file, before any storage call, so the response
+    # never shows whether that key exists.
+    safe_key = safe_template_key(template)
+    if safe_key is None:
         raise HTTPException(
-            status_code=404, detail="Template has no downloadable PDF file"
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File not found in storage",
         )
 
     from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
 
-    if not s3_service.object_exists(template.s3_key):
+    if not s3_service.object_exists(safe_key):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found in storage",
         )
 
     url = s3_service.get_presigned_download_url(
-        object_name=template.s3_key,
+        object_name=safe_key,
         expiration=3600,
         filename=f"{template.name}.pdf",
     )
@@ -1790,6 +1790,29 @@ async def lock_template(
         ) from exc
 
 
+async def _copy_file_for_carrier(
+    template: EsignTemplate, dest_client_id: int
+) -> str | None:
+    """Give a template copied into a carrier its own copy of the PDF file."""
+    if not template.s3_key:
+        return None
+    from fleetmule_core.integrations.s3 import get_s3_service
+
+    try:
+        return await asyncio.to_thread(
+            copy_template_file_for_carrier,
+            get_s3_service(),
+            template.s3_key,
+            source_client_id=template.client_id,
+            dest_client_id=dest_client_id,
+        )
+    except TemplateFileCopyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not copy the template file. Try again later.",
+        ) from exc
+
+
 @router.post(
     "/templates/{template_id}/copy",
     response_model=EsignTemplateRead,
@@ -1827,6 +1850,7 @@ async def copy_template(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
             )
 
+        new_s3_key = await _copy_file_for_carrier(template, client.id)
         new_template = EsignTemplate(
             client_id=client.id,
             # Copies are always client-scoped; see docstring. Prevents a holder of
@@ -1837,7 +1861,7 @@ async def copy_template(
             name=f"{template.name} (Copy)",
             description=template.description,
             category=template.category,
-            s3_key=template.s3_key,
+            s3_key=new_s3_key,
             status=EsignStatus.active,
             content_html=template.content_html,
             fields_definition=copy.deepcopy(template.fields_definition),
@@ -2050,12 +2074,13 @@ async def import_global_template(
                 detail="Global template not found",
             )
 
+        new_s3_key = await _copy_file_for_carrier(template, client.id)
         new_template = EsignTemplate(
             client_id=client.id,
             name=template.name,
             description=template.description,
             category=template.category,
-            s3_key=template.s3_key,
+            s3_key=new_s3_key,
             content_html=template.content_html,
             fields_definition=template.fields_definition,
             renderer_type=template.renderer_type,
@@ -2784,21 +2809,22 @@ async def create_agreement(
         agreement_data["signer_order_mode"] = effective_signer_order_mode
 
         # Inherit template attachments, then merge with request-level attachments.
-        # template_attachments come from the DB (trusted); only request_attachments
-        # need tenant validation.
+        # A template saved before the key check may hold a foreign key, so its
+        # attachments are filtered too: such an entry is skipped and logged.
         template_attachments: list[dict] = (
-            (template_for_autofill.attachments or []) if template_for_autofill else []
+            safe_attachments(
+                template_for_autofill.attachments,
+                client.id,
+                source="agreement_from_template",
+            )
+            if template_for_autofill
+            else []
         )
         request_attachments: list[EsignAttachmentItem] = agreement_in.attachments or []
 
         # Validate that every request attachment s3_key belongs to this carrier.
-        expected_prefix = f"esign/attachments/{client.id}/"
         for att in request_attachments:
-            if not att.s3_key.startswith(expected_prefix):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Attachment s3_key does not belong to this carrier: {att.s3_key}",
-                )
+            require_own_key(att.s3_key, client.id)
 
         # Convert typed attachment items to plain dicts for JSON column storage.
         request_attachment_dicts = [att.model_dump() for att in request_attachments]
@@ -4245,7 +4271,11 @@ async def create_package(
             }
 
             # Inherit template attachments for each agreement in the package
-            template_attachments = template_for_autofill.attachments or []
+            template_attachments = safe_attachments(
+                template_for_autofill.attachments,
+                client.id,
+                source="package_from_template",
+            )
             merged_attachments = template_attachments if template_attachments else None
 
             agreement = EsignAgreement(

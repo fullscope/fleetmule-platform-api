@@ -23,27 +23,6 @@ def is_carrier_s3_key(s3_key: str | None, client_id: int) -> bool:
     return s3_key.startswith(f"clients/{client_id}/")
 
 
-# Global eSign templates are shared with every carrier by design.
-ESIGN_GLOBAL_TEMPLATE_PREFIX = "esign/templates/global/"
-
-
-def is_esign_template_key(s3_key: str | None, client_id: int) -> bool:
-    """Whether carrier *client_id* may point an eSign template at *s3_key*.
-
-    Its own upload prefixes (the ones the overlay and page-edit routes already
-    check against) or a global template. Template keys and template attachment
-    keys come from the client, and the download route and the public signing
-    page presign them (ENG-1041).
-    """
-    from src.services.overlay_ai_jobs import tenant_prefixes_for_client
-
-    if not s3_key or ".." in s3_key or "\x00" in s3_key:
-        return False
-    return s3_key.startswith(
-        (*tenant_prefixes_for_client(client_id), ESIGN_GLOBAL_TEMPLATE_PREFIX)
-    )
-
-
 _AGREEMENT_KEY = re.compile(r"^esign/agreements/([0-9a-fA-F-]{36})/[^/]+$")
 
 

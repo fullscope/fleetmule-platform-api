@@ -361,14 +361,14 @@ class TestCreateTemplateValidation:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "PDF Template",
-                "s3_key": f"esign/attachments/{test_client.id}/contract.pdf",
+                "s3_key": f"clients/{test_client.id}/templates/contract.pdf",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 201
         data = response.json()
-        assert data["s3_key"] == f"esign/attachments/{test_client.id}/contract.pdf"
+        assert data["s3_key"] == f"clients/{test_client.id}/templates/contract.pdf"
         assert data["content_html"] is None
 
     @pytest.mark.asyncio
@@ -440,7 +440,7 @@ class TestCreateTemplateValidation:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Both Template",
-                "s3_key": f"esign/attachments/{test_client.id}/doc.pdf",
+                "s3_key": f"clients/{test_client.id}/templates/doc.pdf",
                 "content_html": "<p>Content</p>",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -3239,7 +3239,7 @@ class TestSigningModeCRUD:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Default Mode Template",
-                "s3_key": f"esign/attachments/{test_client.id}/default-mode.pdf",
+                "s3_key": f"clients/{test_client.id}/docs/default-mode.pdf",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -3266,7 +3266,7 @@ class TestSigningModeCRUD:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Inline Mode Template",
-                "s3_key": f"esign/attachments/{test_client.id}/inline-mode.pdf",
+                "s3_key": f"clients/{test_client.id}/docs/inline-mode.pdf",
                 "signing_mode": "inline",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -3330,7 +3330,7 @@ class TestSigningModeCRUD:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Patch Mode Template",
-                "s3_key": f"esign/attachments/{test_client.id}/patch-mode.pdf",
+                "s3_key": f"clients/{test_client.id}/docs/patch-mode.pdf",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -3366,7 +3366,7 @@ class TestSigningModeCRUD:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Round Trip Template",
-                "s3_key": f"esign/attachments/{test_client.id}/round-trip.pdf",
+                "s3_key": f"clients/{test_client.id}/docs/round-trip.pdf",
                 "signing_mode": "inline",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -3401,7 +3401,7 @@ class TestSigningModeCRUD:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Choice Mode Template",
-                "s3_key": f"esign/attachments/{test_client.id}/choice-mode.pdf",
+                "s3_key": f"clients/{test_client.id}/docs/choice-mode.pdf",
                 "signing_mode": "choice",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -3430,7 +3430,7 @@ class TestSigningModeCRUD:
             f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Patch To Choice Template",
-                "s3_key": f"esign/attachments/{test_client.id}/patch-choice.pdf",
+                "s3_key": f"clients/{test_client.id}/docs/patch-choice.pdf",
             },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -3574,7 +3574,7 @@ class TestValueKeySigningIntegration:
             client_id=test_carrier.id,
             name="Value Key Template",
             category="contract",
-            s3_key="docs/value-key-test.pdf",
+            s3_key=f"clients/{test_carrier.id}/value-key-test.pdf",
             renderer_type=RendererType.pdf_overlay,
             overlay_config=overlay_config,
             fields_definition={
@@ -3699,7 +3699,7 @@ class TestValueKeySigningIntegration:
             client_id=test_carrier.id,
             name="Store Test Template",
             category="contract",
-            s3_key="docs/store-test.pdf",
+            s3_key=f"clients/{test_carrier.id}/store-test.pdf",
             renderer_type=RendererType.pdf_overlay,
             overlay_config=overlay_config,
             fields_definition={
