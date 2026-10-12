@@ -10,6 +10,8 @@ from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.dispute import Dispute, Lawyer
 from fleetmule_core.models.document import normalize_entity_type
 from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.insurance_notification import InsuranceNotification
+from fleetmule_core.models.pev import PevRequest
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import (
     Task,
@@ -18,6 +20,8 @@ from fleetmule_core.models.task import (
     TaskStatus,
 )
 from fleetmule_core.models.task_attachment import TaskAttachment
+from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services import audit_service, notification_service
 from fleetmule_core.services.task_autoclose_service import overdue_open_predicate
@@ -82,33 +86,91 @@ async def _inject_subtask_counts(db: AsyncSessionDep, task: Task) -> None:
 LINKED_DISPUTE = "dispute"
 # A candidate is linked as a driver — candidates are drivers in a hiring stage.
 LINKED_DRIVER = "driver"
+LINKED_PEV_REQUEST = "pev_request"
+LINKED_INSURANCE_NOTIFICATION = "insurance_notification"
+
+#: Linked types whose row must belong to the task's carrier, with the noun a
+#: refusal names. Completing a ``pev_request`` or ``insurance_notification``
+#: task writes to the linked row (``_apply_reply_task_completion``), so a
+#: foreign id there is a write into another carrier, not just a bad label.
+_OWNED_LINKS: dict[str, tuple[type, str]] = {
+    LINKED_DISPUTE: (Dispute, "Dispute"),
+    LINKED_PEV_REQUEST: (PevRequest, "PEV request"),
+    LINKED_INSURANCE_NOTIFICATION: (InsuranceNotification, "Insurance notice"),
+}
 
 
-async def _assert_dispute_link_owned(
+async def _link_owned(
+    db: AsyncSessionDep,
+    client_id: int,
+    linked_entity_type: str | None,
+    linked_entity_id: int | None,
+) -> bool:
+    """Whether a link to a carrier-owned type names a row of *client_id*.
+
+    True for types this module does not check and for an empty link.
+    """
+    owned = _OWNED_LINKS.get(linked_entity_type or "")
+    if owned is None or linked_entity_id is None:
+        return True
+    model, _noun = owned
+    result = await db.exec(
+        select(model.id).where(
+            model.id == linked_entity_id,
+            model.client_id == client_id,
+        )
+    )
+    return result.first() is not None
+
+
+async def _assert_link_owned(
     db: AsyncSessionDep,
     client_id: int,
     linked_entity_type: str | None,
     linked_entity_id: int | None,
 ) -> None:
-    """Reject a dispute link that points outside this carrier.
+    """Reject a link that points at another carrier's dispute, PEV or notice.
 
     ``linked_entity_*`` is polymorphic and unconstrained by a foreign key, so
-    without this check a caller could store any carrier's dispute id on their
-    own task. Reads are already tenant-scoped, so this only stops the bad
-    reference from being persisted in the first place.
+    without this check a caller could store any carrier's id on their own
+    task.
     """
-    if linked_entity_type != LINKED_DISPUTE or linked_entity_id is None:
+    if not await _link_owned(db, client_id, linked_entity_type, linked_entity_id):
+        _model, noun = _OWNED_LINKS[linked_entity_type or ""]
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"{noun} not found for this carrier",
+        )
+
+
+async def _assert_new_assignees_are_members(
+    db: AsyncSessionDep, client_id: int, user_ids: set[int]
+) -> None:
+    """422 unless every id in *user_ids* is an active member of *client_id*.
+
+    Called with the ids a request adds, not every id it sends: the edit form
+    resends the stored list, and an assignee who has since left must not make
+    the task uneditable.
+    """
+    if not user_ids:
         return
     result = await db.exec(
-        select(Dispute.id).where(
-            Dispute.id == linked_entity_id,
-            Dispute.client_id == client_id,
+        select(UserCarrierRole.user_id)
+        .join(User, User.id == UserCarrierRole.user_id)
+        .where(
+            UserCarrierRole.carrier_id == client_id,
+            UserCarrierRole.user_id.in_(user_ids),
+            User.is_active.is_(True),
         )
     )
-    if result.first() is None:
+    unknown = sorted(user_ids - set(result.all()))
+    if unknown:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Dispute not found for this carrier",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Not an active member of this carrier: "
+                f"{', '.join(str(u) for u in unknown)}"
+            ),
         )
 
 
@@ -248,17 +310,32 @@ async def _apply_reply_task_completion(
       candidate's insurance response (a no-op when Molly's read was unclear).
 
     Best-effort — never aborts the task mutation.
+
+    Ownership is checked again here, not only when the link is written: the
+    services look the row up by id alone, and a link stored before the write
+    check existed would otherwise still reach another carrier's row.
     """
     if not task.linked_entity_id:
         return
     try:
-        if task.linked_entity_type == "pev_request":
+        if not await _link_owned(
+            db, task.client_id, task.linked_entity_type, task.linked_entity_id
+        ):
+            logger.warning(
+                "reply_task_completion_foreign_link_skipped",
+                task_id=task.id,
+                client_id=task.client_id,
+                linked_entity_type=task.linked_entity_type,
+                linked_entity_id=task.linked_entity_id,
+            )
+            return
+        if task.linked_entity_type == LINKED_PEV_REQUEST:
             from fleetmule_core.services.pev_service import pev_service
 
             await pev_service.complete_via_email_reply(
                 db, pev_request_id=task.linked_entity_id, actor_id=actor_id
             )
-        elif task.linked_entity_type == "insurance_notification":
+        elif task.linked_entity_type == LINKED_INSURANCE_NOTIFICATION:
             from fleetmule_core.services import insurance_notification_service
 
             await insurance_notification_service.record_response_from_reply(
@@ -441,8 +518,11 @@ async def create_task(
 ) -> Any:
     """Create a new task under this client."""
     try:
-        await _assert_dispute_link_owned(
+        await _assert_link_owned(
             db, client.id, task_in.linked_entity_type, task_in.linked_entity_id
+        )
+        await _assert_new_assignees_are_members(
+            db, client.id, set(task_in.assignee_ids)
         )
         task = Task(
             client_id=client.id,
@@ -586,12 +666,16 @@ async def update_task(
     task: TaskDep,
 ) -> Any:
     """Update a task."""
+    # The same rule GET applies: the response carries the whole task, so a
+    # caller who cannot read it must not be able to fetch it through PUT.
+    await _ensure_task_visible(db, task, current_user, client.id)
+
     update_data = task_in.model_dump(exclude_unset=True)
 
     # Only when the caller touches the link — validating on every edit would
     # block unrelated changes to rows that predate this check.
     if "linked_entity_type" in update_data or "linked_entity_id" in update_data:
-        await _assert_dispute_link_owned(
+        await _assert_link_owned(
             db,
             client.id,
             update_data.get("linked_entity_type", task.linked_entity_type),
@@ -610,6 +694,10 @@ async def update_task(
 
     # Capture the prior assignee set so we can notify only newly-added users.
     prior_assignee_ids = set(task.assignee_ids or [])
+    if update_data.get("assignee_ids") is not None:
+        await _assert_new_assignees_are_members(
+            db, client.id, set(update_data["assignee_ids"]) - prior_assignee_ids
+        )
 
     # Build changes diff BEFORE applying updates
     def _json_safe(v: Any) -> Any:
@@ -809,9 +897,11 @@ async def delete_task(
 async def complete_task(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     task: TaskDep,
 ) -> Any:
     """Mark a task as complete."""
+    await _ensure_task_visible(db, task, current_user, client.id)
     try:
         task.status = TaskStatus.done
         task.completed_at = datetime.now(UTC)
@@ -953,7 +1043,7 @@ async def bulk_update_task_status(
         if body.status == TaskStatus.done:
             task.completed_at = now
             task.completed_by = current_user.id
-            if task.linked_entity_type == "pev_request" and task.linked_entity_id:
+            if task.linked_entity_type == LINKED_PEV_REQUEST and task.linked_entity_id:
                 pev_done_tasks.append(task)
             # Auto-close remaining subtasks (Linear-style).
             sub_stmt = select(Subtask).where(
@@ -1479,6 +1569,8 @@ async def create_subtask(
     """Create a new subtask under a task."""
     try:
         await _ensure_task_visible(db, task, current_user, client.id)
+        if body.assignee_id is not None:
+            await _assert_new_assignees_are_members(db, client.id, {body.assignee_id})
 
         # Auto-assign sort_order = max + 1
         max_stmt = select(func.max(Subtask.sort_order)).where(
@@ -1581,6 +1673,9 @@ async def update_subtask(
 
     old_completed = subtask.is_completed
     prior_assignee_id = subtask.assignee_id
+    new_assignee_id = update_data.get("assignee_id")
+    if new_assignee_id is not None and new_assignee_id != prior_assignee_id:
+        await _assert_new_assignees_are_members(db, client.id, {new_assignee_id})
 
     for field, value in update_data.items():
         setattr(subtask, field, value)

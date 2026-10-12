@@ -421,6 +421,8 @@ class TestTasksCreateEndpoint:
         """All optional fields are accepted and persisted."""
         carrier = await _make_carrier(db, "9991002")
         await _add_membership(db, admin_user, carrier)
+        # An assignee has to be a member of the carrier.
+        await _add_membership(db, test_user, carrier)
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/tasks/",
@@ -1245,14 +1247,20 @@ class TestTasksReassignOwnership:
             db, carrier, admin_user, "recruiter_rea2b@example.com"
         )
 
+        # B is assigned, so B can read the task and reaches the reassign rule;
+        # a member who cannot read it gets 404 first.
         task = await _make_task(
-            db, carrier.id, title="Created by A", created_by=recruiter_a.id
+            db,
+            carrier.id,
+            title="Created by A",
+            created_by=recruiter_a.id,
+            assignee_ids=[recruiter_b.id],
         )
 
         response = await client.put(
             f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {recruiter_b_token}"},
-            json={"assignee_ids": [recruiter_b.id]},
+            json={"assignee_ids": [recruiter_b.id, recruiter_a.id]},
         )
 
         assert response.status_code == 403
@@ -1295,7 +1303,11 @@ class TestTasksReassignOwnership:
         admin_user: User,
         admin_token: str,
     ):
-        """A non-creator can still edit non-assignee fields (e.g. title, status)."""
+        """A non-creator assignee can still edit non-assignee fields (e.g. title).
+
+        Not any member: one who is neither creator nor assignee cannot read
+        the task, so cannot write it either (see test_tasks_cross_carrier).
+        """
         carrier = await _make_carrier(db, "9998004")
         await _add_membership(db, admin_user, carrier)
 
@@ -1311,6 +1323,7 @@ class TestTasksReassignOwnership:
             carrier.id,
             title="Editable by others",
             created_by=recruiter_a.id,
+            assignee_ids=[recruiter_b.id],
         )
 
         response = await client.put(

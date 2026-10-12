@@ -180,6 +180,8 @@ class TestSubtaskCRUD:
         """POST with assignee_id persists the assigned user."""
         carrier = await _make_carrier(db, "7771002")
         await _add_membership(db, admin_user, carrier)
+        # An assignee has to be a member of the carrier.
+        await _add_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Assigned parent")
 
         resp = await client.post(
@@ -469,6 +471,8 @@ class TestSubtaskAssignmentNotifications:
         """POST with assignee_id creates a task_assigned notification for them."""
         carrier = await _make_carrier(db, "7773001")
         await _add_membership(db, admin_user, carrier)
+        # An assignee has to be a member of the carrier.
+        await _add_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Onboard Jane Doe")
 
         resp = await client.post(
@@ -518,6 +522,8 @@ class TestSubtaskAssignmentNotifications:
         """PUT that changes assignee_id notifies the new owner exactly once."""
         carrier = await _make_carrier(db, "7773003")
         await _add_membership(db, admin_user, carrier)
+        # An assignee has to be a member of the carrier.
+        await _add_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Reassign parent")
         subtask = await _create_subtask(
             client, carrier.id, task.id, admin_token, title="Unowned step"
@@ -547,6 +553,8 @@ class TestSubtaskAssignmentNotifications:
         """A title edit must not re-notify the existing assignee."""
         carrier = await _make_carrier(db, "7773004")
         await _add_membership(db, admin_user, carrier)
+        # An assignee has to be a member of the carrier.
+        await _add_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Edit parent")
         subtask = await _create_subtask(
             client,
