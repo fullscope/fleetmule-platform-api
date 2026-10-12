@@ -12,8 +12,10 @@ the payload; a call status event carries no ``channel_type`` and is the
 phone channel's. A call on the shared platform number names the platform
 inbox, which has no toggles, and lists the carriers it rings for in
 ``audience_carrier_ids``; for anyone but platform staff it is judged on those
-carriers' inboxes that take the shared number's calls. The user's channels
-per inbox are read once and kept for :data:`REFRESH_SECONDS`, so a toggle
+carriers' inboxes that take the shared number's calls. Any other event is
+judged on the payload's ``carrier_id`` and ``inbox_id`` by the rule the HTTP
+reads apply (``channel_permissions.ChannelAccess``). The user's channels per
+carrier are read once and kept for :data:`REFRESH_SECONDS`, so a toggle
 change reaches an open socket within that window without a database read per
 event.
 """
@@ -25,14 +27,14 @@ from collections.abc import Callable
 from typing import Any
 
 import structlog
-from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.channel_permissions import (
-    get_allowed_channels,
+    ChannelAccess,
+    channel_access,
     message_channel_allowed,
 )
 from src.services.unifiedchat_service.inbox_resolver import (
@@ -50,7 +52,7 @@ MESSAGE_EVENTS = frozenset(
     }
 )
 
-#: How long a user's channels for one inbox are trusted before re-reading.
+#: How long a user's channels at one carrier are trusted before re-reading.
 REFRESH_SECONDS = 60
 
 _MANAGE_PERMISSION = "inboxes.manage"
@@ -72,7 +74,7 @@ class ChannelVisibility:
         self._session_factory = session_factory
         self._user = user
         self._clock = clock
-        self._by_inbox: dict[int, tuple[float, set[str]]] = {}
+        self._by_carrier: dict[int, tuple[float, ChannelAccess]] = {}
         self._manages: dict[int, tuple[float, bool]] = {}
         self._shared_inboxes: dict[int, tuple[float, list[int]]] = {}
 
@@ -107,10 +109,12 @@ class ChannelVisibility:
         ):
             return await self._audience_allows(audience, channel_type)
         inbox_id = data.get("inbox_id")
-        if inbox_id is not None:
-            allowed = await self._allowed(int(inbox_id))
-            return message_channel_allowed(allowed, channel_type)
         carrier_id = data.get("carrier_id")
+        if inbox_id is not None:
+            allowed = await self._allowed(
+                None if carrier_id is None else int(carrier_id), int(inbox_id)
+            )
+            return message_channel_allowed(allowed, channel_type)
         if carrier_id is None:
             # The platform inbox has no channel toggles; the scope check
             # already limited it to platform staff.
@@ -132,7 +136,7 @@ class ChannelVisibility:
                     return True
                 continue
             for inbox_id in inbox_ids:
-                allowed = await self._allowed(inbox_id)
+                allowed = await self._allowed(int(carrier_id), inbox_id)
                 if message_channel_allowed(allowed, channel_type):
                     return True
         return False
@@ -151,17 +155,18 @@ class ChannelVisibility:
     def _fresh(self, stamp: float) -> bool:
         return self._clock() - stamp < REFRESH_SECONDS
 
-    async def _allowed(self, inbox_id: int) -> set[str]:
-        cached = self._by_inbox.get(inbox_id)
+    async def _allowed(self, carrier_id: int | None, inbox_id: int) -> set[str]:
+        """Channels held on a conversation of *carrier_id* on *inbox_id*."""
+        if carrier_id is None:
+            platform = ChannelAccess(platform=self._user.role in _PLATFORM_ROLES)
+            return platform.channels(None, inbox_id)
+        cached = self._by_carrier.get(carrier_id)
         if cached is not None and self._fresh(cached[0]):
-            return cached[1]
+            return cached[1].channels(carrier_id, inbox_id)
         async with self._session_factory() as db:
-            inbox = await UcInbox.find(db, inbox_id)
-            allowed = (
-                await get_allowed_channels(db, self._user, inbox) if inbox else set()
-            )
-        self._by_inbox[inbox_id] = (self._clock(), allowed)
-        return allowed
+            access = await channel_access(db, self._user, [carrier_id])
+        self._by_carrier[carrier_id] = (self._clock(), access)
+        return access.channels(carrier_id, inbox_id)
 
     async def _manages_carrier(self, carrier_id: int) -> bool:
         cached = self._manages.get(carrier_id)

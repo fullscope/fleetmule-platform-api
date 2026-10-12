@@ -37,9 +37,9 @@ from src.schemas.uc_contact import (
 )
 from src.schemas.uc_message import MessageRead
 from src.services.unifiedchat_service.channel_permissions import (
-    allowed_channels_for_inboxes,
     assert_can_act_on_contacts,
     assert_can_send_channel,
+    channel_access,
     viewable_messages_clause,
     visible_conversations_clause,
 )
@@ -950,18 +950,14 @@ async def delete_contact(
     )
 
 
-async def _contact_conversation_inboxes(
+async def _contact_conversation_carriers(
     db: AsyncSession, contact_id: int
-) -> list[UcInbox]:
-    """The inboxes holding the contact's conversations."""
+) -> list[int | None]:
+    """The carriers of the contact's conversations."""
     result = await db.exec(
-        select(UcInbox).where(
-            UcInbox.id.in_(
-                select(UcConversation.inbox_id).where(
-                    UcConversation.contact_id == contact_id
-                )
-            )
-        )
+        select(UcConversation.carrier_id)
+        .where(UcConversation.contact_id == contact_id)
+        .distinct()
     )
     return list(result.all())
 
@@ -985,14 +981,15 @@ async def list_contact_messages(
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
-    inboxes = await _contact_conversation_inboxes(db, contact_id)
-    allowed_by_inbox = await allowed_channels_for_inboxes(db, current_user, inboxes)
+    access = await channel_access(
+        db, current_user, await _contact_conversation_carriers(db, contact_id)
+    )
 
     # Get the IDs of this contact's conversations the caller may see
     conv_result = await db.exec(
         select(UcConversation.id).where(
             UcConversation.contact_id == contact_id,
-            visible_conversations_clause(allowed_by_inbox),
+            visible_conversations_clause(access),
         )
     )
     conv_ids = list(conv_result.all())
@@ -1005,7 +1002,7 @@ async def list_contact_messages(
         .join(UcConversation, UcConversation.id == UcMessage.conversation_id)
         .where(
             UcMessage.conversation_id.in_(conv_ids),
-            viewable_messages_clause(allowed_by_inbox, UcConversation.inbox_id),
+            viewable_messages_clause(access),
         )
         .order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
         .limit(limit)

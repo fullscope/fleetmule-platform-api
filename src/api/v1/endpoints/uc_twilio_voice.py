@@ -35,8 +35,6 @@ from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import UcMessage
-from fleetmule_core.models.user import SystemRoleEnum
-from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -656,24 +654,8 @@ async def get_call_recording(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    # Tenant isolation — primary-inbox messages (carrier_id IS NULL) are
-    # gated by the residual super_admin/admin privilege; carrier-scoped
-    # messages require explicit user_carrier_roles membership for every
-    # user (no admin bypass per RBAC v2). Matches
-    # uc_attachments.proxy_email_attachment.
-    if message.carrier_id is None:
-        if user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    # Per-role channel access: a role without the phone channel hears nothing.
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
     if not await message_viewable_by(main_db, user, message):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
@@ -786,19 +768,8 @@ async def mark_call_answered(
     if not message:
         return
 
-    if message.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            return
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            return
-    # Per-role channel access: a role without the phone channel joins nothing.
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
     if not await message_viewable_by(main_db, current_user, message):
         return
 
@@ -842,19 +813,8 @@ async def trigger_call_transcription(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if message.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    # Per-role channel access: the call's content is the phone channel's.
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
     if not await message_viewable_by(main_db, current_user, message):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
@@ -968,19 +928,8 @@ async def trigger_call_summary(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if message.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    # Per-role channel access: the call's content is the phone channel's.
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
     if not await message_viewable_by(main_db, current_user, message):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
@@ -1062,19 +1011,8 @@ async def mark_call_summary_action_executed(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if message.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    # Per-role channel access: the call's content is the phone channel's.
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
     if not await message_viewable_by(main_db, current_user, message):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
@@ -1213,20 +1151,8 @@ async def _load_switchable_call(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    # Tenant isolation — same pattern as the recording / transcribe routes.
-    if message.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    # Per-role channel access, as the recording / transcribe routes apply it.
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
     if not await message_viewable_by(main_db, current_user, message):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 

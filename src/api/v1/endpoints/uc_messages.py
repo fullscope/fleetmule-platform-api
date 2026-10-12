@@ -39,9 +39,9 @@ from src.schemas.uc_message import (
 )
 from src.services.unifiedchat_service.channel_permissions import (
     allowed_channel_types,
-    assert_can_send_channel,
+    assert_can_send_on_conversation,
+    conversation_channels,
     conversation_visible_to,
-    get_allowed_channels,
     is_unrestricted,
 )
 from src.services.unifiedchat_service.email.send import SendEmailService
@@ -145,25 +145,23 @@ async def list_messages(
 
     # Per-role channel access: a restricted role only sees messages on the
     # channels it may view (activity / NULL-channel entries always show).
-    # Owner/admin and platform-inbox callers are unrestricted — no filter.
+    # Owner/admin and platform-conversation callers are unrestricted.
     stmt = select(UcMessage).where(UcMessage.conversation_id == conversation_id)
-    inbox = await UcInbox.find(db, conversation.inbox_id)
     # A conversation the list hides from the caller reads as missing here too.
-    if not await conversation_visible_to(db, current_user, conversation.id, inbox):
+    if not await conversation_visible_to(db, current_user, conversation):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if inbox is not None:
-        allowed = await get_allowed_channels(db, current_user, inbox)
-        if not is_unrestricted(allowed):
-            types = allowed_channel_types(allowed)
-            stmt = stmt.where(
-                sa.or_(
-                    UcMessage.channel_type.is_(None),
-                    UcMessage.channel_type.in_(types),
-                )
+    allowed = await conversation_channels(db, current_user, conversation)
+    if not is_unrestricted(allowed):
+        types = allowed_channel_types(allowed)
+        stmt = stmt.where(
+            sa.or_(
+                UcMessage.channel_type.is_(None),
+                UcMessage.channel_type.in_(types),
             )
+        )
 
     result = await db.exec(
         stmt.order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
@@ -214,7 +212,7 @@ async def create_message(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
     channel_type = _resolve_channel_type(inbox, body.channel_type)
-    await assert_can_send_channel(db, current_user, inbox, channel_type)
+    await assert_can_send_on_conversation(db, current_user, conversation, channel_type)
 
     # The composer posts its editor markup on every channel. Email carries it
     # as the message body; SMS and Telegram are plain text, so the markup is
@@ -434,7 +432,7 @@ async def create_file_message(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
     channel_type = _resolve_channel_type(inbox, channel_type)
-    await assert_can_send_channel(db, current_user, inbox, channel_type)
+    await assert_can_send_on_conversation(db, current_user, conversation, channel_type)
     # The caption is composer markup too; see ``create_message``.
     if channel_type in PLAIN_TEXT_CHANNELS:
         caption = to_plain_text(caption)

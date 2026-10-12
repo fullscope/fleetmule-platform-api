@@ -839,15 +839,12 @@ def _override_uc_db(app: FastAPI, message: MagicMock | None):
     return db
 
 
-def _override_main_db_for_membership(app: FastAPI, *, is_member: bool):
-    """Override get_db so ``select(UserCarrierRole)`` returns a row
-    (membership exists) or None (no membership)."""
+def _override_main_db(app: FastAPI):
+    """Override get_db; ``message_viewable_by``, its only reader on these
+    routes, is patched (``_every_message_viewable``)."""
     from fleetmule_core.db.session import get_db
 
-    result = MagicMock()
-    result.first.return_value = 99 if is_member else None
     db = AsyncMock()
-    db.exec.return_value = result
 
     async def _fake_db():
         yield db
@@ -859,18 +856,17 @@ def _build_summarize_app(
     user: MagicMock,
     *,
     message: MagicMock | None,
-    is_carrier_member: bool = True,
 ) -> FastAPI:
     app = FastAPI()
     app.include_router(uc_twilio_voice.router, prefix="/voice")
     _override_auth(app, user)
     _override_uc_db(app, message)
-    _override_main_db_for_membership(app, is_member=is_carrier_member)
+    _override_main_db(app)
     return app
 
 
 def _mock_regular_user(user_id: int = 5) -> MagicMock:
-    """Non-admin user — the carrier-membership check applies."""
+    """Non-admin user."""
     from fleetmule_core.models.user import SystemRoleEnum
 
     user = _mock_user(user_id=user_id)
@@ -879,7 +875,8 @@ def _mock_regular_user(user_id: int = 5) -> MagicMock:
 
 
 def _mock_admin_user(user_id: int = 1) -> MagicMock:
-    """Admin user — bypasses the carrier-membership check."""
+    """Admin user: opens platform calls (no carrier), and a carrier's only
+    with a role there."""
     from fleetmule_core.models.user import SystemRoleEnum
 
     user = _mock_user(user_id=user_id)
@@ -891,8 +888,8 @@ class TestTriggerCallSummary:
     """``POST /calls/{call_sid}/summarize`` dispatches the AI-summary task
     when the transcript is ready, with idempotent short-circuits for
     cached/in-flight summaries and a 409 when the transcript isn't ready
-    yet. Non-admin users only see calls belonging to a carrier they're a
-    member of."""
+    yet. Only a caller who may open the call (``message_viewable_by``)
+    reaches any of it."""
 
     def test_unknown_call_sid_returns_404(self):
         app = _build_summarize_app(_mock_admin_user(), message=None)
@@ -904,29 +901,32 @@ class TestTriggerCallSummary:
         assert resp.status_code == 404
         mock_celery.send_task.assert_not_called()
 
-    def test_non_admin_without_carrier_membership_returns_404(self):
-        """A non-admin user must not learn that a call exists in a carrier
-        they don't belong to — the endpoint returns 404, not 403, to avoid
-        leaking call_sid existence."""
+    def test_call_the_caller_may_not_open_returns_404(self):
+        """A call the caller may not open — in a carrier they don't belong
+        to, admins included, or on a channel their role lacks — is a 404,
+        not a 403, so a call_sid's existence never leaks.
+        ``message_viewable_by`` decides; ``test_uc_channel_view_paths.py``
+        covers whom it refuses."""
         message = _mock_uc_message(carrier_id=42)
-        app = _build_summarize_app(
-            _mock_regular_user(), message=message, is_carrier_member=False
-        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+        viewable = AsyncMock(return_value=False)
 
-        with patch(f"{_MODULE}.celery_app") as mock_celery:
+        with (
+            patch(f"{_MODULE}.message_viewable_by", viewable),
+            patch(f"{_MODULE}.celery_app") as mock_celery,
+        ):
             client = TestClient(app)
             resp = client.post("/voice/calls/CA_xyz/summarize")
 
         assert resp.status_code == 404
+        assert viewable.await_args.args[2] is message
         mock_celery.send_task.assert_not_called()
 
-    def test_non_admin_with_carrier_membership_queues_summary(self):
+    def test_call_the_caller_may_open_queues_summary(self):
         message = _mock_uc_message(
             carrier_id=42, transcript_status="ready", dialogue="agent: hello"
         )
-        app = _build_summarize_app(
-            _mock_regular_user(), message=message, is_carrier_member=True
-        )
+        app = _build_summarize_app(_mock_regular_user(), message=message)
 
         with patch(f"{_MODULE}.celery_app") as mock_celery:
             client = TestClient(app)
@@ -939,22 +939,6 @@ class TestTriggerCallSummary:
             "src.workers.tasks.uc_calls.process_call_summary",
             args=[{"CallSid": "CA_xyz"}],
         )
-
-    def test_admin_without_carrier_membership_returns_404(self):
-        """Per RBAC v2 admins do NOT bypass the carrier-membership guard
-        for carrier-scoped messages — they must hold an explicit
-        user_carrier_roles row, same as everyone else."""
-        message = _mock_uc_message(carrier_id=42)
-        app = _build_summarize_app(
-            _mock_admin_user(), message=message, is_carrier_member=False
-        )
-
-        with patch(f"{_MODULE}.celery_app") as mock_celery:
-            client = TestClient(app)
-            resp = client.post("/voice/calls/CA_xyz/summarize")
-
-        assert resp.status_code == 404
-        mock_celery.send_task.assert_not_called()
 
     def test_transcript_not_ready_returns_409(self):
         message = _mock_uc_message(transcript_status="processing", dialogue=None)
@@ -1095,34 +1079,22 @@ class TestTriggerCallTranscription:
         assert resp.status_code == 404
         mock_celery.send_task.assert_not_called()
 
-    def test_non_admin_without_carrier_membership_returns_404(self):
-        """A non-admin must not learn a call exists in a carrier they don't
-        belong to — 404, not 403, to avoid leaking call_sid existence."""
+    def test_call_the_caller_may_not_open_returns_404(self):
+        """As for summarize: ``message_viewable_by`` refusing — a
+        non-member, an admin included — is a 404 that queues nothing."""
         message = _mock_transcribe_message(carrier_id=42)
-        app = _build_summarize_app(
-            _mock_regular_user(), message=message, is_carrier_member=False
-        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+        viewable = AsyncMock(return_value=False)
 
-        with patch(f"{_MODULE}.celery_app") as mock_celery:
+        with (
+            patch(f"{_MODULE}.message_viewable_by", viewable),
+            patch(f"{_MODULE}.celery_app") as mock_celery,
+        ):
             client = TestClient(app)
             resp = client.post("/voice/calls/CA_xyz/transcribe")
 
         assert resp.status_code == 404
-        mock_celery.send_task.assert_not_called()
-
-    def test_admin_without_carrier_membership_returns_404(self):
-        """Per RBAC v2 admins do NOT bypass the carrier-membership guard for
-        carrier-scoped messages."""
-        message = _mock_transcribe_message(carrier_id=42)
-        app = _build_summarize_app(
-            _mock_admin_user(), message=message, is_carrier_member=False
-        )
-
-        with patch(f"{_MODULE}.celery_app") as mock_celery:
-            client = TestClient(app)
-            resp = client.post("/voice/calls/CA_xyz/transcribe")
-
-        assert resp.status_code == 404
+        assert viewable.await_args.args[2] is message
         mock_celery.send_task.assert_not_called()
 
     def test_no_recording_attached_returns_409(self):
