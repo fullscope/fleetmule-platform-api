@@ -1,6 +1,7 @@
 """Tier 1 — Deterministic automation task runner."""
 
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 
 import structlog
 from celery.exceptions import SoftTimeLimitExceeded
@@ -1254,6 +1255,22 @@ async def _process_backfill_document(
                     source=SOURCE_DOC_EXTRACTION,
                     input_tokens=total_input,
                     output_tokens=total_output,
+                    # The model that answered the last vision call (entries
+                    # are ``UsageEntry``: a 2-tuple that names its model).
+                    model_spec=next(
+                        (
+                            m
+                            for m in (
+                                getattr(t, "model_spec", None)
+                                for t in reversed(usage_out)
+                            )
+                            if m
+                        ),
+                        None,
+                    ),
+                    # Framework-priced; NULL (not silently low) when any
+                    # call of the document was unpriced.
+                    cost_usd=_total_cost(usage_out),
                     metadata={
                         "document_id": document_id,
                         "trigger": trigger,
@@ -1270,6 +1287,14 @@ async def _process_backfill_document(
                 )
 
     return result
+
+
+def _total_cost(usage_out) -> Decimal | None:
+    """Sum of the entries' ``cost``; ``None`` when any entry is unpriced."""
+    costs = [getattr(t, "cost", None) for t in usage_out]
+    if any(c is None for c in costs):
+        return None
+    return sum(costs, Decimal(0))
 
 
 def _repair_eligible(extracted_data) -> bool:
