@@ -3197,7 +3197,7 @@ class TestApplicationSsnBlankKeepsStored:
     """A blank or null ssn on the manager edit keeps the one on file."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("blank", ["", None])
+    @pytest.mark.parametrize("blank", ["", None, "   ", " \t\n ", "---", "abc"])
     async def test_blank_ssn_keeps_stored_value(
         self,
         client: AsyncClient,
@@ -3210,9 +3210,7 @@ class TestApplicationSsnBlankKeepsStored:
         from fleetmule_core.db.encryption import EncryptionService
 
         enc = EncryptionService(_TEST_FERNET_KEY)
-        c = await _make_client_with_membership_app(
-            db, admin_user, usdot="SSNB1001" if blank == "" else "SSNB2001"
-        )
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SSNB1001")
         driver, app = await _make_candidate_with_application(db, c.id)
         app.ssn_encrypted = enc.encrypt("123-45-6789")
         await app.save(db)
