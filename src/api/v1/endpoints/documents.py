@@ -1525,6 +1525,25 @@ async def correct_cdl_license_number(
     return result.one()
 
 
+def _document_upload_prefix(client_id: int, document: EntityDocument) -> str | None:
+    """The key prefix a file attached through ``create_document_file`` must use.
+
+    The presign route — this route's producer — mints every key as
+    ``clients/{client_id}/{entity_type}/{entity_id}/…`` from the entity the
+    caller names (both required), so a file for this document comes from a
+    presign for this document's entity. Anything else under the carrier's
+    prefix is somebody else's upload: another driver's or truck's, or the key
+    of a deleted document, whose object outlives its row. An unlinked document
+    has no entity, so no presigned key is its own. Writers outside the prefix
+    (``permits/…``, ``esign/…``) file their keys themselves, never through
+    this route.
+    """
+    if document.entity_id is None:
+        return None
+    entity_type = EntityType(document.entity_type).value
+    return f"clients/{client_id}/{entity_type}/{document.entity_id}/"
+
+
 @router.post(
     "/{document_id}/files",
     response_model=EntityDocumentFileRead,
@@ -1548,10 +1567,52 @@ async def correct_cdl_license_number(
 async def create_document_file(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     document: DocumentDep,
     file_in: EntityDocumentFileCreate,
 ) -> Any:
     """Record a file uploaded to S3 for a document."""
+    # The key is the caller's word, and the bucket is shared by every carrier
+    # with predictable key shapes — whatever is recorded here, the download
+    # route presigns (B7-01). Only a key presigned for this document's own
+    # entity is accepted (``_document_upload_prefix``). S3 keys are literal
+    # (``..`` is not resolved), but a key carrying one is refused too rather
+    # than reasoned about.
+    s3_key = file_in.s3_key
+    prefix = _document_upload_prefix(client.id, document)
+    if prefix is None or not s3_key.startswith(prefix) or (".." in s3_key.split("/")):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "That storage key is not an upload for this document. Attach "
+                "the key returned by an upload URL request for this document's "
+                "entity type and id."
+            ),
+        )
+
+    # One object, one file row: a second row on the same key would make two
+    # documents share bytes, so a later upload, rename or delete of either
+    # reaches the other. The prefix pins the key to this carrier, so only this
+    # carrier's files can hold it — and filtering by carrier walks the indexed
+    # ``client_id`` / ``document_id`` columns rather than scanning every row
+    # for an unindexed ``s3_key``.
+    already_attached = (
+        await db.exec(
+            select(EntityDocumentFile.id)
+            .join(EntityDocument, EntityDocument.id == EntityDocumentFile.document_id)
+            .where(
+                EntityDocument.client_id == client.id,
+                EntityDocumentFile.s3_key == s3_key,
+            )
+            .limit(1)
+        )
+    ).first()
+    if already_attached is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="That stored file is already attached to a document.",
+        )
+
     file_record = EntityDocumentFile(
         document_id=document.id,
         uploaded_by_id=str(current_user.id),

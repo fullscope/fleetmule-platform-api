@@ -3158,3 +3158,183 @@ class TestDocumentCountsDoesNotWidenFleetVisibility:
         unknown = await _list(without.id, "Totally Made Up Paper")
         assert unknown.status_code == 422
         assert "not a known document type" in unknown.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# B7-01: a file attached through POST /{id}/files must be the carrier's own,
+# and not another document's
+# ---------------------------------------------------------------------------
+
+
+def _key_store_s3():
+    """An S3 stand-in that keeps what it is given, by key.
+
+    ``upload_file`` overwrites, as S3 does, so a test can tell whether two
+    uploads landed on one object; a download URL names its key so the test can
+    read back which bytes that URL would serve.
+    """
+    from unittest.mock import MagicMock
+
+    objects: dict[str, bytes] = {}
+    s3 = MagicMock()
+
+    def _upload(file_content=None, object_name=None, *args, **kwargs):
+        objects[object_name] = file_content
+        return True
+
+    s3.upload_file.side_effect = _upload
+    s3.object_exists.side_effect = lambda key: key in objects
+    s3.get_presigned_download_url.side_effect = lambda key, **kwargs: (
+        f"https://s3.test/{key}"
+    )
+    s3.generate_presigned_url.side_effect = lambda object_name, **kwargs: {
+        "url": "https://s3.test/upload",
+        "fields": {"key": object_name},
+    }
+    s3.objects = objects
+    return s3
+
+
+class TestCreateDocumentFileKeyOwnership:
+    """POST /documents/{id}/files records a client-supplied key. The bucket is
+    shared by every carrier, so a key the carrier did not write must not be
+    attachable, or the download route presigns another tenant's bytes."""
+
+    @staticmethod
+    def _file_body(s3_key: str) -> dict:
+        return {
+            "s3_key": s3_key,
+            "filename": "a.pdf",
+            "mime_type": "application/pdf",
+            "size_bytes": 10,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "foreign",
+        [
+            "clients/{other}/driver/1/CDL/x.pdf",
+            "clients/{mine}0/driver/1/CDL/x.pdf",
+            "esign/agreements/0b7c/signed.pdf",
+            "permits/{other}/5/6/permit.pdf",
+            "mcp-uploads/abc",
+            # Inside the carrier, but not this document's entity: a deleted
+            # document's key, or another driver's or truck's upload.
+            "clients/{mine}/driver/2/CDL/x.pdf",
+            "clients/{mine}/driver/10/CDL/x.pdf",
+            "clients/{mine}/vehicle/1/Permit/x.pdf",
+            "clients/{mine}/unlinked/1/file.pdf",
+        ],
+    )
+    async def test_key_outside_the_carriers_prefix_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        foreign: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7300001"
+        )
+        doc = await _make_linked_doc(db, c.id, entity_id=1)
+        key = foreign.format(mine=c.id, other=c.id + 1)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}/files",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json=self._file_body(key),
+        )
+
+        assert resp.status_code == 422, resp.text
+        assert "storage key" in resp.json()["detail"]
+        rows = (
+            await db.exec(
+                select(EntityDocumentFile).where(EntityDocumentFile.s3_key == key)
+            )
+        ).all()
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_key_of_another_document_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Same carrier, but another document's bytes: re-pointing a second
+        record at them would let either one's later change reach the other."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7300002"
+        )
+        owner = await _make_linked_doc(db, c.id, entity_id=1)
+        taken = f"clients/{c.id}/driver/1/CDL/abc/file.pdf"
+        await EntityDocumentFile(
+            document_id=owner.id,
+            s3_key=taken,
+            filename="file.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+        ).save(db)
+        other = await _make_linked_doc(db, c.id, entity_id=1)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/{other.id}/files",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json=self._file_body(taken),
+        )
+
+        assert resp.status_code == 409, resp.text
+        assert "already" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_own_presigned_key_is_accepted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The presign route is the producer this route exists for."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7300003"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Pre",
+            last_name="Sign",
+            status=DriverStatus.active,
+        )
+        await driver.save(db)
+        doc = await _make_linked_doc(db, c.id, entity_id=driver.id)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service",
+            return_value=_key_store_s3(),
+        ):
+            presign = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/presign",
+                headers=headers,
+                json={
+                    "filename": "cdl.pdf",
+                    "content_type": "application/pdf",
+                    "entity_type": "driver",
+                    "entity_id": driver.id,
+                    "document_type": "CDL",
+                },
+            )
+        assert presign.status_code == 200, presign.text
+        key = presign.json()["key"]
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}/files",
+            headers=headers,
+            json=self._file_body(key),
+        )
+
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["s3_key"] == key
+
+
