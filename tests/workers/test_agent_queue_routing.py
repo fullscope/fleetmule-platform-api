@@ -47,7 +47,6 @@ _AGENT_TASKS = (
     # A multi-minute model run, unlike its deterministic sibling, which stays
     # on the default queue in ``_STAYS_PUT`` below.
     "src.workers.tasks.event_agent_runner.execute_event_agent",
-    "src.workers.tasks.background_agent.execute_background_agent",
     # The digest's rewrite into prose: a model call, unlike the pass that
     # queues it, which stays put below.
     "src.workers.tasks.agent_digests.polish_agent_digest",
@@ -58,7 +57,6 @@ _AGENT_TASKS = (
 _TASK_MODULES = (
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.agent_digests",
-    "src.workers.tasks.background_agent",
     "src.workers.tasks.automation_runner",
     "src.workers.tasks.scheduler",
     "src.workers.tasks.domain_event_relay",

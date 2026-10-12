@@ -5,6 +5,7 @@ from fleetmule_core.models.user import User
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.activity_log import ActivityLogPage, ActivityLogRead
@@ -35,6 +36,9 @@ async def _service_account_ids(db: AsyncSession, user_ids: set[int]) -> frozense
     dependencies=[Depends(require_carrier_permission("activity_log.view"))],
     summary="List carrier activity log",
     operation_id="list_activity_log",
+    openapi_extra=agent_brief(
+        "Audit trail of who changed what in this carrier (action, target, actor, time), newest first, paged. Marks entries by Molly. Her own work: list_agent_activity.",
+    ),
 )
 async def list_activity_log(
     db: AsyncSessionDep,

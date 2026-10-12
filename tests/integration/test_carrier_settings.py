@@ -437,6 +437,95 @@ class TestCarrierSettingsPipelinePatch:
 
 
 # ---------------------------------------------------------------------------
+# Class: required_documents — the deprecated ``candidate`` list (ENG-947)
+# ---------------------------------------------------------------------------
+
+
+class TestRequiredDocumentsCandidateAlias:
+    """A candidate is a driver, so there is one list for both. A client built
+    when there were two still sends ``candidate``; it is merged into
+    ``driver`` and never stored or returned."""
+
+    @staticmethod
+    async def _patch(client: AsyncClient, carrier: Client, token: str, lists: dict):
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"required_documents": lists},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["required_documents"]
+
+    @pytest.mark.asyncio
+    async def test_an_old_client_s_add_and_remove_land_on_the_driver_list(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="7800101")
+        await _give_carrier_access(db, admin_user, carrier)
+        await self._patch(client, carrier, admin_token, {"driver": ["CDL Front"]})
+
+        # Adding: the old page appends the type to both lists, sending only
+        # the lists it changed.
+        added = await self._patch(
+            client,
+            carrier,
+            admin_token,
+            {"driver": ["CDL Front", "Hazmat"], "candidate": ["Hazmat"]},
+        )
+        assert added["driver"] == ["CDL Front", "Hazmat"]
+        assert "candidate" not in added
+
+        # Removing: it filters both; the candidate list it read was empty.
+        removed = await self._patch(
+            client, carrier, admin_token, {"driver": ["CDL Front"], "candidate": []}
+        )
+        assert removed["driver"] == ["CDL Front"]
+
+        await db.refresh(carrier)
+        assert "candidate" not in carrier.settings["required_documents"]
+
+    @pytest.mark.asyncio
+    async def test_a_candidate_list_alone_joins_the_carrier_s_driver_list(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from fleetmule_core.constants.required_documents import (
+            LEGACY_REQUIRED_DOCUMENTS,
+        )
+
+        carrier = await _make_carrier(db, usdot="7800102")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        lists = await self._patch(
+            client, carrier, admin_token, {"candidate": ["Medical card", "Hazmat"]}
+        )
+
+        assert lists["driver"] == [*LEGACY_REQUIRED_DOCUMENTS["driver"], "Hazmat"]
+
+    @pytest.mark.asyncio
+    async def test_the_schema_does_not_offer_a_candidate_list(
+        self, client: AsyncClient
+    ):
+        schemas = (await client.get("/openapi.json")).json()["components"]["schemas"]
+        shapes = [
+            body["properties"]
+            for name, body in schemas.items()
+            if name.startswith("RequiredDocumentsSettings")
+        ]
+        assert shapes
+        for props in shapes:
+            assert "candidate" not in props
+            assert "driver" in props
+
+
+# ---------------------------------------------------------------------------
 # Class: PATCH /carriers/{carrier_id}/settings — auto_advance config
 # ---------------------------------------------------------------------------
 

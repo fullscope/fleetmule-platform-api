@@ -10,6 +10,7 @@ dedicated ``/attachments`` route after the parent exists.
 
 import csv
 import io
+import uuid
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from typing import Any
@@ -47,7 +48,7 @@ from fleetmule_core.services import claim_matter_service, incident_service
 from fleetmule_core.services.docs.pdf import pdf_service
 from sqlmodel import func, select
 
-from src.api.agent_action import NO_SIDE_EFFECT, agent_action
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
@@ -87,6 +88,13 @@ from src.utils.filenames import (
 logger = structlog.get_logger()
 
 router = APIRouter()
+
+#: ``POST /incidents/{id}/attachments/presign``: a browser-direct S3 upload
+#: form for the web app, mounted with no ``agent:*`` tag. A model cannot POST
+#: to S3; it attaches a file with ``upload_incident_attachment`` (multipart
+#: through the api). A tag is per router, hence a router of its own (the
+#: same reason as ``drivers.untagged_router``).
+untagged_router = APIRouter()
 
 MAX_ATTACHMENT_FILE_SIZE = 100 * 1024 * 1024  # 100 MB
 MAX_SCAN_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
@@ -578,6 +586,9 @@ async def _child_collection_changes(
     response_model=IncidentSummary,
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="incidents_summary",
+    openapi_extra=agent_brief(
+        "Carrier-wide incident counts: total, open, resolved, claims, open coverage exposure in dollars, average days to close. Counts only; rows: list_incidents.",
+    ),
 )
 async def incidents_summary(client: ClientDep, db: AsyncSessionDep) -> IncidentSummary:
     total_stmt = (
@@ -667,6 +678,18 @@ async def incidents_summary(client: ClientDep, db: AsyncSessionDep) -> IncidentS
     response_model=FleetPage[IncidentRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="list_incidents",
+    openapi_extra=agent_brief(
+        "Lists incidents newest first with driver, tractor/trailer, severity, status and claims. Filter by status, driver, dates or text. One in full: get_incident.",
+        params={
+            "status": "Only incidents in this status: open or resolved.",
+            "is_resolved": "true = only resolved incidents, false = only unresolved. Alternative to status.",
+            "driver_id": "Only incidents where this Fleetmule driver was the driver or co-driver; find the id with list_drivers.",
+            "search": "Text matched (case-insensitive, partial) against incident number, location and description. Max 200 chars.",
+            "date_from": "Earliest incident date, YYYY-MM-DD (UTC, inclusive).",
+            "date_to": "Latest incident date, YYYY-MM-DD (UTC, inclusive).",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_incidents(
     client: ClientDep,
@@ -1285,7 +1308,10 @@ async def export_incidents(
     response_model=IncidentScanResult,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="scan_incident_document",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Reads an uploaded crash report or photo (image/PDF, 10 MB max) with AI and suggests incident fields. Saves nothing; confirm with the user, then create_incident.",
+    ),
 )
 async def scan_incident_document(
     client: ClientDep,
@@ -1353,7 +1379,40 @@ async def scan_incident_document(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_incident",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Opens an incident record (crash, cargo loss) with optional claims and parties. Messages no one. Edit: update_incident. Undo: delete_incident (permanent).",
+        params={
+            "timezone": "US time zone of the incident: EST, CST, MST, PST, AKST or HST. A label stored beside incident_datetime; it does not convert the time.",
+            "location": "Street address or place where it happened, free text, e.g. 'I-80 mile marker 212'.",
+            "city": "City where the incident happened.",
+            "state": "Two-letter US state code where the incident happened, e.g. 'TX'.",
+            "zipcode": "ZIP code where the incident happened.",
+            "cargo_type": "What was being hauled, free text, e.g. 'frozen poultry'.",
+            "cargo_condition": "Cargo outcome: no_damage, repairable or total_loss.",
+            "describe_cargo_owner": "True when the cargo owner's contact fields below are filled in.",
+            "cargo_owner_name": "Cargo owner (shipper/consignee) name.",
+            "cargo_owner_email": "Cargo owner's email address. Recorded only; nothing is sent to it.",
+            "cargo_owner_phone": "Cargo owner's phone number.",
+            "cargo_owner_address": "Cargo owner's street address.",
+            "cargo_owner_city": "Cargo owner's city.",
+            "cargo_owner_state": "Cargo owner's two-letter US state code.",
+            "cargo_note": "Free-text note about the cargo and its damage.",
+            "description": "What happened, in plain words.",
+            "sticky_note": "Short pinned note shown at the top of the incident, e.g. 'police report pending'.",
+            "status": "open (default) or resolved. Setting resolved stamps the resolved time; setting open again clears it.",
+            "severity": "minor (default), moderate, major or critical.",
+            "driver_id": "Fleetmule driver involved; find the id with list_drivers. Must belong to this carrier.",
+            "driver_condition": "Driver outcome: good_no_injuries, minor_injuries, major_injuries or fatality.",
+            "co_driver_id": "Co-driver involved, if any; find the id with list_drivers.",
+            "co_driver_condition": "Co-driver outcome: good_no_injuries, minor_injuries, major_injuries or fatality.",
+            "vehicles": "Company tractor/trailer involved: list of {role: tractor|trailer, vehicle_id (from list_vehicles), condition, and optional owner_* fields}. REPLACES the whole list; omit to leave it unchanged.",
+            "other_participants": "Non-company vehicles/people involved: list of {asset_description, condition, optional owner_name/email/phone/address}. REPLACES the whole list; omit to leave it unchanged.",
+            "incident_datetime": "When it happened, ISO 8601 date-time, e.g. '2026-10-08T14:30:00-05:00'. Stored as given; pair it with timezone. Required.",
+            "incident_number": "Your own reference number, unique per carrier (409 if taken). Omit and one is generated.",
+            "claims": "Case matters to open with the incident: list of {claim_type (title), coverage_limit, matter_type}. Prefer create_incident_claim afterwards.",
+        },
+    ),
 )
 async def create_incident(
     client: ClientDep,
@@ -1443,6 +1502,12 @@ async def create_incident(
     response_model=IncidentDetailRead,
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="get_incident",
+    openapi_extra=agent_brief(
+        "One incident in full: fields, vehicles, participants, claims, attachments, adjusters and notes. list_incidents is the lighter row list.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+        },
+    ),
 )
 async def get_incident(incident_id: int, client: ClientDep, db: AsyncSessionDep) -> Any:
     incident = await _get_incident(db, client.id, incident_id)
@@ -1454,7 +1519,41 @@ async def get_incident(incident_id: int, client: ClientDep, db: AsyncSessionDep)
     response_model=IncidentDetailRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_incident",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits incident fields; status resolved/open closes or reopens it. vehicles and other_participants REPLACE their lists; claims ignored. Messages no one.",
+        params={
+            "timezone": "US time zone of the incident: EST, CST, MST, PST, AKST or HST. A label stored beside incident_datetime; it does not convert the time.",
+            "location": "Street address or place where it happened, free text, e.g. 'I-80 mile marker 212'.",
+            "city": "City where the incident happened.",
+            "state": "Two-letter US state code where the incident happened, e.g. 'TX'.",
+            "zipcode": "ZIP code where the incident happened.",
+            "cargo_type": "What was being hauled, free text, e.g. 'frozen poultry'.",
+            "cargo_condition": "Cargo outcome: no_damage, repairable or total_loss.",
+            "describe_cargo_owner": "True when the cargo owner's contact fields below are filled in.",
+            "cargo_owner_name": "Cargo owner (shipper/consignee) name.",
+            "cargo_owner_email": "Cargo owner's email address. Recorded only; nothing is sent to it.",
+            "cargo_owner_phone": "Cargo owner's phone number.",
+            "cargo_owner_address": "Cargo owner's street address.",
+            "cargo_owner_city": "Cargo owner's city.",
+            "cargo_owner_state": "Cargo owner's two-letter US state code.",
+            "cargo_note": "Free-text note about the cargo and its damage.",
+            "description": "What happened, in plain words.",
+            "sticky_note": "Short pinned note shown at the top of the incident, e.g. 'police report pending'.",
+            "status": "open or resolved. Setting resolved stamps the resolved time; setting open again clears it.",
+            "severity": "minor, moderate, major or critical.",
+            "driver_id": "Fleetmule driver involved; find the id with list_drivers. Must belong to this carrier.",
+            "driver_condition": "Driver outcome: good_no_injuries, minor_injuries, major_injuries or fatality.",
+            "co_driver_id": "Co-driver involved, if any; find the id with list_drivers.",
+            "co_driver_condition": "Co-driver outcome: good_no_injuries, minor_injuries, major_injuries or fatality.",
+            "vehicles": "Company tractor/trailer involved: list of {role: tractor|trailer, vehicle_id (from list_vehicles), condition, and optional owner_* fields}. REPLACES the whole list; omit to leave it unchanged.",
+            "other_participants": "Non-company vehicles/people involved: list of {asset_description, condition, optional owner_name/email/phone/address}. REPLACES the whole list; omit to leave it unchanged.",
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "incident_datetime": "New time of the incident, ISO 8601 date-time, e.g. '2026-10-08T14:30:00-05:00'. Stored as given; pair it with timezone. Omit to keep it.",
+            "incident_number": "New reference number, unique per carrier. Omit to keep it.",
+            "claims": "IGNORED on update. Add a claim with create_incident_claim and change one with update_claim_pipeline.",
+        },
+    ),
 )
 async def update_incident(
     incident_id: int,
@@ -1560,7 +1659,11 @@ async def update_incident(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_incident",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes an incident and everything on it (claims, notes, attachments). No undo. Confirm with the user first.",
+        params={"incident_id": "Id of the incident; find it with list_incidents."},
+    ),
 )
 async def delete_incident(
     incident_id: int,
@@ -1593,7 +1696,16 @@ async def delete_incident(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_incident_claim",
-    openapi_extra=agent_action("create_claim"),
+    openapi_extra=agent_action(
+        "create_claim",
+        brief="Opens a claim (case matter) on an incident, seeded with its matter_type workflow. Messages no one. Work it: update_claim_pipeline. Undo: delete_incident_claim.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_type": "The matter's title, free text, e.g. 'Cargo damage - Acme Foods'.",
+            "coverage_limit": "Coverage amount in US dollars, e.g. 25000.00. Logging a payment event on the claim later overwrites it with payments received minus payments made.",
+            "matter_type": "Kind of matter that seeds its workflow and handling: auto_liability, cargo_damage, physical_damage, criminal_charges, driver_injury or insurance_claim (default). See list_claim_matter_types.",
+        },
+    ),
 )
 async def create_incident_claim(
     incident_id: int,
@@ -1631,7 +1743,14 @@ async def create_incident_claim(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_incident_claim",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes a claim (case matter) with its timeline, stakeholders and estimates. The incident stays. No undo.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter) on the incident.",
+        },
+    ),
 )
 async def delete_incident_claim(
     incident_id: int,
@@ -1685,18 +1804,20 @@ def _build_attachment_s3_key(
     scope: IncidentAttachmentScope = IncidentAttachmentScope.incident,
 ) -> str:
     safe_name = sanitize_filename(filename)
+    # The per-upload segment keeps two files with the same name (phone photos
+    # all arrive as ``photo.jpg``) from sharing a key: ``s3_key`` is unique, and
+    # the second PUT would otherwise overwrite the first object in storage.
     return (
         f"clients/{client_id}/incidents/{incident_id}"
-        f"/attachments/{scope.value}/{safe_name}"
+        f"/attachments/{scope.value}/{uuid.uuid4().hex[:12]}/{safe_name}"
     )
 
 
-@router.post(
+@untagged_router.post(
     "/incidents/{incident_id}/attachments/presign",
     response_model=PresignedMediaUploadResponse,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="presign_incident_attachment_upload",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def presign_incident_attachment_upload(
     incident_id: int,
@@ -1728,7 +1849,17 @@ async def presign_incident_attachment_upload(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="upload_incident_attachment",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Attaches a file (max 100 MB) to an incident or one of its notes. Messages no one. Undo: delete_incident_attachment (permanent).",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "file": "The file to attach (photo, police report, estimate...).",
+            "description": "Short caption for the file.",
+            "scope": "Section of the incident the file is evidence for: incident (default, Attachments tab), cargo, our_assets or other_participants.",
+            "note_id": "Id of an incident note to attach it to; find it with list_incident_notes. Leave out to attach to the incident itself.",
+        },
+    ),
 )
 async def upload_incident_attachment(
     incident_id: int,
@@ -1822,7 +1953,16 @@ async def upload_incident_attachment(
     response_model=IncidentAttachmentRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_incident_attachment",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Renames an attachment or edits its description. The stored file is unchanged; to replace it, upload again and delete the old one. Messages no one.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "attachment_id": "Id of the attachment; find it with get_incident (attachments).",
+            "filename": "New display file name, including extension.",
+            "description": "New caption.",
+        },
+    ),
 )
 async def update_incident_attachment(
     incident_id: int,
@@ -1876,7 +2016,14 @@ async def update_incident_attachment(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_incident_attachment",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY removes an attachment from an incident. No undo. Confirm with the user first.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "attachment_id": "Id of the attachment on the incident.",
+        },
+    ),
 )
 async def delete_incident_attachment(
     incident_id: int,
@@ -1917,6 +2064,12 @@ async def delete_incident_attachment(
     response_model=list[IncidentAdjusterRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="list_incident_adjusters",
+    openapi_extra=agent_brief(
+        "Lists the insurance adjusters recorded on one incident. Claim contacts: list_claim_stakeholders. The carrier's own insurance agents: list_insurance_contacts.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+        },
+    ),
 )
 async def list_incident_adjusters(
     incident_id: int, client: ClientDep, db: AsyncSessionDep
@@ -1938,7 +2091,19 @@ async def list_incident_adjusters(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_incident_adjuster",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Adds an insurance adjuster to an incident. Record only: nobody is emailed. Not the carrier's agent (create_insurance_contact). Undo: delete_incident_adjuster.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "name": "Adjuster's full name. Required.",
+            "company": "Adjuster's insurance company.",
+            "email": "Adjuster's email address. Recorded only; nothing is sent to it.",
+            "phone": "Adjuster's phone number.",
+            "claim_number": "The insurer's claim number for this incident.",
+            "notes": "Free-text notes about the adjuster.",
+        },
+    ),
 )
 async def create_incident_adjuster(
     incident_id: int,
@@ -1972,7 +2137,20 @@ async def create_incident_adjuster(
     response_model=IncidentAdjusterRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_incident_adjuster",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits an incident adjuster (only fields sent change). Record only: nobody is emailed. Claim contacts use update_claim_stakeholder.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "adjuster_id": "Id of the adjuster; find it with list_incident_adjusters.",
+            "name": "New full name.",
+            "company": "New insurance company.",
+            "email": "New email address. Recorded only; nothing is sent to it.",
+            "phone": "New phone number.",
+            "claim_number": "New insurer claim number.",
+            "notes": "New free-text notes (replaces the old notes).",
+        },
+    ),
 )
 async def update_incident_adjuster(
     incident_id: int,
@@ -2015,7 +2193,14 @@ async def update_incident_adjuster(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_incident_adjuster",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY removes an adjuster from an incident. No undo. Confirm with the user first.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "adjuster_id": "Id of the adjuster; list_incident_adjusters.",
+        },
+    ),
 )
 async def delete_incident_adjuster(
     incident_id: int,
@@ -2077,6 +2262,12 @@ async def _serialize_note(db: AsyncSessionDep, note: IncidentNote) -> IncidentNo
     response_model=list[IncidentNoteRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="list_incident_notes",
+    openapi_extra=agent_brief(
+        "Lists an incident's notes newest first, with author and attachments. Claim timeline: list_claim_events. Every change: list_incident_activity.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+        },
+    ),
 )
 async def list_incident_notes(
     incident_id: int, client: ClientDep, db: AsyncSessionDep
@@ -2118,7 +2309,16 @@ async def list_incident_notes(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_incident_note",
-    openapi_extra=agent_action("add_note"),
+    openapi_extra=agent_action(
+        "add_note",
+        brief="Adds a note to an incident under the user's name. Nobody is notified; category is only a label. Undo: delete_incident_note. Claim timeline: create_claim_event.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "body": "The note text. Required, cannot be blank.",
+            "title": "Optional short heading for the note.",
+            "category": "Label: investigation, communication, internal or customer_facing. Only a label; nothing is sent to customers.",
+        },
+    ),
 )
 async def create_incident_note(
     incident_id: int,
@@ -2157,7 +2357,17 @@ async def create_incident_note(
     response_model=IncidentNoteRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_incident_note",
-    openapi_extra=agent_action("add_note"),
+    openapi_extra=agent_action(
+        "add_note",
+        brief="Edits a note's title, body or category. Only its author or an admin can (403 otherwise); body cannot be blank. Claim timeline entries: update_claim_event.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "note_id": "Id of the note; find it with list_incident_notes.",
+            "body": "New note text (cannot be blank).",
+            "title": "New heading.",
+            "category": "New label: investigation, communication, internal or customer_facing.",
+        },
+    ),
 )
 async def update_incident_note(
     incident_id: int,
@@ -2209,7 +2419,14 @@ async def update_incident_note(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_incident_note",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes a note on an incident. No undo. Confirm with the user first.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "note_id": "Id of the note; list_incident_notes.",
+        },
+    ),
 )
 async def delete_incident_note(
     incident_id: int,
@@ -2253,6 +2470,14 @@ async def delete_incident_note(
     response_model=IncidentActivityPage,
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="list_incident_activity",
+    openapi_extra=agent_brief(
+        "Audit feed of one incident and its claims, newest first: who changed what and when, with before/after values. Not the notes themselves: list_incident_notes.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "page": "Page number, starting at 1.",
+            "size": "Entries per page, 1-200 (default 50).",
+        },
+    ),
 )
 async def list_incident_activity(
     incident_id: int,

@@ -17,6 +17,7 @@ import asyncio
 import json
 import uuid
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 import structlog
@@ -258,6 +259,8 @@ async def _record_usage(
     user_id: int,
     input_tokens: int,
     output_tokens: int,
+    model_spec: str | None = None,
+    cost_usd: Decimal | None = None,
 ) -> None:
     if client_id <= 0:
         return
@@ -287,7 +290,9 @@ async def _record_usage(
                 source=SOURCE_DOC_EXTRACTION,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                model_spec=OVERLAY_AI_MODEL_SPEC,
+                # The model that answered, when the run named one.
+                model_spec=model_spec or OVERLAY_AI_MODEL_SPEC,
+                cost_usd=cost_usd,
             )
             await db.commit()
     except Exception:
@@ -390,6 +395,8 @@ async def run_overlay_ai_detect_job(job_id: str) -> None:
             user_id=user_id,
             input_tokens=int(usage.get("input_tokens") or 0),
             output_tokens=int(usage.get("output_tokens") or 0),
+            model_spec=usage.get("model_spec"),
+            cost_usd=usage.get("cost_usd"),
         )
         await redis.aclose()
 
