@@ -4,9 +4,15 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier import (
+    CarrierLifecycleStatus,
+    UserClientMembership,
+    carrier_status_clause,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.services.billing import subscription_service
+from sqlalchemy import case
 from sqlmodel import col, delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
@@ -21,6 +27,7 @@ from src.schemas.admin import (
     UserAdminCreate,
     UserAdminRead,
     UserAdminUpdate,
+    UserCarrierRef,
     UserClientAssign,
     UserClientMembershipRead,
 )
@@ -31,6 +38,57 @@ log = structlog.get_logger()
 
 router = APIRouter()
 
+# ``carrier_status`` as SQL, built from core's own predicates, so a carrier can
+# be labelled without loading its whole row.
+_CARRIER_STATUS = case(
+    *(
+        (carrier_status_clause(st), st.value)
+        for st in (CarrierLifecycleStatus.active, CarrierLifecycleStatus.archived)
+    ),
+    else_=CarrierLifecycleStatus.deleted.value,
+)
+
+
+def _live_first(carriers: list[UserCarrierRef]) -> list[UserCarrierRef]:
+    """Live carriers ahead of archived and deleted ones, each group by name."""
+    return sorted(
+        carriers,
+        key=lambda c: (
+            c.status != CarrierLifecycleStatus.active,
+            c.name.casefold(),
+            c.id,
+        ),
+    )
+
+
+async def _carriers_by_user(
+    db: AsyncSessionDep, user_ids: list[int]
+) -> dict[int, list[UserCarrierRef]]:
+    """Each user's carriers, in one query for the whole page.
+
+    Read from ``user_carrier_roles``, the membership every carrier dependency
+    checks; the legacy ``user_client_memberships`` rows can disagree with it.
+    Archived and deleted carriers are kept and say so: archiving a carrier
+    deactivates its members, so they are most of the Inactive list.
+    """
+    if not user_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(UserCarrierRole.user_id, Client.id, Client.name, _CARRIER_STATUS)
+            .join(Client, Client.id == UserCarrierRole.carrier_id)
+            .where(col(UserCarrierRole.user_id).in_(user_ids))
+            # One row per carrier, however many roles the user holds there.
+            .distinct()
+        )
+    ).all()
+    by_user: dict[int, list[UserCarrierRef]] = {}
+    for user_id, carrier_id, name, carrier_state in rows:
+        by_user.setdefault(user_id, []).append(
+            UserCarrierRef(id=carrier_id, name=name, status=carrier_state)
+        )
+    return {user_id: _live_first(refs) for user_id, refs in by_user.items()}
+
 
 @router.get("/users", response_model=FleetPage[UserAdminRead])
 async def list_users(
@@ -40,6 +98,7 @@ async def list_users(
     search: str | None = Query(None, max_length=200),
     role: list[SystemRoleEnum] | None = Query(None),
     is_active: bool | None = Query(None),
+    carrier_id: int | None = Query(None, ge=1),
 ) -> Any:
     """List all users (admin only).
 
@@ -52,6 +111,12 @@ async def list_users(
 
     ``is_active`` restricts results to active or to deactivated accounts;
     omitted, both are listed.
+
+    ``carrier_id`` restricts results to that carrier's members, whichever role
+    they hold there and whether the carrier is live, archived or deleted. An id
+    no carrier has matches nobody.
+
+    Each user comes with ``carriers``, the carriers they belong to.
     """
     stmt = select(User)
     # Non-super-admins cannot see super_admin users (RBV2.7: filter via users.role column).
@@ -63,6 +128,15 @@ async def list_users(
 
     if is_active is not None:
         stmt = stmt.where(col(User.is_active).is_(is_active))
+
+    if carrier_id is not None:
+        stmt = stmt.where(
+            col(User.id).in_(
+                select(UserCarrierRole.user_id).where(
+                    UserCarrierRole.carrier_id == carrier_id
+                )
+            )
+        )
 
     if search:
         search_term = f"%{escape_ilike(search)}%"
@@ -88,15 +162,46 @@ async def list_users(
 
     async def transform(items: list) -> list:
         # RBV2.7: role is authoritative on users.role (system_role column).
+        carriers = await _carriers_by_user(db, [u.id for u in items])
         ret = []
         for u in items:
             u_dict = u.model_dump()
             u_dict["has_google_login"] = u.google_id is not None
             u_dict.update(telegram_link_fields(u))
+            u_dict["carriers"] = carriers.get(u.id, [])
             ret.append(UserAdminRead(**u_dict))
         return ret
 
     return await paginate(db, stmt, transformer=transform)
+
+
+@router.get("/users/carriers", response_model=list[UserCarrierRef])
+async def list_user_carriers(db: AsyncSessionDep, current_user: AdminUser) -> Any:
+    """Carriers the listed users belong to: the user list's carrier filter options.
+
+    Only carriers with a member the caller can list, so the options name no
+    carrier the list's own ``carriers`` would not. An admin cannot see
+    super_admin users, nor a carrier whose only members they are.
+    """
+    members = select(UserCarrierRole.carrier_id).join(
+        User, User.id == UserCarrierRole.user_id
+    )
+    if current_user.role != SystemRoleEnum.super_admin:
+        members = members.where(User.role != SystemRoleEnum.super_admin)
+
+    rows = (
+        await db.execute(
+            select(Client.id, Client.name, _CARRIER_STATUS).where(
+                col(Client.id).in_(members)
+            )
+        )
+    ).all()
+    return _live_first(
+        [
+            UserCarrierRef(id=carrier_id, name=name, status=carrier_state)
+            for carrier_id, name, carrier_state in rows
+        ]
+    )
 
 
 @router.post("/users", response_model=UserAdminRead)
@@ -275,6 +380,7 @@ async def update_user(
     u_dict.update(telegram_link_fields(user))
     # RBAC v2: system role is authoritative on users.system_role (user.role attr).
     u_dict["role"] = user.role.value if user.role else None
+    u_dict["carriers"] = (await _carriers_by_user(db, [user.id])).get(user.id, [])
     return UserAdminRead(**u_dict)
 
 
