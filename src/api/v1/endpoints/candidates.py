@@ -756,6 +756,8 @@ CandidateSortParams = sort_params_for(_CANDIDATE_SORT_COLUMNS)
         "Lists hiring candidates (lead to onboarding), newest first, paged. Hired drivers: list_drivers. Who is stuck and why: list_candidate_readiness.",
         params={
             "archived_only": "True lists only archived candidates (every stage) instead of the live pipeline.",
+            "driver_type": "Only candidates of this type: company, owner_operator, lease or lease_to_own.",
+            "driving_mode": "Only solo or only team candidates. A candidate with neither recorded is left out of both.",
             "recruiter_user_id": "Only candidates assigned to this recruiter (a user id; the user must be a member of the carrier).",
             "size": "Rows per page, 1-100 (default 50). Ask for the next page with page.",
             "stage": "Only one pipeline stage: lead, screening, background_check, offer or onboarding. Ignored with archived_only.",

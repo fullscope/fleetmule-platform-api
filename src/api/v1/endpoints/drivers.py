@@ -126,7 +126,8 @@ DriverSortParams = sort_params_for(_DRIVER_SORT_COLUMNS)
         "Lists employed drivers (active, inactive, terminated), paged, with medical-card, drug-test, MVR and Clearinghouse status. Hiring pipeline: list_candidates.",
         params={
             "archived_only": "True lists only drivers archived as drivers, instead of the live roster.",
-            "driver_type": "Only drivers of this type: company, owner_operator or lease.",
+            "driver_type": "Only drivers of this type: company, owner_operator, lease or lease_to_own.",
+            "driving_mode": "Only solo or only team drivers. A driver with neither recorded is left out of both.",
             "include_archived": "True adds drivers archived as drivers to the live roster. Ignored with archived_only.",
             "recruiter_user_id": "Only drivers assigned to this recruiter (a user id).",
             "size": "Rows per page, 1-100 (default 50). Ask for the next page with page.",
