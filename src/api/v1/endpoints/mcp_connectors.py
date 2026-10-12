@@ -23,7 +23,7 @@ from fleetmule_core.services.mcp_connector_service import (
     ConnectorSecretUnavailable,
     ConnectorValidationError,
 )
-from pydantic_ai.mcp import MCPServerStreamableHTTP
+from pydantic_ai.mcp import MCPToolset
 from sqlalchemy.exc import IntegrityError
 
 from src.api.deps import AsyncSessionDep, CurrentUser
@@ -215,10 +215,10 @@ async def test_my_mcp_connector(
             ok=False, error="The stored secret could not be read — re-enter it."
         )
 
-    server = MCPServerStreamableHTTP(
-        url=connector.url,
+    server = MCPToolset(
+        connector.url,
         headers=headers or None,
-        timeout=_TEST_TIMEOUT_SECONDS,
+        init_timeout=_TEST_TIMEOUT_SECONDS,
         read_timeout=_TEST_TIMEOUT_SECONDS,
         max_retries=1,
     )

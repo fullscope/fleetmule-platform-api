@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -386,7 +386,15 @@ async def _sync_pev_with_employment(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_pev_request",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Creates a previous-employer verification (PEV) request for an employer, standalone from the application's job list. Does NOT email them: send_pev_request does.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+            "employer_name": "Name of the previous employer to verify.",
+            "employer_email": "Email of the employer's HR or safety contact, where the request will be sent.",
+        },
+    ),
 )
 async def create_pev_request(
     db: AsyncSessionDep,
@@ -437,6 +445,12 @@ async def create_pev_request(
     response_model=list[PevRequestRead],
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="list_pev_requests",
+    openapi_extra=agent_brief(
+        "Lists a person's PEV requests with status, attempts and scheduled sends; first adds a request for any job entry lacking one. One request: get_pev_request.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+        },
+    ),
 )
 async def list_pev_requests(
     db: AsyncSessionDep,
@@ -544,6 +558,13 @@ async def list_pev_requests(
     response_model=PevRequestDetailRead,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="get_pev_request",
+    openapi_extra=agent_brief(
+        "Returns one PEV request: employer contact, dates, attempts, schedules and, once completed, the employer's answers. Read-only. Signed PDF: download_pev_pdf.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+            "pev_id": "Id of the PEV request; find it with list_pev_requests.",
+        },
+    ),
 )
 async def get_pev_request(
     db: AsyncSessionDep,
@@ -593,7 +614,15 @@ async def get_pev_request(
     response_model=PevRequestRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_pev_request",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="EMAILS the previous employer the verification request now (resend if already sent; if completed, voids it and sends fresh). Confirm the address first.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+            "pev_id": "Id of the PEV request; find it with list_pev_requests.",
+            "body": "Optional. {employer_email: address to send to}; replaces the stored email first. Omit to use the one on the request.",
+        },
+    ),
 )
 async def send_pev_request(
     db: AsyncSessionDep,
@@ -642,7 +671,16 @@ async def send_pev_request(
     response_model=PevRequestRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_pev_request",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Changes a PEV request's employer email and/or reminder interval. Sends nothing now; later sends use the new values. Does not edit the application's job entry.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+            "pev_id": "Id of the PEV request; find it with list_pev_requests.",
+            "employer_email": "New email for the previous employer's contact; replaces the stored one for later sends and reminders.",
+            "retry_interval_days": "Days between automatic reminder emails after a send. 0 or null reverts to the default schedule.",
+        },
+    ),
 )
 async def update_pev_request(
     db: AsyncSessionDep,
@@ -728,7 +766,15 @@ async def update_pev_request(
     response_model=PevScheduledSendRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_pev_schedule",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Schedules one future PEV email to the employer at a set time (needs the employer email; not for completed requests). Undo before it fires: cancel_pev_schedule.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+            "pev_id": "Id of the PEV request; find it with list_pev_requests.",
+            "scheduled_at": "When to send, ISO 8601 date-time with timezone (a time without one is read as UTC), in the future, e.g. 2026-10-12T09:00:00-05:00.",
+        },
+    ),
 )
 async def create_pev_schedule(
     db: AsyncSessionDep,
@@ -782,7 +828,15 @@ async def create_pev_schedule(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_pev_schedule",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Cancels a pending scheduled PEV email so it never goes out. Only pending schedules; one already sent cannot be recalled. Create another: create_pev_schedule.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+            "pev_id": "Id of the PEV request; find it with list_pev_requests.",
+            "schedule_id": "Id of the scheduled send; read it from get_pev_request (its schedules list).",
+        },
+    ),
 )
 async def cancel_pev_schedule(
     db: AsyncSessionDep,
@@ -819,7 +873,17 @@ async def cancel_pev_schedule(
     response_model=PevAttemptRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_pev_call_log",
-    openapi_extra=agent_action("add_note"),
+    openapi_extra=agent_action(
+        "add_note",
+        brief="Logs a phone call to a previous employer on a PEV request (note, number, time). Records only; calls nobody. Shows in the PEV report.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+            "pev_id": "Id of the PEV request; find it with list_pev_requests.",
+            "note": "One-line summary of the call and what the employer said, up to 1000 chars.",
+            "phone_number": "Number that was called, up to 50 chars; optional.",
+            "occurred_at": "When the call happened, ISO 8601 date-time (UTC if no timezone); defaults to now.",
+        },
+    ),
 )
 async def create_pev_call_log(
     db: AsyncSessionDep,
@@ -866,7 +930,13 @@ async def create_pev_call_log(
     response_model=PevBulkSendResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_all_pev_requests",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="EMAILS every pending or already-sent PEV request of this person that has an employer email, in one go. Returns counts sent, skipped, errors. Confirm first.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+        },
+    ),
 )
 async def send_all_pev_requests(
     db: AsyncSessionDep,
@@ -938,7 +1008,14 @@ async def send_all_pev_requests(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="delete_pev_request",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes a previous-employer verification request and its attempts, whatever its status. No undo. Confirm first.",
+        params={
+            "driver_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "pev_id": "Id of the PEV request on that candidate.",
+        },
+    ),
 )
 async def delete_pev_request(
     db: AsyncSessionDep,
@@ -972,6 +1049,13 @@ async def delete_pev_request(
     response_model=DownloadUrlResponse,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="download_pev_pdf",
+    openapi_extra=agent_brief(
+        "Returns a 1-hour download link for the completed, signed PEV PDF. Only once the request is completed. Read-only.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+            "pev_id": "Id of the PEV request; find it with list_pev_requests.",
+        },
+    ),
 )
 async def download_pev_pdf(
     db: AsyncSessionDep,
@@ -1052,7 +1136,13 @@ async def download_pev_pdf(
     response_model=DownloadUrlResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="generate_pev_report",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Builds a PDF log of every PEV attempt for this person, files it on their documents and returns a download link. Sends nothing.",
+        params={
+            "driver_id": "Id of the person (candidate or driver) the verification is for; find it with list_candidates or list_drivers.",
+        },
+    ),
 )
 async def generate_pev_report(
     db: AsyncSessionDep,
@@ -1161,9 +1251,7 @@ async def generate_pev_report(
 
     # Upload to S3
     report_uuid = str(_uuid_mod.uuid4())
-    s3_key = (
-        f"clients/{client_id_val}/candidate/{driver_id}/PEV Report/{report_uuid}.pdf"
-    )
+    s3_key = f"clients/{client_id_val}/driver/{driver_id}/PEV Report/{report_uuid}.pdf"
     safe_driver_name = re.sub(r"[^\w\-.]", "_", driver_name)
     filename = f"PEV_Report_{safe_driver_name}_{generated_at[:10]}.pdf"
 
@@ -1188,7 +1276,7 @@ async def generate_pev_report(
     # Create EntityDocument + EntityDocumentFile records
     entity_doc = EntityDocument(
         client_id=client_id_val,
-        entity_type=EntityType.candidate,
+        entity_type=EntityType.driver,
         entity_id=driver_id,
         document_type="PEV Report",
         status=DocumentStatus.valid,

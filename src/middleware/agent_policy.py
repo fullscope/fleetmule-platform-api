@@ -23,6 +23,10 @@ A governed request is described to ``fleetmule_core``'s gate and answered:
   only** — 409 with the gate's detail, and the route does not run.
 * **refused** — 403, or 413 for a body too large to hold for approval.
 
+Who is asking: the acting user, except when that is Molly's service identity —
+then the human named in ``X-Fleetmule-Requested-By``, if they are an active
+member of the carrier (``_requester``). The header is ignored from anyone else.
+
 A request this cannot attribute — a wrong key, a user that does not resolve —
 also goes through, to the authentication that refuses it today.
 """
@@ -36,9 +40,13 @@ from typing import Any
 import structlog
 from fastapi.routing import APIRoute
 from fleetmule_core.db.session import get_db
+from fleetmule_core.models.document import normalize_entity_type
 from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services.agent_actions import gate, service
+from sqlmodel import select
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.routing import Match
@@ -107,11 +115,19 @@ class AgentPolicyMiddleware:
         async with _session(scope) as db:
             user = await _acting_user(db, headers)
             carrier_id = await _carrier_id(db, path_params)
+            requester = (
+                await _requester(db, user, carrier_id, headers)
+                if user is not None
+                and carrier_id is not None
+                and carrier_id in allowlist
+                else user
+            )
             if (
                 user is None
+                or requester is None
                 or carrier_id is None
                 or carrier_id not in allowlist
-                or not await _may_request(db, user, carrier_id, permission_key)
+                or not await _may_request(db, requester, carrier_id, permission_key)
             ):
                 result = None
             else:
@@ -132,8 +148,12 @@ class AgentPolicyMiddleware:
                         headers.get("x-fleetmule-agent-source")
                     ),
                     summary=_summary(route, entity_type, entity_id),
-                    requested_by_user_id=_requested_by(headers) or user.id,
-                    entity_type=entity_type,
+                    requested_by_user_id=requester.id,
+                    # A ``candidate_id`` route is about a drivers row, filed as
+                    # ``driver`` (ENG-947); the summary keeps the route's word.
+                    entity_type=(
+                        normalize_entity_type(entity_type) if entity_type else None
+                    ),
                     entity_id=entity_id,
                     permission_key=permission_key,
                 )
@@ -312,23 +332,95 @@ def _permission_key(route: APIRoute) -> str | None:
 
 
 async def _may_request(
-    db: Any, user: Any, carrier_id: int, permission_key: str | None
+    db: Any, requester: Any, carrier_id: int, permission_key: str | None
 ) -> bool:
-    """Whether the acting user holds the permission the route enforces.
+    """Whether the person asking holds the permission the route enforces.
 
-    Asked before anything is held. A request the user could not make is the
+    Asked before anything is held. A request the person could not make is the
     route's to refuse, with the 403 it answers today; held instead, it would
     reach an approver who does hold the permission, and the approval would carry
     out as them what RBAC refused the person asking.
+
+    *requester* is the acting user, except for an unattended run acting as Molly
+    (see :func:`_requester`): her own permissions are deliberately thin, so the
+    question there is the human the run is for.
     """
     if permission_key is None:
         return True
-    return await has_carrier_permission(db, user, carrier_id, permission_key)
+    return await has_carrier_permission(db, requester, carrier_id, permission_key)
 
 
 def _requested_by(headers: Headers) -> int | None:
     value = headers.get("x-fleetmule-requested-by")
     return _as_int(value) if value and value.isdigit() else None
+
+
+def _is_molly(user: Any) -> bool:
+    """Whether *user* is the Molly service identity, matched the way core finds her.
+
+    The flag **and** the address, as ``get_molly_user`` reads them: a person's
+    account created with her address must never be taken for her, since being
+    her is what lets a request name somebody else as its requester. ``False`` at
+    a ``fleetmule-core`` pin that predates the identity service.
+    """
+    if getattr(user, "is_service", False) is not True:
+        return False
+    try:
+        from fleetmule_core.services.agent_identity_service import (  # noqa: PLC0415
+            MOLLY_SERVICE_EMAIL,
+        )
+    except ModuleNotFoundError:
+        return False
+    return user.email == MOLLY_SERVICE_EMAIL
+
+
+async def _requester(db: Any, user: Any, carrier_id: int, headers: Headers) -> Any:
+    """The user a governed request is held on behalf of.
+
+    ``X-Fleetmule-Requested-By`` is a header the bot key's holder writes, so it
+    is **never** taken on its word. It is honoured only when the acting user is
+    Molly's service identity — an unattended run, acting as herself for the
+    person who owns the automation — and then only for a named user who is
+    active, is a person (not a service account) and is a member of *this*
+    carrier. Anything else is ignored and the acting user is the requester, so
+    naming somebody else can neither borrow their permissions nor attribute a
+    proposal to them.
+
+    That is what keeps the permission check meaningful. Molly lacks the Tier-B
+    permissions (``settings.manage``, ``hiring.manage``…), so checked as herself
+    every such write would be a 403 rather than a proposal; checked as the
+    owner, it is held, and the approver's own RBAC governs the replay either
+    way. Nothing here lends anyone authority: the row is proposed, not run.
+    """
+    named_id = _requested_by(headers)
+    if named_id is None or named_id == user.id or not _is_molly(user):
+        return user
+    named = await db.get(User, named_id)
+    if (
+        named is None
+        or not named.is_active
+        or getattr(named, "is_service", False) is True
+        or not await _is_member(db, named_id, carrier_id)
+    ):
+        logger.warning(
+            "agent_policy_requester_ignored",
+            carrier_id=carrier_id,
+            requested_by_user_id=named_id,
+        )
+        return user
+    return named
+
+
+async def _is_member(db: Any, user_id: int, carrier_id: int) -> bool:
+    row = await db.exec(
+        select(UserCarrierRole.id)
+        .where(
+            UserCarrierRole.user_id == user_id,
+            UserCarrierRole.carrier_id == carrier_id,
+        )
+        .limit(1)
+    )
+    return row.first() is not None
 
 
 async def _acting_user(db: Any, headers: Headers) -> Any | None:

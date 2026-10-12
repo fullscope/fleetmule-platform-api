@@ -1232,6 +1232,97 @@ class TestMyAgreementsSearch:
         returned_ids = {item["id"] for item in data["items"]}
         assert agr.id in returned_ids
 
+    # ------------------------------------------------------------------
+    # Tolerant search — terms, not one literal substring
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_ignores_stray_punctuation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A mistyped "hamza[" still finds what "hamza" finds."""
+        carrier = await _make_carrier(db, name="Stray Punct Co", usdot="SR12001")
+        user, token = await _make_user(db, email="search_punct@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Generic Template")
+        matching = await _make_agreement(
+            db, carrier.id, tmpl.id, name="Hamza Employment Contract"
+        )
+        non_matching = await _make_agreement(
+            db, carrier.id, tmpl.id, name="Other Driver Agreement"
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            params={"search": "hamza["},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        returned_ids = {item["id"] for item in resp.json()["items"]}
+        assert matching.id in returned_ids
+        assert non_matching.id not in returned_ids
+
+    @pytest.mark.asyncio
+    async def test_search_requires_every_term_across_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Each term may match a different field, but every term must match."""
+        carrier = await _make_carrier(db, name="Multi Term Co", usdot="SR13001")
+        user, token = await _make_user(db, email="search_terms@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Generic Template")
+        matching = await _make_agreement(
+            db, carrier.id, tmpl.id, name="Employment Contract"
+        )
+        partial = await _make_agreement(
+            db, carrier.id, tmpl.id, name="Employment Contract"
+        )
+        await _make_signer(db, matching.id, name="Hamza Driver", email="h@x.com")
+        await _make_signer(db, partial.id, name="Jane Doe", email="j@x.com")
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            params={"search": "contract, hamza"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        returned_ids = {item["id"] for item in resp.json()["items"]}
+        assert matching.id in returned_ids
+        assert partial.id not in returned_ids
+
+    @pytest.mark.asyncio
+    async def test_search_of_only_punctuation_returns_all_agreements(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A search with no terms in it filters nothing, like an empty one."""
+        carrier = await _make_carrier(db, name="No Terms Co", usdot="SR14001")
+        user, token = await _make_user(db, email="search_noterms@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Generic Template")
+        agr_a = await _make_agreement(db, carrier.id, tmpl.id, name="Alpha")
+        agr_b = await _make_agreement(db, carrier.id, tmpl.id, name="Beta")
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            params={"search": "[ ]"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        returned_ids = {item["id"] for item in resp.json()["items"]}
+        assert {agr_a.id, agr_b.id} <= returned_ids
+
 
 # ---------------------------------------------------------------------------
 # TestMyAgreementsSignerFields — signer_name / signer_email in response

@@ -141,6 +141,38 @@ class TestSendNotificationTelegramAsync:
     """Tests for _send_notification_telegram_async delivery outcome handling."""
 
     @pytest.mark.asyncio
+    async def test_user_and_model_text_is_sent_as_text(self):
+        """A digest or report carries names and model prose: a ``[label](url)``
+        or stray ``_`` in it must not become a link or break the entities."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        user = _make_mock_user(telegram_chat_id="chat_555")
+        payload = {
+            **_make_valid_payload(),
+            "title": "Hello [x](http://evil.test)",
+            "message": "Unit A_17 *urgent* [pay here](http://evil.test)",
+            "ai_summary": "see [this](http://evil.test)",
+        }
+
+        with _patch_dependencies(mock_user=user) as patches:
+            patches["send_message"].return_value = telegram_delivered()
+            await _send_notification_telegram_async(1, payload)
+
+        kwargs = patches["send_message"].call_args.kwargs
+        assert "\\[pay here](http://evil.test)" in kwargs["text"]
+        assert "\\[x](http://evil.test)" in kwargs["text"]
+        assert "\\[this](http://evil.test)" in kwargs["text"]
+        assert "A\\_17 \\*urgent\\*" in kwargs["text"]
+        # The plain-text retry must not show the backslashes.
+        assert kwargs["fallback_text"] == (
+            "Hello [x](http://evil.test)\n\n"
+            "Unit A_17 *urgent* [pay here](http://evil.test)"
+            "\n\n\U0001f916 Molly Summary:\nsee [this](http://evil.test)"
+        )
+
+    @pytest.mark.asyncio
     async def test_a_transient_failure_raises_so_celery_retries(self):
         """A 5xx is the one failure worth sending again.
 

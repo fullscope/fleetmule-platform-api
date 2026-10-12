@@ -259,7 +259,7 @@ async def test_authorize_503_when_oauth_unconfigured(
     )
 
     assert response.status_code == 503
-    assert "not configured" in response.json()["detail"]
+    assert "isn't available" in response.json()["detail"]
 
 
 # ── multi-provider routing ───────────────────────────────────────────────────

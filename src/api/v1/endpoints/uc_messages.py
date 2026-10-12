@@ -23,7 +23,7 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
     CurrentUser,
     UcCarrierScope,
@@ -45,6 +45,10 @@ from src.services.unifiedchat_service.inbox_channels import (
     get_phone_provider,
 )
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
+from src.services.unifiedchat_service.plain_text import (
+    PLAIN_TEXT_CHANNELS,
+    to_plain_text,
+)
 from src.services.unifiedchat_service.ringcentral_sms.send import (
     RingCentralSendSmsService,
 )
@@ -88,6 +92,14 @@ def _resolve_sender_info(user: Any) -> tuple[str | None, str | None]:
     "/",
     response_model=list[MessageRead],
     operation_id="get_messages",
+    openapi_extra=agent_brief(
+        "Returns one conversation's messages (text, channel, direction, sender), newest first, paged. Find the conversation with list_chats. Read-only.",
+        params={
+            "conversation_id": "Id of the conversation; find it with list_chats.",
+            "limit": "Page size, 1-200 (default 50).",
+            "offset": "Number of messages to skip, for paging (default 0).",
+        },
+    ),
     tags=["agent:inbox"],
 )
 async def list_messages(
@@ -146,7 +158,24 @@ async def list_messages(
     response_model=MessageRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="send_message",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="SENDS a real message to the contact over the conversation's channel (SMS costs money, email, Telegram). Cannot be unsent. Confirm the text first; not a note.",
+        params={
+            "conversation_id": "Id of the conversation; find it with list_chats.",
+            "content": "The message text sent to the contact. For email this is the plain-text body.",
+            "channel_type": "Channel to send on: sms, email or telegram. Omit to use the inbox's own channel.",
+            "subject": "Email subject line; ignored for SMS and Telegram.",
+            "content_attributes": "Optional extras: reply_to_message (object, Telegram reply), in_reply_to (string, email threading), subject (string) or body_html (string, rich email body). No other keys.",
+            "content_type": "Must be 'text' (the default); files are not sent here.",
+            "message_type": "Must be 'outgoing' (the default).",
+            "private": "Stored flag only; it does NOT keep the message internal, it is still delivered to the contact. Leave false.",
+            "include_sender_name": "true appends your name (and sender_role) as a signature to what the contact receives; the stored text stays unsigned.",
+            "sender_name": "Name for the signature and the record; defaults to the signed-in user's name.",
+            "sender_email": "Sender email recorded on the message; defaults to the signed-in user's email.",
+            "sender_role": "Role or title printed under the name when include_sender_name is true, e.g. 'Safety Manager'.",
+        },
+    ),
     tags=["agent:inbox"],
 )
 async def create_message(
@@ -172,6 +201,12 @@ async def create_message(
 
     channel_type = _resolve_channel_type(inbox, body.channel_type)
     await assert_can_send_channel(db, current_user, inbox, channel_type)
+
+    # The composer posts its editor markup on every channel. Email carries it
+    # as the message body; SMS and Telegram are plain text, so the markup is
+    # flattened here, ahead of the signature, the send and the stored message.
+    if channel_type in PLAIN_TEXT_CHANNELS:
+        body = body.model_copy(update={"content": to_plain_text(body.content)})
 
     # When "include me" is on, build the name signature that goes out to the
     # external channel. The plain ``body.content`` is still what gets persisted,
@@ -386,6 +421,9 @@ async def create_file_message(
 
     channel_type = _resolve_channel_type(inbox, channel_type)
     await assert_can_send_channel(db, current_user, inbox, channel_type)
+    # The caption is composer markup too; see ``create_message``.
+    if channel_type in PLAIN_TEXT_CHANNELS:
+        caption = to_plain_text(caption)
     if channel_type == ChannelType.email:
         return await _create_email_file_message(
             conversation, inbox, current_user, file, caption, db, dispatcher
