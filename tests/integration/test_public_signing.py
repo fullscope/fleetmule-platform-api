@@ -3274,7 +3274,7 @@ class TestDateSignedAutofillScope:
             client_id=test_client.id,
             name="Overlay Date Template",
             category=EsignCategory.contract,
-            s3_key="docs/overlay-date-test.pdf",
+            s3_key=f"clients/{test_client.id}/overlay-date-test.pdf",
             renderer_type=RendererType.pdf_overlay,
             overlay_config=overlay_config,
             fields_definition={
