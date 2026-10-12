@@ -50,7 +50,7 @@ from fleetmule_core.models.document_request import (
     DocumentRequest,
     DocumentRequestStatus,
 )
-from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
 from fleetmule_core.services.telegram_share_service import TelegramShareService
 from sqlalchemy import distinct, func
@@ -90,6 +90,7 @@ from src.schemas.document import (
 from src.schemas.document_request import DocumentRequestCreate, DocumentRequestRead
 from src.services.compliance_rescan import dispatch_compliance_rescan
 from src.services.document_names import entity_names
+from src.services.document_request_types import canonical_request_types
 from src.settings import get_settings
 from src.utils.filenames import (
     is_inline_unsafe,
@@ -1242,6 +1243,45 @@ async def request_documents_from_driver(
             detail="Driver not found",
         )
 
+    # Archive, merge and transfer close the record's application token on
+    # purpose. A request here would email the person and re-open it (B7-05),
+    # so refuse before anything is written or sent.
+    if driver.status == DriverStatus.archived or driver.merged_into_driver_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This record is merged into another"
+                if driver.merged_into_driver_id
+                else "This record is archived; restore it before requesting documents"
+            ),
+        )
+    # The public upload refuses terminated and inactive records
+    # (``_get_driver_by_token``), so a link sent to one would be dead on arrival.
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This driver is {driver.status.value}; their upload link would not open",
+        )
+
+    # Dialog ids are stored as the slot names they are filed under, so the
+    # email, the upload page and the uploads name the driver's slots instead of
+    # an "Other" row called "medical_card". A CDL is two slots.
+    document_types = canonical_request_types(body.document_types)
+    # Checked before the token moves or anything is sent: blank entries leave a
+    # request with nothing to upload, and an upload's type is stored in a
+    # 50-character column, so a longer one could never be filed.
+    if not document_types:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Name at least one document type to request",
+        )
+    too_long = [t for t in document_types if len(t) > 50]
+    if too_long:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Document types must be 50 characters or fewer: {too_long[0][:60]}",
+        )
+
     settings = get_settings()
     now = datetime.now(UTC)
 
@@ -1263,7 +1303,7 @@ async def request_documents_from_driver(
         client_id=client.id,
         driver_id=driver.id,
         requested_by_user_id=current_user.id,
-        document_types=body.document_types,
+        document_types=document_types,
         token=driver.application_token,
         expires_at=driver.application_token_expires_at,
     )
@@ -1283,7 +1323,7 @@ async def request_documents_from_driver(
             safe_client_name = html.escape(client.name or "")
             safe_link = html.escape(upload_link)
             doc_list_html = "".join(
-                f"<li>{html.escape(dt)}</li>" for dt in body.document_types
+                f"<li>{html.escape(dt)}</li>" for dt in document_types
             )
             body_html = (
                 f"<p>Hello {safe_first_name},</p>"
@@ -1321,7 +1361,7 @@ async def request_documents_from_driver(
 
             sms_service = get_sms_service()
             if sms_service.is_configured():
-                doc_types_str = ", ".join(body.document_types)
+                doc_types_str = ", ".join(document_types)
                 message_body = (
                     f"Hi {driver.first_name}! {client.name} is requesting the "
                     f"following documents: {doc_types_str}. "
@@ -1358,7 +1398,7 @@ async def request_documents_from_driver(
         driver_id=driver.id,
         client_id=client.id,
         sent_via=sent_via,
-        document_types=body.document_types,
+        document_types=document_types,
         requested_by=current_user.id,
     )
 

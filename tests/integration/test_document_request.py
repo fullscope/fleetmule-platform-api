@@ -210,7 +210,9 @@ class TestRequestDocumentsEndpoint:
         data = resp.json()
         assert data["driver_id"] == driver.id
         assert data["client_id"] == carrier.id
-        assert set(data["document_types"]) == {"CDL", "Medical Card"}
+        # "CDL" is the card, which is two required slots; "Medical Card" is
+        # the slot's own spelling of the dialog's id.
+        assert set(data["document_types"]) == {"CDL Front", "CDL Back", "Medical card"}
         assert data["token"] is not None
         # Email mock is active in tests so email succeeds
         assert data["sent_via"] == "email"
@@ -249,7 +251,8 @@ class TestRequestDocumentsEndpoint:
         assert record is not None
         assert record.driver_id == driver.id
         assert record.client_id == carrier.id
-        assert "Medical Card" in record.document_types
+        # Stored under the slot's own spelling.
+        assert record.document_types == ["Medical card"]
 
     @pytest.mark.asyncio
     async def test_request_documents_no_contact_info_sets_sent_via_none(
@@ -354,3 +357,187 @@ class TestRequestDocumentsEndpoint:
             "updated_at",
         }
         assert required_fields.issubset(set(data.keys()))
+
+    # ------------------------------------------------------------------
+    # 409 — archived or merged record (B7-05)
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("closed_by", ["archived", "merged"])
+    async def test_request_documents_closed_record_returns_409_and_sends_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        closed_by: str,
+    ):
+        """An archived or merged-away record gets no link, no email and no
+        re-extended token: archive and merge closed that token on purpose."""
+        from unittest.mock import patch
+
+        usdot = "9900090" if closed_by == "archived" else "9900091"
+        carrier = await _make_carrier(db, usdot=usdot)
+        driver = await _make_driver(db, carrier.id, email=f"closed{usdot}@example.com")
+        if closed_by == "archived":
+            driver.status = DriverStatus.archived
+        else:
+            survivor = await _make_driver(db, carrier.id, email=None, phone=None)
+            driver.merged_into_driver_id = survivor.id
+        driver.application_token_expires_at = None
+        await driver.save(db)
+        token_before = driver.application_token
+        _, token = await _make_user_with_carrier_owner(
+            db, carrier, email=f"staff{usdot}@example.com"
+        )
+
+        with patch(
+            "fleetmule_core.integrations.email.get_email_service"
+        ) as get_email_service:
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/documents/request",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"driver_id": driver.id, "document_types": ["CDL"]},
+            )
+
+        assert resp.status_code == 409, resp.text
+        get_email_service.assert_not_called()
+        db.expunge_all()
+        reloaded = await db.get(Driver, driver.id)
+        assert reloaded.application_token == token_before
+        assert reloaded.application_token_expires_at is None
+        rows = await db.exec(
+            select(DocumentRequest).where(DocumentRequest.driver_id == driver.id)
+        )
+        assert rows.all() == []
+
+    @pytest.mark.asyncio
+    async def test_request_documents_dialog_ids_are_stored_as_slot_names(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """The web dialog's ids become the required-document types, so the
+        email, the upload page and the filed documents all name the driver's
+        slots; a CDL is both sides, and a slot name passes through unchanged."""
+        carrier = await _make_carrier(db, usdot="9900100")
+        driver = await _make_driver(db, carrier.id, email=None, phone=None)
+        _, token = await _make_user_with_carrier_owner(
+            db, carrier, email="staff100@example.com"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/documents/request",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "driver_id": driver.id,
+                "document_types": ["cdl", "medical_card", "Medical card", "Lease"],
+            },
+        )
+
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["document_types"] == [
+            "CDL Front",
+            "CDL Back",
+            "Medical card",
+            "Lease",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_request_documents_typed_spellings_reach_their_slot(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Case, spaces, hyphens and underscores do not hide an id."""
+        carrier = await _make_carrier(db, usdot="9900103")
+        driver = await _make_driver(db, carrier.id, email=None, phone=None)
+        _, token = await _make_user_with_carrier_owner(
+            db, carrier, email="staff103@example.com"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/documents/request",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "driver_id": driver.id,
+                "document_types": [
+                    "Drug Test",
+                    "W-9",
+                    "w_9",
+                    "Road test",
+                    "Medical Card",
+                    "medical-card",
+                ],
+            },
+        )
+
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["document_types"] == [
+            "Pre-employment drug test results",
+            "W-9 tax form",
+            "Road Test Certificate",
+            "Medical card",
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("closed_status", ["terminated", "inactive"])
+    async def test_request_documents_terminated_or_inactive_returns_409(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        closed_status: str,
+    ):
+        """The public upload refuses these records, so a link sent to one
+        would be dead on arrival: nothing is written or sent."""
+        usdot = "9900101" if closed_status == "terminated" else "9900102"
+        carrier = await _make_carrier(db, usdot=usdot)
+        driver = await _make_driver(db, carrier.id, email=f"d{usdot}@example.com")
+        driver.status = DriverStatus(closed_status)
+        await driver.save(db)
+        _, token = await _make_user_with_carrier_owner(
+            db, carrier, email=f"staff{usdot}@example.com"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/documents/request",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"driver_id": driver.id, "document_types": ["cdl"]},
+        )
+
+        assert resp.status_code == 409, resp.text
+        rows = await db.exec(
+            select(DocumentRequest).where(DocumentRequest.driver_id == driver.id)
+        )
+        assert rows.all() == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("types", [["  "], ["x" * 51]])
+    async def test_request_documents_unfileable_types_return_422_and_send_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        types: list[str],
+    ):
+        """Blank types leave nothing to upload and a type over 50 characters
+        could never be filed, so neither creates a request or moves the token."""
+        usdot = "9900110" if types == ["  "] else "9900111"
+        carrier = await _make_carrier(db, usdot=usdot)
+        driver = await _make_driver(db, carrier.id, email=f"d{usdot}@example.com")
+        driver.application_token_expires_at = None
+        await driver.save(db)
+        _, token = await _make_user_with_carrier_owner(
+            db, carrier, email=f"staff{usdot}@example.com"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/documents/request",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"driver_id": driver.id, "document_types": types},
+        )
+
+        assert resp.status_code == 422, resp.text
+        db.expunge_all()
+        assert (await db.get(Driver, driver.id)).application_token_expires_at is None
+        rows = await db.exec(
+            select(DocumentRequest).where(DocumentRequest.driver_id == driver.id)
+        )
+        assert rows.all() == []

@@ -19,6 +19,10 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fleetmule_core.constants.required_documents import (
+    CDL_BACK_DOC_TYPE,
+    CDL_FRONT_DOC_TYPE,
+)
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.searchmule import search_employer_carriers
 from fleetmule_core.models.application import ApplicationSignature
@@ -29,6 +33,10 @@ from fleetmule_core.models.document import (
     EntityDocument,
     EntityDocumentFile,
     EntityType,
+)
+from fleetmule_core.models.document_request import (
+    DocumentRequest,
+    DocumentRequestStatus,
 )
 from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
@@ -105,6 +113,12 @@ from src.schemas.esign import (
     PublicPreviewPdfRequest,
 )
 from src.schemas.research import CarrierSuggestion
+from src.services.document_request_types import (
+    MEDICAL_CARD_DOC_TYPE,
+    canonical_request_types,
+    filed_type,
+    request_type_key,
+)
 from src.services.esign_package_turns import (
     package_signing_url,
     recipient_documents,
@@ -529,6 +543,280 @@ def _application_documents_open(driver: Driver) -> bool:
     the old ``candidate`` filter kept it out the same way.
     """
     return driver.status in driver_archive.HIRING_STATUSES
+
+
+# ── Document requests (B7-04 / B7-05 / B7-31) ──────────────────────────────
+#
+# ``POST /carriers/{cid}/documents/request`` emails the driver
+# ``/apply/{token}/documents``. While a request is usable that link may upload
+# the types it names, whatever the record's status, but it never reads the
+# record's documents back: after hire those are the driver's compliance file.
+
+_INACTIVE_UPLOAD_LINK = "This upload link is no longer active"
+
+_USABLE_REQUEST_STATUSES = (
+    DocumentRequestStatus.pending,
+    DocumentRequestStatus.sent,
+    DocumentRequestStatus.completed,
+)
+
+
+def _refuse_closed_record(driver: Driver) -> None:
+    """410 for a record archive or merge closed. Its token outlives both, and
+    a document request sent before either still carries it."""
+    if driver.status == DriverStatus.archived or driver.merged_into_driver_id:
+        raise HTTPException(status_code=410, detail=_INACTIVE_UPLOAD_LINK)
+
+
+def _wanted_keys(request: DocumentRequest) -> set[str]:
+    """The type keys *request* asked for. Rows written before the request
+    route canonicalised hold the dialog's ids (``["cdl"]``), so they are
+    canonicalised here too."""
+    return {
+        request_type_key(t) for t in canonical_request_types(request.document_types)
+    }
+
+
+async def _usable_document_requests(
+    db: AsyncSession, driver: Driver
+) -> list[DocumentRequest]:
+    """The driver's requests this link still answers, oldest first.
+
+    Usable means pending, sent or completed — a completed request still takes
+    a second CDL side or a corrected file for the rest of its life; only a
+    cancelled one is shut — not past ``expires_at``, and minted for the token
+    the driver holds now: a request from a token since replaced is not
+    reachable through the new one. Expiry is compared in Python because SQLite
+    hands back naive datetimes (see ``_token_is_expired``).
+    """
+    rows = await db.exec(
+        select(DocumentRequest)
+        .where(
+            DocumentRequest.driver_id == driver.id,
+            DocumentRequest.client_id == driver.client_id,
+            DocumentRequest.token == driver.application_token,
+            DocumentRequest.status.in_(_USABLE_REQUEST_STATUSES),
+        )
+        .order_by(DocumentRequest.created_at, DocumentRequest.id)
+    )
+    return [r for r in rows.all() if not _token_is_expired(r.expires_at)]
+
+
+async def _document_upload_gate(
+    db: AsyncSession, driver: Driver, document_types: list[str]
+) -> list[DocumentRequest]:
+    """Whether this link may file *document_types*, before anything is stored
+    or any paid extraction runs; returns the usable requests to settle after.
+
+    An archived or merged record: 410. A candidate: any type, as the
+    application has always allowed. Anyone else only through a usable request
+    (410 without one), and only the types it asked for (422 otherwise), so a
+    hired driver's link cannot file arbitrary documents into the compliance
+    file.
+    """
+    _refuse_closed_record(driver)
+    requests = await _usable_document_requests(db, driver)
+    if _application_documents_open(driver):
+        return requests
+    if not requests:
+        raise HTTPException(status_code=410, detail=_INACTIVE_UPLOAD_LINK)
+    wanted = set().union(*(_wanted_keys(r) for r in requests))
+    refused = [t for t in document_types if request_type_key(t) not in wanted]
+    if refused:
+        asked: list[str] = []
+        for r in requests:
+            asked.extend(canonical_request_types(r.document_types))
+        asked = canonical_request_types(asked)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f'"{refused[0]}" was not requested. This link uploads only the '
+                f"documents asked for: {', '.join(asked)}."
+            ),
+        )
+    return requests
+
+
+def _naive_utc(value: datetime) -> datetime:
+    return value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
+
+
+async def _uploads_since(
+    db: AsyncSession, client_id: int, driver_id: int, since: datetime
+) -> list[tuple[str, datetime]]:
+    """``(type key, created_at)`` of the driver's documents created at or after
+    *since* — types and times only, never ids or contents."""
+    rows = await db.execute(
+        select(EntityDocument.document_type, EntityDocument.created_at).where(
+            EntityDocument.client_id == client_id,
+            EntityDocument.entity_type == EntityType.driver,
+            EntityDocument.entity_id == driver_id,
+            EntityDocument.created_at >= since,
+        )
+    )
+    return [
+        (request_type_key(doc_type), _naive_utc(created))
+        for doc_type, created in rows.all()
+        if isinstance(doc_type, str) and created is not None
+    ]
+
+
+def _uploaded_keys(made: datetime, uploads: list[tuple[str, datetime]]) -> set[str]:
+    """The type keys uploaded at or after a request made at *made*."""
+    made = _naive_utc(made)
+    return {key for key, created in uploads if created >= made}
+
+
+async def _notify_requested_upload(
+    db: AsyncSession,
+    *,
+    client_id: int,
+    driver_id: int,
+    driver_name: str,
+    action_url: str,
+    requester_ids: list[int],
+    doc_id: int,
+    doc_type: str,
+) -> None:
+    """Tell each person who asked for this document type that it arrived.
+
+    One notice per requester per document, to that person only. A requester
+    who no longer holds a role at the carrier is not told (the notice names
+    the driver); when nobody who asked can be told, the carrier's document
+    roles hear instead, so an answered request is never silent.
+
+    Best-effort, and the last thing the upload does: the document and the
+    request's status are committed before it runs. Plain values come in rather
+    than ORM rows because a failure here rolls the session back, which expires
+    every row it holds.
+    """
+    from fleetmule_core.models.notification import NotificationType
+    from fleetmule_core.models.notification_preferences import (
+        NotificationEventType,
+    )
+    from fleetmule_core.models.user import User
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+    from fleetmule_core.services import notification_service
+
+    try:
+        async with db.begin_nested():
+            reachable: list[int] = []
+            if requester_ids:
+                rows = await db.exec(
+                    select(UserCarrierRole.user_id)
+                    .join(User, User.id == UserCarrierRole.user_id)
+                    .where(
+                        UserCarrierRole.carrier_id == client_id,
+                        UserCarrierRole.user_id.in_(requester_ids),
+                        User.is_active.is_(True),
+                    )
+                    .distinct()
+                )
+                reachable = sorted(set(rows.all()))
+            for user_id in reachable:
+                await notification_service._notify_named_person(
+                    db,
+                    client_id=client_id,
+                    recipient_id=user_id,
+                    event_type=NotificationEventType.document_uploaded,
+                    notification_type=NotificationType.document_uploaded,
+                    title="Requested document uploaded",
+                    message=f"{driver_name} uploaded {doc_type}.",
+                    entity_type="driver",
+                    entity_id=driver_id,
+                    entity_name=driver_name,
+                    action_url=action_url,
+                    dedup_key=f"docreq-upload:{client_id}:{doc_id}",
+                    log_event="document_request_upload_notification",
+                    log_ids={"driver_id": driver_id, "document_id": doc_id},
+                )
+            if not reachable:
+                await notification_service.notify_document_uploaded(
+                    client_id=client_id,
+                    entity_type="driver",
+                    entity_id=driver_id,
+                    entity_name=driver_name,
+                    doc_name=doc_type,
+                    db=db,
+                )
+        await db.commit()
+    except Exception:
+        # A failed commit leaves the session unusable until rolled back; the
+        # upload itself was committed before this ran, so nothing is lost.
+        await db.rollback()
+        logger.warning(
+            "document_request_upload_notification_failed",
+            driver_id=driver_id,
+            client_id=client_id,
+            document_id=doc_id,
+            exc_info=True,
+        )
+
+
+async def _settle_document_requests(
+    db: AsyncSession,
+    driver: Driver,
+    requests: list[DocumentRequest],
+    docs: list[EntityDocument],
+) -> None:
+    """After an upload through the link (the documents already committed):
+    complete each request whose every type is now in, then tell whoever asked
+    for each uploaded type. A request already completed still hears about a
+    later upload of its types; its ``completed_at`` stays the first one."""
+    if not requests or not docs:
+        return
+    # Everything the notices need is read now, before any commit or rollback
+    # can expire the rows.
+    client_id = driver.client_id
+    driver_id = driver.id
+    driver_name = f"{driver.first_name or ''} {driver.last_name or ''}".strip()
+    driver_name = driver_name or "The driver"
+    action_url = (
+        f"/carriers/{client_id}/hiring/candidates/{driver_id}"
+        if driver.status in driver_archive.HIRING_STATUSES
+        else f"/carriers/{client_id}/drivers/{driver_id}"
+    )
+    asks = [(r, _wanted_keys(r), r.requested_by_user_id) for r in requests]
+    uploaded = [(d.id, d.document_type) for d in docs]
+
+    uploads = await _uploads_since(
+        db, client_id, driver_id, min(r.created_at for r in requests)
+    )
+    now = datetime.now(UTC)
+    completed: list[int] = []
+    for req, wanted, _ in asks:
+        if req.status == DocumentRequestStatus.completed:
+            continue
+        if wanted and wanted <= _uploaded_keys(req.created_at, uploads):
+            req.status = DocumentRequestStatus.completed
+            req.completed_at = now
+            db.add(req)
+            completed.append(req.id)
+    if completed:
+        await db.commit()
+        logger.info(
+            "document_request_completed",
+            driver_id=driver_id,
+            document_request_ids=completed,
+        )
+
+    for doc_id, doc_type in uploaded:
+        key = request_type_key(doc_type)
+        requester_ids = sorted(
+            {uid for _, wanted, uid in asks if uid and key in wanted}
+        )
+        if not any(key in wanted for _, wanted, _ in asks):
+            continue
+        await _notify_requested_upload(
+            db,
+            client_id=client_id,
+            driver_id=driver_id,
+            driver_name=driver_name,
+            action_url=action_url,
+            requester_ids=requester_ids,
+            doc_id=doc_id,
+            doc_type=doc_type,
+        )
 
 
 async def _get_app_by_token(db: AsyncSessionDep, token):
@@ -4834,6 +5122,53 @@ async def export_public_application_pdf(
     )
 
 
+@router.get("/apply/{token}/document-request")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
+async def get_document_request(
+    request: Request,
+    token: str,
+    db: AsyncSessionDep,
+) -> dict:
+    """What the carrier asked this driver to upload, for the upload page.
+
+    The union of the types across the driver's usable requests (completed ones
+    included, so a finished request reads as all in rather than as a dead
+    link), first spelling kept, each marked ``uploaded`` once a document of
+    that type was filed for the driver after the request that asked for it.
+    Carries no document ids, names or contents: for a hired driver those are
+    the compliance file.
+    """
+    driver = await _get_driver_by_token(db, token)
+    _refuse_closed_record(driver)
+    requests = await _usable_document_requests(db, driver)
+    if not requests:
+        raise HTTPException(status_code=404, detail="No open document request")
+
+    uploads = await _uploads_since(
+        db, driver.client_id, driver.id, min(r.created_at for r in requests)
+    )
+    seen: dict[str, dict] = {}
+    for req in requests:
+        done = _uploaded_keys(req.created_at, uploads)
+        for doc_type in canonical_request_types(req.document_types):
+            key = request_type_key(doc_type)
+            entry = seen.get(key)
+            if entry is None:
+                seen[key] = {"document_type": doc_type, "uploaded": key in done}
+            else:
+                # Asked twice: outstanding until the later ask is answered too.
+                entry["uploaded"] = entry["uploaded"] and key in done
+
+    carrier = await db.get(Carrier, driver.client_id)
+    expires = [r.expires_at for r in requests if r.expires_at is not None]
+    return {
+        "carrier_name": carrier.name if carrier else None,
+        "driver_first_name": driver.first_name,
+        "document_types": list(seen.values()),
+        "expires_at": max(expires).isoformat() if expires else None,
+    }
+
+
 @router.get("/apply/{token}/documents")
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def list_application_documents(
@@ -4880,13 +5215,12 @@ async def _store_application_document(
 ) -> EntityDocument:
     """Persist an applicant-uploaded file to S3 and record it as a candidate
     document. Returns the created EntityDocument (with its file)."""
-    from fleetmule_core.constants.required_documents import APPLICATION_DOC_TYPE_MAP
-
     # Translate the application form's short codes (mvr/psp/clearinghouse_query)
-    # into the canonical required-document type names so the file lands in its
-    # proper tab on the driver profile instead of "Other". Unknown
-    # values (e.g. "other") pass through unchanged.
-    document_type = APPLICATION_DOC_TYPE_MAP.get(document_type, document_type)
+    # and a document request's single-slot ids (medical_card, w9, …) into the
+    # canonical required-document type names so the file lands in its proper
+    # tab on the driver profile instead of "Other". Unknown values (e.g.
+    # "other") pass through unchanged.
+    document_type = filed_type(document_type)
 
     safe_filename = sanitize_filename(filename or "upload")
     safe_doc_type = re.sub(r"[^\w-]", "_", document_type.strip().lower())
@@ -4949,8 +5283,16 @@ async def upload_application_document(
     file: UploadFile = File(...),
     document_type: str = Form("other"),
 ) -> dict:
-    """Upload a document for an application."""
+    """Upload a document for an application, or one a document request asked for.
+
+    Open while the record is a candidate (any type), or while it has a usable
+    document request (only the types requested, else 422); otherwise 410. An
+    archived or merged record's link is closed either way. An upload of a
+    requested type tells whoever asked, and completes each request whose
+    every type is now in.
+    """
     driver = await _get_driver_by_token(db, token)
+    open_requests = await _document_upload_gate(db, driver, [document_type])
 
     MAX_BYTES = 25 * 1024 * 1024  # 25 MB
     file_content = await file.read()
@@ -4974,13 +5316,14 @@ async def upload_application_document(
         content_type,
         document_type,
     )
-
-    return {
+    result = {
         "id": doc.id,
         "document_type": doc.document_type,
         "filename": sanitize_filename(file.filename or "upload"),
         "size_bytes": len(file_content),
     }
+    await _settle_document_requests(db, driver, open_requests, [doc])
+    return result
 
 
 # Endorsement letter codes (as printed on a CDL) → the human-readable labels the
@@ -5072,6 +5415,16 @@ async def scan_application_document(
             detail="doc_kind must be 'cdl' or 'medical_card'",
         )
 
+    # The upload route's gate, before any storage write or paid extraction:
+    # these are the types this scan files.
+    if doc_kind == "cdl":
+        scan_types = [CDL_FRONT_DOC_TYPE]
+        if back is not None and back.size != 0:
+            scan_types.append(CDL_BACK_DOC_TYPE)
+    else:
+        scan_types = [MEDICAL_CARD_DOC_TYPE]
+    open_requests = await _document_upload_gate(db, driver, scan_types)
+
     from fleetmule_core.services.docs.documents import (
         coerce_html_to_pdf,
         detect_document_type,
@@ -5111,7 +5464,7 @@ async def scan_application_document(
     back_content_type: str | None = None
 
     if doc_kind == "cdl":
-        front_doc_type = "CDL Front"
+        front_doc_type = CDL_FRONT_DOC_TYPE
         extracted = await extract_cdl_data(processed_front)
         if back is not None:
             raw_back = await back.read()
@@ -5155,7 +5508,7 @@ async def scan_application_document(
                     logger.warning("cdl_back_extraction_failed", exc_info=True)
         mapped = _map_cdl_to_fields(extracted)
     else:
-        front_doc_type = "Medical card"
+        front_doc_type = MEDICAL_CARD_DOC_TYPE
         extracted = await extract_medical_card_data(processed_front)
         mapped = _map_medical_card_to_fields(extracted)
 
@@ -5169,23 +5522,28 @@ async def scan_application_document(
         extracted_data=extracted.model_dump(mode="json", exclude_none=True),
     )
 
+    stored = [doc]
     if back_bytes is not None:
-        await _store_application_document(
-            db,
-            driver,
-            back_bytes,
-            (back.filename if back else None) or "cdl_back.jpg",
-            back_content_type or "application/octet-stream",
-            "CDL Back",
+        stored.append(
+            await _store_application_document(
+                db,
+                driver,
+                back_bytes,
+                (back.filename if back else None) or "cdl_back.jpg",
+                back_content_type or "application/octet-stream",
+                CDL_BACK_DOC_TYPE,
+            )
         )
 
-    return ApplicationScanResult(
+    result = ApplicationScanResult(
         document_id=doc.id,
         document_type=front_doc_type,
         confidence_score=extracted.confidence_score,
         quality_issues=quality_issues,
         fields=mapped,
     )
+    await _settle_document_requests(db, driver, open_requests, stored)
+    return result
 
 
 @router.delete("/apply/{token}/documents/{document_id}")
