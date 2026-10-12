@@ -25,6 +25,7 @@ from fleetmule_core.models.user import User
 from fleetmule_core.services.agent_activity_service import ActivityEntry
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.endpoints.agent_actions import (
     ENTITY_TYPE_PATTERN,
@@ -164,6 +165,16 @@ async def _item(
     response_model=AgentActivityPage,
     dependencies=[_VIEW],
     operation_id="list_agent_activity",
+    openapi_extra=agent_brief(
+        "Feed of what Molly did for this carrier (governed actions, inbox triage, tasks she opened, automation runs), newest first. Wider than list_agent_actions.",
+        params={
+            "since": "Only items from this time on, ISO 8601 date-time, e.g. '2026-10-01T00:00:00Z'. No zone means UTC.",
+            "entity_type": "Only items about this kind of record, lowercase, e.g. 'driver'. Give it together with entity_id.",
+            "entity_id": "Only items about this record id. Give it together with entity_type.",
+            "limit": "Page size, 1-100 (default 50).",
+            "offset": "Number of items to skip, for paging (default 0, max 5000).",
+        },
+    ),
 )
 async def list_agent_activity(
     db: AsyncSessionDep,
@@ -209,6 +220,12 @@ async def list_agent_activity(
     response_model=AgentActivitySummary,
     dependencies=[_VIEW],
     operation_id="summarize_agent_activity",
+    openapi_extra=agent_brief(
+        "Counts what Molly did or tried since a time, by state (the same items list_agent_activity returns). Totals only, no rows.",
+        params={
+            "since": "Start of the window, ISO 8601 date-time, e.g. '2026-10-01T00:00:00Z'. No zone means UTC. Required.",
+        },
+    ),
 )
 async def summarize_agent_activity(
     db: AsyncSessionDep,

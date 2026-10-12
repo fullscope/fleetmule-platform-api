@@ -12,7 +12,7 @@ from fleetmule_core.services.notification_preferences_service import (
     get_user_preferences,
 )
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.schemas.notification import (
     InboxChannelNotifications,
@@ -32,6 +32,9 @@ inbox_channels_router = APIRouter()
     "",
     response_model=list[NotificationEventCatalogItem],
     operation_id="list_notification_events",
+    openapi_extra=agent_brief(
+        "Lists every notification event type with label, category, default channels and relevant roles. Your own settings per event: get_notification_preferences."
+    ),
 )
 async def list_notification_events(
     current_user: CurrentUser,
@@ -45,6 +48,9 @@ async def list_notification_events(
     "",
     response_model=dict[str, dict[str, bool]],
     operation_id="get_notification_preferences",
+    openapi_extra=agent_brief(
+        "Returns your own notification preference: per event, which channels (in_app, email, telegram) are on. Not carrier-wide. Events: list_notification_events."
+    ),
 )
 async def get_notification_preferences(
     db: AsyncSessionDep,
@@ -59,7 +65,13 @@ async def get_notification_preferences(
     "",
     response_model=dict[str, dict[str, bool]],
     operation_id="update_notification_preferences",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Changes your own notification preference only (not carrier-wide): channels on or off per event. Unknown keys are rejected. Send the opposite to undo.",
+        params={
+            "preferences": 'Map of event type to channel switches, e.g. {"task_assigned": {"email": false, "telegram": true}}. Event keys come from list_notification_events; channels are in_app, email and telegram; true = notify me.'
+        },
+    ),
 )
 async def update_notification_preferences(
     *,
@@ -87,6 +99,9 @@ async def update_notification_preferences(
     "",
     response_model=InboxChannelNotifications,
     operation_id="get_inbox_channel_notifications",
+    openapi_extra=agent_brief(
+        "Returns your own Inbox alert switches for email, telegram and phone (SMS and calls): true = you are notified, false = muted. Your preference only."
+    ),
 )
 async def get_inbox_channel_notifications(
     db: AsyncSessionDep,
@@ -101,7 +116,15 @@ async def get_inbox_channel_notifications(
     "",
     response_model=InboxChannelNotifications,
     operation_id="update_inbox_channel_notifications",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Mutes or unmutes your own Inbox alerts per channel (email, telegram, phone); unsent channels keep their value. Your preference only; send the opposite to undo.",
+        params={
+            "email": "true = notify me of new inbox email messages, false = mute them.",
+            "telegram": "true = notify me of new inbox Telegram messages, false = mute them.",
+            "phone": "true = notify me of inbox SMS messages and incoming calls, false = mute both.",
+        },
+    ),
 )
 async def update_inbox_channel_notifications(
     *,

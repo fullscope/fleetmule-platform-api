@@ -20,6 +20,7 @@ from fleetmule_core.schemas.candidate import (  # noqa: F401
     RoadTestScheduleRequest,
     SendApplicationRequest,
     SendConsentsRequest,
+    SendInsuranceNotificationRequest,
     SendSmsRequest,
     StageUpdate,
     VerificationResult,
@@ -74,6 +75,9 @@ class MedStopFindApplicantResponse(SQLModel):
     employee: str | None = None
     license: str | None = None
     matches: list[MedStopApplicantMatchItem] = []
+    # On ``found``: the CDL matched but MedStop's name differs from the candidate's.
+    name_mismatch: bool = False
+    candidate_name: str | None = None
 
 
 class MedStopRegistrationFieldGap(SQLModel):
@@ -90,7 +94,10 @@ class MedStopRegistrationPrefillResponse(SQLModel):
     mname: str = ""
     birthdate: str | None = None
     gender: Literal["MALE", "FEMALE"] = "MALE"
+    # Always "": the full SSN stays server-side. Registering with a blank SSN
+    # uses the one on file; ``ssn_last_four`` is what the form shows.
     ssn: str = ""
+    ssn_last_four: str = ""
     address: str = ""
     address1: str = ""
     zip: str = ""
@@ -711,6 +718,69 @@ class MedStopCancelTestRequestResponse(SQLModel):
     category: str | None = None
     credential_source: str | None = None
     request_id: str | None = None
+
+
+MedStopTrackingStage = Literal[
+    "scheduled", "collected", "at_lab", "mro_review", "final", "cancelled"
+]
+
+
+class MedStopTrackingStep(SQLModel):
+    key: MedStopTrackingStage
+    label: str
+    state: Literal["done", "current", "upcoming"]
+    at: datetime | None = None  # UTC; when the stage was reached
+
+
+class MedStopTrackingEvent(SQLModel):
+    at: datetime | None = None  # UTC
+    source: Literal["request", "test"]
+    status: str
+    title: str
+    detail: str = ""
+
+
+class MedStopTrackingOutcome(SQLModel):
+    """MRO-verified result; present only once MedStop has released it."""
+
+    kind: Literal["negative", "positive", "cancelled", "other"]
+    result: str
+    reason: str = ""
+    mro_remarks: str = ""
+    reviewed_date: str | None = None
+    mro: str = ""
+    laboratory: str = ""
+    specimen_id: str = ""
+
+
+class MedStopTrackingResponse(SQLModel):
+    """Where the candidate's MedStop test stands. Read-only.
+
+    ``success=False`` means MedStop could not be read (``message`` says why),
+    never that the order has no status.
+    """
+
+    success: bool
+    message: str
+    category: str | None = None
+    checked_at: datetime | None = None
+    request_id: str | None = None
+    request_status: str | None = None
+    stage: MedStopTrackingStage | None = None
+    stage_label: str | None = None
+    stage_detail: str = ""
+    can_cancel: bool = False
+    location: str = ""
+    # Site-local wall clock, as MedStop shows it; not converted.
+    appointment_date: str | None = None
+    appointment_time: str | None = None
+    test_id: str | None = None
+    test_status: str | None = None
+    collected_date: str | None = None
+    collected_time: str | None = None
+    outcome: MedStopTrackingOutcome | None = None
+    steps: list[MedStopTrackingStep] = []
+    timeline: list[MedStopTrackingEvent] = []
 
 
 class WithdrawRequest(SQLModel):

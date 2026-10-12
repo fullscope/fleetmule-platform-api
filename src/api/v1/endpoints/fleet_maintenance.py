@@ -28,7 +28,7 @@ from fleetmule_core.models.fleet_maintenance import (
 from fleetmule_core.services import fleet_service
 from sqlmodel import func, select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     CarrierVehicleDep,
@@ -118,7 +118,16 @@ DEFAULT_DVIR_CHECKLIST = [
     "/{vehicle_id}/odometer",
     response_model=OdometerEventRead,
     operation_id="record_odometer_event",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Logs a new odometer reading for a unit and sets its current mileage; must be above the current one. To correct a wrong value use update_vehicle_odometer.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "miles": "New odometer reading in miles, whole number. Must be higher than the unit's current reading or the call is refused.",
+            "source": "Where the reading came from: manual (default) or maintenance.",
+            "source_ref_id": "Optional reference for the source, e.g. a work order number. Usually left out.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def record_odometer(
@@ -157,6 +166,12 @@ async def record_odometer(
     "/{vehicle_id}/odometer-history",
     response_model=list[OdometerEventRead],
     operation_id="list_odometer_events",
+    openapi_extra=agent_brief(
+        "Odometer reading history for one unit, newest first (miles, source, when). Only the current mileage: get_vehicle.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_odometer_events(
@@ -181,6 +196,9 @@ async def list_odometer_events(
     "/maintenance/service-types",
     response_model=list[ServiceTypeRead],
     operation_id="list_service_types",
+    openapi_extra=agent_brief(
+        "Lists the carrier's maintenance service types (oil change, preventive, repair, other) with default mile intervals; seeds standard ones on first call."
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_service_types(
@@ -201,7 +219,16 @@ async def list_service_types(
     "/maintenance/service-types",
     response_model=ServiceTypeRead,
     operation_id="create_service_type",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Adds a custom maintenance service type for the carrier. Sends nothing. Not a schedule (create_pm_schedule) or a logged service (create_maintenance_record).",
+        params={
+            "name": "Name of the service type, e.g. 'Brake inspection'.",
+            "category": "oil_change, preventive, repair or other. Default other.",
+            "default_interval_miles": "Usual miles between this service, whole number, e.g. 25000. Optional.",
+            "is_active": "false hides the type from new use. Default true.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_service_type(
@@ -236,6 +263,12 @@ async def create_service_type(
     "/{vehicle_id}/pm-schedules",
     response_model=list[PMScheduleRead],
     operation_id="list_pm_schedules",
+    openapi_extra=agent_brief(
+        "Preventive-maintenance schedules for one unit: interval, last service, next due, miles remaining. Carrier-wide due or overdue: list_maintenance_alerts.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_pm_schedules(
@@ -250,7 +283,24 @@ async def list_pm_schedules(
     "/{vehicle_id}/pm-schedules",
     response_model=PMScheduleRead,
     operation_id="create_pm_schedule",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Adds a recurring PM schedule to one unit; next due miles default to odometer + interval. Sends nothing. delete_pm_schedule removes it.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "service_type_id": "Optional id from list_service_types. A maintenance record with the same service type then advances this schedule.",
+            "service_name": "Name of the recurring service shown on the schedule, e.g. 'Oil change' or 'DOT annual inspection'.",
+            "interval_miles": "Miles between services, whole number, e.g. 15000. When set on a new schedule and next_due_miles is omitted, next due = current odometer + this.",
+            "interval_days": "Days between services, whole number. Recorded only: maintenance alerts run on miles, not days, so also set next_due_date yourself.",
+            "due_soon_threshold_miles": "Miles before next_due_miles at which the schedule counts as due soon. Default 1000.",
+            "last_service_miles": "Odometer reading in miles at the last service.",
+            "last_service_date": "Date of the last service, ISO YYYY-MM-DD.",
+            "next_due_miles": "Odometer reading in miles at which the service is next due (an absolute reading, not miles remaining).",
+            "next_due_date": "Date the service is next due, ISO YYYY-MM-DD.",
+            "status": "ok, due_soon or overdue. Stored as given and not recalculated; leave at ok for a new schedule.",
+            "is_enabled": "false pauses the schedule without deleting it. Default true.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_pm_schedule(
@@ -289,7 +339,24 @@ async def create_pm_schedule(
     "/{vehicle_id}/pm-schedules/{pm_schedule_id}",
     response_model=PMScheduleRead,
     operation_id="update_pm_schedule",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a unit's PM schedule; changing interval_miles recomputes next due miles from the last service. To log a service that was done: create_maintenance_record.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "pm_schedule_id": "Id of the PM schedule; find it with list_pm_schedules.",
+            "service_name": "Name of the recurring service shown on the schedule, e.g. 'Oil change' or 'DOT annual inspection'.",
+            "interval_miles": "Miles between services, whole number, e.g. 15000. When set on a new schedule and next_due_miles is omitted, next due = current odometer + this.",
+            "interval_days": "Days between services, whole number. Recorded only: maintenance alerts run on miles, not days, so also set next_due_date yourself.",
+            "due_soon_threshold_miles": "Miles before next_due_miles at which the schedule counts as due soon. Default 1000.",
+            "last_service_miles": "Odometer reading in miles at the last service.",
+            "last_service_date": "Date of the last service, ISO YYYY-MM-DD.",
+            "next_due_miles": "Odometer reading in miles at which the service is next due (an absolute reading, not miles remaining).",
+            "next_due_date": "Date the service is next due, ISO YYYY-MM-DD.",
+            "status": "ok, due_soon or overdue. Stored as given and not recalculated; leave at ok for a new schedule.",
+            "is_enabled": "false pauses the schedule without deleting it. Default true.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_pm_schedule(
@@ -326,7 +393,14 @@ async def update_pm_schedule(
     "/{vehicle_id}/pm-schedules/{pm_schedule_id}",
     status_code=204,
     operation_id="delete_pm_schedule",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes a vehicle's preventive-maintenance schedule; reminders stop. No undo. Confirm with the user first.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "pm_schedule_id": "Id of the schedule; list_pm_schedules.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def delete_pm_schedule(
@@ -357,6 +431,12 @@ async def delete_pm_schedule(
     "/{vehicle_id}/maintenance-records",
     response_model=list[MaintenanceRecordRead],
     operation_id="list_maintenance_records",
+    openapi_extra=agent_brief(
+        "Service history for one unit, newest first (date, type, odometer, cost, notes). Open or planned repair jobs are work orders: list_vehicle_work_orders.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_maintenance_records(
@@ -371,7 +451,19 @@ async def list_maintenance_records(
     "/{vehicle_id}/maintenance-records",
     response_model=MaintenanceRecordRead,
     operation_id="create_maintenance_record",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Logs a completed service on a unit; raises its odometer if higher and advances a matching PM schedule. Sends nothing. For a job still to do: create_work_order.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "performed_at": "When the service was done, ISO 8601 datetime, e.g. 2026-10-01T09:00:00Z.",
+            "service_type_id": "Optional id from list_service_types; moves the unit's PM schedule of that type forward.",
+            "work_order_id": "Optional id of the work order this service completes; find it with list_work_orders. Does not close the work order.",
+            "odometer_miles": "Odometer reading in miles at service. If above the unit's current reading, it becomes the current reading.",
+            "description": "What was done, in the user's words.",
+            "cost_total": "Total cost in US dollars, e.g. 245.50. Default 0.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_maintenance_record(
@@ -413,6 +505,16 @@ async def create_maintenance_record(
     "/work-orders",
     response_model=FleetPage[WorkOrderRead],
     operation_id="list_work_orders",
+    openapi_extra=agent_brief(
+        "Carrier-wide maintenance work orders (status, priority, unit, costs), filterable. One unit: list_vehicle_work_orders. Defect-driven ones: list_dvir_defects.",
+        params={
+            "status": "open, in_progress, completed or cancelled.",
+            "priority": "low, medium, high or critical.",
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "search": "Text matched against the work order title and its number (e.g. WO-0042).",
+            "size": "Page size, 1 to 100. Default 50.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_work_orders(
@@ -479,6 +581,13 @@ async def list_work_orders(
     "/{vehicle_id}/work-orders",
     response_model=list[WorkOrderRead],
     operation_id="list_vehicle_work_orders",
+    openapi_extra=agent_brief(
+        "Work orders for one unit, newest first, optionally by status. Carrier-wide or by priority or text: list_work_orders.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "status": "open, in_progress, completed or cancelled.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_work_orders(
@@ -503,7 +612,23 @@ async def list_vehicle_work_orders(
     "/{vehicle_id}/work-orders",
     response_model=WorkOrderRead,
     operation_id="create_work_order",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Opens a maintenance work order on a unit and notifies the carrier's fleet staff in-app. Contacts no shop and pays nothing. complete_work_order closes it.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "title": "Short job title, e.g. 'Replace steer tires'.",
+            "description": "What is wrong or what needs doing, in the user's words.",
+            "priority": "low, medium, high or critical. Default medium. A critical work order that is open raises an urgent alert.",
+            "assigned_to": "Free text: the mechanic or shop person doing the work. Not a user id.",
+            "vendor_name": "Outside shop or vendor doing the work, free text.",
+            "estimated_cost": "Quoted cost in US dollars, e.g. 245.50.",
+            "actual_cost": "Final cost in US dollars, e.g. 245.50.",
+            "odometer_at_service": "Odometer reading in miles when the work is done.",
+            "status": "Starting status, normally open (default). Later moves use change_work_order_status.",
+            "source": "Leave out: manual is the default, and system or dvir_defect are set by the platform when it raises the job.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_work_order(
@@ -562,6 +687,12 @@ async def create_work_order(
     "/work-orders/{work_order_id}",
     response_model=WorkOrderRead,
     operation_id="get_work_order",
+    openapi_extra=agent_brief(
+        "One work order in full: status, priority, costs, vendor, resolution notes, days open, overdue flag. Its status trail: list_work_order_status_events.",
+        params={
+            "work_order_id": "Id of the work order; find it with list_work_orders."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_work_order_detail(
@@ -578,7 +709,22 @@ async def get_work_order_detail(
     "/work-orders/{work_order_id}",
     response_model=WorkOrderRead,
     operation_id="update_work_order",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a work order's details (title, priority, assignee, vendor, costs, notes). Does NOT change status: use change_work_order_status or complete_work_order.",
+        params={
+            "work_order_id": "Id of the work order; find it with list_work_orders.",
+            "title": "Short job title, e.g. 'Replace steer tires'.",
+            "description": "What is wrong or what needs doing, in the user's words.",
+            "priority": "low, medium, high or critical. Default medium. A critical work order that is open raises an urgent alert.",
+            "assigned_to": "Free text: the mechanic or shop person doing the work. Not a user id.",
+            "vendor_name": "Outside shop or vendor doing the work, free text.",
+            "estimated_cost": "Quoted cost in US dollars, e.g. 245.50.",
+            "actual_cost": "Final cost in US dollars, e.g. 245.50.",
+            "odometer_at_service": "Odometer reading in miles when the work is done.",
+            "resolution_notes": "What was done to fix it. Replaced as a whole, not appended.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_work_order(
@@ -615,7 +761,15 @@ async def update_work_order(
     "/work-orders/{work_order_id}/status",
     response_model=WorkOrderRead,
     operation_id="change_work_order_status",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Moves a work order open to in_progress, then completed or cancelled; no way back, and open cannot jump to completed. complete_work_order adds notes and cost.",
+        params={
+            "work_order_id": "Id of the work order; find it with list_work_orders.",
+            "to_status": "Target status: from open only in_progress or cancelled; from in_progress only completed or cancelled. Completed and cancelled are final.",
+            "note": "Why the status changed, kept on the status trail. Optional.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def change_work_order_status(
@@ -652,7 +806,15 @@ async def change_work_order_status(
     "/work-orders/{work_order_id}/complete",
     response_model=WorkOrderRead,
     operation_id="complete_work_order",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Closes a work order as completed now, with optional resolution notes and final cost. Refused if already completed or cancelled; it cannot be reopened.",
+        params={
+            "work_order_id": "Id of the work order; find it with list_work_orders.",
+            "resolution_notes": "What was done. Replaces any existing resolution notes (leaving it out clears them).",
+            "actual_cost": "Final cost in US dollars, e.g. 245.50. Left out keeps the existing actual cost.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def complete_work_order(
@@ -691,6 +853,12 @@ async def complete_work_order(
     "/work-orders/{work_order_id}/status-events",
     response_model=list[WorkOrderStatusEventRead],
     operation_id="list_work_order_status_events",
+    openapi_extra=agent_brief(
+        "Status trail of one work order (from, to, note, who, when), newest first.",
+        params={
+            "work_order_id": "Id of the work order; find it with list_work_orders."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_work_order_status_events(
@@ -710,7 +878,11 @@ async def list_work_order_status_events(
     "/work-orders/{work_order_id}",
     status_code=204,
     operation_id="delete_work_order",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes a maintenance work order. No undo. Finishing one is complete_work_order. Confirm with the user first.",
+        params={"work_order_id": "Id of the work order; list_work_orders."},
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def delete_work_order(
@@ -741,6 +913,14 @@ async def delete_work_order(
     "/maintenance-alerts",
     response_model=list[MaintenanceAlertRead],
     operation_id="list_maintenance_alerts",
+    openapi_extra=agent_brief(
+        "Carrier-wide maintenance alerts (PM due soon/overdue, urgent or overdue work orders), newest first, with read state. Refresh: recompute_maintenance_alerts.",
+        params={
+            "unread_only": "true returns only alerts not yet marked read. Default false.",
+            "type": "pm_due_soon, pm_overdue, work_order_urgent or work_order_overdue.",
+            "severity": "info, warning or critical.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_maintenance_alerts(
@@ -766,7 +946,14 @@ async def list_maintenance_alerts(
     "/maintenance-alerts/{alert_id}",
     response_model=MaintenanceAlertRead,
     operation_id="update_maintenance_alert",
-    openapi_extra=agent_action("acknowledge_alert"),
+    openapi_extra=agent_action(
+        "acknowledge_alert",
+        brief="Marks one maintenance alert read or unread. Changes nothing else: the PM schedule or work order behind it stays as is.",
+        params={
+            "alert_id": "Id of the alert; find it with list_maintenance_alerts.",
+            "is_read": "true marks the alert read, false marks it unread.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_maintenance_alert(
@@ -799,7 +986,10 @@ async def update_maintenance_alert(
 @client_router.post(
     "/maintenance-alerts/recompute",
     operation_id="recompute_maintenance_alerts",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Rebuilds the carrier's maintenance alerts from current PM schedules and open work orders: adds new, clears resolved. Sends nothing; safe to repeat.",
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def recompute_maintenance_alerts(
@@ -835,6 +1025,9 @@ async def recompute_maintenance_alerts(
 @client_router.get(
     "/dvir/templates",
     operation_id="get_dvir_template",
+    openapi_extra=agent_brief(
+        "The fixed 15-item DVIR checklist (brakes, lights, tires, ...) with the item keys create_dvir_report expects. Same for every carrier."
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_dvir_template():
@@ -845,6 +1038,14 @@ async def get_dvir_template():
     "/dvir",
     response_model=FleetPage[DVIRReportRead],
     operation_id="list_dvir_reports",
+    openapi_extra=agent_brief(
+        "Carrier-wide DVIR inspection reports with unit, driver, defect count; filter by unit or status. One unit: list_vehicle_dvir_reports. Defects: list_dvir_defects.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "status": "satisfactory, defects_noted or defects_corrected.",
+            "size": "Page size, 1 to 100. Default 50.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_reports(
@@ -924,6 +1125,12 @@ async def list_dvir_reports(
     "/{vehicle_id}/dvir",
     response_model=list[DVIRReportRead],
     operation_id="list_vehicle_dvir_reports",
+    openapi_extra=agent_brief(
+        "DVIR reports for one unit, newest first, without driver name or defect count. Carrier-wide or filtered by status: list_dvir_reports.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_dvir_reports(
@@ -943,7 +1150,20 @@ async def list_vehicle_dvir_reports(
     "/{vehicle_id}/dvir",
     response_model=DVIRReportRead,
     operation_id="create_dvir_report",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Files a DVIR for a unit. Each item marked defect creates a defect plus an open work order automatically; a higher odometer updates the unit. Sends nothing.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "driver_id": "Id of the driver who did the inspection; find it with list_drivers. Must belong to this carrier. Optional.",
+            "inspection_type": "pre_trip (default), post_trip or en_route.",
+            "odometer": "Odometer reading in miles at inspection. If higher than the unit's current reading it becomes the current reading.",
+            "location": "Where the inspection was done, free text.",
+            "notes": "General remarks on the inspection.",
+            "driver_signature": "Driver's signature as text (typed name). Optional.",
+            "items": "Checklist rows: each {item_key, item_label, status ok or defect, comment}. item_key values come from get_dvir_template. Every defect row opens a defect and a work order.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_dvir_report(
@@ -987,6 +1207,12 @@ async def create_dvir_report(
     "/dvir/{dvir_id}",
     response_model=DVIRReportRead,
     operation_id="get_dvir_report",
+    openapi_extra=agent_brief(
+        "One DVIR in full: type, condition, status, odometer, signatures, unit, driver name, defect count. Checklist rows: list_dvir_items.",
+        params={
+            "dvir_id": "Id of the DVIR (driver vehicle inspection report); find it with list_dvir_reports."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_dvir_detail(
@@ -1025,7 +1251,16 @@ async def get_dvir_detail(
     "/dvir/{dvir_id}",
     response_model=DVIRReportRead,
     operation_id="update_dvir_report",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Sets a DVIR's status (satisfactory, defects_noted, defects_corrected), mechanic signature or certified time. Not items or defects: update_dvir_defect.",
+        params={
+            "dvir_id": "Id of the DVIR (driver vehicle inspection report); find it with list_dvir_reports.",
+            "status": "satisfactory, defects_noted or defects_corrected.",
+            "mechanic_signature": "Mechanic's signature as text (typed name) certifying the repairs.",
+            "certified_at": "When the mechanic certified it, ISO 8601 datetime, e.g. 2026-10-01T09:00:00Z.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_dvir_report(
@@ -1057,6 +1292,12 @@ async def update_dvir_report(
     "/dvir/{dvir_id}/items",
     response_model=list[DVIRItemRead],
     operation_id="list_dvir_items",
+    openapi_extra=agent_brief(
+        "Checklist rows of one DVIR (item key, label, ok or defect, comment). Defects raised from them: list_dvir_defects_by_inspection.",
+        params={
+            "dvir_id": "Id of the DVIR (driver vehicle inspection report); find it with list_dvir_reports."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_items(
@@ -1076,6 +1317,12 @@ async def list_dvir_items(
     "/dvir/{dvir_id}/defects",
     response_model=list[DVIRDefectRead],
     operation_id="list_dvir_defects_by_inspection",
+    openapi_extra=agent_brief(
+        "Defects raised by one DVIR, oldest first, with severity, repair flag, status and work_order_id. All carrier defects: list_dvir_defects.",
+        params={
+            "dvir_id": "Id of the DVIR (driver vehicle inspection report); find it with list_dvir_reports."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_defects_by_inspection(
@@ -1095,6 +1342,13 @@ async def list_dvir_defects_by_inspection(
     "/dvir-defects",
     response_model=list[DVIRDefectRead],
     operation_id="list_dvir_defects",
+    openapi_extra=agent_brief(
+        "Carrier-wide DVIR defects, newest first, filter by status or unit, with severity and linked work order. One inspection: list_dvir_defects_by_inspection.",
+        params={
+            "status": "open, acknowledged, work_order_created or resolved.",
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_defects(
@@ -1134,7 +1388,15 @@ async def list_dvir_defects(
     "/dvir-defects/{defect_id}",
     response_model=DVIRDefectRead,
     operation_id="update_dvir_defect",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Advances a DVIR defect's status open, acknowledged, then resolved (one step, no way back) or sets requires_repair. Repair job: create_work_order_from_defect.",
+        params={
+            "defect_id": "Id of the defect; find it with list_dvir_defects.",
+            "status": "Next status: open can go only to acknowledged; acknowledged to work_order_created or resolved; work_order_created to resolved.",
+            "requires_repair": "Whether the defect needs repair. Refused once a work order exists for it.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_dvir_defect(
@@ -1191,7 +1453,13 @@ async def update_dvir_defect(
     "/dvir-defects/{defect_id}/create-work-order",
     response_model=WorkOrderRead,
     operation_id="create_work_order_from_defect",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Opens a work order from a DVIR defect (priority from severity), links it, sets the defect to work_order_created, notifies fleet staff. Refused if one exists.",
+        params={
+            "defect_id": "Id of the defect; find it with list_dvir_defects. Must not already have a work order."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_work_order_from_defect(
@@ -1255,6 +1523,13 @@ async def create_work_order_from_defect(
     "/{vehicle_id}/dvir-defects",
     response_model=list[DVIRDefectRead],
     operation_id="list_vehicle_dvir_defects",
+    openapi_extra=agent_brief(
+        "Most recent DVIR defects for one unit, newest first (default 5). Carrier-wide or filtered by status: list_dvir_defects.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "limit": "How many defects to return, newest first. Default 5.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_dvir_defects(
@@ -1309,6 +1584,12 @@ def _evict_expired_vins(now: datetime) -> None:
     "/vehicles/vin-decode",
     response_model=VINDecodeResult,
     operation_id="vin_decode",
+    openapi_extra=agent_brief(
+        "Decodes a VIN via NHTSA's public lookup: year, make, model, body, GVWR, fuel. Read-only, free; changes no vehicle. Feed it to create_vehicle/update_vehicle.",
+        params={
+            "vin": "The VIN as printed on the registration or door sticker: letters and digits only (spaces are ignored, case does not matter)."
+        },
+    ),
 )
 @vin_router.get(
     "/vin-decode",

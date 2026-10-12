@@ -44,6 +44,7 @@ class MessageBuilder:
         channel_type: str | None = None,
         sender_name: str | None = None,
         sender_email: str | None = None,
+        update_conversation_status: bool = True,
     ) -> UcMessage:
         if message_type == MessageType.outgoing and not sender_name:
             sender_name, sender_email = await self._outgoing_sender(
@@ -70,8 +71,11 @@ class MessageBuilder:
         await message.save(self.db)
 
         # Auto-transition conversation status based on message direction:
-        # incoming → pending (unattended), outgoing → open (attended)
-        await self._update_conversation_status(message_type)
+        # incoming → pending (unattended), outgoing → open (attended). A caller
+        # that has filed the conversation away on purpose (a filtered sender's
+        # archived thread) opts out, or the first message would un-archive it.
+        if update_conversation_status:
+            await self._update_conversation_status(message_type)
 
         # Assign the sender as a member of the conversation. Any staff user who
         # sends an outgoing message (email / SMS / telegram / call) is added to

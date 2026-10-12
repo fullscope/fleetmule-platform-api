@@ -29,6 +29,8 @@ pytest.importorskip(
     reason="fleetmule-core pin predates Molly's service identity",
 )
 
+from fleetmule_agents import NeedsHuman  # noqa: E402
+from fleetmule_agents.unattended import Done as DoneOutcome  # noqa: E402
 from fleetmule_core.models.carrier import Carrier as Client  # noqa: E402
 from fleetmule_core.models.user import User  # noqa: E402
 from fleetmule_core.services.agent_identity_service import (  # noqa: E402
@@ -41,6 +43,13 @@ from src.workers.headless_run import (  # noqa: E402
     resolve_molly_actor,
 )
 from tests.conftest import give_carrier_access  # noqa: E402
+from tests.workers.unattended_stub import (  # noqa: E402
+    REPORT,
+    fake_molly,
+    request_of,
+    turn_done,
+    turn_failed,
+)
 
 
 async def _carrier(db: AsyncSession, *, usdot: str) -> Client:
@@ -57,25 +66,20 @@ async def _session(db):
     yield db
 
 
-async def _drive_run(db, *, task_id: int, run_id: int):
-    """Drive a real ``cron_agent`` run and return the orchestrator double.
+async def _drive_run(db, *, task_id: int, run_id: int, end=None):
+    """Drive a real ``cron_agent`` run and return the ``Molly`` double.
 
-    Only the model call and the delivery are stubbed. Everything that decides
-    *identity* — the creator preflight, the membership lookup, the resolver —
-    runs against the real session, which is the point: a mocked session
-    answers the resolver's query with a Mock, the resolver raises on it, and
-    the run fails for a reason that has nothing to do with the carrier.
+    Only Molly's one ``run_unattended`` call, the credit check and the delivery
+    are stubbed. Everything that decides *identity* - the creator preflight, the
+    membership lookup, the resolver - runs against the real session, which is
+    the point: a mocked session answers the resolver's query with a Mock, the
+    resolver raises on it, and the run fails for a reason that has nothing to do
+    with the carrier.
     """
-    result = MagicMock()
-    result.output = "All CDLs current."
-    result.usage = MagicMock(input_tokens=10, output_tokens=20)
-    result.all_messages = MagicMock(return_value=[])
-
-    orchestrator = MagicMock()
-    orchestrator.run = AsyncMock(return_value=result)
+    molly = fake_molly(end if end is not None else turn_done())
 
     # The runner takes a ``SELECT ... FOR UPDATE`` lock on the run row and
-    # falls back to a plain read on engines that cannot — SQLite — rolling
+    # falls back to a plain read on engines that cannot - SQLite - rolling
     # back first so a failed statement does not poison the transaction. Here
     # that rollback would discard the fixture's own rows, and the run would
     # abort on "missing records" before it ever built any deps. Neutralised
@@ -96,23 +100,10 @@ async def _drive_run(db, *, task_id: int, run_id: int):
             return_value=(True, 0, 500_000),
         ),
         patch(
-            "fleetmule_agents.orchestrator.build_orchestrator",
-            return_value=(orchestrator, {}),
-        ),
-        patch(
-            "src.workers.tasks.agent_runner.build_unattended_run_model",
-            return_value=MagicMock(name="run_model"),
-        ),
-        patch(
-            "fleetmule_agents.core.limits.default_usage_limits",
-            return_value=MagicMock(name="usage_limits"),
+            "src.workers.tasks.agent_runner.get_unattended_molly", return_value=molly
         ),
         patch(
             "fleetmule_core.services.tasks_service.deliver_output",
-            new_callable=AsyncMock,
-        ),
-        patch(
-            "fleetmule_core.services.usage.usage_service.record_usage",
             new_callable=AsyncMock,
         ),
     ):
@@ -123,17 +114,13 @@ async def _drive_run(db, *, task_id: int, run_id: int):
         finally:
             db.rollback = original_rollback
 
-    return orchestrator
+    return molly
 
 
 async def _run_and_capture_deps(db, *, task_id: int, run_id: int):
     """The deps a real run built, asserting it got far enough to build them."""
-    orchestrator = await _drive_run(db, task_id=task_id, run_id=run_id)
-    assert orchestrator.run.await_args is not None, (
-        "the orchestrator was never run — a preflight failed, so this test "
-        "would assert nothing about identity"
-    )
-    return orchestrator.run.await_args.kwargs["deps"]
+    molly = await _drive_run(db, task_id=task_id, run_id=run_id)
+    return request_of(molly).deps
 
 
 class TestResolveMollyActor:
@@ -357,9 +344,159 @@ class TestTheIdentityActuallyReachesTheAgent:
             "fleetmule_core.services.agent_identity_service.get_molly_user", _boom
         )
 
-        orchestrator = await _drive_run(db, task_id=task.id, run_id=run.id)
+        molly_double = await _drive_run(db, task_id=task.id, run_id=run.id)
 
-        orchestrator.run.assert_not_awaited()
+        molly_double.run_unattended.assert_not_awaited()
         await db.refresh(run)
         assert str(getattr(run.status, "value", run.status)) == "failed"
         assert "which identity this run acts as" in (run.error_message or "")
+
+
+class TestARunThatHitsItsBudget:
+    @pytest.mark.asyncio
+    async def test_a_cron_run_stopped_at_budget_is_delivered_not_failed(
+        self, db: AsyncSession
+    ):
+        from fleetmule_core.models.scheduled_task import (
+            RunStatus,
+            ScheduledTask,
+            ScheduledTaskRun,
+            ScheduledTaskType,
+            ScheduleType,
+        )
+
+        carrier = await _carrier(db, usdot="MI200077")
+        creator = User(email="owner@budget.test", first_name="Owner", is_active=True)
+        await creator.save(db)
+        await give_carrier_access(db, creator, carrier)
+        task = ScheduledTask(
+            client_id=carrier.id,
+            created_by=creator.id,
+            name="Nightly driver summary",
+            task_type=ScheduledTaskType.cron_agent,
+            schedule_type=ScheduleType.interval,
+            interval_minutes=1440,
+            agent_prompt="Summarise driver status",
+            delivery_channels=["in_app"],
+        )
+        await task.save(db)
+        run = ScheduledTaskRun(scheduled_task_id=task.id, client_id=carrier.id)
+        await run.save(db)
+
+        await _drive_run(
+            db,
+            task_id=task.id,
+            run_id=run.id,
+            end=turn_done(
+                DoneOutcome(report="Stopped at budget: partial report follows."),
+                stopped_at_budget=True,
+            ),
+        )
+
+        await db.refresh(run)
+        assert run.status is RunStatus.success
+        assert run.output_text.startswith("Stopped at budget")
+        assert run.output_data["stopped_at_budget"] is True
+        assert run.output_data["outcome"] == "done"
+
+
+async def _cron_task(db: AsyncSession, *, usdot: str, agent_tasks: bool = False):
+    """A carrier, its owner-creator and a due ``cron_agent`` run."""
+    from fleetmule_core.models.scheduled_task import (
+        ScheduledTask,
+        ScheduledTaskRun,
+        ScheduledTaskType,
+        ScheduleType,
+    )
+
+    carrier = await _carrier(db, usdot=usdot)
+    if agent_tasks:
+        carrier.settings = {"assistant": {"agent_tasks_enabled": True}}
+        await carrier.save(db)
+    creator = User(email=f"owner@{usdot}.test", first_name="Owner", is_active=True)
+    await creator.save(db)
+    await give_carrier_access(db, creator, carrier)
+    task = ScheduledTask(
+        client_id=carrier.id,
+        created_by=creator.id,
+        name="Nightly driver summary",
+        task_type=ScheduledTaskType.cron_agent,
+        schedule_type=ScheduleType.interval,
+        interval_minutes=1440,
+        agent_prompt="Summarise driver status",
+        delivery_channels=["in_app"],
+    )
+    await task.save(db)
+    run = ScheduledTaskRun(scheduled_task_id=task.id, client_id=carrier.id)
+    await run.save(db)
+    return carrier, creator, task, run
+
+
+class TestCronRunnerSmoke:
+    """The three ways a scheduled run ends, through the real run row.
+
+    Only ``Molly.run_unattended`` is stubbed (CS-20): the preflight, the run
+    row, the owned task and the failure path are the runner's own.
+    """
+
+    @pytest.mark.asyncio
+    async def test_done_records_the_report_and_succeeds(self, db: AsyncSession):
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        _carrier_row, _creator, task, run = await _cron_task(db, usdot="MI200101")
+
+        molly = await _drive_run(
+            db, task_id=task.id, run_id=run.id, end=turn_done(output_tokens=7)
+        )
+
+        molly.run_unattended.assert_awaited_once()
+        await db.refresh(run)
+        assert run.status is RunStatus.success
+        assert run.output_text == REPORT
+        assert run.output_data["outcome"] == "done"
+        assert run.output_tokens == 7
+        assert run.finished_at is not None
+
+    @pytest.mark.asyncio
+    async def test_needs_human_creates_an_owned_task(self, db: AsyncSession):
+        from fleetmule_core.models.scheduled_task import RunStatus
+        from fleetmule_core.models.task import Task
+
+        _carrier_row, creator, task, run = await _cron_task(
+            db, usdot="MI200102", agent_tasks=True
+        )
+        outcome = NeedsHuman(
+            question="Which contact should get the renewal notice?",
+            why="Two people are on file and the records disagree.",
+            entity_type="driver",
+            entity_id=3,
+        )
+
+        await _drive_run(db, task_id=task.id, run_id=run.id, end=turn_done(outcome))
+
+        await db.refresh(run)
+        assert run.status is RunStatus.success
+        assert run.output_data["outcome"] == "needs_human"
+        opened = await db.get(Task, run.output_data["task_id"])
+        assert opened is not None
+        assert opened.ai_dedup_key == f"molly_ask:{task.id}:driver:3"
+        assert opened.assignee_ids == [creator.id]
+        assert "Which contact" in run.output_text
+
+    @pytest.mark.asyncio
+    async def test_failed_fails_the_run_with_the_tag_and_detail(self, db: AsyncSession):
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        _carrier_row, _creator, task, run = await _cron_task(db, usdot="MI200103")
+
+        await _drive_run(
+            db,
+            task_id=task.id,
+            run_id=run.id,
+            end=turn_failed("model_error", "provider fell over"),
+        )
+
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+        assert run.error_message == "model_error: provider fell over"
+        assert run.output_text is None

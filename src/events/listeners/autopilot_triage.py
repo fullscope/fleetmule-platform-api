@@ -24,6 +24,12 @@ stays proportionate:
   round-trip, because reading is a metered model call per inbound message.
 * Incoming messages only. Outgoing replies are the operator's own words and are
   already read by the conversation-analysis pass.
+* Not from a sender the carrier has blocked. Their mail is normally filed in
+  the archive without a MESSAGE_CREATED at all, but a reply on a thread that
+  was already live is published so the person working it sees it arrive, and
+  carries ``sender_filtered`` instead. The payload flag rather than the
+  conversation's ``ai_task_creation_enabled``: that switch belongs to the
+  analysis pass, and switching a thread's tasks off has never stopped triage.
 * Readable messages only, judged by the same per-channel reader the classifier
   is fed (``autopilot.message_body``). A call that is still ringing, a read
   receipt, a bare status flip — nothing to classify, no run scheduled.
@@ -85,6 +91,9 @@ async def on_message_event_for_triage(payload: dict, ctx: UcEventContext) -> Non
     # MESSAGE_UPDATED payloads do not all carry message_type; when they do, use
     # it as the free early exit. The DB check below is the authority either way.
     if payload.get("message_type") not in (None, "incoming"):
+        return
+
+    if payload.get("sender_filtered"):
         return
 
     if not await _is_eligible(ctx, message_id):

@@ -25,8 +25,8 @@ from fleetmule_core.models.user import User
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.workers.headless_run import _INTERACTIVE_PHRASES, _looks_interactive
 from src.workers.tasks import agent_digests
+from src.workers.tasks.agent_digests import _INTERACTIVE_PHRASES, _looks_interactive
 from tests.conftest import give_carrier_access, requires_agent_digest_core
 
 #: A Monday, 08:00 in Chicago: past the default hour.
@@ -498,7 +498,7 @@ class TestTheRewrite:
             AgentDigestStatus,
         )
 
-        async def sent_meanwhile(_text: str) -> tuple[str, int, int]:
+        async def sent_meanwhile(_text: str, **_: object) -> tuple[str, int, int]:
             digest = (await db.exec(select(AgentDigest))).one()
             digest.status = AgentDigestStatus.sent
             db.add(digest)
@@ -640,3 +640,39 @@ def test_no_digest_is_rewritten_before_its_grace_outlasts_the_rewrite() -> None:
 
 def test_the_polish_task_is_the_one_the_pass_queues() -> None:
     assert agent_digests.polish_agent_digest.name == agent_digests.POLISH_TASK
+
+
+class TestRewriteOutcomes:
+    """The polish call answers with the same structured outcomes as every run."""
+
+    async def _rewrite(self, tool: str, args: dict):
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        model = FunctionModel(
+            lambda messages, info: ModelResponse(parts=[ToolCallPart(tool, args)])
+        )
+        with (
+            patch("src.workers.agent_support.ensure_worker_agents_configured"),
+            patch("fleetmule_agents.build_model", return_value=model),
+            patch(
+                "fleetmule_agents.core.model_factory.aclose_model",
+                new_callable=AsyncMock,
+            ),
+        ):
+            return await agent_digests._rewrite("Two approvals are waiting.")
+
+    async def test_a_done_is_the_rewrite(self) -> None:
+        text = "Molly closed two tasks today and one approval is waiting."
+        out, *_ = await self._rewrite("final_result_finish_done", {"report": text})
+
+        assert out == text
+
+    async def test_a_needs_human_is_no_rewrite_so_the_list_goes_out(self) -> None:
+        out, *_ = await self._rewrite(
+            "final_result_finish_needs_human",
+            {"question": "Which tone?", "why": "Not stated."},
+        )
+
+        assert out == ""
+        assert not agent_digests._usable_rewrite(out, "Two approvals are waiting.")

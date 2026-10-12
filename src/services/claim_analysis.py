@@ -15,11 +15,14 @@ from datetime import UTC, datetime
 from functools import lru_cache
 
 import structlog
+from fleetmule_core.services.llm_models import profile_model
+from fleetmule_core.services.usage.llm_usage import (
+    answering_model_spec,
+    llm_usage_from_result,
+)
 from fleetmule_core.settings import get_settings
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.providers.google import GoogleProvider
 
 logger = structlog.get_logger(__name__)
 
@@ -78,9 +81,10 @@ def _create_analysis_agent() -> Agent[None, ClaimAnalysisOutput]:
     s = get_settings()
     if not s.GOOGLE_API_KEY:
         raise RuntimeError("APP_GOOGLE_API_KEY must be set to use Google AI agents")
-    provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
     return Agent(
-        GoogleModel("gemini-2.5-flash", provider=provider),
+        profile_model(
+            "claim_analysis", provider_keys={"google_api_key": s.GOOGLE_API_KEY}
+        ),
         output_type=ClaimAnalysisOutput,
         system_prompt=(
             "You are Molly, an AI claims analyst for a trucking insurance "
@@ -191,6 +195,7 @@ async def analyze_claim_timeline(
     events: list[dict],
     stakeholders: list[dict],
     estimates: list[dict],
+    usage_out: dict | None = None,
 ) -> dict:
     """Run the analysis LLM over a claim's full activity timeline.
 
@@ -203,6 +208,10 @@ async def analyze_claim_timeline(
             "model_spec": str,
             "generated_at": iso8601,
         }
+
+    ``usage_out``, when given, is filled with ``input_tokens``,
+    ``output_tokens`` and ``model_spec`` (the model that answered) so the
+    caller can record the spend.
 
     Raises whatever the underlying agent raises so the caller can decide how
     to surface failures to the UI.
@@ -219,11 +228,20 @@ async def analyze_claim_timeline(
 
     result = await _analysis_agent.run(prompt)
     output = result.output
+    model_spec = answering_model_spec(result, ANALYSIS_MODEL_SPEC)
+    if usage_out is not None:
+        usage = llm_usage_from_result(result, ANALYSIS_MODEL_SPEC)
+        usage_out.update(
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            model_spec=usage.model_spec,
+            cost_usd=usage.cost,
+        )
 
     return {
         "summary": output.summary,
         "key_points": list(output.key_points),
         "next_steps": [step.model_dump() for step in output.next_steps],
-        "model_spec": ANALYSIS_MODEL_SPEC,
+        "model_spec": model_spec,
         "generated_at": datetime.now(UTC).isoformat(),
     }

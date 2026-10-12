@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
 from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
-from fleetmule_core.models.uc_message import ChannelType, UcMessage
+from fleetmule_core.models.uc_message import ChannelType, ContentType, UcMessage
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
@@ -18,6 +19,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.telegram.incoming import (
+    PreparedMessage,
     TelegramIncomingMessageService,
 )
 
@@ -664,6 +666,137 @@ class TestTelegramProcessEventDispatch:
 
         event_types = [c.args[0] for c in dispatcher.dispatch.await_args_list]
         assert UcEventType.CONVERSATION_CREATED not in event_types
+
+
+class TestTelegramProcessSkipsEmptyMessages:
+    """A Telegram message with nothing to show is not stored (ENG-1035)."""
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            {"left_chat_member": {"id": 9, "first_name": "Stacy"}},
+            {"new_chat_members": [{"id": 9, "first_name": "Stacy"}]},
+            {"pinned_message": {"message_id": 5, "text": "pinned"}},
+            {"new_chat_title": "Renamed group"},
+            {"rich_message": {"blocks": []}},
+        ],
+    )
+    async def test_service_event_creates_nothing(self, event):
+        dispatcher = mock_dispatcher()
+        svc = _service(
+            chat_id="g1",
+            chat_type="supergroup",
+            chat_title="Group",
+            dispatcher=dispatcher,
+        )
+
+        contact_mock = AsyncMock()
+        conv_mock = AsyncMock()
+        create_mock = AsyncMock()
+
+        with (
+            patch.object(ContactInboxBuilder, "find_or_create", contact_mock),
+            patch.object(ConversationBuilder, "find_or_create", conv_mock),
+            patch.object(MessageBuilder, "create", create_mock),
+            patch.object(
+                svc, "_ensure_channel_telegram", new_callable=AsyncMock
+            ) as ensure_mock,
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 9, "first_name": "Stacy"},
+                    "message_id": 90,
+                    **event,
+                }
+            )
+
+        contact_mock.assert_not_called()
+        conv_mock.assert_not_called()
+        ensure_mock.assert_not_called()
+        create_mock.assert_not_called()
+        dispatcher.dispatch.assert_not_called()
+
+    async def test_captionless_photo_is_still_stored(self):
+        """No text, but a file to show: kept."""
+        svc = _service()
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        create_mock = AsyncMock(return_value=make_message())
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+            patch.object(
+                TelegramIncomingMessageService,
+                "_resolve_telegram_file_path",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 1, "first_name": "A"},
+                    "message_id": 91,
+                    "photo": [{"file_id": "p1", "width": 10, "height": 10}],
+                }
+            )
+
+        kwargs = create_mock.call_args[1]
+        assert kwargs["content"] is None
+        assert kwargs["content_type"] == ContentType.image
+        assert kwargs["content_attributes"]["telegram_file_id"] == "p1"
+
+    async def test_captionless_album_is_still_stored(self):
+        svc = _service()
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        create_mock = AsyncMock(return_value=make_message())
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {"from": {"id": 1, "first_name": "A"}, "message_id": 92},
+                prepared=PreparedMessage(
+                    content=None,
+                    content_type=ContentType.image,
+                    content_attributes={
+                        "attachments": [
+                            {"telegram_file_id": "a1", "mime_type": "image/jpeg"}
+                        ]
+                    },
+                ),
+            )
+
+        create_mock.assert_awaited_once()
+        assert create_mock.call_args[1]["content_attributes"]["attachments"]
 
 
 class TestTelegramEnsureChannel:

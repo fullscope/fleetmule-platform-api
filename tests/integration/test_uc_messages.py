@@ -3,11 +3,13 @@ Integration tests for the UC messages endpoints.
 
 Endpoints tested:
   GET    /api/v1/unifiedchat/conversations/{conversation_id}/messages/
-  POST   /api/v1/unifiedchat/conversations/{conversation_id}/messages/ (refusals)
+  POST   /api/v1/unifiedchat/conversations/{conversation_id}/messages/
+  POST   /api/v1/unifiedchat/conversations/{conversation_id}/messages/file
 """
 
+from contextlib import contextmanager
 from datetime import timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest_asyncio
 from fleetmule_core.models.carrier import Carrier as Client
@@ -24,11 +26,18 @@ from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import UcScope, get_carrier_ids, get_uc_carrier_scope, get_uc_db
+from src.api.deps import (
+    UcScope,
+    get_carrier_ids,
+    get_uc_carrier_scope,
+    get_uc_db,
+    get_uc_dispatcher,
+)
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.db.models import UcContact
 from src.main import app
+from src.schemas.uc_message import MessageRead
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -474,3 +483,179 @@ class TestSendRefusesPlatformAttributes:
         assert response.status_code == 422
         send.assert_not_awaited()
         assert stored == []
+
+
+# ---------------------------------------------------------------------------
+# TestSendFlattensComposerMarkup
+# ---------------------------------------------------------------------------
+
+# What the inbox composer posts for a pasted block: its editor's innerHTML.
+_COMPOSER_MARKUP = (
+    "Here's your DT sched:"
+    "<div>Name: TERRY WEBB</div>"
+    "<div>Test Site: 24/7 DRUG &amp; ALCOHOL TESTING CENTER</div>"
+)
+_COMPOSER_TEXT = (
+    "Here's your DT sched:\n"
+    "Name: TERRY WEBB\n"
+    "Test Site: 24/7 DRUG & ALCOHOL TESTING CENTER"
+)
+
+
+class TestSendFlattensComposerMarkup:
+    """The composer posts its editor markup on every channel. SMS and Telegram
+    carry plain text, so the contact is sent the text and the thread stores it;
+    email keeps the markup as its body."""
+
+    async def _conversation(self, db: AsyncSession, usdot: str) -> UcConversation:
+        carrier = await _make_carrier(db, usdot=usdot)
+        inbox = UcInbox(
+            name="Phone Inbox",
+            type=UcInboxType.custom,
+            carrier_id=carrier.id,
+            phone_number="+15551230095",
+        )
+        await inbox.save(db)
+        contact = UcContact(
+            name="Terry Webb",
+            carrier_id=carrier.id,
+            phone_number="+15557650095",
+            is_guest=False,
+            is_blocked=False,
+        )
+        await contact.save(db)
+        app.dependency_overrides[get_uc_dispatcher] = lambda: AsyncMock()
+        return await _make_conversation(db, inbox.id, contact.id, carrier.id)
+
+    @contextmanager
+    def _twilio(self):
+        """Stand in for Twilio, so the real send service runs up to the wire."""
+        twilio = MagicMock()
+        twilio.send_sms = AsyncMock(return_value=MagicMock(sid="SM1095"))
+        send_module = "src.services.unifiedchat_service.sms.send"
+        with (
+            patch(f"{send_module}.get_twilio_service_for_inbox", return_value=twilio),
+            patch(f"{send_module}.track_sms_outgoing", new=AsyncMock()),
+        ):
+            yield twilio
+
+    async def _stored(self, db: AsyncSession, conversation: UcConversation):
+        result = await db.exec(
+            select(UcMessage).where(UcMessage.conversation_id == conversation.id)
+        )
+        return result.all()
+
+    async def test_sms_is_sent_and_stored_as_text(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, token = uc_client
+        conversation = await self._conversation(db, "7770095")
+
+        with self._twilio() as twilio:
+            response = await ac.post(
+                f"/api/v1/unifiedchat/conversations/{conversation.id}/messages/",
+                json={"content": _COMPOSER_MARKUP, "channel_type": "sms"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 201, response.text
+        assert twilio.send_sms.await_args.kwargs["body"] == _COMPOSER_TEXT
+        assert response.json()["content"] == _COMPOSER_TEXT
+        (stored,) = await self._stored(db, conversation)
+        assert stored.content == _COMPOSER_TEXT
+
+    async def test_sms_signature_follows_the_flattened_text(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, token = uc_client
+        conversation = await self._conversation(db, "7770096")
+
+        with self._twilio() as twilio:
+            response = await ac.post(
+                f"/api/v1/unifiedchat/conversations/{conversation.id}/messages/",
+                json={
+                    "content": _COMPOSER_MARKUP,
+                    "channel_type": "sms",
+                    "include_sender_name": True,
+                    "sender_name": "Jireh",
+                    "sender_role": "Recruiter",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 201, response.text
+        assert twilio.send_sms.await_args.kwargs["body"] == (
+            f"{_COMPOSER_TEXT}\n\nJireh\nRecruiter"
+        )
+        (stored,) = await self._stored(db, conversation)
+        assert stored.content == _COMPOSER_TEXT
+
+    async def test_mms_caption_is_sent_and_stored_as_text(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, token = uc_client
+        conversation = await self._conversation(db, "7770097")
+        uploaded = (
+            {
+                "attachment_id": "a1095",
+                "filename": "Terry_Webb.pdf",
+                "mime_type": "application/pdf",
+                "size": 8,
+                "s3_key": "clients/1/unifiedchat/sent/a1095/Terry_Webb.pdf",
+            },
+            "https://s3.example.com/presigned/a1095",
+        )
+
+        with (
+            self._twilio() as twilio,
+            patch(
+                "src.services.unifiedchat_service.sms.send.upload_outbound_mms_file",
+                return_value=uploaded,
+            ),
+        ):
+            response = await ac.post(
+                f"/api/v1/unifiedchat/conversations/{conversation.id}/messages/file",
+                files={"file": ("Terry_Webb.pdf", b"%PDF-1.4", "application/pdf")},
+                data={"caption": _COMPOSER_MARKUP, "channel_type": "sms"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 201, response.text
+        assert twilio.send_sms.await_args.kwargs["body"] == _COMPOSER_TEXT
+        (stored,) = await self._stored(db, conversation)
+        assert stored.content == _COMPOSER_TEXT
+        assert stored.content_type == ContentType.file
+
+    async def _send_through(
+        self, uc_client: tuple, db: AsyncSession, channel: str, usdot: str
+    ):
+        """Post the markup on ``channel`` and return what its send path was handed."""
+        ac, token = uc_client
+        conversation = await self._conversation(db, usdot)
+        sent = await _make_message(
+            db,
+            conversation_id=conversation.id,
+            inbox_id=conversation.inbox_id,
+            message_type=MessageType.outgoing,
+            channel_type=channel,
+        )
+        with patch(
+            f"src.api.v1.endpoints.uc_messages._create_{channel}_message",
+            new=AsyncMock(return_value=MessageRead.model_validate(sent)),
+        ) as send:
+            response = await ac.post(
+                f"/api/v1/unifiedchat/conversations/{conversation.id}/messages/",
+                json={"content": _COMPOSER_MARKUP, "channel_type": channel},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 201, response.text
+        body = send.await_args.args[3]
+        return body.content
+
+    async def test_telegram_is_sent_as_text(self, uc_client: tuple, db: AsyncSession):
+        content = await self._send_through(uc_client, db, "telegram", "7770098")
+        assert content == _COMPOSER_TEXT
+
+    async def test_email_keeps_its_markup(self, uc_client: tuple, db: AsyncSession):
+        content = await self._send_through(uc_client, db, "email", "7770099")
+        assert content == _COMPOSER_MARKUP
