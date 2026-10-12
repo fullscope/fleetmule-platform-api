@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.billing import UserBillingAccount
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_role import CarrierRole
@@ -822,6 +823,92 @@ class TestAdminCancelSubscription:
             )
         ).all()
         assert len(notes) == 1
+
+    async def test_cancel_without_refund_keeps_the_charge(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        """``refund: false`` cancels just as immediately but returns nothing."""
+        carrier = await _make_carrier(db, usdot="8880074")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        now = datetime.now(UTC)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[2].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_keep",
+            current_period_start=now - timedelta(days=10),
+            current_period_end=now + timedelta(days=20),
+        )
+        await sub.save(db)
+        # The same refundable charge the refund test cancels against.
+        await subscription_service.record_payment(
+            db,
+            user_id=test_user.id,
+            subscription_id=sub.id,
+            tier_id=tiers[2].id,
+            tier_name=tiers[2].name,
+            amount_cents=150_000,
+            status="paid",
+            stripe_invoice_id="in_keep",
+            stripe_payment_intent_id="pi_keep",
+            period_start=now - timedelta(days=10),
+            period_end=now + timedelta(days=20),
+            paid_at=now - timedelta(days=10),
+        )
+
+        fake = _FakeCancelStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"refund": False},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["refund_issued"] is False
+        assert body["refunded_cents"] == 0
+
+        # No refund reached Stripe, but the subscription was still canceled now.
+        assert fake.refund_calls == []
+        assert len(fake.cancel_calls) == 1
+        assert fake.cancel_calls[0]["at_period_end"] is False
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert str(refreshed.status) == "canceled"
+
+        payments = await subscription_service.list_payments(db, user_id=test_user.id)
+        assert [p.status for p in payments] == ["paid"]
+
+        # The owner hears about the cancellation, with no refund promised.
+        notes = (
+            await db.exec(
+                select(UserNotification).where(
+                    UserNotification.user_id == test_user.id,
+                    UserNotification.type == NotificationType.subscription_canceled,
+                )
+            )
+        ).all()
+        assert len(notes) == 1
+        assert "refund" not in notes[0].message
+
+        # The audit trail records that the admin chose not to refund.
+        entry = (
+            await db.exec(
+                select(AuditLog).where(
+                    AuditLog.action == "subscription.canceled",
+                    AuditLog.target_id == str(sub.id),
+                )
+            )
+        ).one()
+        assert entry.metadata_["refund_requested"] is False
 
     async def test_cancel_reopens_select_plan_onboarding_step(
         self,

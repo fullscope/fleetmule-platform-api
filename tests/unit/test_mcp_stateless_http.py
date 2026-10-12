@@ -28,10 +28,11 @@ import json
 from unittest import mock
 
 import httpx
+import httpx2
 import pytest
 from fastmcp import FastMCP
 from mcp.client.session import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 from src.mcp.session_binding import (
     InMemorySessionClientStore,
@@ -240,6 +241,40 @@ async def test_stateless_refuses_the_sse_stream_and_session_delete():
 # ---------------------------------------------------------------------------
 
 
+async def _run_reference_client(app):
+    """Run initialize/list/call through the protocol's own client.
+
+    Returns the listed tools, the call result and every ``mcp-session-id``
+    response header seen on the wire.
+    """
+    # mcp 2.x talks httpx2 and no longer hands back a ``get_session_id``
+    # callable, so the statelessness signal is read off the wire instead: a
+    # stateful server would answer ``initialize`` with an ``mcp-session-id``.
+    session_headers: list[str] = []
+
+    async def _record_session_header(response: httpx2.Response) -> None:
+        if "mcp-session-id" in response.headers:
+            session_headers.append(response.headers["mcp-session-id"])
+
+    http_client = httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app),
+        base_url=_IN_PROCESS_URL,
+        event_hooks={"response": [_record_session_header]},
+    )
+
+    async with app.router.lifespan_context(app):
+        async with http_client:
+            async with streamable_http_client(
+                f"{_IN_PROCESS_URL}/", http_client=http_client
+            ) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    result = await session.call_tool("echo", {"value": "hello"})
+
+    return listed, result, session_headers
+
+
 @pytest.mark.asyncio
 async def test_the_reference_client_completes_a_whole_session_without_one():
     """Everything above asserts on bytes this module assembles by hand.
@@ -253,30 +288,31 @@ async def test_the_reference_client_completes_a_whole_session_without_one():
     Driven over an in-process ASGI transport rather than a real socket, so
     there is no port to collide with and no server thread to race.
     """
-    app = _build_app(stateless=True)
-
-    def client_factory(headers=None, timeout=None, auth=None):
-        return httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url=_IN_PROCESS_URL,
-            headers=headers,
-            timeout=timeout,
-            auth=auth,
-        )
-
-    async with app.router.lifespan_context(app):
-        async with streamablehttp_client(
-            f"{_IN_PROCESS_URL}/", httpx_client_factory=client_factory
-        ) as (read, write, get_session_id):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                listed = await session.list_tools()
-                result = await session.call_tool("echo", {"value": "hello"})
-                session_id = get_session_id()
+    listed, result, session_headers = await _run_reference_client(
+        _build_app(stateless=True)
+    )
 
     assert [tool.name for tool in listed.tools] == ["echo"]
     assert result.content[0].text == "hello"
-    assert session_id is None
+    assert session_headers == []
+
+
+@pytest.mark.asyncio
+async def test_the_wire_level_session_check_fails_for_a_stateful_app():
+    """Negative control: the header-based assertion above is not vacuous.
+
+    The reference client reads statelessness off the wire now that mcp 2.x has
+    no ``get_session_id``. Pointing the same harness at a stateful app must
+    surface an ``mcp-session-id``; if it did not, ``session_headers == []``
+    would pass for any server and prove nothing.
+    """
+    listed, result, session_headers = await _run_reference_client(
+        _build_app(stateless=False)
+    )
+
+    assert [tool.name for tool in listed.tools] == ["echo"]
+    assert result.content[0].text == "hello"
+    assert session_headers, "stateful app should issue an mcp-session-id header"
 
 
 # ---------------------------------------------------------------------------

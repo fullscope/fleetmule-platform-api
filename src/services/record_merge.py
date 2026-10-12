@@ -42,7 +42,7 @@ async def archive_permission(db: AsyncSession, driver: Driver) -> str:
     if driver.status is None or driver.status in _HIRING_STAGES:
         return "hiring.manage"
     if driver.status == DriverStatus.archived:
-        if await driver_archive.filed_as(db, driver) == "candidate":
+        if await driver_archive.archived_from(db, driver) in _HIRING_STAGES:
             return "hiring.manage"
     return "drivers.delete"
 

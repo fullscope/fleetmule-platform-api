@@ -36,10 +36,12 @@ other caller resolving it is told what an unknown id is told.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import binascii
 import copy
+import email.policy
 import hashlib
 import json
 import mimetypes
@@ -47,10 +49,11 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.parser import BytesParser
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2
 import structlog
 from fastmcp.exceptions import ToolError
 from fastmcp.server.transforms import GetToolNext, Transform
@@ -721,6 +724,66 @@ def _form_value(value: Any) -> str | list[str]:
     return str(value)
 
 
+def _literal(text: str) -> Any:
+    """A file reference as fastmcp 4 stringified it (``str(dict)``), read back."""
+    stripped = text.lstrip()
+    if stripped[:1] in ("{", "["):
+        try:
+            return ast.literal_eval(stripped)
+        except (ValueError, SyntaxError):
+            return text
+    return text
+
+
+def _arguments_from_request(
+    request: httpx2.Request, route: _MultipartRoute
+) -> dict[str, Any] | None:
+    """The tool arguments the proxy put in ``request``, or ``None`` to leave it.
+
+    fastmcp 3 sent a JSON body. fastmcp 4 already encodes a multipart route as
+    ``multipart/form-data`` itself, with each non-string value written as
+    ``str(value)``: a file reference arrives as the text of a Python dict, a list
+    of dicts as the text of a list, a list of strings as repeated fields. Both
+    shapes are read back into ``{argument: value}`` here. A request that already
+    carries a real file part (``filename`` set) is left alone.
+    """
+    content_type = request.headers.get("content-type", "")
+    if content_type.startswith("application/json"):
+        try:
+            body = json.loads(request.content or b"null")
+        except ValueError:
+            return None
+        return body if isinstance(body, dict) else None
+    if not content_type.startswith("multipart/form-data"):
+        return None
+    header = b"Content-Type: " + content_type.encode() + bytes([13, 10, 13, 10])
+    message = BytesParser(policy=email.policy.HTTP).parsebytes(header + request.content)
+    if not message.is_multipart():
+        return None
+    texts: dict[str, list[str]] = {}
+    for part in message.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not isinstance(name, str):
+            return None
+        if part.get_filename() is not None:
+            return None
+        payload = part.get_payload(decode=True) or b""
+        texts.setdefault(name, []).append(payload.decode("utf-8", errors="replace"))
+    if not any(name in route.fields for name in texts):
+        return None
+    body: dict[str, Any] = {}
+    for name, values in texts.items():
+        kind = route.fields.get(name)
+        if kind is None:
+            body[name] = values if len(values) > 1 else values[0]
+        elif kind == "many":
+            items = [_literal(v) for v in values]
+            body[name] = items[0] if len(items) == 1 else items
+        else:
+            body[name] = _literal(values[0])
+    return body
+
+
 class FileBridge:
     """The multipart routes of one MCP server, and the hook that feeds them.
 
@@ -752,14 +815,14 @@ class FileBridge:
         server.add_transform(FileFieldSchema(by_tool))
         server.tool(create_upload_link, name=UPLOAD_TOOL_NAME, tags={UPLOAD_TOOL_TAG})
 
-    def _match(self, request: httpx.Request) -> _MultipartRoute | None:
+    def _match(self, request: httpx2.Request) -> _MultipartRoute | None:
         path = request.url.path
         for route in self._routes:
             if route.method == request.method and route.pattern.match(path):
                 return route
         return None
 
-    async def rewrite_multipart_request(self, request: httpx.Request) -> None:
+    async def rewrite_multipart_request(self, request: httpx2.Request) -> None:
         """httpx request hook: JSON body → the multipart form the route expects.
 
         Leaves every request it does not recognise untouched. Raises
@@ -769,13 +832,8 @@ class FileBridge:
         route = self._match(request)
         if route is None:
             return
-        if not request.headers.get("content-type", "").startswith("application/json"):
-            return
-        try:
-            body = json.loads(request.content or b"null")
-        except ValueError:
-            return
-        if not isinstance(body, dict):
+        body = _arguments_from_request(request, route)
+        if body is None:
             return
 
         from fleetmule_core.integrations.s3.s3_service import (  # noqa: PLC0415
@@ -826,11 +884,11 @@ class FileBridge:
             if redis is not None:
                 await redis.aclose()
 
-        encoded = httpx.Request(request.method, request.url, data=data, files=files)
+        encoded = httpx2.Request(request.method, request.url, data=data, files=files)
         content = encoded.read()
         request.headers["Content-Type"] = encoded.headers["Content-Type"]
         request.headers["Content-Length"] = str(len(content))
-        request.stream = httpx.ByteStream(content)
+        request.stream = httpx2.ByteStream(content)
         # ``content`` is cached on first read; keep it in step with the stream so
         # anything reading it later sees what was actually sent.
         request._content = content
@@ -838,7 +896,7 @@ class FileBridge:
             request.extensions = {**request.extensions, _EXTENSION_KEY: digests}
 
 
-async def release_consumed_uploads(response: httpx.Response) -> None:
+async def release_consumed_uploads(response: httpx2.Response) -> None:
     """httpx response hook: delete staged uploads a successful call consumed.
 
     Best effort: a failure here leaves the object for

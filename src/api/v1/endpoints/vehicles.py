@@ -19,8 +19,9 @@ from fleetmule_core.models.driver import (
 from fleetmule_core.services import fleet_service, vehicle_equipment_service
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
+    AnyVehicleDep,
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
@@ -33,9 +34,11 @@ from src.schemas.vehicle import (
     VehicleAssignmentRead,
     VehicleCreate,
     VehicleListItem,
+    VehicleMoveRead,
     VehicleRead,
     VehicleUpdate,
 )
+from src.services.driver_move import move_driver_to_vehicle
 from src.services.permit_document_types import permit_doc_types_for
 from src.utils.filenames import detect_content_type
 
@@ -434,6 +437,15 @@ async def _attach_equipment_types(
     response_model=FleetPage[VehicleListItem],
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
     operation_id="list_vehicles",
+    openapi_extra=agent_brief(
+        "Fleet list of tractors and trailers: status, current driver, permits ready, device types; filter by type, status, text, chains, notes. One unit: get_vehicle.",
+        params={
+            "type": "tractor (power unit) or trailer.",
+            "status": "active, inactive, maintenance or out_of_service.",
+            "archived_only": "true lists only archived units (the ones restore_vehicle can bring back); default false hides archived units.",
+            "size": "Page size, 1 to 100. Default 50.",
+        },
+    ),
 )
 # The docstring is this route's MCP tool description, so it stays true at every
 # pin: only the response fields, which are unconditional. Which filters reach
@@ -512,7 +524,37 @@ async def list_vehicles(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="create_vehicle",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Adds a tractor or trailer to the fleet. Sends nothing. Check list_vehicles for the unit number first. Assigning a driver is assign_driver_to_vehicle.",
+        params={
+            "unit_number": "The carrier's own unit number as painted on the truck or trailer, e.g. '104'. Unique per carrier.",
+            "type": "tractor (power unit) or trailer.",
+            "vin": "17-character vehicle identification number. Decode it with the VIN-decode tool to fill make, model and year.",
+            "make": "Manufacturer, e.g. Freightliner.",
+            "model": "Model name, e.g. Cascadia.",
+            "year": "Model year, four digits.",
+            "color": "Body colour.",
+            "body_class": "Body type as the VIN decoder reports it, e.g. 'Truck-Tractor'.",
+            "engine_type": "Engine description, e.g. 'Diesel'.",
+            "fuel_type": "Fuel, e.g. Diesel, CNG.",
+            "gvwr": "Gross vehicle weight rating as printed on the registration or door sticker, in pounds, e.g. '80000'.",
+            "unloaded_weight_lbs": "Empty (unladen) weight in pounds.",
+            "number_of_axles": "Number of axles on the unit.",
+            "odometer_miles": "Current odometer reading in miles. Use update_vehicle_odometer to log a reading with its date.",
+            "license_plate": "Plate number exactly as shown on the plate.",
+            "license_plate_state": "Two-letter code of the state that issued the plate, e.g. TX.",
+            "registration_expiry": "When the registration expires, ISO date or datetime (2027-03-31). Not the annual inspection.",
+            "inspection_expiry": "When the annual DOT inspection expires, ISO date or datetime (2027-03-31). Not the registration.",
+            "registered_address": "Address the vehicle is registered at, one line.",
+            "is_owned": "True if the carrier owns the unit; false if leased or owner-operator.",
+            "linked_trailer_id": "Id of the trailer this tractor pulls (a vehicle of type trailer); find it with list_vehicles.",
+            "has_chains": "True if the unit carries tire chains (winter-chain compliance).",
+            "chains_note": "Free text about the chains, e.g. where they are kept or how many sets.",
+            "notes": "Free-text notes about the unit.",
+            "status": "Operating status: active, inactive, maintenance or out_of_service. Archiving a unit is archive_vehicle, not a status.",
+        },
+    ),
 )
 async def create_vehicle(
     client: ClientDep,
@@ -564,6 +606,9 @@ async def create_vehicle(
     response_model=ChainsSummaryRead,
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
     operation_id="get_vehicle_chains_summary",
+    openapi_extra=agent_brief(
+        "Winter-chains overview: is it on for the carrier, season window, states open or required, units tagged vs untagged. Just enabled=false when off."
+    ),
 )
 async def get_chains_summary(
     client: ClientDep,
@@ -611,7 +656,15 @@ async def get_chains_summary(
     response_model=ChainsTagResult,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="set_vehicle_chains_tag",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Tags/untags up to 500 units as carrying winter chains; messages nobody (asking drivers: start_chains_outreach). Undo with has_chains=false. Needs chains on.",
+        params={
+            "vehicle_ids": "Ids of the units to change, 1 to 500; find them with list_vehicles. Archived units are skipped.",
+            "has_chains": "true marks the units as carrying chains, false clears the tag (and its note).",
+            "note": "Detail such as '4 sets, cab box', up to 255 characters. Kept only when tagging.",
+        },
+    ),
 )
 async def set_chains_tag(
     client: ClientDep,
@@ -657,6 +710,12 @@ async def set_chains_tag(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
     operation_id="get_vehicle",
+    openapi_extra=agent_brief(
+        "One unit in full: identity, registration, odometer, status, current primary driver, device types. Many units: list_vehicles; devices: list_vehicle_equipment.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles."
+        },
+    ),
 )
 async def get_vehicle_detail(
     vehicle: VehicleDep,
@@ -691,7 +750,39 @@ async def get_vehicle_detail(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="update_vehicle",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a vehicle's details (plate, VIN, registration, status, linked trailer). Not archiving (archive_vehicle) or driver assignment (assign_driver_to_vehicle).",
+        params={
+            "unit_number": "The carrier's own unit number as painted on the truck or trailer, e.g. '104'. Unique per carrier.",
+            "type": "tractor (power unit) or trailer.",
+            "vin": "17-character vehicle identification number. Decode it with the VIN-decode tool to fill make, model and year.",
+            "make": "Manufacturer, e.g. Freightliner.",
+            "model": "Model name, e.g. Cascadia.",
+            "year": "Model year, four digits.",
+            "color": "Body colour.",
+            "body_class": "Body type as the VIN decoder reports it, e.g. 'Truck-Tractor'.",
+            "engine_type": "Engine description, e.g. 'Diesel'.",
+            "fuel_type": "Fuel, e.g. Diesel, CNG.",
+            "gvwr": "Gross vehicle weight rating as printed on the registration or door sticker, in pounds, e.g. '80000'.",
+            "unloaded_weight_lbs": "Empty (unladen) weight in pounds.",
+            "number_of_axles": "Number of axles on the unit.",
+            "odometer_miles": "Current odometer reading in miles. Use update_vehicle_odometer to log a reading with its date.",
+            "license_plate": "Plate number exactly as shown on the plate.",
+            "license_plate_state": "Two-letter code of the state that issued the plate, e.g. TX.",
+            "registration_expiry": "When the registration expires, ISO date or datetime (2027-03-31). Not the annual inspection.",
+            "inspection_expiry": "When the annual DOT inspection expires, ISO date or datetime (2027-03-31). Not the registration.",
+            "registered_address": "Address the vehicle is registered at, one line.",
+            "is_owned": "True if the carrier owns the unit; false if leased or owner-operator.",
+            "linked_trailer_id": "Id of the trailer this tractor pulls (a vehicle of type trailer); find it with list_vehicles.",
+            "has_chains": "True if the unit carries tire chains (winter-chain compliance).",
+            "chains_note": "Free text about the chains, e.g. where they are kept or how many sets.",
+            "notes": "Free-text notes about the unit.",
+            "status": "Operating status: active, inactive, maintenance or out_of_service. Archiving a unit is archive_vehicle, not a status.",
+            "is_reviewed": "Whether a manager has reviewed the record; a person's call.",
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+        },
+    ),
 )
 async def update_vehicle(
     client: ClientDep,
@@ -766,7 +857,14 @@ async def update_vehicle(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="archive_vehicle",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Archives a vehicle (hidden, status inactive, binder share links revoked); restore_vehicle undoes it. Not a delete and not a sale record.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "reason": "Why the unit is being retired, in the user's words, e.g. 'sold' or 'totaled'. Optional; kept on the unit.",
+        },
+    ),
 )
 async def archive_vehicle(
     vehicle: VehicleDep,
@@ -791,7 +889,13 @@ async def archive_vehicle(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="restore_vehicle",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Un-archives a vehicle; its status stays inactive until update_vehicle changes it. Errors if the vehicle is not archived.",
+        params={
+            "vehicle_id": "Id of the ARCHIVED vehicle; find it with list_vehicles (archived_only=true)."
+        },
+    ),
 )
 async def restore_vehicle(
     client: ClientDep,
@@ -816,7 +920,14 @@ async def restore_vehicle(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="update_vehicle_odometer",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Overwrites a unit's odometer with a corrected value (may go down); no history entry. For a normal new reading use record_odometer_event.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "miles": "Corrected odometer reading in miles, whole number, 0 or more. Replaces the stored value, even if lower.",
+        },
+    ),
 )
 async def update_odometer(
     vehicle: VehicleDep,
@@ -844,6 +955,12 @@ async def update_odometer(
     response_model=list[VehicleAssignmentRead],
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
     operation_id="list_vehicle_assignments",
+    openapi_extra=agent_brief(
+        "Every driver assignment on one unit, active and ended, primary or co-driver, newest first, with driver names. Change them: assign_driver_to_vehicle.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles."
+        },
+    ),
 )
 async def list_assignments(
     vehicle: VehicleDep,
@@ -856,19 +973,45 @@ async def list_assignments(
 
 @router.post(
     "/{vehicle_id}/assign",
-    response_model=VehicleAssignmentRead,
+    response_model=VehicleMoveRead,
     dependencies=[Depends(require_carrier_permission("fleet.assign"))],
     operation_id="assign_driver_to_vehicle",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Puts a driver on a vehicle (primary/co-driver). replace_current=true moves the driver: ends the current assignment in one step. Sends nothing.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "driver_id": "Id of the driver being assigned (an active driver, not a candidate); find it with list_drivers.",
+            "role": "primary (main driver of the unit) or co_driver. Defaults to primary.",
+            "replace_current": "true to move the driver: ends their active assignment on any other unit (even an archived one) and creates this one in a single transaction. False (default) refuses while they are active elsewhere.",
+        },
+    ),
 )
 async def assign_driver(
     vehicle: VehicleDep,
     current_user: CurrentUser,
     db: AsyncSessionDep,
     data: VehicleAssignmentCreate,
+    replace_current: bool = Query(
+        False,
+        description=(
+            "Move the driver: end their active assignment(s) elsewhere and "
+            "assign here in one transaction. Ended rows come back in "
+            "ended_assignments."
+        ),
+    ),
 ):
-    """Assign a driver to a vehicle."""
+    """Assign a driver to a vehicle; optionally move them in one transaction."""
     try:
+        if replace_current:
+            row, ended = await move_driver_to_vehicle(
+                db,
+                actor=current_user,
+                vehicle=vehicle,
+                driver_id=data.driver_id,
+                role=data.role,
+            )
+            return VehicleMoveRead.model_validate({**row, "ended_assignments": ended})
         row = await fleet_service.assign_driver(
             db,
             actor=current_user,
@@ -876,7 +1019,7 @@ async def assign_driver(
             driver_id=data.driver_id,
             role=data.role,
         )
-        return VehicleAssignmentRead.model_validate(row)
+        return VehicleMoveRead.model_validate(row)
     except DomainNotFound as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except DomainValidationError as exc:
@@ -888,10 +1031,18 @@ async def assign_driver(
     response_model=VehicleAssignmentRead,
     dependencies=[Depends(require_carrier_permission("fleet.assign"))],
     operation_id="unassign_driver_from_vehicle",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Ends a driver's assignment to a vehicle (history kept). Doesn't terminate the driver or archive the unit. assign_driver_to_vehicle re-adds.",
+        params={
+            "vehicle_id": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
+            "driver_id": "Id of the driver whose assignment ends; find it with list_vehicle_assignments for this unit.",
+            "notes": "Why the assignment ended, in the user's words. Optional.",
+        },
+    ),
 )
 async def unassign_driver(
-    vehicle: VehicleDep,
+    vehicle: AnyVehicleDep,
     current_user: CurrentUser,
     db: AsyncSessionDep,
     data: UnassignDriver,
