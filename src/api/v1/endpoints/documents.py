@@ -260,8 +260,7 @@ async def _require_entity_of_carrier(
         found = entity_id == client_id
     else:
         model = {
-            EntityType.driver: Driver,
-            EntityType.candidate: Driver,  # candidates are driver rows
+            EntityType.driver: Driver,  # a candidate's documents included
             EntityType.vehicle: Vehicle,
             EntityType.inspection: FmcsaInspection,
         }[entity_type]

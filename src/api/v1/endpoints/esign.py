@@ -2659,8 +2659,7 @@ async def create_agreement(
         # 1. Resolve entity data (driver) for name enrichment and auto-fill
         driver: Driver | None = None
         if (
-            agreement_in.entity_type
-            in (EsignAgreementEntityType.driver, EsignAgreementEntityType.candidate)
+            agreement_in.entity_type == EsignAgreementEntityType.driver
             and agreement_in.entity_id > 0
         ):
             result = await db.exec(
@@ -4108,8 +4107,7 @@ async def create_package(
         # 2. Resolve driver entity for name enrichment and auto-fill
         driver = None
         if (
-            package_in.entity_type
-            in (EsignAgreementEntityType.driver, EsignAgreementEntityType.candidate)
+            package_in.entity_type == EsignAgreementEntityType.driver
             and package_in.entity_id > 0
         ):
             result = await db.exec(
