@@ -563,6 +563,29 @@ class TestPublicGetUniversalLanding:
         resp = await client.get("/api/v1/public/apply/start/disabled-token-1")
         assert resp.status_code == 403
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("left", ["archived", "deleted"])
+    async def test_landing_for_a_carrier_that_left_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        left: str,
+    ):
+        """ENG-1110: its link is still switched on, so the lookup says no."""
+        from datetime import UTC, datetime
+
+        now = datetime.now(UTC)
+        carrier = await _make_carrier(db, usdot="PUB100003")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "gone-carrier-token"
+        carrier.deleted_at = now
+        carrier.archived_at = now if left == "archived" else None
+        await carrier.save(db)
+
+        resp = await client.get("/api/v1/public/apply/start/gone-carrier-token")
+
+        assert resp.status_code == 404
+
 
 # ---------------------------------------------------------------------------
 # Public endpoints: POST /public/apply/start/{carrier_token} — retired

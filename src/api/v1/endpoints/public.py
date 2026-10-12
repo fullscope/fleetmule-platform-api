@@ -191,12 +191,17 @@ class ConsentType(StrEnum):
 
 
 async def _get_carrier_by_public_token(db: AsyncSession, carrier_token: str) -> Carrier:
-    """Look up a carrier by its public_application_token.
+    """Look up a live carrier by its public_application_token.
 
-    Raises 404 if not found, 403 if the link is disabled.
+    Raises 404 if not found, 403 if the link is disabled. A carrier that was
+    archived or deleted is not found: leaving the platform does not switch
+    its link off, so the lookup has to.
     """
     result = await db.exec(
-        select(Carrier).where(Carrier.public_application_token == carrier_token)
+        select(Carrier).where(
+            Carrier.public_application_token == carrier_token,
+            Carrier.deleted_at.is_(None),
+        )
     )
     carrier = result.one_or_none()
     if not carrier:
