@@ -185,3 +185,40 @@ class TestTheCopyGoesToAnEmailAddress:
             )
 
         assert response.status_code == 200, response.text
+
+
+class TestAWithdrawnConsentRequestIsClosed:
+    """ENG-1114: withdrawing has to stop the link, not only relabel it."""
+
+    @pytest.mark.parametrize(
+        ("method", "suffix", "kwargs"),
+        [
+            ("get", "", {}),
+            ("get", "/values", {}),
+            ("patch", "", {"json": _SIGNED}),
+        ],
+        ids=["GET consents", "GET values", "PATCH consents"],
+    )
+    async def test_the_link_answers_410_and_nothing_is_signed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        method: str,
+        suffix: str,
+        kwargs: dict,
+    ):
+        driver = await _candidate(db, usdot="7710007")
+        driver.application_consent_status = ApplicationConsentStatus.withdrawn
+        await driver.save(db)
+
+        with patch(_NOTIFY, new_callable=AsyncMock) as notify:
+            response = await client.request(method, _url(driver) + suffix, **kwargs)
+
+        assert response.status_code == 410, response.text
+        assert "withdrawn" in response.json()["detail"]
+        notify.assert_not_awaited()
+        await db.refresh(driver)
+        assert driver.application_consent_status == ApplicationConsentStatus.withdrawn
+        app = await driver.get_application(db)
+        assert app.fcra_consent is not True
+        assert app.signature_name is None

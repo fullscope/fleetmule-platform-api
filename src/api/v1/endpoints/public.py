@@ -683,6 +683,22 @@ def _consents_are_signed(app) -> bool:
     )
 
 
+def _require_consent_request_standing(driver: Driver) -> None:
+    """410 once the carrier has withdrawn the consent request.
+
+    Withdrawing set a status nothing here read: the link still opened, and
+    signing it set the consents back to submitted. It stays closed until the
+    carrier sends the request again, which is what re-opens it.
+    """
+    if driver.application_consent_status == ApplicationConsentStatus.withdrawn:
+        raise HTTPException(
+            status_code=410,
+            detail=(
+                "This consent request has been withdrawn. Please contact the carrier."
+            ),
+        )
+
+
 @router.get("/apply/{token}/consents")
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_consent_info(
@@ -708,6 +724,7 @@ async def get_consent_info(
 
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
+    _require_consent_request_standing(driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -748,6 +765,7 @@ async def get_consent_values(
 
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
+    _require_consent_request_standing(driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -832,6 +850,7 @@ async def patch_consents(
 
     if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
+    _require_consent_request_standing(driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
