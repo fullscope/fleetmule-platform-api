@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import or_, select
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, CarrierScope, ClientDep, CurrentUser
 from src.schemas.search import ActionItem, SearchResponse, SearchResultItem
 
@@ -443,7 +444,18 @@ async def _get_matching_actions(
     return matches
 
 
-@router.get("/", response_model=SearchResponse, operation_id="search_carrier")
+@router.get(
+    "/",
+    response_model=SearchResponse,
+    operation_id="search_carrier",
+    openapi_extra=agent_brief(
+        "Finds drivers and vehicles by name, phone, email, CDL, unit, VIN, plate or notes; archived too. Full lists: list_drivers, list_vehicles.",
+        params={
+            "type": "Search only 'driver' or only 'vehicle'; omit to search both.",
+            "limit": "Max results per type (drivers, vehicles), 1-50, default 20.",
+        },
+    ),
+)
 async def search_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,

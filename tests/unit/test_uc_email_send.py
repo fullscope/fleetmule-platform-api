@@ -10,6 +10,8 @@ from __future__ import annotations
 import base64
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+from fastapi import HTTPException
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_message import UcMessage
@@ -17,6 +19,10 @@ from fleetmule_core.models.uc_message import UcMessage
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.email import send as send_module
 from src.services.unifiedchat_service.email.send import SendEmailService
+from src.services.unifiedchat_service.email_oauth import (
+    EmailOAuthError,
+    EmailOAuthReconnectRequired,
+)
 
 
 def make_conversation(additional_attributes: dict | None = None) -> MagicMock:
@@ -237,3 +243,85 @@ class TestOutboundAttachmentPersistence:
         assert len(stored) == 1
         assert stored[0]["s3_key"].endswith("/doc.pdf")
         assert stored[0]["attachment_id"]
+
+
+class TestDeadMailboxGrant:
+    """A mailbox whose OAuth grant is gone fails every send until it is
+    reconnected, so it is reported as that — not as "Failed to send email",
+    which is all a carrier saw on its failed insurance notices (ENG-1013)."""
+
+    @staticmethod
+    def _failing_service(exc: Exception, email: str | None) -> SendEmailService:
+        svc = _service()
+        svc.transport_inbox.email = email
+        svc._dispatch_send = AsyncMock(side_effect=exc)  # type: ignore[method-assign]
+        return svc
+
+    @staticmethod
+    def _contact():
+        contact = MagicMock()
+        contact.email = "agent@insurer.com"
+        return patch.object(
+            UcContact, "find", new_callable=AsyncMock, return_value=contact
+        )
+
+    async def test_text_send_names_the_mailbox_to_reconnect(self):
+        svc = self._failing_service(
+            EmailOAuthReconnectRequired(
+                "Mail provider rejected the token request (400) — invalid_grant"
+            ),
+            email="dispatch@carrier.com",
+        )
+
+        with self._contact(), pytest.raises(HTTPException) as caught:
+            await svc.send_text(content="hello", sender_id=7)
+
+        assert caught.value.status_code == 502
+        assert caught.value.detail.startswith(
+            "The dispatch@carrier.com mailbox needs to be reconnected"
+        )
+        assert "Settings → Inbox" in caught.value.detail
+
+    async def test_file_send_names_the_mailbox_to_reconnect(self):
+        svc = self._failing_service(
+            EmailOAuthReconnectRequired("no refresh token"),
+            email="dispatch@carrier.com",
+        )
+        upload = MagicMock(
+            read=AsyncMock(return_value=b"data"),
+            content_type="application/pdf",
+            filename="doc.pdf",
+        )
+
+        with self._contact(), pytest.raises(HTTPException) as caught:
+            await svc.send_files(files=[upload], caption="", sender_id=7)
+
+        assert caught.value.status_code == 502
+        assert "needs to be reconnected" in caught.value.detail
+
+    async def test_mailbox_without_an_address_is_still_named(self):
+        svc = self._failing_service(
+            EmailOAuthReconnectRequired("invalid_grant"), email=None
+        )
+
+        with self._contact(), pytest.raises(HTTPException) as caught:
+            await svc.send_text(content="hello", sender_id=7)
+
+        assert caught.value.detail.startswith("This mailbox needs to be reconnected")
+
+    async def test_other_oauth_failures_stay_generic(self):
+        """``invalid_client`` is this environment's OAuth app, not the
+        carrier's mailbox — telling them to reconnect would send them in
+        circles."""
+        svc = self._failing_service(
+            EmailOAuthError(
+                "Mail provider rejected the token request (401) — invalid_client"
+            ),
+            email="dispatch@carrier.com",
+        )
+
+        with self._contact(), pytest.raises(HTTPException) as caught:
+            await svc.send_text(content="hello", sender_id=7)
+
+        assert caught.value.status_code == 502
+        assert caught.value.detail == "Failed to send email"

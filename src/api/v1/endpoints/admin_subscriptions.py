@@ -14,7 +14,8 @@ Mounted at:
 - ``PUT  /api/v1/admin/subscription/clients/{user_id}/custom-price`` — set custom price
   (both PUTs above apply the price to a live subscription immediately — see
   ``set_client_config``)
-- ``POST /api/v1/admin/subscription/clients/{user_id}/cancel``       — cancel + refund
+- ``POST /api/v1/admin/subscription/clients/{user_id}/cancel``       — cancel now,
+  with or without a prorated refund
 - ``GET  /api/v1/admin/subscription/payments``                       — payment history
 
 Requires the ``super_admin`` system role; hidden from the MCP surface.
@@ -25,7 +26,7 @@ from math import ceil
 from typing import Any, Literal
 
 import structlog
-from fastapi import APIRouter, HTTPException, Path, Query, status
+from fastapi import APIRouter, Body, HTTPException, Path, Query, status
 from fleetmule_core.integrations.stripe import get_stripe_service
 from fleetmule_core.models.billing import UserBillingAccount
 from fleetmule_core.models.carrier import Carrier
@@ -50,6 +51,7 @@ from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, SuperAdminUser
 from src.schemas.subscription import (
+    AdminCancelSubscriptionRequest,
     AdminCancelSubscriptionResult,
     AdminClientSubscriptionPage,
     AdminClientSubscriptionRead,
@@ -572,7 +574,7 @@ async def _cancel_for_cleared_custom_price(
     The client can't be left billed on a price that no longer exists, so the
     subscription is cancelled immediately, the unused part of the current period
     is refunded to their card, and they're notified to pick a new plan (the
-    ``select_plan`` onboarding step re-opens inside ``cancel_and_refund``).
+    ``select_plan`` onboarding step re-opens inside ``cancel_immediately``).
     Returns the refunded amount in cents.  Raises on Stripe failure so the whole
     save aborts with nothing half-applied.
     """
@@ -582,7 +584,7 @@ async def _cancel_for_cleared_custom_price(
             detail="Stripe is not configured",
         )
     try:
-        result = await subscription_billing.cancel_and_refund(db, sub)
+        result = await subscription_billing.cancel_immediately(db, sub, refund=True)
     except Exception as exc:  # noqa: BLE001
         log.exception("config_custom_cancel_failed", target_user_id=user_id)
         raise HTTPException(
@@ -1095,7 +1097,7 @@ async def set_client_custom_price(
 
 
 # ---------------------------------------------------------------------------
-# Cancel a client's subscription (immediate + prorated card refund)
+# Cancel a client's subscription (immediate, optional prorated card refund)
 # ---------------------------------------------------------------------------
 @router.post(
     "/subscription/clients/{user_id}/cancel",
@@ -1105,13 +1107,17 @@ async def cancel_client_subscription(
     db: AsyncSessionDep,
     current_user: SuperAdminUser,
     user_id: int = Path(...),
+    body: AdminCancelSubscriptionRequest | None = Body(default=None),
 ) -> Any:
-    """Cancel a client's subscription now and refund the unused period to the card.
+    """Cancel a client's subscription now, refunding the unused period or not.
 
     Super-admin only.  Cancels the Stripe subscription immediately (no further
-    invoices), refunds the prorated remaining portion of the current period to
-    the owner's card, and records the refund in payment history.
+    invoices).  With ``refund`` (the default, and what a body-less request
+    gets) the prorated remaining portion of the current period goes back to the
+    owner's card and is recorded in payment history; with ``refund: false``
+    nothing is refunded.
     """
+    refund = body.refund if body is not None else True
     sub = await subscription_service.get_subscription(db, user_id)
     if sub is None or not sub.stripe_subscription_id:
         raise HTTPException(status_code=404, detail="No subscription to cancel")
@@ -1129,7 +1135,7 @@ async def cancel_client_subscription(
         )
 
     try:
-        result = await subscription_billing.cancel_and_refund(db, sub)
+        result = await subscription_billing.cancel_immediately(db, sub, refund=refund)
     except Exception as exc:  # noqa: BLE001
         log.exception("admin_subscription_cancel_failed", target_user_id=user_id)
         raise HTTPException(
@@ -1145,6 +1151,7 @@ async def cancel_client_subscription(
         target_id=sub.id,
         metadata={
             "user_id": user_id,
+            "refund_requested": refund,
             "refunded_cents": result["refunded_cents"],
             "refund_issued": result["refund_issued"],
         },
@@ -1172,6 +1179,7 @@ async def cancel_client_subscription(
         "admin_subscription_canceled",
         user_id=current_user.id,
         target_user_id=user_id,
+        refund_requested=refund,
         refunded_cents=result["refunded_cents"],
     )
     return AdminCancelSubscriptionResult(

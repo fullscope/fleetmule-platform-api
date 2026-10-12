@@ -48,6 +48,8 @@ def _build_settings_stub(
     s.OPENAI_API_KEY = _maybe_secret(openai_api_key)
     s.ANTHROPIC_API_KEY = _maybe_secret(anthropic_api_key)
     s.DEEPSEEK_API_KEY = _maybe_secret(deepseek_api_key)
+    s.CHAT_PER_MODEL_RETRIES = 3
+    s.CHAT_RETRY_BACKOFF_MS = 200.0
     s.LOGFIRE_ENABLED = logfire_enabled
     s.LOGFIRE_TOKEN = _maybe_secret(logfire_token)
     s.LOGFIRE_INCLUDE_CONTENT = logfire_include_content
@@ -317,3 +319,32 @@ class TestConfigureAgentsLogfire:
         assert kwargs is not None
         assert kwargs["logfire_enabled"] is True
         assert kwargs["logfire_service_name"] == "custom-name"
+
+
+# ── Tests: same-leg retries belong to the agents package (CS-17) ─────────────
+
+
+class TestLegRetries:
+    """CHAT_PER_MODEL_RETRIES counts attempts; the agents config counts retries."""
+
+    def test_the_chat_retry_settings_reach_the_agents_config(self):
+        kwargs = _run_configure(_build_settings_stub())
+        assert kwargs is not None
+        assert kwargs["model_leg_retries"] == 2
+        assert kwargs["model_lone_leg_retries"] == 2
+        assert kwargs["model_leg_retry_backoff_seconds"] == 0.2
+
+    def test_the_json_config_wins(self):
+        kwargs = _run_configure(
+            _build_settings_stub(
+                agents_config={
+                    "google_api_key": "json-key",
+                    "model_leg_retries": 0,
+                    "model_leg_retry_backoff_seconds": 1.5,
+                }
+            )
+        )
+        assert kwargs is not None
+        assert kwargs["model_leg_retries"] == 0
+        assert kwargs["model_leg_retry_backoff_seconds"] == 1.5
+        assert kwargs["model_lone_leg_retries"] == 2

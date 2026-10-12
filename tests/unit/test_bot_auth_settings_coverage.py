@@ -581,9 +581,7 @@ class TestDetectOverlayFieldsWithFieldHints:
             checkboxes={},
             signatures={},
         )
-        mock_result.usage = MagicMock(
-            return_value=MagicMock(input_tokens=1, output_tokens=1)
-        )
+        mock_result.usage = MagicMock(input_tokens=1, output_tokens=1)
         mock_agent = AsyncMock()
         mock_agent.run = AsyncMock(
             side_effect=lambda parts: (captured_call_args.append(parts), mock_result)[1]

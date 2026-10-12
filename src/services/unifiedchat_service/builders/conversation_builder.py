@@ -29,9 +29,15 @@ class ConversationBuilder:
         status: str = ConversationStatus.pending,
         identifier: str | None = None,
         additional_attributes: dict | None = None,
+        reuse_archived: bool = False,
     ) -> tuple[UcConversation, bool]:
-        """Return (conversation, created) tuple."""
-        existing = await self._find_existing(identifier)
+        """Return (conversation, created) tuple.
+
+        ``reuse_archived`` also reuses an archived conversation, so a sender
+        whose mail is filed away lands in one archived thread rather than a new
+        one per email.
+        """
+        existing = await self._find_existing(identifier, reuse_archived)
         if existing:
             return existing, False
 
@@ -54,7 +60,9 @@ class ConversationBuilder:
         )
         return conversation, True
 
-    async def _find_existing(self, identifier: str | None) -> UcConversation | None:
+    async def _find_existing(
+        self, identifier: str | None, reuse_archived: bool = False
+    ) -> UcConversation | None:
         # If identifier is provided (e.g. call_sid or group chat_id),
         # look up by that — intentionally not scoped to contact_id so
         # that group conversations are shared across all members.
@@ -77,18 +85,19 @@ class ConversationBuilder:
             return result.first()
 
         # Reuse open/pending conversation for this contact+inbox
-        result = await self.db.exec(
-            select(UcConversation).where(
-                UcConversation.inbox_id == self.inbox_id,
-                UcConversation.contact_id == self.contact_id,
-                UcConversation.status.in_(
-                    [
-                        ConversationStatus.open,
-                        ConversationStatus.pending,
-                    ]
-                ),
-            )
+        statuses = [ConversationStatus.open, ConversationStatus.pending]
+        query = select(UcConversation).where(
+            UcConversation.inbox_id == self.inbox_id,
+            UcConversation.contact_id == self.contact_id,
         )
+        if reuse_archived:
+            # Prefer a live thread, then the most recent archived one.
+            statuses.append(ConversationStatus.archived)
+            query = query.order_by(
+                UcConversation.status == ConversationStatus.archived,
+                UcConversation.id.desc(),
+            )
+        result = await self.db.exec(query.where(UcConversation.status.in_(statuses)))
         return result.first()
 
     async def _next_display_id(self) -> int:

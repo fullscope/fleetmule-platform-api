@@ -31,26 +31,26 @@ into the logs.
 
 from __future__ import annotations
 
-import asyncio
 import re
 from datetime import date
 
 import structlog
 from fleetmule_core.models.autopilot import MessageCategory
 from fleetmule_core.services.autopilot import taxonomy
+from fleetmule_core.services.llm_errors import unwrap_fallback_error
+from fleetmule_core.services.llm_models import profile_model
+from fleetmule_core.services.usage.llm_usage import (
+    LlmUsage,
+    llm_usage_from_result,
+)
 from fleetmule_core.settings import get_settings
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.usage import UsageLimits
 
 logger = structlog.get_logger(__name__)
 
 CLASSIFIER_MODEL_SPEC = "gemini-2.5-flash"
-
-_GEMINI_MAX_RETRIES = 2
-_GEMINI_BACKOFF_BASE = 3
 
 # One request: no tools, no follow-up turn. Classification is a read.
 _MAX_AGENT_REQUESTS = 1
@@ -71,6 +71,8 @@ class ClassificationError(RuntimeError):
 
 def _sanitize_model_error(exc: Exception) -> str:
     """Short, log-safe description of a model error (status + brief message)."""
+    # A chain whose every leg failed raises a group; read the leg, not the group.
+    exc = unwrap_fallback_error(exc)
     parts: list[str] = []
     status = getattr(exc, "status_code", None)
     if status is not None:
@@ -563,9 +565,8 @@ def _get_agent() -> Agent[None, MessageTriageOutput]:
     s = get_settings()
     if not s.GOOGLE_API_KEY:
         raise RuntimeError("APP_GOOGLE_API_KEY must be set to use Google AI agents")
-    provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
     _agent_singleton = Agent(
-        GoogleModel(CLASSIFIER_MODEL_SPEC, provider=provider),
+        profile_model("classifier", provider_keys={"google_api_key": s.GOOGLE_API_KEY}),
         output_type=MessageTriageOutput,
         system_prompt=_SYSTEM_PROMPT,
     )
@@ -663,52 +664,37 @@ def _format_prompt(
     return "\n\n".join(parts)
 
 
-async def _run_with_retry(agent: Agent, prompt: str):
-    """Run the classifier with backoff on Gemini 429s.
+async def _run_classifier(agent: Agent, prompt: str):
+    """Run the classifier once; wrap any failure in a sanitized error.
 
-    Mirrors the retry policy in ``conversation/analysis.py``: retry on
-    RESOURCE_EXHAUSTED, wrap anything else in a sanitized error with the chain
-    broken so the echoed request body never reaches the logs.
+    No whole-run retry: each model leg already retries a 429 (honouring
+    ``Retry-After``) through its retrying HTTP client. The chain is broken so
+    the echoed request body never reaches the logs.
     """
-    last_exc: Exception | None = None
-    for attempt in range(_GEMINI_MAX_RETRIES):
-        try:
-            return await agent.run(
-                prompt,
-                usage_limits=UsageLimits(request_limit=_MAX_AGENT_REQUESTS),
-            )
-        except Exception as exc:
-            last_exc = exc
-            exc_str = str(exc)
-            is_rate_limit = "429" in exc_str and "RESOURCE_EXHAUSTED" in exc_str
-            is_last_attempt = attempt >= _GEMINI_MAX_RETRIES - 1
-            if is_rate_limit and not is_last_attempt:
-                delay = _GEMINI_BACKOFF_BASE * (2**attempt)
-                logger.warning(
-                    "autopilot_classify_rate_limited_retrying",
-                    attempt=attempt + 1,
-                    delay_seconds=delay,
-                )
-                await asyncio.sleep(delay)
-                continue
-            raise ClassificationError(_sanitize_model_error(exc)) from None
-    raise ClassificationError(_sanitize_model_error(last_exc)) from None  # type: ignore[arg-type]
+    try:
+        return await agent.run(
+            prompt,
+            usage_limits=UsageLimits(request_limit=_MAX_AGENT_REQUESTS),
+        )
+    except Exception as exc:
+        raise ClassificationError(_sanitize_model_error(exc)) from None
 
 
 def _extract_usage(result) -> dict:
-    """Pull the token-usage dict off an agent result (never raises)."""
-    input_tokens = 0
-    output_tokens = 0
+    """Pull the LLM usage dict (tokens, framework cost, answering model) off an
+    agent result (never raises)."""
     try:
-        usage = result.usage()
-        input_tokens = getattr(usage, "input_tokens", 0) or 0
-        output_tokens = getattr(usage, "output_tokens", 0) or 0
+        usage = llm_usage_from_result(result, CLASSIFIER_MODEL_SPEC)
     except Exception:
         logger.warning("autopilot_classify_usage_extract_failed", exc_info=True)
+        usage = LlmUsage(0, 0, CLASSIFIER_MODEL_SPEC, cost=None)
     return {
-        "input_tokens": int(input_tokens),
-        "output_tokens": int(output_tokens),
-        "model_spec": CLASSIFIER_MODEL_SPEC,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        # The leg that answered, not the profile's primary.
+        "model_spec": usage.model_spec,
+        # Priced by the framework; None when any response was unpriced.
+        "cost_usd": usage.cost,
     }
 
 
@@ -770,7 +756,8 @@ async def classify_message(
     """Classify one message and extract its structured fields.
 
     Returns ``(verdict, usage)`` where usage is
-    ``{"input_tokens": int, "output_tokens": int, "model_spec": str}``.
+    ``{"input_tokens": int, "output_tokens": int, "model_spec": str,
+    "cost_usd": Decimal | None}``.
 
     Raises ``ClassificationError`` when the model call fails after retries. The
     caller decides whether that is worth a Celery retry — for triage it is, but
@@ -792,6 +779,7 @@ async def classify_message(
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "model_spec": CLASSIFIER_MODEL_SPEC,
+                "cost_usd": None,
             },
         )
 
@@ -809,5 +797,5 @@ async def classify_message(
         known_subtypes=known_subtypes or [],
         today=today or date.today(),
     )
-    result = await _run_with_retry(agent, prompt)
+    result = await _run_classifier(agent, prompt)
     return _sanitize(result.output), _extract_usage(result)

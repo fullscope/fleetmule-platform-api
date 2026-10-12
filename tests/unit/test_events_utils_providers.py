@@ -4,7 +4,6 @@ Covers:
 - events/listeners/__init__.py  (register_listeners)
 - events/listeners/uc_realtime_listener.py  (on_realtime_event)
 - utils/logging.py  (get_debug_logger — non-data-URL branch)
-- utils/extractors  (decode_data_url raw base64 branch)
 - services/unifiedchat_service/providers/__init__.py  (singleton factories)
 """
 
@@ -19,7 +18,6 @@ from src.events.dispatcher import UcEventContext, UcEventDispatcher
 from src.events.listeners import register_listeners
 from src.events.listeners.uc_realtime_listener import on_realtime_event
 from src.events.types import UcEventType
-from src.utils.extractors import decode_data_url
 from src.utils.logging import get_debug_logger
 
 # ---------------------------------------------------------------------------
@@ -128,29 +126,6 @@ class TestGetDebugLogger:
         with patch.object(structlog, "get_logger", wraps=structlog.get_logger) as spy:
             get_debug_logger()
             spy.assert_called_once_with(settings.LOG_DEBUG_LOGGER_NAME)
-
-
-# ---------------------------------------------------------------------------
-# decode_data_url — raw base64 (non-data-URL) branch
-# ---------------------------------------------------------------------------
-
-
-class TestDecodeDataUrlRawBase64:
-    def test_raw_base64_string_decodes_correctly(self):
-        raw = base64.b64encode(b"hello world").decode()
-        result = decode_data_url(raw)
-        assert result == b"hello world"
-
-    def test_raw_base64_with_binary_data(self):
-        original = bytes(range(256))
-        raw = base64.b64encode(original).decode()
-        result = decode_data_url(raw)
-        assert result == original
-
-    def test_raw_base64_empty_bytes(self):
-        raw = base64.b64encode(b"").decode()
-        result = decode_data_url(raw)
-        assert result == b""
 
 
 # ---------------------------------------------------------------------------

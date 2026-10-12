@@ -14,13 +14,16 @@ dependencies = [
     "boto3>=1.42.53",
     "cryptography>=46.0.7",
     "fastapi[standard]>=0.129.0",
-    "fastmcp>=2.0",
+    "fastmcp>=4.0,<5",
     "httpx>=0.28.1",
     "itsdangerous>=2.2.0",
     "pillow>=12.1.1",
     "python-dateutil>=2.9.0",
     "pwdlib[argon2]>=0.3.0",
-    "pydantic-ai-slim[google]>=1.62.0",
+    "pydantic-ai-slim[google]>=2.54.0,<3",
+    "google-genai>=2.25",
+    "genai-prices>=0.1.9",
+    "logfire[celery]>=5.1,<6",
     "pydantic-settings>=2.13.0",
     "pyjwt>=2.12.0",
     "mammoth>=1.8.0",
@@ -79,8 +82,8 @@ override-dependencies = ["fleetmule-core"]
 # For local development against unreleased sibling-package changes, swap to
 #     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
-fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.38.14" }
-fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.83.0" }
+fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v1.0.0" }
+fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v1.0.0" }
 
 [tool.ruff]
 line-length = 88
@@ -120,11 +123,26 @@ filterwarnings = [
     # Suppress InsecureKeyLengthWarning from create_access_token which uses production settings
     "ignore:.*The HMAC key.*",
     "ignore::sqlalchemy.exc.SAWarning",
-    # SQLModel emits false-positive DeprecationWarning on every session.execute()
-    # even for column selects, aggregates, DML, FOR UPDATE.  All real model selects
-    # have already been migrated to session.exec(); remaining execute() calls are
-    # legitimate.  Suppress all DeprecationWarning to eliminate the noise.
-    "ignore::DeprecationWarning",
+    # PAI-A10: the former blanket "ignore::DeprecationWarning" is narrowed to the
+    # warnings that actually occur in this suite (measured by running it without
+    # the blanket; every other DeprecationWarning is now reported, and those from
+    # pydantic_ai fail via the gate below). DeprecationWarnings are attributed to
+    # the *caller's* module, so a module filter cannot target these; match on the
+    # message instead:
+    #  1. SQLModel emits a false-positive DeprecationWarning on every
+    #     session.execute() (also via fastapi_pagination.ext.sqlalchemy) even for
+    #     column selects, aggregates, DML, FOR UPDATE. Remaining execute() calls
+    #     are legitimate.
+    #  (starlette's HTTP_* constant renames are StarletteDeprecationWarning, a
+    #  UserWarning, so they were never covered by the old blanket and still only warn.)
+    'ignore:(?s).*You probably want to use `session\.exec\(\)`.*:DeprecationWarning',
+    # PAI-A10 deprecation gate. Pytest applies the LAST matching filter, so these
+    # must stay AFTER any broad ignore. PydanticAIDeprecationWarning is a
+    # UserWarning subclass (not DeprecationWarning) and is the real gate.
+    # PytestConfigWarning makes a broken filter (e.g. category import failure) fail loudly.
+    "error::pytest.PytestConfigWarning",
+    "error::pydantic_ai._warnings.PydanticAIDeprecationWarning",
+    "error::DeprecationWarning:pydantic_ai",
 ]
 
 [tool.pyright]

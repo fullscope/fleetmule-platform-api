@@ -27,7 +27,7 @@ from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.services import claim_matter_service
 from sqlmodel import select
 
-from src.api.agent_action import NO_SIDE_EFFECT, agent_action
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.incident import (
@@ -217,6 +217,9 @@ async def _recompute_claim_coverage(db: AsyncSessionDep, claim: IncidentClaim) -
     response_model=list[MatterTemplateRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="list_claim_matter_types",
+    openapi_extra=agent_brief(
+        "Lists the predefined case-matter types and the workflow steps each one seeds. Use it to pick matter_type when opening a claim with create_incident_claim.",
+    ),
 )
 async def list_claim_matter_types(client: ClientDep) -> Any:
     """The predefined case matter types and the workflow each one suggests.
@@ -250,6 +253,13 @@ async def list_claim_matter_types(client: ClientDep) -> Any:
     response_model=ClaimPipelineRead,
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="get_claim_pipeline",
+    openapi_extra=agent_brief(
+        "A claim's whole file in one read: stage, workflow plan, timeline, contacts and estimates. For AI advice on it use analyze_claim_pipeline.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+        },
+    ),
 )
 async def get_claim_pipeline(
     incident_id: int,
@@ -302,7 +312,23 @@ async def get_claim_pipeline(
     response_model=IncidentClaimRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_claim_pipeline",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a claim: title, liability, handling, deductible, settlement, workflow plan or current step (a step move logs an event). Messages no one.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+            "claim_type": "The matter's title, free text (max 200). Renaming does not change matter_type.",
+            "matter_type": "Re-label the kind of matter: auto_liability, cargo_damage, physical_damage, criminal_charges, driver_injury or insurance_claim.",
+            "stage": "Legacy: jumps to the first workflow step of this stage kind (intake, investigation, assessment, adjuster_engagement, legal_counsel, estimating, medical, repair, court_proceedings, negotiation, resolution, closed). Prefer current_step_id.",
+            "current_step_id": "Id of the workflow step the claim is at now (an id from stage_plan in get_claim_pipeline). Moving it logs a stage_advanced or stage_reverted event.",
+            "stage_plan": "The whole workflow as a list of steps {id, stage, label, state: pending|done|skipped|not_applicable, custom}. Sent whole: it REPLACES the plan, so copy the current plan and change only what you mean to.",
+            "liability": "Who is at fault: our_fault, other_fault, disputed or unknown.",
+            "handling": "Who is handling it: in_house, insurance or legal.",
+            "deductible_amount": "Deductible in US dollars, e.g. 1000.00.",
+            "settlement_amount": "Agreed settlement in US dollars, e.g. 8500.00.",
+        },
+    ),
 )
 async def update_claim_pipeline(
     incident_id: int,
@@ -499,6 +525,13 @@ _STAGE_ORDER = [s.value for s in ClaimStage]
     response_model=list[ClaimEventRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="list_claim_events",
+    openapi_extra=agent_brief(
+        "A claim's timeline, newest first: calls, emails, documents, payments, estimates, stage moves, notes, with files. Incident-wide: list_incident_activity.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+        },
+    ),
 )
 async def list_claim_events(
     incident_id: int,
@@ -526,7 +559,19 @@ async def list_claim_events(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_claim_event",
-    openapi_extra=agent_action("add_note"),
+    openapi_extra=agent_action(
+        "add_note",
+        brief="Logs a claim timeline entry (call, email, payment, note). Pays and sends nothing. Payment events reset coverage_limit; estimate_recorded adds an estimate too.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+            "event_type": "Kind of entry: call_logged, email_sent, email_received, document_received, document_sent, estimate_recorded, payment_made, payment_received, liability_set, internal_note, followup_created, followup_completed, incident_summary or driver_contact. Cannot be changed later.",
+            "occurred_at": "When it happened, ISO 8601 date-time. Defaults to now.",
+            "body": "The entry text, e.g. what was said on the call.",
+            "payload": 'Structured details by type, e.g. {"amount": 1500.00} for payment_made/payment_received (US dollars). estimate_recorded with amount and kind (our_repair, their_repair, cargo, medical, other; optional status, party) also creates an estimate.',
+            "attachments": "Files to link to the entry: list of {filename, mime_type, size_bytes, s3_key}. Use only s3_keys returned by an upload, never invent one.",
+        },
+    ),
 )
 async def create_claim_event(
     incident_id: int,
@@ -608,7 +653,18 @@ async def create_claim_event(
     response_model=ClaimEventRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_claim_event",
-    openapi_extra=agent_action("add_note"),
+    openapi_extra=agent_action(
+        "add_note",
+        brief="Edits a timeline entry's text, details or files (files REPLACED whole). Author or admin only; type and time are fixed. Payment edits reset coverage_limit.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+            "event_id": "Id of the event; find it with list_claim_events.",
+            "body": "New entry text.",
+            "payload": 'New structured details (replaces the old payload), e.g. {"amount": 1500.00} for a payment.',
+            "attachments": "New list of {filename, mime_type, size_bytes, s3_key}; REPLACES all files on the entry. Send [] to remove them all.",
+        },
+    ),
 )
 async def update_claim_event(
     incident_id: int,
@@ -685,7 +741,15 @@ async def update_claim_event(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_claim_event",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes one timeline event from a claim. No undo. Confirm with the user first.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter) on the incident.",
+            "event_id": "Id of the event; list_claim_events.",
+        },
+    ),
 )
 async def delete_claim_event(
     incident_id: int,
@@ -744,6 +808,13 @@ async def delete_claim_event(
     response_model=list[ClaimStakeholderRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="list_claim_stakeholders",
+    openapi_extra=agent_brief(
+        "Lists the contacts on a claim: adjusters, attorneys, witnesses, tow, shop, police, insurer. Not incident adjusters (list_incident_adjusters).",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+        },
+    ),
 )
 async def list_claim_stakeholders(
     incident_id: int,
@@ -768,7 +839,23 @@ async def list_claim_stakeholders(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_claim_stakeholder",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Adds a contact (adjuster, attorney, witness, tow, shop, police, insurer...) to a claim. Record only: nobody is notified. Undo: delete_claim_stakeholder.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+            "role": "Their part in the claim: adjuster, attorney, other_party_driver, witness, tow, repair_shop, police, insurer or custom. Required.",
+            "custom_role": "Role title in words when role is custom, e.g. 'surveyor'.",
+            "name": "Contact's full name. Required.",
+            "company": "Their company or agency.",
+            "phone": "Phone number.",
+            "email": "Email address. Recorded only; nothing is sent to it.",
+            "driver_id": "Link to one of your drivers; find the id with list_drivers.",
+            "vehicle_id": "Link to one of your vehicles; find the id with list_vehicles.",
+            "vehicle_unit_number": "Unit number of their vehicle if it is not in your fleet, free text.",
+        },
+    ),
 )
 async def create_claim_stakeholder(
     incident_id: int,
@@ -799,7 +886,24 @@ async def create_claim_stakeholder(
     response_model=ClaimStakeholderRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_claim_stakeholder",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a contact on a claim (only the fields sent change). Record only: nobody is notified. Incident-level adjusters: update_incident_adjuster.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+            "stakeholder_id": "Id of the stakeholder; find it with list_claim_stakeholders.",
+            "role": "New role: adjuster, attorney, other_party_driver, witness, tow, repair_shop, police, insurer or custom.",
+            "custom_role": "Role title in words when role is custom.",
+            "name": "New full name.",
+            "company": "New company or agency.",
+            "phone": "New phone number.",
+            "email": "New email address. Recorded only; nothing is sent to it.",
+            "driver_id": "Link to one of your drivers; find the id with list_drivers.",
+            "vehicle_id": "Link to one of your vehicles; find the id with list_vehicles.",
+            "vehicle_unit_number": "Unit number of their vehicle if it is not in your fleet.",
+        },
+    ),
 )
 async def update_claim_stakeholder(
     incident_id: int,
@@ -846,7 +950,15 @@ async def update_claim_stakeholder(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_claim_stakeholder",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY removes a person or company from a claim's contacts. No undo. Confirm with the user first.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter) on the incident.",
+            "stakeholder_id": "Id of the stakeholder; list_claim_stakeholders.",
+        },
+    ),
 )
 async def delete_claim_stakeholder(
     incident_id: int,
@@ -890,6 +1002,13 @@ async def delete_claim_stakeholder(
     response_model=list[ClaimEstimateRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="list_claim_estimates",
+    openapi_extra=agent_brief(
+        "Lists a claim's repair, cargo and medical cost estimates, oldest first, with amount in dollars, status and party. Totals are not summed.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+        },
+    ),
 )
 async def list_claim_estimates(
     incident_id: int,
@@ -914,7 +1033,20 @@ async def list_claim_estimates(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_claim_estimate",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Records a cost estimate in US dollars on a claim. Pays nothing. Don't also log an estimate_recorded event: it creates one too. Edit: update_claim_estimate.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+            "kind": "What it covers: our_repair, their_repair, cargo, medical or other. Required.",
+            "amount": "Estimate in US dollars, e.g. 4200.00. Required.",
+            "status": "Where it stands: requested, received (default), approved, disputed or paid. A label only; paying happens outside Fleetmule.",
+            "party": "Who gave the estimate, e.g. the repair shop's name.",
+            "document_filename": "File name of the estimate document, text only (the name is stored, not the file); attach the file with upload_incident_attachment.",
+            "event_id": "Timeline event this estimate came from, if any; find it with list_claim_events.",
+        },
+    ),
 )
 async def create_claim_estimate(
     incident_id: int,
@@ -945,7 +1077,20 @@ async def create_claim_estimate(
     response_model=ClaimEstimateRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_claim_estimate",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a claim estimate (amount, kind, status, party). Record only: no payment is made or reversed. delete_claim_estimate removes it.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+            "estimate_id": "Id of the estimate; find it with list_claim_estimates.",
+            "kind": "New kind: our_repair, their_repair, cargo, medical or other.",
+            "amount": "New estimate in US dollars, e.g. 4200.00.",
+            "status": "New status: requested, received, approved, disputed or paid. A label only.",
+            "party": "New source of the estimate.",
+            "document_filename": "New estimate document file name.",
+        },
+    ),
 )
 async def update_claim_estimate(
     incident_id: int,
@@ -992,7 +1137,15 @@ async def update_claim_estimate(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_claim_estimate",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes one cost estimate from a claim. No undo. Confirm with the user first.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter) on the incident.",
+            "estimate_id": "Id of the estimate; list_claim_estimates.",
+        },
+    ),
 )
 async def delete_claim_estimate(
     incident_id: int,
@@ -1031,12 +1184,56 @@ async def delete_claim_estimate(
 # ──────────────────────────────────────────────────────────────────
 
 
+async def _record_claim_analysis_usage(
+    db: AsyncSessionDep, carrier_id: int, claim_id: int, usage: dict
+) -> None:
+    """Book the analysis's tokens against the carrier, stamped with the model
+    that answered.  Best effort: the analysis already succeeded, and a usage
+    write failing must not turn that into a 5xx."""
+    if not usage:
+        return
+    try:
+        from fleetmule_core.services.usage.llm_usage import (  # noqa: PLC0415
+            CATEGORY_CLAIM_ANALYSIS,
+        )
+        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+            record_usage,
+        )
+
+        if not (usage.get("input_tokens") or usage.get("output_tokens")):
+            return
+        await record_usage(
+            db=db,
+            carrier_id=carrier_id,
+            user_id=None,
+            category=CATEGORY_CLAIM_ANALYSIS,
+            source="claim_pipeline",
+            input_tokens=int(usage.get("input_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or 0),
+            model_spec=usage.get("model_spec"),
+            cost_usd=usage.get("cost_usd"),
+            metadata={"claim_id": claim_id},
+        )
+    except Exception:
+        await db.rollback()
+        logger.warning(
+            "claim_analysis_usage_record_failed", claim_id=claim_id, exc_info=True
+        )
+
+
 @router.post(
     "/incidents/{incident_id}/claims/{claim_id}/analyze",
     response_model=ClaimAnalysisRead,
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
     operation_id="analyze_claim_pipeline",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Molly AI reads a claim's timeline, contacts and estimates and returns a summary and next-step advice. Changes nothing; fresh each call, takes seconds.",
+        params={
+            "incident_id": "Id of the incident; find it with list_incidents.",
+            "claim_id": "Id of the claim (case matter); it is listed in get_incident under claims.",
+        },
+    ),
 )
 async def analyze_claim_pipeline(
     incident_id: int,
@@ -1125,12 +1322,14 @@ async def analyze_claim_pipeline(
         ),
     }
 
+    usage: dict = {}
     try:
         result = await analyze_claim_timeline(
             claim=claim_dict,
             events=event_dicts,
             stakeholders=stakeholder_dicts,
             estimates=estimate_dicts,
+            usage_out=usage,
         )
     except RuntimeError as exc:
         # Misconfigured environment (e.g. no GOOGLE_API_KEY)
@@ -1149,5 +1348,7 @@ async def analyze_claim_pipeline(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to analyse the activity timeline.",
         ) from exc
+
+    await _record_claim_analysis_usage(db, client.id, claim_id, usage)
 
     return ClaimAnalysisRead.model_validate(result)
