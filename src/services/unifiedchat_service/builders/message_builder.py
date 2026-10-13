@@ -6,6 +6,8 @@ from fleetmule_core.models.uc_message import (
     MessageType,
     UcMessage,
 )
+from fleetmule_core.models.user import User
+from fleetmule_core.services.agent_identity_service import MOLLY_DISPLAY_NAME
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.conversation_member_service import add_member
@@ -42,7 +44,13 @@ class MessageBuilder:
         channel_type: str | None = None,
         sender_name: str | None = None,
         sender_email: str | None = None,
+        update_conversation_status: bool = True,
     ) -> UcMessage:
+        if message_type == MessageType.outgoing and not sender_name:
+            sender_name, sender_email = await self._outgoing_sender(
+                sender_id, sender_email
+            )
+
         message = UcMessage(
             carrier_id=self.carrier_id,
             conversation_id=self.conversation_id,
@@ -63,8 +71,11 @@ class MessageBuilder:
         await message.save(self.db)
 
         # Auto-transition conversation status based on message direction:
-        # incoming → pending (unattended), outgoing → open (attended)
-        await self._update_conversation_status(message_type)
+        # incoming → pending (unattended), outgoing → open (attended). A caller
+        # that has filed the conversation away on purpose (a filtered sender's
+        # archived thread) opts out, or the first message would un-archive it.
+        if update_conversation_status:
+            await self._update_conversation_status(message_type)
 
         # Assign the sender as a member of the conversation. Any staff user who
         # sends an outgoing message (email / SMS / telegram / call) is added to
@@ -80,6 +91,28 @@ class MessageBuilder:
             content_type=content_type,
         )
         return message
+
+    async def _outgoing_sender(
+        self, sender_id: int | None, sender_email: str | None
+    ) -> tuple[str | None, str | None]:
+        """Name the sender of an outgoing message whose caller did not.
+
+        The Inbox labels an outgoing message with ``sender_name``. The composer
+        always passes one; compliance mail (PEV requests, insurance notices) and
+        chains outreach don't, and a null name used to render as whoever was
+        viewing the thread (ENG-1039). No ``sender_id`` means nobody pressed
+        send — an auto-sent PEV request, say — so the message is Molly's, as is
+        one sent by her service account.
+        """
+        if sender_id is None:
+            return MOLLY_DISPLAY_NAME, sender_email
+        user = await self.db.get(User, sender_id)
+        if user is None:
+            return None, sender_email
+        if user.is_service:
+            return MOLLY_DISPLAY_NAME, sender_email
+        name = f"{user.first_name or ''} {user.last_name or ''}".strip()
+        return name or user.email, sender_email or user.email
 
     async def _update_conversation_status(self, message_type: str) -> None:
         """Set conversation to 'pending' on incoming, 'open' on outgoing."""

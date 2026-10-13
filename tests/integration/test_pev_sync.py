@@ -23,7 +23,7 @@ skips the secondary DB query and the employment_history appears empty.
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import (
     DriverApplication,
     EmploymentHistory,
@@ -77,7 +77,7 @@ async def _make_driver_with_application(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
     )
     await driver.save(db)
     app = DriverApplication(

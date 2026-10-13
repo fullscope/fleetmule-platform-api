@@ -17,10 +17,10 @@ apart — the same fallback the summary prompt already tolerates.
 from __future__ import annotations
 
 import structlog
+from fleetmule_core.services.llm_models import profile_model
+from fleetmule_core.services.usage.llm_usage import answering_model_spec
 from fleetmule_core.settings import get_settings
 from pydantic_ai import Agent, BinaryContent
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.providers.google import GoogleProvider
 
 logger = structlog.get_logger(__name__)
 
@@ -31,9 +31,10 @@ def _create_transcription_agent() -> Agent[None, str]:
     s = get_settings()
     if not s.GOOGLE_API_KEY:
         raise RuntimeError("APP_GOOGLE_API_KEY must be set to use Google AI agents")
-    provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
     return Agent(
-        GoogleModel("gemini-2.5-flash", provider=provider),
+        profile_model(
+            "transcription", provider_keys={"google_api_key": s.GOOGLE_API_KEY}
+        ),
         output_type=str,
         system_prompt=(
             "You transcribe a recorded phone call between a trucking operator "
@@ -111,7 +112,7 @@ async def transcribe_audio(
     input_tokens = 0
     output_tokens = 0
     try:
-        usage = result.usage()
+        usage = result.usage
         input_tokens = getattr(usage, "input_tokens", 0) or 0
         output_tokens = getattr(usage, "output_tokens", 0) or 0
     except Exception:
@@ -120,5 +121,6 @@ async def transcribe_audio(
     return dialogue, {
         "input_tokens": int(input_tokens),
         "output_tokens": int(output_tokens),
-        "model_spec": TRANSCRIPTION_MODEL_SPEC,
+        # The leg that answered, not the profile's primary.
+        "model_spec": answering_model_spec(result, TRANSCRIPTION_MODEL_SPEC),
     }

@@ -20,7 +20,7 @@ import pytest
 from fleetmule_core.models.billing import LedgerEntryType
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
@@ -75,7 +75,7 @@ async def _make_candidate(db: AsyncSession, client_id: int) -> Driver:
         license_number="DL987654",
         license_state="CA",
         date_of_birth=date(1990, 3, 20),
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
     )
     await driver.save(db)
     return driver

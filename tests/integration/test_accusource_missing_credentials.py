@@ -6,7 +6,7 @@ from datetime import date
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -41,7 +41,7 @@ async def _make_candidate(db: AsyncSession, client_id: int) -> Driver:
         license_state="TX",
         date_of_birth=date(1990, 1, 1),
         phone="2145550100",
-        lifecycle_stage=LifecycleStage.background_check,
+        status=DriverStatus.background_check,
     )
     await driver.save(db)
     await DriverApplication(

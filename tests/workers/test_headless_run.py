@@ -5,11 +5,8 @@ domain event. They differ on *when* a run happens and on nothing else that
 matters, so the answers to "may this run", "whose access does it use" and
 "is this output worth recording" live here and are tested here.
 
-The output guard is the one that goes missing. A headless run has nobody to
-answer a question, so an output ending in "Would you like me to?" is not a
-short report — it is no report, and on the scheduled path it is delivered to a
-customer's Telegram as though it were one. The event path shipped without it
-until this module took it over.
+Running the model is not here (CS-20): that is one ``Molly.run_unattended`` call,
+tested through each runner.
 
 asyncio_mode = "auto" — bare ``async def test_*`` needs no decorator.
 """
@@ -18,9 +15,11 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fleetmule_agents import NeedsHuman
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.scheduled_task import (
@@ -30,28 +29,23 @@ from fleetmule_core.models.scheduled_task import (
 )
 from fleetmule_core.models.user import User, UserRole
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.usage import RunUsage
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.workers.headless_outcome import open_question_task
 from src.workers.headless_run import (
-    HeadlessOutputError,
     HeadlessPreflightError,
-    _looks_interactive,
     build_headless_deps,
     preflight_headless_run,
     resolve_system_run_identity,
-    run_headless_orchestrator,
 )
 from tests.conftest import requires_event_agents
 
 _seq = itertools.count(55_000_001)
-
-#: Long enough to clear ``_MIN_REPORT_LENGTH`` and free of anything the guard
-#: reads as a question.
-GOOD_REPORT = (
-    "Two drivers are missing a current medical card. Both were notified today "
-    "and a renewal task is open for each."
-)
 
 
 async def _carrier(db: AsyncSession) -> Carrier:
@@ -105,154 +99,123 @@ async def _task(
     return task
 
 
-class TestTheOutputGuard:
-    """A finished report, or a failure — never a question recorded as an answer."""
+class TestQuestionTask:
+    async def _ready(self, db: AsyncSession):
+        carrier = await _carrier(db)
+        carrier.settings = {"assistant": {"agent_tasks_enabled": True}}
+        await carrier.save(db)
+        task = await _task(db, carrier)
+        return carrier, task
 
-    def test_an_empty_output_is_not_a_report(self):
-        assert _looks_interactive("") is True
-
-    def test_a_question_is_not_a_report(self):
-        assert _looks_interactive(GOOD_REPORT[:-1] + "?") is True
-
-    def test_soliciting_a_reply_is_not_a_report(self):
-        assert _looks_interactive(GOOD_REPORT + " Let me know if you want more.")
-
-    def test_a_delegation_sentinel_is_not_a_report(self):
-        assert _looks_interactive("[SUB_AGENT_UNAVAILABLE] " + GOOD_REPORT) is True
-
-    def test_a_real_report_passes(self):
-        assert _looks_interactive(GOOD_REPORT) is False
-
-
-@contextlib.contextmanager
-def _fake_agents(outputs, *, tokens=(3, 5)):
-    """Stand in for the agent layer so a run returns *outputs*, turn by turn.
-
-    Yields the list of calls made, so a test can assert how many turns were
-    spent and what the second one was asked.
-    """
-    calls: list[dict] = []
-
-    class _Result:
-        def __init__(self, output):
-            self.output = output
-
-        def all_messages(self):
-            return []
-
-        def usage(self):
-            usage = MagicMock()
-            usage.input_tokens, usage.output_tokens = tokens
-            return usage
-
-    async def _run(prompt, **kwargs):
-        calls.append({"prompt": prompt, **kwargs})
-        return _Result(outputs[len(calls) - 1])
-
-    agent = MagicMock()
-    agent.run = _run
-
-    with (
-        patch.multiple(
-            "fleetmule_agents.orchestrator",
-            build_orchestrator=MagicMock(return_value=(agent, [])),
-        ),
-        # Reads the agents config, which a worker configures at startup and a
-        # unit test has not.
-        patch.multiple(
-            "fleetmule_agents.core.limits",
-            default_usage_limits=MagicMock(return_value=None),
-        ),
-        patch.multiple(
-            "fleetmule_agents.core.turn_note",
-            build_turn_note=MagicMock(return_value={"note": "n"}),
-            current_trace_id=MagicMock(return_value="trace-abc"),
-            molly_turn_span=MagicMock(
-                side_effect=lambda *a, **k: contextlib.nullcontext()
-            ),
-        ),
+    async def test_the_question_becomes_a_task_for_the_suggested_role(
+        self, db: AsyncSession
     ):
-        yield calls
+        from fleetmule_core.models.task import Task
 
+        carrier, task = await self._ready(db)
+        ops = await _user(db)
+        await _member(db, carrier, ops, role="driver_ops")
+        owner = await _user(db)
+        await _member(db, carrier, owner)
 
-async def _run_headless(outputs, **overrides):
-    with _fake_agents(outputs) as calls:
-        result = await run_headless_orchestrator(
-            prompt="Report please.",
-            system_prompt_prefix="PREFIX",
-            deps=object(),
-            model=object(),
-            span_name="test",
-            client_id=1,
-            **overrides,
+        task_id = await open_question_task(
+            db,
+            outcome=NeedsHuman(
+                question="Who renews?",
+                why="Unclear.",
+                suggested_assignee_role="driver_ops",
+                entity_type="driver",
+                entity_id=4,
+            ),
+            client_id=carrier.id,
+            automation_id=task.id,
+            run_id=1,
+            source="test",
         )
-    return calls, result
 
+        row = await db.get(Task, task_id)
+        assert row.assignee_ids == [ops.id]
+        assert row.linked_entity_type == "driver" and row.linked_entity_id == 4
+        assert row.ai_dedup_key == f"molly_ask:{task.id}:driver:4"
 
-class TestRunningTheOrchestrator:
-    async def test_a_good_report_is_returned_with_its_usage(self):
-        calls, result = await _run_headless([GOOD_REPORT])
+    async def test_without_a_role_holder_it_falls_back_to_the_owner(
+        self, db: AsyncSession
+    ):
+        from fleetmule_core.models.task import Task
 
-        assert len(calls) == 1, "a usable answer must not cost a second turn"
-        assert result.output == GOOD_REPORT
-        assert (result.input_tokens, result.output_tokens) == (3, 5)
-        assert result.trace_id == "trace-abc"
-        assert result.turn_note == {"note": "n"}
+        carrier, task = await self._ready(db)
+        owner = await _user(db)
+        await _member(db, carrier, owner)
 
-    async def test_an_interactive_answer_buys_exactly_one_more_turn(self):
-        calls, result = await _run_headless(["Would you like a report?", GOOD_REPORT])
+        task_id = await open_question_task(
+            db,
+            outcome=NeedsHuman(
+                question="Who?", why="Unclear.", suggested_assignee_role="recruiter"
+            ),
+            client_id=carrier.id,
+            automation_id=task.id,
+            run_id=1,
+            source="test",
+        )
 
-        assert len(calls) == 2
-        assert "nobody can reply" in calls[1]["prompt"]
-        assert result.output == GOOD_REPORT
-        # Both turns happened, so both are charged.
-        assert (result.input_tokens, result.output_tokens) == (6, 10)
+        assert (await db.get(Task, task_id)).assignee_ids == [owner.id]
 
-    async def test_a_second_interactive_answer_fails_the_run(self):
-        """One corrective turn, not a conversation: a model already told there
-        is nobody to talk to will not be talked round by a third attempt."""
-        with (
-            _fake_agents(["Shall I?", "Do you want that?"]) as calls,
-            pytest.raises(HeadlessOutputError) as exc,
-        ):
-            await run_headless_orchestrator(
-                prompt="Report please.",
-                system_prompt_prefix="PREFIX",
-                deps=object(),
-                model=object(),
-                span_name="test",
-                client_id=1,
+    async def test_with_nobody_at_all_it_is_unassigned_and_names_the_role(
+        self, db: AsyncSession
+    ):
+        from fleetmule_core.models.task import Task
+
+        carrier, task = await self._ready(db)
+
+        task_id = await open_question_task(
+            db,
+            outcome=NeedsHuman(
+                question="Who?", why="Unclear.", suggested_assignee_role="recruiter"
+            ),
+            client_id=carrier.id,
+            automation_id=task.id,
+            run_id=1,
+            source="test",
+        )
+
+        row = await db.get(Task, task_id)
+        assert row.assignee_ids == []
+        assert "Suggested assignee role: recruiter" in row.description
+
+    async def test_the_same_question_touches_the_open_task(self, db: AsyncSession):
+        carrier, task = await self._ready(db)
+        outcome = NeedsHuman(question="Who?", why="Unclear.")
+        kwargs = {
+            "client_id": carrier.id,
+            "automation_id": task.id,
+            "run_id": 1,
+            "source": "test",
+        }
+
+        first = await open_question_task(db, outcome=outcome, **kwargs)
+        second = await open_question_task(db, outcome=outcome, **kwargs)
+
+        assert first is not None and first == second
+
+    async def test_a_carrier_without_agent_tasks_gets_the_delivery_only(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        carrier.settings = {"assistant": {"agent_tasks_enabled": False}}
+        await carrier.save(db)
+        task = await _task(db, carrier)
+
+        assert (
+            await open_question_task(
+                db,
+                outcome=NeedsHuman(question="Who?", why="Unclear."),
+                client_id=carrier.id,
+                automation_id=task.id,
+                run_id=1,
+                source="test",
             )
-
-        assert len(calls) == 2, "must not keep asking"
-        assert "asked a question instead" in str(exc.value)
-
-    async def test_an_output_failure_is_not_a_preflight_failure(self):
-        """They read the same to a caller that catches the base class, and mean
-        opposite things: one spent two model calls, the other spent nothing."""
-        assert not issubclass(HeadlessOutputError, HeadlessPreflightError)
-        assert not issubclass(HeadlessPreflightError, HeadlessOutputError)
-
-    async def test_the_trace_survives_a_run_that_raised(self):
-        """The run that most needs a correlation is the one with no return
-        value — a usage row written without it cannot be tied to the turn."""
-        telemetry: dict = {}
-        with (
-            _fake_agents(["Shall I?", "Do you want that?"]),
-            pytest.raises(HeadlessOutputError),
-        ):
-            await run_headless_orchestrator(
-                prompt="Report please.",
-                system_prompt_prefix="PREFIX",
-                deps=object(),
-                model=object(),
-                span_name="test",
-                client_id=1,
-                telemetry=telemetry,
-            )
-
-        assert telemetry["trace_id"] == "trace-abc"
-        assert telemetry["turn_note"] == {"note": "n"}
+            is None
+        )
 
 
 class TestPreflight:

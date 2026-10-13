@@ -1,9 +1,20 @@
 from datetime import datetime
 
+from fleetmule_core.models.carrier import CarrierLifecycleStatus
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.utils.phone import normalize_e164
 from pydantic import ConfigDict, field_validator
 from sqlmodel import Field, SQLModel
+
+
+class UserCarrierRef(SQLModel):
+    """A carrier a user belongs to, as the admin user table names it."""
+
+    id: int
+    name: str
+    # Membership rows outlive an archived or deleted carrier, and its members
+    # are deactivated with it — so the table says which carrier that was.
+    status: CarrierLifecycleStatus = CarrierLifecycleStatus.active
 
 
 class UserAdminRead(SQLModel):
@@ -24,6 +35,9 @@ class UserAdminRead(SQLModel):
     telegram_disconnected: bool = False
     telegram_disconnected_reason: str | None = None
     totp_enabled: bool = False
+    # By ``user_carrier_roles`` membership, live carriers first. Usually one for
+    # a carrier account; platform staff may hold many, or none.
+    carriers: list[UserCarrierRef] = []
 
 
 class UserAdminCreate(SQLModel):
@@ -229,14 +243,14 @@ class AnalyticsOverview(SQLModel):
 
 
 class DriverPipelineStage(SQLModel):
-    """Driver count for a single lifecycle stage."""
+    """Driver count for a single status."""
 
     stage: str
     count: int
 
 
 class DriverPipelineResponse(SQLModel):
-    """Driver counts broken down by lifecycle stage."""
+    """Driver counts broken down by status."""
 
     stages: list[DriverPipelineStage]
     total: int

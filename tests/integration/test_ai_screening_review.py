@@ -19,7 +19,7 @@ from fleetmule_core.models.document import (
     EntityDocumentFile,
     EntityType,
 )
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
@@ -61,7 +61,7 @@ async def _make_candidate(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
     )
     await driver.save(db)
     return driver
@@ -77,7 +77,7 @@ async def _make_cdl_documents(
     for doc_type in ("CDL Front", "CDL Back"):
         doc = EntityDocument(
             client_id=client_id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=candidate_id,
             document_type=doc_type,
             status=DocumentStatus.pending_review,
@@ -529,7 +529,7 @@ class TestAiReviewStep:
         # Create an MVR report document and link via FK
         doc = EntityDocument(
             client_id=carrier.id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=candidate.id,
             document_type="MVR Report",
             status=DocumentStatus.valid,
@@ -575,7 +575,7 @@ class TestAiReviewStep:
         # Create a PSP report document (no FK link)
         doc = EntityDocument(
             client_id=carrier.id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=candidate.id,
             document_type="PSP Report",
             status=DocumentStatus.valid,
@@ -619,7 +619,7 @@ class TestAiReviewStep:
 
         doc = EntityDocument(
             client_id=carrier.id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=candidate.id,
             document_type="clearinghouse_full_query",
             status=DocumentStatus.valid,
@@ -664,7 +664,7 @@ class TestAiReviewStep:
         # Create an MVR report document and link via FK
         doc = EntityDocument(
             client_id=carrier.id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=candidate.id,
             document_type="MVR Report",
             status=DocumentStatus.valid,
@@ -712,7 +712,7 @@ class TestAiReviewStep:
         # Create a PSP report document and link via FK
         doc = EntityDocument(
             client_id=carrier.id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=candidate.id,
             document_type="PSP Report",
             status=DocumentStatus.valid,

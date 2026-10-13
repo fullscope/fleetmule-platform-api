@@ -34,8 +34,8 @@ from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
     Driver,
+    DriverStatus,
     HiringSource,
-    LifecycleStage,
 )
 from fleetmule_core.models.esign import (
     EsignAgreement,
@@ -49,7 +49,7 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
     RendererType,
 )
-from fleetmule_core.services import referral_service
+from fleetmule_core.services import driver_archive, referral_service
 from fleetmule_core.services.docs.esign import (
     apply_signed_dates,
     is_signature_date_field,
@@ -99,8 +99,22 @@ from src.schemas.driver_application import (
     UnemploymentPeriodCreate,
     ViolationCreate,
 )
-from src.schemas.esign import EsignSignatureCreate, PublicPreviewPdfRequest
+from src.schemas.esign import (
+    _SIGNATURE_DATA_MAX_LENGTH,
+    EsignSignatureCreate,
+    PublicPreviewPdfRequest,
+)
 from src.schemas.research import CarrierSuggestion
+from src.services.esign_package_turns import (
+    package_signing_url,
+    recipient_documents,
+    recipient_for_token,
+    recipients_now_due,
+)
+from src.services.esign_storage_keys import (
+    is_readable_agreement_attachment,
+    safe_template_key,
+)
 from src.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import sanitize_filename
@@ -248,11 +262,11 @@ async def start_universal_application(
 
     # ── Duplicate detection ──────────────────────────────────────────────
     active_hiring_stages = {
-        LifecycleStage.lead,
-        LifecycleStage.screening,
-        LifecycleStage.background_check,
-        LifecycleStage.offer,
-        LifecycleStage.onboarding,
+        DriverStatus.lead,
+        DriverStatus.screening,
+        DriverStatus.background_check,
+        DriverStatus.offer,
+        DriverStatus.onboarding,
     }
 
     duplicate_ids: list[int] = []
@@ -261,7 +275,7 @@ async def start_universal_application(
             select(Driver).where(
                 Driver.client_id == carrier.id,
                 Driver.email == body.email,
-                Driver.lifecycle_stage.in_(active_hiring_stages),  # type: ignore[attr-defined]
+                Driver.status.in_(active_hiring_stages),  # type: ignore[attr-defined]
             )
         )
         for dup in result.all():
@@ -273,7 +287,7 @@ async def start_universal_application(
             select(Driver).where(
                 Driver.client_id == carrier.id,
                 Driver.phone == body.phone,
-                Driver.lifecycle_stage.in_(active_hiring_stages),  # type: ignore[attr-defined]
+                Driver.status.in_(active_hiring_stages),  # type: ignore[attr-defined]
             )
         )
         for dup in result.all():
@@ -293,7 +307,7 @@ async def start_universal_application(
         last_name=body.last_name,
         email=body.email,
         phone=body.phone,
-        lifecycle_stage=LifecycleStage.lead,
+        status=DriverStatus.lead,
         source=HiringSource.universal_link,
         application_status=ApplicationStatus.not_started,
         application_token_expires_at=now + timedelta(days=30),
@@ -385,7 +399,42 @@ async def start_universal_application(
         )
         await dup_activity.save(db)
 
+    await _announce_new_lead(db, driver)
+
     return {"application_token": driver.application_token}
+
+
+async def _announce_new_lead(db: AsyncSession, driver: Driver) -> None:
+    """Tell the carrier's hiring team a lead started an application.
+
+    Best-effort, after the lead has committed, and in a savepoint: the lead
+    exists whatever happens here, and a failed notice rolls back only itself —
+    it must neither 500 the request nor take anything else with it.
+    """
+    from fleetmule_core.services import notification_service
+
+    driver_id = driver.id
+    client_id = driver.client_id
+    try:
+        async with db.begin_nested():
+            await notification_service.notify_lead_created(
+                client_id=client_id,
+                candidate_id=driver_id,
+                candidate_name=f"{driver.first_name} {driver.last_name}",
+                db=db,
+                intake="universal_link",
+                # This form asks no pre-qualification questions.
+                prequal_summary=None,
+                prequal_mismatch_count=None,
+            )
+        await db.commit()
+    except Exception:
+        logger.warning(
+            "lead_created_notification_failed",
+            driver_id=driver_id,
+            client_id=client_id,
+            exc_info=True,
+        )
 
 
 @router.get("/apply/{token}")
@@ -412,7 +461,7 @@ async def get_application(
         raise HTTPException(status_code=404, detail="Application not found")
 
     # Only block if driver is truly invalid
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -464,7 +513,7 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -472,6 +521,18 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     return driver
+
+
+def _application_documents_open(driver: Driver) -> bool:
+    """Whether an application link reaches the record's documents: only while
+    the record is a candidate.
+
+    A candidate's documents are filed under ``driver`` with everything else
+    about the person (ENG-947), so after hire the same rows are the driver's
+    compliance file, which a link that never expires on hire must not reach —
+    the old ``candidate`` filter kept it out the same way.
+    """
+    return driver.status in driver_archive.HIRING_STATUSES
 
 
 async def _get_app_by_token(db: AsyncSessionDep, token):
@@ -677,7 +738,7 @@ async def get_consent_info(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
@@ -717,7 +778,7 @@ async def get_consent_values(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
@@ -782,7 +843,7 @@ async def patch_consents(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
@@ -1011,7 +1072,7 @@ async def patch_consents(
                 await upload_system_document(
                     db,
                     client_id=driver.client_id,
-                    entity_type=DocEntityType.candidate,
+                    entity_type=DocEntityType.driver,
                     entity_id=driver.id,
                     document_type="MVR consent form",
                     pdf_bytes=mvr_pdf,
@@ -1034,7 +1095,7 @@ async def patch_consents(
                 await upload_system_document(
                     db,
                     client_id=driver.client_id,
-                    entity_type=DocEntityType.candidate,
+                    entity_type=DocEntityType.driver,
                     entity_id=driver.id,
                     document_type="PSP consent form",
                     pdf_bytes=psp_pdf,
@@ -2079,7 +2140,7 @@ async def sign_application(
             await upload_system_document(
                 db,
                 client_id=driver.client_id,
-                entity_type=DocEntityType.candidate,
+                entity_type=DocEntityType.driver,
                 entity_id=driver.id,
                 document_type="Driver application for employment",
                 pdf_bytes=pdf_bytes,
@@ -2133,6 +2194,85 @@ def _build_overlay_roles(overlay_config: dict | None) -> dict[str, str]:
             if bare != fid:
                 overlay_roles[bare] = role
     return overlay_roles
+
+
+_SIGNATURE_FIELD_TYPES = ("signature", "initials")
+
+
+def _signature_field_defs(fields_definition: dict | None) -> dict[str, dict]:
+    """Map field id -> def for every signature/initials field."""
+    defs: dict[str, dict] = {}
+    for section in (fields_definition or {}).get("sections", []):
+        for field in section.get("fields", []):
+            fid = field.get("id")
+            if fid and field.get("type") in _SIGNATURE_FIELD_TYPES:
+                defs[fid] = field
+    return defs
+
+
+def _all_signature_value_keys(
+    fields_definition: dict | None, overlay_config: dict | None
+) -> set[str]:
+    """Every field_values key that holds a signature or initials image."""
+    keys = set(_signature_field_defs(fields_definition))
+    for pid, cfg in ((overlay_config or {}).get("signatures") or {}).items():
+        keys.add(pid)
+        value_key = cfg.get("value_key") if isinstance(cfg, dict) else None
+        if value_key:
+            keys.add(value_key)
+    return keys
+
+
+def _signature_value_keys(
+    fields_definition: dict | None,
+    overlay_config: dict | None,
+    signer_role: str,
+    *,
+    include_unscoped: bool,
+    field_types: tuple[str, ...] = _SIGNATURE_FIELD_TYPES,
+) -> list[str]:
+    """Return the signature/initials field_values keys *signer_role* owns.
+
+    A key is owned when its role is this signer's role. A role that is unset,
+    or not one of the template's ``signer_roles``, is owned only when
+    *include_unscoped*: the renderers stamp such fields with the first
+    signer's signature, so only the first signer may write them. For
+    pdf_overlay templates the role and key come from the ``signatures``
+    placement (role falling back to the field def, key to ``value_key`` when
+    present), matching what ``_inject_overlay_signature_values`` reads; a
+    placement with no field def is treated as a signature.
+    """
+    defs = _signature_field_defs(fields_definition)
+    known_roles = {
+        r.get("role") for r in (fields_definition or {}).get("signer_roles", [])
+    }
+
+    def owned(role: str | None) -> bool:
+        if role not in known_roles:
+            role = None
+        return role == signer_role if role else include_unscoped
+
+    placements = (overlay_config or {}).get("signatures") or {}
+    if not placements:
+        return [
+            fid
+            for fid, field in defs.items()
+            if field.get("type") in field_types and owned(field.get("signer_role"))
+        ]
+
+    keys: list[str] = []
+    for pid, cfg in placements.items():
+        cfg = cfg if isinstance(cfg, dict) else {}
+        value_key = cfg.get("value_key")
+        field = defs.get(pid) or defs.get(value_key) or {"type": "signature"}
+        if field.get("type") not in field_types:
+            continue
+        if not owned(cfg.get("signer_role") or field.get("signer_role")):
+            continue
+        key = value_key or pid
+        if key not in keys:
+            keys.append(key)
+    return keys
 
 
 def _filter_sections_for_signer(
@@ -2199,6 +2339,12 @@ def _filter_sections_for_signer(
     return filtered
 
 
+def _signature_img_html(sig_data: str) -> str:
+    """Inline ``<img>`` for a ``data:image/`` signature (caller checks prefix)."""
+    safe_sig_data = html_module.escape(sig_data, quote=True)
+    return f'<img src="{safe_sig_data}" style="max-height: 50px; max-width: 200px;" />'
+
+
 def _compile_esign_html_public(
     content_html: str,
     values: dict,
@@ -2220,6 +2366,10 @@ def _compile_esign_html_public(
     # Phase 2: Build field_id -> label lookup and field_id -> type lookup
     label_lookup: dict[str, str] = {}
     type_lookup: dict[str, str] = {}
+    # Sender-filled signature/initials store a data-URI image captured at send
+    # time. Only these are drawn as images — a data URI in any other field
+    # (e.g. one a signer posted for someone else's signature) stays text.
+    sender_signature_ids: set[str] = set()
     if fields_definition:
         for section in fields_definition.get("sections", []):
             for field in section.get("fields", []):
@@ -2227,6 +2377,11 @@ def _compile_esign_html_public(
                 if fid:
                     label_lookup[fid] = field.get("label", "")
                     type_lookup[fid] = field.get("type", "text")
+                    if (
+                        field.get("type") in ("signature", "initials")
+                        and field.get("filled_by") == "sender"
+                    ):
+                        sender_signature_ids.add(fid)
                 # Index nested sub-fields from repeatable groups too
                 if field.get("type") == "repeatable_group":
                     for sub in field.get("fields", []) or []:
@@ -2266,11 +2421,39 @@ def _compile_esign_html_public(
                 y, mo, d = iso_m.groups()
                 return html_module.escape(f"{mo}/{d}/{y}")
         val_str = str(value)
+        if key in sender_signature_ids and val_str.startswith("data:image/"):
+            return _signature_img_html(val_str)
         if val_str.startswith("<img"):
             return val_str
         return html_module.escape(val_str)
 
     return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
+
+
+def _signature_img_html(data_url: str) -> str:
+    safe = html_module.escape(data_url, quote=True)
+    return f'<img src="{safe}" style="max-height: 50px; max-width: 200px;" />'
+
+
+def _wrap_signature_image_values(
+    field_values: dict, fields_definition: dict | None
+) -> None:
+    """Turn stored signature/initials data-URL values into inline <img> HTML.
+
+    Signer-submitted images (e.g. adopted initials) are stored in field_values
+    as raw ``data:image/...`` strings; WeasyPrint needs them as ``<img>`` tags
+    or the compiled HTML would show the base64 text.
+    """
+    if not fields_definition:
+        return
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            if field.get("type") not in ("signature", "initials"):
+                continue
+            fid = field.get("id", "")
+            value = field_values.get(fid)
+            if isinstance(value, str) and value.startswith("data:image/"):
+                field_values[fid] = _signature_img_html(value)
 
 
 def _inject_signature_field_values(
@@ -2289,7 +2472,12 @@ def _inject_signature_field_values(
     When *fallback_dates* maps a signature field id to ``MM/DD/YYYY`` (no Date
     Signed field on the template), the date is appended under the image.
     """
-    if not signers or not fields_definition:
+    if not fields_definition:
+        return
+
+    _wrap_signature_image_values(field_values, fields_definition)
+
+    if not signers:
         return
 
     # Build role -> signature_data map
@@ -2322,11 +2510,7 @@ def _inject_signature_field_values(
             if sig_data:
                 if not sig_data.startswith("data:image/"):
                     continue
-                safe_sig_data = html_module.escape(sig_data, quote=True)
-                img_html = (
-                    f'<img src="{safe_sig_data}" '
-                    f'style="max-height: 50px; max-width: 200px;" />'
-                )
+                img_html = _signature_img_html(sig_data)
                 date_str = dates.get(fid)
                 if date_str and field.get("type") != "initials":
                     img_html += (
@@ -2454,6 +2638,34 @@ def _inject_overlay_signature_values(
             field_values[target] = sig_data
 
 
+def _strip_sender_filled_values(
+    field_values: dict,
+    fields_definition: dict | None,
+) -> None:
+    """Drop keys owned by sender-filled fields from a signer's payload.
+
+    Sender values are fixed when the agreement is created. The signing page
+    echoes them back with the signer's own answers, so they are dropped
+    rather than rejected — but a signer must never replace one, least of all
+    a sender-captured signature, which renders as an image.
+    """
+    if not fields_definition:
+        return
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            if field.get("filled_by") != "sender":
+                continue
+            fid = field.get("id")
+            if not fid:
+                continue
+            field_values.pop(fid, None)
+            if field.get("type") == "repeatable_group":
+                # Rows are stored flat as <group>__<index>__<sub> (+ __count)
+                prefix = f"{fid}__"
+                for key in [k for k in field_values if k.startswith(prefix)]:
+                    field_values.pop(key, None)
+
+
 def _strip_client_signature_dates(
     field_values: dict,
     fields_definition: dict | None,
@@ -2544,14 +2756,15 @@ async def _generate_signed_document_pdf(
 
         # Download base PDF from S3 if template has s3_key
         base_pdf_bytes = None
-        if template.s3_key:
+        base_key = safe_template_key(template)
+        if base_key:
             from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
             base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 s3_svc.download_file,
-                template.s3_key,
+                base_key,
             )
 
         # Generate overlaid PDF (fields + signature stamped on base PDF)
@@ -2665,11 +2878,18 @@ async def _generate_pdf_type_signed_document(
 
     s3_service = get_s3_service()
 
+    template_key = safe_template_key(template)
+    if template_key is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to generate document. The template PDF could not be retrieved.",
+        )
+
     # Download original PDF from S3 (sync call, safe in executor context via run_in_executor)
     original_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
         None,
         s3_service.download_file,
-        template.s3_key,
+        template_key,
     )
     if not original_pdf_bytes:
         raise HTTPException(
@@ -2782,15 +3002,16 @@ async def get_esign_document(
     s3_service = get_s3_service()
     download_url = None
     preview_url = None
-    if template.s3_key and s3_service.object_exists(template.s3_key):
+    template_key = safe_template_key(template)
+    if template_key and s3_service.object_exists(template_key):
         download_url = s3_service.get_presigned_download_url(
-            object_name=template.s3_key,
+            object_name=template_key,
             expiration=3600,
             filename=f"{template.name}.pdf",
         )
         # Inline preview URL (no Content-Disposition: attachment)
         preview_url = s3_service.get_presigned_download_url(
-            object_name=template.s3_key,
+            object_name=template_key,
             expiration=3600,
         )
 
@@ -2799,6 +3020,15 @@ async def get_esign_document(
     if agreement.attachments:
         for att in agreement.attachments:
             att_s3_key = att.get("s3_key")
+            if att_s3_key and not is_readable_agreement_attachment(
+                att_s3_key, agreement.client_id
+            ):
+                logger.warning(
+                    "esign_attachment_foreign_s3_key_skipped",
+                    client_id=agreement.client_id,
+                    source="signing_view",
+                )
+                continue
             if att_s3_key and s3_service.object_exists(att_s3_key):
                 att_url = s3_service.get_presigned_download_url(
                     object_name=att_s3_key,
@@ -2992,14 +3222,15 @@ async def preview_esign_pdf(
 
         # Download base PDF from S3 if template has s3_key
         base_pdf_bytes = None
-        if template.s3_key:
+        base_key = safe_template_key(template)
+        if base_key:
             from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
             base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 s3_svc.download_file,
-                template.s3_key,
+                base_key,
             )
 
         try:
@@ -3017,6 +3248,8 @@ async def preview_esign_pdf(
                 detail="Unable to generate document preview. Please contact support.",
             ) from None
     elif template.renderer_type == RendererType.weasyprint:
+        # Earlier signers' stored initials images render as <img>, not base64 text
+        _wrap_signature_image_values(merged, template.fields_definition)
         # 5. Compile HTML — never substitute labels for empty answers (matches final PDF)
         compiled_html = _compile_esign_html_public(
             template.content_html,
@@ -3085,60 +3318,47 @@ async def get_esign_package(
     if not package:
         raise HTTPException(status_code=404, detail="Package not found")
 
-    # 3. Validate signer_token (use generic message to avoid leaking UUID existence)
-    if package.signer_token != signer_token_parsed:
+    # 3. Resolve which recipient the link belongs to. The first recipient's
+    #    link carries the package token; later recipients' carry their own
+    #    signer token (see services/esign_package_turns). Generic message so a
+    #    wrong token does not confirm the package exists.
+    agreements_sorted = sorted(
+        package.agreements or [], key=lambda a: a.package_order or 0
+    )
+    recipient = recipient_for_token(package, agreements_sorted, signer_token_parsed)
+    if recipient is None:
         raise HTTPException(status_code=404, detail="Package not found")
 
     # 4. Check package is not voided
     if package.status == EsignPackageStatus.voided:
         raise HTTPException(status_code=400, detail="Package has been voided")
 
-    # 5. Load agreements ordered by package_order
-    agreements_sorted = sorted(
-        package.agreements or [], key=lambda a: a.package_order or 0
-    )
-
-    # 6. Build document info list; determine current document index
+    # 5. Build this recipient's document list; determine current document index
     documents: list[EsignPackageDocumentInfo] = []
-    current_document_index = len(agreements_sorted)  # default: all done
+    recipient_docs = recipient_documents(agreements_sorted, recipient)
+    current_document_index = len(recipient_docs)  # default: all done
     completed_documents = 0
 
-    for idx, agreement in enumerate(agreements_sorted):
-        # Find the signer matching the package's signer_email
-        matching_signer = next(
-            (s for s in (agreement.signers or []) if s.email == package.signer_email),
-            None,
-        )
-        if not matching_signer:
-            logger.warning(
-                "esign_package_signer_not_found",
-                package_id=package.id,
-                agreement_id=agreement.id,
-                signer_email=package.signer_email,
-            )
-            continue
-
-        signer_status = matching_signer.status.value
-        signer_token_str = str(matching_signer.token)
-
+    for idx, (agreement, matching_signer) in enumerate(recipient_docs):
         # Use already-loaded template (lazy="selectin" on EsignAgreement.template)
         template_name = agreement.template.name if agreement.template else "Document"
 
-        doc_info = EsignPackageDocumentInfo(
-            agreement_uuid=str(agreement.uuid),
-            signer_token=signer_token_str,
-            template_name=template_name,
-            order=agreement.package_order or (idx + 1),
-            status=signer_status,
+        documents.append(
+            EsignPackageDocumentInfo(
+                agreement_uuid=str(agreement.uuid),
+                signer_token=str(matching_signer.token),
+                template_name=template_name,
+                order=agreement.package_order or (idx + 1),
+                status=matching_signer.status.value,
+            )
         )
-        documents.append(doc_info)
 
         # Count by signer status to handle multi-signer agreements correctly.
         # agreement.status stays "pending" until ALL signers sign, so checking
         # it would treat already-signed documents as incomplete for this signer.
         if matching_signer.status == EsignSignerStatus.signed:
             completed_documents += 1
-        elif current_document_index == len(agreements_sorted):
+        elif current_document_index == len(recipient_docs):
             # First document this signer has not yet signed
             current_document_index = idx
 
@@ -3149,14 +3369,94 @@ async def get_esign_package(
 
     return EsignPackagePublicRead(
         package_name=package.name,
-        signer_name=package.signer_name,
-        signer_email=package.signer_email,
+        signer_name=recipient.name,
+        signer_email=recipient.email,
         status=package.status.value,
         documents=documents,
         current_document_index=current_document_index,
-        total_documents=len(agreements_sorted),
+        total_documents=len(recipient_docs),
         completed_documents=completed_documents,
     )
+
+
+async def _queue_package_turn_emails(
+    db: AsyncSessionDep,
+    *,
+    agreement: EsignAgreement,
+    signed_by: EsignSigner,
+    ip_address: str | None,
+) -> list[dict[str, Any]]:
+    """Record the package handovers *signed_by*'s signature makes due.
+
+    Returns ``send_esign_package_request`` kwargs, one per recipient whose
+    turn has just started, for the caller to send after it commits. Nothing
+    while *signed_by* still has documents left in the package.
+    """
+    from fleetmule_core.models.esign import EsignPackage
+
+    package = (
+        await db.exec(
+            select(EsignPackage).where(EsignPackage.id == agreement.package_id)
+        )
+    ).one_or_none()
+    if package is None:
+        return []
+
+    agreements = (
+        await db.exec(
+            select(EsignAgreement)
+            .where(EsignAgreement.package_id == package.id)
+            .options(
+                selectinload(EsignAgreement.signers),
+                selectinload(EsignAgreement.template),
+            )
+        )
+    ).all()
+    due = recipients_now_due(package, agreements, signed_by)
+    if not due:
+        return []
+
+    carrier = await Carrier.find(db, package.client_id)
+    frontend_base_url = get_settings().FRONTEND_BASE_URL
+    emails: list[dict[str, Any]] = []
+    for recipient in due:
+        open_docs = [
+            doc
+            for doc, doc_signer in recipient_documents(agreements, recipient)
+            if doc.status != EsignAgreementStatus.voided
+            and doc_signer.status != EsignSignerStatus.signed
+        ]
+        for doc in open_docs:
+            db.add(
+                EsignEvent(
+                    agreement_id=doc.id,
+                    type=EsignEventType.email_sent,
+                    description=(
+                        "Package signing request emailed to "
+                        f"{recipient.name} ({recipient.email})"
+                    ),
+                    ip_address=ip_address,
+                )
+            )
+        emails.append(
+            {
+                "signer_name": recipient.name,
+                "signer_email": recipient.email,
+                "package_name": package.name,
+                "document_count": len(open_docs),
+                "document_names": [
+                    doc.template.name if doc.template else (doc.name or "Document")
+                    for doc in open_docs
+                ],
+                "signing_url": package_signing_url(
+                    frontend_base_url, package, recipient
+                ),
+                "client_name": carrier.name if carrier else None,
+                "idempotency_key": f"esign:pkg:{package.id}:turn:{recipient.token}",
+            }
+        )
+    await db.flush()
+    return emails
 
 
 @router.post("/sign/{agreement_uuid}/{signer_token}")
@@ -3256,6 +3556,45 @@ async def sign_esign_document(
     if form_template is not None:
         from types import SimpleNamespace
 
+        _strip_sender_filled_values(own, form_template.fields_definition)
+        from sqlalchemy import func
+
+        first_order = (
+            await db.exec(
+                select(func.min(EsignSigner.order)).where(
+                    EsignSigner.agreement_id == agreement.id
+                )
+            )
+        ).one()
+        own_sig_keys = _signature_value_keys(
+            form_template.fields_definition,
+            form_template.overlay_config,
+            _get_signer_role(signer, form_template.fields_definition),
+            include_unscoped=signer.order == first_order,
+        )
+        # A signer may write only their own signature/initials fields: the
+        # renderers stamp any stored image they find, so a value under another
+        # signer's key would replace that signer's signature on the PDF.
+        # Clients echo existing_values back, so earlier signers' keys arrive
+        # here routinely; dropping them keeps the stored values untouched.
+        for key in _all_signature_value_keys(
+            form_template.fields_definition, form_template.overlay_config
+        ).difference(own_sig_keys):
+            own.pop(key, None)
+        # Inline per-field captures get the same size cap and normalization as
+        # signature_data (ENG-387), since they are embedded in the PDF too.
+        for key in own_sig_keys:
+            value = own.get(key)
+            if not (isinstance(value, str) and value.startswith("data:image/")):
+                continue
+            if len(value) > _SIGNATURE_DATA_MAX_LENGTH:
+                raise HTTPException(
+                    status_code=400, detail="Signature image is too large"
+                )
+            own[key] = await asyncio.get_running_loop().run_in_executor(
+                None, normalize_signature_image, value
+            )
+
         _strip_client_signature_dates(
             own,
             form_template.fields_definition,
@@ -3273,6 +3612,33 @@ async def sign_esign_document(
             k: v for k, v in merged.items() if k not in own and k not in existing
         }
         signature_in.field_values = {**own, **stamped}
+
+        # Stamp the adopted initials into this signer's initials fields, except
+        # any they captured inline. html templates render fields as text, so
+        # they keep the appended signatures section only.
+        if signature_in.initials_data and form_template.renderer_type in (
+            RendererType.pdf_overlay,
+            RendererType.weasyprint,
+        ):
+            initials_keys = [
+                k
+                for k in _signature_value_keys(
+                    form_template.fields_definition,
+                    form_template.overlay_config,
+                    _get_signer_role(signer, form_template.fields_definition),
+                    include_unscoped=signer.order == first_order,
+                    field_types=("initials",),
+                )
+                if not own.get(k)
+            ]
+            if initials_keys:
+                initials_image = await asyncio.get_running_loop().run_in_executor(
+                    None, normalize_signature_image, signature_in.initials_data
+                )
+                signature_in.field_values = {
+                    **signature_in.field_values,
+                    **dict.fromkeys(initials_keys, initials_image),
+                }
 
     if signature_in.field_values:
         # Validate required fields for this signer's role
@@ -3516,7 +3882,7 @@ async def sign_esign_document(
             db.add(doc_artifact)
             await db.flush()
             signed_pdf_bytes = document_pdf_bytes
-        elif template and template.s3_key:
+        elif template and safe_template_key(template):
             # PDF-type template: merge original PDF + signatures page
             document_pdf_bytes = await _generate_pdf_type_signed_document(
                 template=template,
@@ -3731,7 +4097,7 @@ async def sign_esign_document(
                     await upload_system_document(
                         db,
                         client_id=agreement.client_id,
-                        entity_type=DocEntityType.candidate,
+                        entity_type=DocEntityType.driver,
                         entity_id=pev_req.driver_id,
                         document_type="Pre-employment verification",
                         pdf_bytes=signed_pdf_bytes,
@@ -3778,10 +4144,7 @@ async def sign_esign_document(
             _candidate_name = None
             from fleetmule_core.models.esign import EsignAgreementEntityType
 
-            if agreement.entity_type in (
-                EsignAgreementEntityType.candidate,
-                EsignAgreementEntityType.driver,
-            ):
+            if agreement.entity_type == EsignAgreementEntityType.driver:
                 _candidate_id = agreement.entity_id
                 _drv = await Driver.find(db, agreement.entity_id)
                 if _drv:
@@ -3834,11 +4197,7 @@ async def sign_esign_document(
             from fleetmule_core.models.esign import EsignAgreementEntityType
 
             if (
-                agreement.entity_type
-                in (
-                    EsignAgreementEntityType.candidate,
-                    EsignAgreementEntityType.driver,
-                )
+                agreement.entity_type == EsignAgreementEntityType.driver
                 and agreement.entity_id
             ):
                 _contract_driver = await Driver.find(db, agreement.entity_id)
@@ -3898,8 +4257,19 @@ async def sign_esign_document(
         await db.flush()
 
         is_parallel_agreement = agreement.signer_order_mode == "parallel"
+        # A sequential package hands over one recipient at a time, with one
+        # email carrying their package link — not one email per document.
+        is_package_agreement = agreement.package_id is not None
+        package_turn_emails: list[dict[str, Any]] = []
 
-        if not is_parallel_agreement:
+        if not is_parallel_agreement and is_package_agreement:
+            package_turn_emails = await _queue_package_turn_emails(
+                db,
+                agreement=agreement,
+                signed_by=signer,
+                ip_address=request.client.host if request.client else None,
+            )
+        elif not is_parallel_agreement:
             next_signer = remaining_signers[0]
             template = await EsignTemplate.find(db, agreement.template_id)
             agreement_title = template.name if template else "Document"
@@ -3925,7 +4295,20 @@ async def sign_esign_document(
         # === ATOMIC COMMIT ===
         await db.commit()
 
-        if not is_parallel_agreement:
+        for email_kwargs in package_turn_emails:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    partial(email_service.send_esign_package_request, **email_kwargs),
+                )
+            except Exception:
+                logger.exception(
+                    "send_package_turn_email_failed",
+                    agreement_id=agreement.id,
+                    package_id=agreement.package_id,
+                )
+
+        if not is_parallel_agreement and not is_package_agreement:
             # Send next-signer email (non-blocking). Wrap in try/except so that
             # an email failure after commit does not return a 500 to the signer.
             try:
@@ -4102,7 +4485,7 @@ async def chat_with_agent(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -4197,7 +4580,7 @@ async def link_telegram_account(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -4247,7 +4630,7 @@ async def export_public_consent_pdf(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
@@ -4483,11 +4866,13 @@ async def list_application_documents(
 ) -> list[dict]:
     """List documents attached to an application."""
     driver = await _get_driver_by_token(db, token)
+    if not _application_documents_open(driver):
+        return []
     result = await db.execute(
         select(EntityDocument)
         .where(
             EntityDocument.client_id == driver.client_id,
-            EntityDocument.entity_type == EntityType.candidate,
+            EntityDocument.entity_type == EntityType.driver,
             EntityDocument.entity_id == driver.id,
         )
         .options(selectinload(EntityDocument.files))
@@ -4522,7 +4907,7 @@ async def _store_application_document(
 
     # Translate the application form's short codes (mvr/psp/clearinghouse_query)
     # into the canonical required-document type names so the file lands in its
-    # proper tab on the driver/candidate profile instead of "Other". Unknown
+    # proper tab on the driver profile instead of "Other". Unknown
     # values (e.g. "other") pass through unchanged.
     document_type = APPLICATION_DOC_TYPE_MAP.get(document_type, document_type)
 
@@ -4532,7 +4917,7 @@ async def _store_application_document(
     # overwrite a prior applicant document's S3 object — each call inserts a
     # new EntityDocument row, so a shared key would corrupt the earlier row.
     s3_key = (
-        f"clients/{driver.client_id}/candidate/{driver.id}"
+        f"clients/{driver.client_id}/driver/{driver.id}"
         f"/{safe_doc_type}/{uuid4().hex}/{safe_filename}"
     )
 
@@ -4557,7 +4942,7 @@ async def _store_application_document(
 
     doc = EntityDocument(
         client_id=driver.client_id,
-        entity_type=EntityType.candidate,
+        entity_type=EntityType.driver,
         entity_id=driver.id,
         document_type=document_type,
         status=DocumentStatus.pending_review,
@@ -4834,14 +5219,28 @@ async def delete_application_document(
     document_id: int,
     db: AsyncSessionDep,
 ) -> dict:
-    """Delete a document from an application."""
+    """Delete a document from an application.
+
+    Only one the applicant uploaded and nobody has reviewed: the record's
+    other documents are the carrier's (screening reports, signed forms, a
+    returning driver's file), and an application link is not a login.
+    """
     driver = await _get_driver_by_token(db, token)
-    doc = await db.get(EntityDocument, document_id)
+    doc = (
+        await db.execute(
+            select(EntityDocument)
+            .where(EntityDocument.id == document_id)
+            .options(selectinload(EntityDocument.files))
+        )
+    ).scalar_one_or_none()
     if (
         not doc
-        or doc.entity_type != EntityType.candidate
+        or not _application_documents_open(driver)
+        or doc.entity_type != EntityType.driver
         or doc.entity_id != driver.id
         or doc.client_id != driver.client_id
+        or doc.status != DocumentStatus.pending_review
+        or any(f.uploaded_by_id is not None for f in doc.files)
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

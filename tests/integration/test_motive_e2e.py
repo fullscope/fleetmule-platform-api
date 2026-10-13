@@ -427,7 +427,10 @@ class TestMotivePayloadMapping:
         carrier = await _make_carrier(db, test_user, usdot="7100013")
         integ = await _make_motive(db, carrier)
         driver = Driver(
-            client_id=carrier.id, first_name="John", last_name="Doe", status="active"
+            client_id=carrier.id,
+            first_name="John",
+            last_name="Doe",
+            status="active",
         )
         await driver.save(db)
 

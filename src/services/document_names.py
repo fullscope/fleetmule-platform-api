@@ -41,14 +41,14 @@ async def entity_names(
 
     names: dict[int, str] = {}
 
-    if entity_type in (EntityType.driver, EntityType.candidate):
+    if entity_type == EntityType.driver:
         # No extra permission check, unlike vehicles: `list_drivers` carries
         # no carrier-permission gate of its own, so any member of this
         # carrier can already read every driver's name. Withholding it here
         # would protect nothing while making the rollup less useful. If that
         # route ever grows a gate, this is the second place that has to know.
         #
-        # Candidates are Driver rows in an earlier lifecycle stage — the same
+        # Candidates are Driver rows in an earlier status — the same
         # table, so the same lookup answers both.
         rows = await db.exec(
             select(Driver.id, Driver.first_name, Driver.last_name).where(

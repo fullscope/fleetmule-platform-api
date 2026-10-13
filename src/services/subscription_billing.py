@@ -329,14 +329,18 @@ def _unused_refund_cents(payment: SubscriptionPayment | None, now: datetime) -> 
     return max(0, int(round(payment.amount_cents * fraction)))
 
 
-async def cancel_and_refund(db: AsyncSession, sub: CarrierSubscription) -> dict:
-    """Cancel *sub* immediately and refund the unused period to the owner's card.
+async def cancel_immediately(
+    db: AsyncSession, sub: CarrierSubscription, *, refund: bool
+) -> dict:
+    """Cancel *sub* now, optionally refunding the unused period to the card.
 
-    Refunds the prorated remaining portion of the most recent paid charge back to
-    the card (idempotent on a deterministic key), cancels the Stripe subscription
-    so no further invoices are raised, marks the local row canceled, and appends a
-    ``"refunded"`` row to payment history.  Returns
-    ``{refunded_cents, refund_issued, payment_id}``.
+    With ``refund``, the prorated remaining portion of the most recent paid
+    charge goes back to the card (idempotent on a deterministic key) and a
+    ``"refunded"`` row is appended to payment history.  Either way the Stripe
+    subscription is canceled so no further invoices are raised and the local row
+    is marked canceled — without ``refund`` the owner simply loses the rest of
+    the period they paid for.  Returns ``{refunded_cents, refund_issued,
+    payment_id}``.
 
     Refund is attempted *before* cancellation so a refund failure aborts the whole
     operation (nothing is canceled); the idempotency key makes a retry safe.
@@ -346,12 +350,15 @@ async def cancel_and_refund(db: AsyncSession, sub: CarrierSubscription) -> dict:
 
     # The current period's charge = newest paid payment that has a refundable
     # PaymentIntent.  Its proration gives the amount to return.
-    payments = await subscription_service.list_payments(db, user_id=sub.user_id)
-    current = next(
-        (p for p in payments if p.status == "paid" and p.stripe_payment_intent_id),
-        None,
-    )
-    refund_cents = _unused_refund_cents(current, now)
+    current: SubscriptionPayment | None = None
+    refund_cents = 0
+    if refund:
+        payments = await subscription_service.list_payments(db, user_id=sub.user_id)
+        current = next(
+            (p for p in payments if p.status == "paid" and p.stripe_payment_intent_id),
+            None,
+        )
+        refund_cents = _unused_refund_cents(current, now)
 
     refund_id: str | None = None
     if current is not None and refund_cents > 0:
@@ -408,8 +415,9 @@ async def cancel_and_refund(db: AsyncSession, sub: CarrierSubscription) -> dict:
         )
 
     logger.info(
-        "subscription_canceled_and_refunded",
+        "subscription_canceled_immediately",
         user_id=sub.user_id,
+        refund_requested=refund,
         refunded_cents=refund_cents if refund_id else 0,
         refund_issued=bool(refund_id),
     )

@@ -21,7 +21,7 @@ from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import EntityDocument, EntityDocumentFile
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
@@ -88,7 +88,7 @@ async def _make_candidate(
         license_number="DL555555",
         license_state="TX",
         date_of_birth=date(1985, 1, 10),
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
         psp_raw_response=psp_raw_response,
         psp_order_id=psp_order_id,
         psp_status=psp_status,
@@ -114,7 +114,7 @@ async def _make_candidate_no_raw(
         license_number="DL666666",
         license_state="CA",
         date_of_birth=date(1990, 1, 1),
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
         psp_raw_response=None,
     )
     await driver.save(db)
@@ -230,7 +230,7 @@ class TestRegeneratePspPdf:
             license_number="DL777777",
             license_state="NV",
             date_of_birth=date(1991, 2, 2),
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
             psp_raw_response=None,
             psp_order_id="CLEAR_NORAW_001",
             psp_status="clear",
@@ -278,7 +278,7 @@ class TestRegeneratePspPdf:
             license_number="DL888888",
             license_state="AZ",
             date_of_birth=date(1989, 3, 3),
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
             psp_raw_response=None,
             psp_order_id="REVIEW_NORAW_001",
             psp_status="review",

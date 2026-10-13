@@ -3,12 +3,22 @@ import ssl
 from celery import Celery
 from celery.schedules import crontab
 from celery.signals import (  # noqa: F401 — used by decorators
+    beat_init,
     setup_logging,
+    task_failure,
     worker_process_init,
+    worker_process_shutdown,
+    worker_shutdown,
 )
 
 from src.api.agent_action import AGENT_ACTIONS_IN_CORE, AGENT_DIGEST_IN_CORE
 from src.settings import settings
+from src.telemetry import (
+    BEAT_SERVICE,
+    flush_telemetry,
+    init_telemetry,
+    worker_service_name,
+)
 
 app = Celery("fleetmule")
 
@@ -26,6 +36,27 @@ app.conf.update(
     # Store task args/kwargs in the result backend so the API can verify
     # that a task belongs to the requesting carrier (see get_permit_task_status).
     result_extended=True,
+    # Fail fast when Redis is down. The defaults retry the publish and the
+    # result-backend reconnect for ~30s ("Connection to Redis lost" x20), which
+    # parks a thread per enqueue. Post-save dispatches run off the request path
+    # (``utils/broker_dispatch``) but still should not pile up behind a dead
+    # broker; the beat sweeps back-stop anything dropped here.
+    broker_transport_options={"socket_connect_timeout": 3},
+    task_publish_retry_policy={
+        "max_retries": 2,
+        "interval_start": 0,
+        "interval_step": 0.2,
+        "interval_max": 0.5,
+    },
+    result_backend_transport_options={
+        "socket_connect_timeout": 3,
+        "retry_policy": {
+            "max_retries": 2,
+            "interval_start": 0,
+            "interval_step": 0.2,
+            "interval_max": 0.5,
+        },
+    },
 )
 
 if settings.REDIS_URL and settings.REDIS_URL.startswith("rediss://"):
@@ -98,6 +129,13 @@ app.conf.beat_schedule = {
         # minutes" the failure modal promised, rather than up to 5 late.
         "task": "src.workers.tasks.permit_retry.process_permit_retries",
         "schedule": 120.0,
+    },
+    "sweep-mcp-uploads": {
+        # Delete files MCP clients staged for an upload tool and never filed,
+        # once their one-hour link has expired. Hourly, so a deploy resetting
+        # the countdown delays the cleanup by one pass.
+        "task": "src.workers.tasks.mcp_uploads.sweep_mcp_uploads",
+        "schedule": 3600.0,
     },
     "sweep-document-exports": {
         # Delete export zips past their download window. Hourly against a 24h
@@ -318,7 +356,6 @@ app.conf.include = [
     # Molly's digests. The hourly pass is DB work and stays on the default
     # queue; only the optional rewrite is a model call, on the agent queue.
     "src.workers.tasks.agent_digests",
-    "src.workers.tasks.background_agent",
     "src.workers.tasks.agent_actions",
     "src.workers.tasks.overlay_ai_detect",
     "src.workers.tasks.pev_retry",
@@ -326,6 +363,7 @@ app.conf.include = [
     "src.workers.tasks.clearinghouse_browser",
     "src.workers.tasks.permit_automation",
     "src.workers.tasks.irp_extraction",
+    "src.workers.tasks.cdl_extraction",
     "src.workers.tasks.permit_renewal",
     "src.workers.tasks.permit_sync",
     "src.workers.tasks.permit_poll",
@@ -345,6 +383,8 @@ app.conf.include = [
     "src.workers.tasks.notification_dispatch",
     # Carrier document export zips (built on request, swept hourly)
     "src.workers.tasks.document_export",
+    # Files staged by MCP clients for upload tools (swept hourly)
+    "src.workers.tasks.mcp_uploads",
     # Deferred post-save work triggered by driver updates
     "src.workers.tasks.agent_work_sweep",
     "src.workers.tasks.driver_post_save",
@@ -385,6 +425,8 @@ app.conf.include = [
     "src.workers.tasks.quest_sites",
     # Fleet — daily seasonal winter-chain chase (team summary + driver nudge)
     "src.workers.tasks.chains_chase",
+    # Fleet — read a driver's reply to an on-demand winter-chain question
+    "src.workers.tasks.chains_outreach",
     # Prompt evolution — daily telemetry analysis + proposal drafting
     "src.workers.tasks.prompt_evolution_pass",
     # StarPoint MVR polling — pure httpx, no browser, so it stays on the
@@ -399,7 +441,6 @@ app.conf.include = [
 AGENT_TASK_GLOBS = (
     "src.workers.tasks.agent_runner.*",
     "src.workers.tasks.event_agent_runner.*",
-    "src.workers.tasks.background_agent.*",
     "src.workers.tasks.autopilot.*",
     "src.workers.tasks.agent_actions.*",
     "src.workers.tasks.agent_digests.*",
@@ -519,6 +560,17 @@ def init_worker_logging(**_kwargs):
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
+    # Telemetry goes last, in this same handler (PAI-B6): configure_observability
+    # attaches a root-logger handler that ``setup_global_logging`` above would
+    # drop if it ran after, and one handler makes the order structural rather
+    # than a matter of signal connection order.  Per child, never in the parent
+    # (the exporter thread must live in the exporting process); the solo pool
+    # sends this signal too.  Logfire is configured eagerly here even though the
+    # *agents* config stays lazy (see ``agent_support``): this costs one SDK
+    # configure and no model/DB work, and it is what gives every task - not just
+    # the five agent ones - a span.  No-op unless APP_LOGFIRE_ENABLED.
+    init_telemetry(worker_service_name(app))
+
 
 @worker_process_init.connect
 def init_worker_compliance_channel(**_kwargs):
@@ -533,6 +585,42 @@ def init_worker_compliance_channel(**_kwargs):
     if not settings.UNIFIEDCHAT_ENABLED:
         return
 
-    from src.services.unifiedchat_service import compliance_channel
+    from src.services.unifiedchat_service import (
+        compliance_channel,
+        driver_outreach_channel,
+    )
 
     compliance_channel.register()
+    # Molly's scheduled runs execute here, and they can start a chain outreach.
+    driver_outreach_channel.register()
+
+
+@worker_process_shutdown.connect
+def flush_worker_telemetry(**_kwargs):
+    """Flush buffered spans before a child exits (``max_tasks_per_child``)."""
+    flush_telemetry()
+
+
+@worker_shutdown.connect
+def flush_worker_telemetry_on_shutdown(**_kwargs):
+    """Solo/threads pools have no child process, so flush on worker shutdown."""
+    flush_telemetry()
+
+
+@task_failure.connect
+def flush_telemetry_on_task_failure(**_kwargs):
+    """Flush after a failed task, ``SoftTimeLimitExceeded`` included.
+
+    The hard limit (``task_time_limit``) SIGKILLs the child with no chance to
+    run anything, so the soft-limit failure is the last point spans can leave.
+    A task that catches the soft limit itself does not reach here; the
+    ``worker_process_shutdown`` flush covers it at recycle.
+    """
+    flush_telemetry(timeout_millis=2000)
+
+
+@beat_init.connect
+def init_beat_telemetry(**_kwargs):
+    """Beat publishes the scheduled tasks; instrument it so the worker's task
+    span is a child of beat's ``apply_async`` span."""
+    init_telemetry(BEAT_SERVICE)

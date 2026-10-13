@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import (
     DriverApplication,
     EmploymentHistory,
@@ -89,7 +89,7 @@ async def _make_driver_with_application(
         client_id=client_id,
         first_name=first_name,
         last_name=last_name,
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
     )
     await driver.save(db)
     app = DriverApplication(
@@ -311,7 +311,7 @@ class TestPevCreateEndpoint:
             client_id=carrier.id,
             first_name="No",
             last_name="Permission",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await driver.save(db)
 
@@ -424,7 +424,7 @@ class TestPevReportEndpoint:
             client_id=carrier.id,
             first_name="No",
             last_name="Permission",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await driver.save(db)
 

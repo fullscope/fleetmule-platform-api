@@ -687,7 +687,7 @@ async def _carrier_driver(
 # (ENG-684).
 #
 # The split is of parameter names only. Neither dependency reads
-# ``lifecycle_stage``, so ``CandidateDep`` resolves a hired driver's id and
+# ``status``, so ``CandidateDep`` resolves a hired driver's id and
 # ``DriverDep`` a lead's, exactly as the single dependency did.
 async def get_driver(
     client: ClientDep,
@@ -730,6 +730,22 @@ async def get_vehicle(
 
 
 VehicleDep = Annotated[Vehicle, Depends(get_vehicle)]
+
+
+async def get_vehicle_any(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    vehicle_id: int,
+) -> Vehicle:
+    """The ``{vehicle_id}`` unit of the carrier, archived or not.
+
+    ``VehicleDep`` without its archived refusal, for a clean-up that must still
+    reach an archived unit (ending a driver's assignment on it).
+    """
+    return await _carrier_vehicle(db, client, vehicle_id)
+
+
+AnyVehicleDep = Annotated[Vehicle, Depends(get_vehicle_any)]
 
 
 async def _carrier_vehicle(

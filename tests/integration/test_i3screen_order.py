@@ -14,7 +14,7 @@ from fleetmule_core.integrations.i3screen.client import (
 )
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -56,7 +56,7 @@ async def _make_candidate(db: AsyncSession, client_id: int) -> Driver:
         date_of_birth=date(1990, 4, 1),
         phone="3035550100",
         email="casey@example.com",
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
     )
     await driver.save(db)
     app = DriverApplication(

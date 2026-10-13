@@ -403,6 +403,19 @@ class TestTextChannels:
 
         celery.send_task.assert_not_called()
 
+    async def test_a_blocked_senders_reply_is_not_triaged(self, db: AsyncSession):
+        # A sender rule blocks them, but the thread was already live, so the
+        # reply is published — flagged, for this listener to leave alone.
+        message = await self._text_message(
+            db, "9920005", channel="email", content="We are opening a claim."
+        )
+        ctx, celery = _ctx(db, event_type=UcEventType.MESSAGE_CREATED)
+
+        payload = _payload(message) | {"sender_filtered": True}
+        await on_message_event_for_triage(payload, ctx)
+
+        celery.send_task.assert_not_called()
+
     async def test_an_outgoing_message_is_not_triaged(self, db: AsyncSession):
         message = await self._text_message(
             db, "9920004", channel="sms", content="We will call you back."

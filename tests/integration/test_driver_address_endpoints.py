@@ -21,7 +21,7 @@ from __future__ import annotations
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -111,7 +111,6 @@ class TestDriverAddressWriteThrough:
             first_name="Sam",
             last_name="Rivera",
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)
         assert await _application(db, driver.id) is None
@@ -137,8 +136,7 @@ class TestDriverAddressWriteThrough:
             client_id=carrier.id,
             first_name="Dana",
             last_name="Okafor",
-            status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.lead,
+            status=DriverStatus.lead,
         )
         await candidate.save(db)
 
@@ -191,7 +189,6 @@ class TestDriverAddressWriteThrough:
             first_name="Original",
             last_name="Name",
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)
 
@@ -220,7 +217,6 @@ class TestDriverAddressWriteThrough:
             first_name="No",
             last_name="Address",
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)
 
@@ -283,7 +279,6 @@ class TestWhoMayWriteTheAddress:
             first_name="Sam",
             last_name="Rivera",
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)
         headers = {
@@ -336,7 +331,6 @@ class TestWhoMayWriteTheAddress:
             first_name="Sam",
             last_name="Rivera",
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         )
         await driver.save(db)
         headers = {

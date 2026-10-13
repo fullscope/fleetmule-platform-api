@@ -14,7 +14,7 @@ from fleetmule_core.models.document import (
     EntityDocumentFile,
     EntityType,
 )
-from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -142,7 +142,7 @@ class TestListUnlinkedDocuments:
             client_id=c.id,
             first_name="A",
             last_name="B",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -208,7 +208,7 @@ class TestListUnlinkedDocuments:
             client_id=c.id,
             first_name="X",
             last_name="Y",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
         await _make_linked_doc(db, c.id, driver.id)
@@ -265,7 +265,7 @@ class TestLinkDocument:
             client_id=c.id,
             first_name="Link",
             last_name="Target",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -302,6 +302,43 @@ class TestLinkDocument:
         assert updated_doc.entity_id == driver.id
         assert updated_doc.entity_type == EntityType.driver
         assert updated_doc.status == DocumentStatus.pending_review
+
+    @pytest.mark.parametrize("sent_as", ["driver", "candidate"])
+    @pytest.mark.asyncio
+    async def test_a_candidate_s_document_is_linked_to_the_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        sent_as: str,
+    ):
+        """A candidate is a driver (ENG-947): linking one as ``driver`` is no
+        longer refused for being in hiring, and the deprecated ``candidate``
+        spelling links the same way."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="3000009"
+        )
+        candidate = Driver(
+            client_id=c.id,
+            first_name="Link",
+            last_name="Candidate",
+            status=DriverStatus.screening,
+        )
+        await candidate.save(db)
+        doc = await _make_unlinked_doc(db, c.id, with_file=True)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}/link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"entity_type": sent_as, "entity_id": candidate.id},
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert (resp.json()["entity_type"], resp.json()["entity_id"]) == (
+            "driver",
+            candidate.id,
+        )
 
     @pytest.mark.asyncio
     async def test_link_document_to_vehicle(
@@ -384,7 +421,7 @@ class TestLinkDocument:
             client_id=client_a.id,
             first_name="A",
             last_name="B",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -422,7 +459,7 @@ class TestLinkDocument:
             client_id=client_b.id,
             first_name="Other",
             last_name="Driver",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -453,13 +490,13 @@ class TestLinkDocument:
             client_id=c.id,
             first_name="First",
             last_name="Driver",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         driver2 = Driver(
             client_id=c.id,
             first_name="Second",
             last_name="Driver",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver1.save(db)
         await driver2.save(db)
@@ -676,7 +713,7 @@ class TestUploadDocumentSecurity:
             client_id=c.id,
             first_name="Big",
             last_name="File",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -719,7 +756,7 @@ class TestUploadDocumentSecurity:
             client_id=c.id,
             first_name="Traversal",
             last_name="Test",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -789,7 +826,7 @@ class TestUploadDocumentScreeningReviewDispatch:
             client_id=c.id,
             first_name="Mvr",
             last_name="Upload",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -850,7 +887,7 @@ class TestUploadDocumentScreeningReviewDispatch:
             client_id=c.id,
             first_name="Other",
             last_name="Upload",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -910,7 +947,7 @@ class TestExtractEndpointForcesRedispatch:
             client_id=c.id,
             first_name="Extract",
             last_name="Force",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -987,7 +1024,7 @@ class TestGlobalDocumentUploadBlocked:
             client_id=c.id,
             first_name="Global",
             last_name="Blocked",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1019,7 +1056,7 @@ class TestGlobalDocumentUploadBlocked:
             client_id=c.id,
             first_name="Global",
             last_name="Candidate",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await candidate.save(db)
 
@@ -1129,7 +1166,7 @@ class TestGlobalDocumentUploadBlocked:
             client_id=c.id,
             first_name="Presign",
             last_name="Blocked",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1164,7 +1201,7 @@ class TestGlobalDocumentUploadBlocked:
             client_id=c.id,
             first_name="Regular",
             last_name="Doc",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1205,7 +1242,7 @@ class TestDocumentTypeLengthValidation:
             client_id=c.id,
             first_name="Too",
             last_name="Long",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1236,7 +1273,7 @@ class TestDocumentTypeLengthValidation:
             client_id=c.id,
             first_name="Too",
             last_name="Long",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1269,7 +1306,7 @@ class TestDocumentTypeLengthValidation:
             client_id=c.id,
             first_name="Too",
             last_name="Long",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1285,6 +1322,74 @@ class TestDocumentTypeLengthValidation:
         )
 
         assert resp.status_code == 422
+
+
+class TestListDocumentsByType:
+    """ENG-928: finding one slot's copies meant paging a truck's whole history
+    — 32 rows, mostly superseded permits — and the old cab card sat on page 2,
+    where two agents reported it "does not exist"."""
+
+    @pytest.mark.asyncio
+    async def test_every_copy_of_one_type_and_nothing_else(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7100009"
+        )
+        tractor = Vehicle(client_id=c.id, unit_number="0070", type="tractor")
+        await tractor.save(db)
+
+        def _doc(document_type: str, status: DocumentStatus) -> EntityDocument:
+            return EntityDocument(
+                client_id=c.id,
+                entity_type=EntityType.vehicle,
+                entity_id=tractor.id,
+                document_type=document_type,
+                status=status,
+            )
+
+        old = _doc("IRP apportioned registration cab card", DocumentStatus.expired)
+        await old.save(db)
+        for _ in range(3):
+            await _doc("Oregon weight-mile tax permit", DocumentStatus.expired).save(db)
+        new = _doc("IRP apportioned registration cab card", DocumentStatus.valid)
+        await new.save(db)
+        ifta = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            document_type="Global Trucks Document::IFTA license and decals",
+            status=DocumentStatus.valid,
+        )
+        await ifta.save(db)
+
+        async def _listed(document_type: str) -> tuple[set[int], int]:
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                params={
+                    "entity_type": "vehicle",
+                    "entity_id": tractor.id,
+                    "document_type": document_type,
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            return {item["id"] for item in body["items"]}, body["total"]
+
+        assert await _listed(" irp  Apportioned registration cab card ") == (
+            {old.id, new.id},
+            2,
+        )
+        # A global row answers to its display name, and only to its own type.
+        assert await _listed("IFTA license and decals") == ({ifta.id}, 1)
+        # Blank is no filter: everything, the global row included.
+        ids, total = await _listed("  ")
+        assert {old.id, new.id, ifta.id} <= ids and total == 6
 
 
 class TestListDocumentsSurfacesGlobalDocuments:
@@ -1306,7 +1411,7 @@ class TestListDocumentsSurfacesGlobalDocuments:
             client_id=c.id,
             first_name="Surface",
             last_name="Test",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1447,7 +1552,7 @@ class TestListDocumentsSurfacesGlobalDocuments:
             client_id=c.id,
             first_name="Paged",
             last_name="Test",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1581,7 +1686,8 @@ class TestRequiredDocumentTypesEndpoint:
         assert data["global_driver"] == []
         assert data["global_vehicle"] == []
         assert data["carrier"] == LEGACY_REQUIRED_DOCUMENTS["carrier"]
-        assert data["candidate"] == LEGACY_REQUIRED_DOCUMENTS["candidate"]
+        # A candidate is a driver (ENG-947): one list for both.
+        assert "candidate" not in data
 
     @pytest.mark.asyncio
     async def test_required_types_global_lists(
@@ -1773,6 +1879,7 @@ class TestRequiredDocumentTypesEndpoint:
 # background rescan for the owning carrier.
 
 
+@pytest.mark.usefixtures("broker_dispatch_inline")
 class TestDocumentComplianceRescanDispatch:
     """Document create/upload/update/delete dispatch a compliance rescan."""
 
@@ -1791,9 +1898,8 @@ class TestDocumentComplianceRescanDispatch:
             client_id=c.id,
             first_name="Jane",
             last_name="Doe",
-            status="active",
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1883,7 +1989,7 @@ class TestDocumentComplianceRescanDispatch:
             client_id=c.id,
             first_name="Upload",
             last_name="Rescan",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1931,7 +2037,7 @@ class TestDocumentComplianceRescanDispatch:
             client_id=c.id,
             first_name="Link",
             last_name="Rescan",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -1948,6 +2054,44 @@ class TestDocumentComplianceRescanDispatch:
 
         assert resp.status_code == 200
         mock_scan.delay.assert_called_once_with(c.id)
+
+    @pytest.mark.asyncio
+    async def test_extract_rescans_after_the_document_is_dated(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """ENG-928: an upload without ``use_ai`` is scanned while the new copy
+        has no expiry, so the old copy keeps its alert. Extraction is what
+        dates it, so the rescan has to follow extraction, not precede it."""
+        from unittest.mock import AsyncMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6100006"
+        )
+        doc = await _make_unlinked_doc(db, c.id, with_file=True)
+        order: list[str] = []
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=lambda *a, **k: order.append("extract")),
+            ),
+            patch(
+                "src.workers.tasks.driver_post_save.run_compliance_scan"
+            ) as mock_scan,
+        ):
+            mock_scan.delay.side_effect = lambda *a: order.append("scan")
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/extract",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        mock_scan.delay.assert_called_once_with(c.id)
+        assert order == ["extract", "scan"]
 
 
 class TestHtmlDocumentUpload:
@@ -1981,7 +2125,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Html",
             last_name="Upload",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2043,7 +2187,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Sniff",
             last_name="Upload",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2095,7 +2239,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Html",
             last_name="Download",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2153,7 +2297,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Pdf",
             last_name="Download",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2211,7 +2355,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Presign",
             last_name="Html",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2264,7 +2408,7 @@ class TestHtmlDocumentUpload:
             client_id=c.id,
             first_name="Pdf",
             last_name="Upload",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await driver.save(db)
 
@@ -2310,7 +2454,7 @@ class TestDocumentCounts:
             client_id=client_id,
             first_name=name,
             last_name="Tester",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await d.save(db)
         return d
@@ -2654,10 +2798,10 @@ class TestDocumentCounts:
         admin_user: User,
         admin_token: str,
     ):
-        """A candidate is a Driver row in an earlier lifecycle stage, but a
-        separate `entity_type` on the document — so it is its own path through
-        both the tally and the name lookup, and "which candidates are missing
-        paperwork" is the same question the rollup exists for."""
+        """A candidate is a Driver row in an earlier lifecycle stage, and its
+        documents are filed as a driver's (ENG-947): the driver rollup counts
+        and names it, and the old ``candidate`` spelling still asks for the
+        same rollup."""
         c = await _make_client_with_carrier_owner_access(
             db, admin_user, usdot="2100014"
         )
@@ -2665,37 +2809,29 @@ class TestDocumentCounts:
             client_id=c.id,
             first_name="Nova",
             last_name="Applicant",
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         )
         await cand.save(db)
         doc = EntityDocument(
             client_id=c.id,
-            entity_type=EntityType.candidate,
+            entity_type=EntityType.driver,
             entity_id=cand.id,
             document_type="Pre-employment verification",
             status=DocumentStatus.valid,
         )
         await doc.save(db)
 
-        resp = await client.get(
-            f"/api/v1/carriers/{c.id}/documents/counts",
-            params={"entity_type": "candidate"},
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
+        for asked_as in ("driver", "candidate"):
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/counts",
+                params={"entity_type": asked_as},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
 
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["total"] == 1
-        assert data["items"][0]["entity_name"] == "Nova Applicant"
-        # The driver-typed rollup must not pick this row up: the document is
-        # filed against the candidate, and conflating the two would report a
-        # candidate's paperwork as a hired driver's.
-        driver_resp = await client.get(
-            f"/api/v1/carriers/{c.id}/documents/counts",
-            params={"entity_type": "driver"},
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert driver_resp.json()["total"] == 0
+            assert resp.status_code == 200, asked_as
+            data = resp.json()
+            assert data["total"] == 1, asked_as
+            assert data["items"][0]["entity_name"] == "Nova Applicant", asked_as
 
     @pytest.mark.asyncio
     async def test_total_answers_how_many_without_paging_the_rows(
@@ -2850,7 +2986,7 @@ class TestDocumentCounts:
             client_id=c.id,
             first_name="",
             last_name="",
-            lifecycle_stage=LifecycleStage.active,
+            status=DriverStatus.active,
         )
         await blank.save(db)
         await _make_linked_doc(db, c.id, blank.id)
@@ -2965,3 +3101,60 @@ class TestDocumentCountsDoesNotWidenFleetVisibility:
 
         assert resp.status_code == 200
         assert resp.json()["items"][0]["entity_name"] == "TRK-SECRET"
+
+    @pytest.mark.asyncio
+    async def test_a_type_the_carrier_uses_but_this_record_lacks_lists_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Filed on another unit, so known to the carrier: "none on file", not
+        "not a known document type" (SR-16 set out to remove that confusion)."""
+        from fleetmule_core.constants import required_documents
+
+        if not hasattr(required_documents, "stored_types_for_request"):
+            pytest.skip("fleetmule-core pin predates SR-16")
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7100010"
+        )
+        with_doc = Vehicle(client_id=c.id, unit_number="0080", type="tractor")
+        without = Vehicle(client_id=c.id, unit_number="0081", type="tractor")
+        await with_doc.save(db)
+        await without.save(db)
+        filed = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.vehicle,
+            entity_id=with_doc.id,
+            document_type="Dealer Warranty Letter",
+            status=DocumentStatus.valid,
+        )
+        await filed.save(db)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        async def _list(vehicle_id: int, document_type: str):
+            return await client.get(
+                f"/api/v1/carriers/{c.id}/documents/",
+                headers=headers,
+                params={
+                    "entity_type": "vehicle",
+                    "entity_id": vehicle_id,
+                    "document_type": document_type,
+                },
+            )
+
+        empty = await _list(without.id, "Dealer Warranty Letter")
+        assert empty.status_code == 200, empty.text
+        assert empty.json()["items"] == []
+        assert empty.json()["total"] == 0
+
+        # The entity filter still applies where the copy exists.
+        found = await _list(with_doc.id, "dealer warranty letter")
+        assert found.status_code == 200
+        assert [i["id"] for i in found.json()["items"]] == [filed.id]
+
+        # A type nobody has, and no slot names, is still a 422.
+        unknown = await _list(without.id, "Totally Made Up Paper")
+        assert unknown.status_code == 422
+        assert "not a known document type" in unknown.json()["detail"]

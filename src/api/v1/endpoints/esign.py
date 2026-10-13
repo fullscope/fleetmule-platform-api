@@ -1,7 +1,10 @@
 import asyncio
+import base64
 import copy
 import threading
+import zipfile
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from typing import Any
 from uuid import uuid4
 
@@ -47,13 +50,16 @@ from fleetmule_core.services.docs.esign import (
     resolve_auto_fill_values,
     validate_sender_required_fields,
 )
+from fleetmule_core.services.docs.pdf import normalize_signature_image
 from fleetmule_core.services.docs.pdf.utils import format_field_label
+from PIL import Image
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
+from starlette.responses import StreamingResponse
 
-from src.api.agent_action import NO_SIDE_EFFECT, agent_action
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -101,8 +107,26 @@ from src.schemas.esign import (
     TemplatePdfPagesRequest,
     TemplatePdfPagesResponse,
 )
+from src.services.esign_package_turns import (
+    package_signing_url,
+    recipient_documents,
+    waiting_recipients,
+)
+from src.services.esign_storage_keys import (
+    TemplateFileCopyError,
+    copy_template_file_for_carrier,
+    require_own_key,
+    require_own_template_keys,
+    safe_attachments,
+    safe_template_key,
+)
 from src.settings import settings
-from src.utils.filenames import detect_content_type, sanitize_filename
+from src.utils.filenames import (
+    detect_content_type,
+    sanitize_filename,
+    sanitize_s3_segment,
+)
+from src.utils.search_terms import match_all_terms
 
 # Content types an e-sign attachment may actually be, checked against the
 # bytes rather than the client-supplied header.
@@ -119,9 +143,10 @@ _ESIGN_ATTACHMENT_CONTENT_TYPES: frozenset[str] = frozenset(
 logger = structlog.get_logger()
 
 global_router = APIRouter()
-# Designer page insert/delete stays off the agent:* surface: overlay page
-# remapping lives in the browser, and a model that called this then saved
-# the new s3_key would silently shift every later placement.
+# Routes kept off the agent:* surface. Designer page insert/delete: overlay
+# page remapping lives in the browser, and a model that called this then saved
+# the new s3_key would silently shift every later placement. Package download:
+# it returns a zip, which the agent REST transport would read as text.
 pages_router = APIRouter()
 
 # "Notify Again" reminder emails are rate-limited to once per this window,
@@ -129,6 +154,107 @@ pages_router = APIRouter()
 NOTIFY_RATE_LIMIT = timedelta(minutes=15)
 _PDF_PAGE_MUTATE_TIMEOUT_SECONDS = 45.0
 _MAX_MUTATE_PDF_BYTES = 50 * 1024 * 1024
+
+
+# Same bounds the signer-side signature capture is held to.
+_SENDER_SIGNATURE_MAX_LENGTH = 500_000
+_SENDER_SIGNATURE_PREFIX = "data:image/"
+# normalize_signature_image's own source bound; larger images come back raw.
+_SENDER_SIGNATURE_MAX_DIMENSION = 8000
+_SENDER_SIGNATURE_FORMATS = ("PNG", "JPEG")
+
+
+def _prepare_sender_signature(value: str) -> str | None:
+    """Return *value* normalized to a PNG data URI, or None if it isn't an image.
+
+    normalize_signature_image never raises — on failure it returns its input
+    unchanged — so it cannot be the validator. Decode the image here first.
+    """
+    header, sep, payload = value.partition(",")
+    if (
+        not sep
+        or not header.startswith(_SENDER_SIGNATURE_PREFIX)
+        or not header.endswith(";base64")
+    ):
+        return None
+    try:
+        with Image.open(BytesIO(base64.b64decode(payload, validate=True))) as img:
+            if (
+                img.format not in _SENDER_SIGNATURE_FORMATS
+                or img.width > _SENDER_SIGNATURE_MAX_DIMENSION
+                or img.height > _SENDER_SIGNATURE_MAX_DIMENSION
+            ):
+                return None
+            img.verify()
+    except (ValueError, OSError, Image.DecompressionBombError):
+        return None
+    return normalize_signature_image(value)
+
+
+def _drop_non_sender_signature_values(
+    fields_definition: dict | None,
+    field_values: dict[str, str],
+) -> dict[str, str]:
+    """Return *field_values* without signature/initials owned by a signer.
+
+    A signer's signature slot is filled only when that signer signs. A value
+    the sender supplies under its id — e.g. a package-wide ``sig_1`` that is
+    the sender's signature in one template and the driver's in another —
+    would be stamped as the signer's signature, so it is dropped (not
+    rejected: the rest of the request is still valid).
+    """
+    if not fields_definition or not field_values:
+        return field_values
+    signer_owned = {
+        field.get("id")
+        for section in fields_definition.get("sections", [])
+        for field in section.get("fields", [])
+        if field.get("type") in ("signature", "initials")
+        and field.get("filled_by") != "sender"
+    }
+    return {k: v for k, v in field_values.items() if k not in signer_owned}
+
+
+async def _normalize_sender_signature_values(
+    fields_definition: dict | None,
+    field_values: dict[str, str],
+) -> list[dict]:
+    """Validate and normalize sender-captured signature/initials images in place.
+
+    A sender-filled signature field carries the image drawn on the send
+    screen as a data URI. Returns the fields whose value is not a usable
+    image (empty list = valid); blank values are left to the required check.
+    """
+    invalid: list[dict] = []
+    if not fields_definition:
+        return invalid
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            if (
+                field.get("type") not in ("signature", "initials")
+                or field.get("filled_by") != "sender"
+            ):
+                continue
+            fid = field.get("id")
+            value = field_values.get(fid) if fid else None
+            if not value:
+                continue
+            normalized = None
+            if isinstance(value, str) and len(value) <= _SENDER_SIGNATURE_MAX_LENGTH:
+                normalized = await asyncio.get_running_loop().run_in_executor(
+                    None, _prepare_sender_signature, value
+                )
+            if normalized is None:
+                invalid.append(
+                    {
+                        "field_id": fid,
+                        "label": field.get("label", fid),
+                        "type": field.get("type"),
+                    }
+                )
+                continue
+            field_values[fid] = normalized
+    return invalid
 
 
 def _pdf_page_count(pdf_bytes: bytes) -> int:
@@ -658,6 +784,9 @@ async def list_global_templates(
     "/overlay-ai-config",
     response_model=OverlayAIConfigResponse,
     operation_id="global_get_esign_overlay_ai_config",
+    openapi_extra=agent_brief(
+        "PLATFORM ADMIN: page limit and batch size of AI field detection, the same values get_esign_overlay_ai_config gives a carrier.",
+    ),
     dependencies=[Depends(require_system_permission("system.audit.view"))],
     tags=["agent:esign"],
 )
@@ -696,7 +825,14 @@ async def mutate_global_template_pdf_pages(
     "/ai-detect-overlay",
     response_model=OverlayAIDetectJobStatus,
     operation_id="global_ai_detect_esign_overlay",
-    openapi_extra=agent_action("spend_credits"),
+    openapi_extra=agent_action(
+        "spend_credits",
+        brief="PLATFORM ADMIN: starts an AI field-detection job on a GLOBAL library template PDF (uses AI credits). A carrier's own PDF: ai_detect_esign_overlay_fields.",
+        params={
+            "s3_key": "Storage key of the global template's PDF in storage. PDF only, up to 20 MB.",
+            "fields_definition": "Optional hint: the template's fields_definition (signer roles, sections with field ids and labels) so detected boxes are matched to those fields. Omit to let the AI name them.",
+        },
+    ),
     dependencies=[Depends(require_system_permission("system.audit.view"))],
     tags=["agent:esign"],
 )
@@ -738,6 +874,12 @@ async def global_ai_detect_overlay_fields(
     "/ai-detect-overlay/{job_id}",
     response_model=OverlayAIDetectJobStatus,
     operation_id="global_get_esign_overlay_ai_job",
+    openapi_extra=agent_brief(
+        "PLATFORM ADMIN: polls a global-template AI field-detection job you started. A carrier's job: get_esign_overlay_ai_job.",
+        params={
+            "job_id": "Id of the AI detection job, as returned by global_ai_detect_esign_overlay.",
+        },
+    ),
     dependencies=[Depends(require_system_permission("system.audit.view"))],
     tags=["agent:esign"],
 )
@@ -845,7 +987,8 @@ async def preview_pdf(
 
         base_pdf_bytes = None
         if request.s3_key:
-            # Allow S3 keys from esign uploads and general document uploads
+            # Platform-staff endpoint (system permission, no carrier): any
+            # esign/ or clients/ key is allowed, traversal is not.
             _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
             if ".." in request.s3_key or not request.s3_key.startswith(
                 _ALLOWED_S3_PREFIXES
@@ -1008,7 +1151,13 @@ async def preview_pdf(
     response_model=EsignAttachmentUploadResponse,
     status_code=status.HTTP_201_CREATED,
     operation_id="upload_esign_attachment",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Stores a PDF, PNG, JPEG, DOC or DOCX (10 MB max) and returns its s3_key to attach to a template or agreement. Attaches and sends nothing by itself.",
+        params={
+            "file": "The file to store: an attachment the user sent in this chat. PDF, PNG, JPEG, DOC or DOCX, up to 10 MB.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def upload_esign_attachment(
@@ -1096,6 +1245,12 @@ async def upload_esign_attachment(
     "/templates",
     response_model=FleetPage[EsignTemplateListRead],
     operation_id="list_esign_templates",
+    openapi_extra=agent_brief(
+        "Lists the carrier's active e-sign templates (what can be sent), no content. Platform library: list_importable_esign_templates. One in full: get_esign_template.",
+        params={
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_templates(
     db: AsyncSessionDep,
@@ -1160,6 +1315,9 @@ async def list_templates(
     "/templates/library",
     response_model=list[EsignTemplateListRead],
     operation_id="list_importable_esign_templates",
+    openapi_extra=agent_brief(
+        "Lists the platform's ready-made e-sign templates this carrier may import. The carrier's own: list_esign_templates; to import: import_esign_global_template.",
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_importable_templates(
@@ -1207,6 +1365,9 @@ async def list_importable_templates(
     "/templates/overlay-ai-config",
     response_model=OverlayAIConfigResponse,
     operation_id="get_esign_overlay_ai_config",
+    openapi_extra=agent_brief(
+        "Returns the page limit and batch size of AI field detection on PDF templates. Check the PDF fits before ai_detect_esign_overlay_fields.",
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
     tags=["agent:esign"],
 )
@@ -1250,6 +1411,12 @@ async def mutate_template_pdf_pages(
     "/templates/{template_id}",
     response_model=EsignTemplateRead,
     operation_id="get_esign_template",
+    openapi_extra=agent_brief(
+        "One template in full, including content_html, fields_definition and attachments, which list_esign_templates leaves out.",
+        params={
+            "template_id": "Id of the e-sign template; find it with list_esign_templates.",
+        },
+    ),
 )
 async def get_template(
     db: AsyncSessionDep,
@@ -1280,7 +1447,25 @@ async def get_template(
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="create_esign_template",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Creates an e-sign template from HTML, PDF (s3_key) or overlay_config. Content comes from the user, never a placeholder. Sends nothing: create_esign_agreement.",
+        params={
+            "name": "Template name shown in lists; also the default title of agreements sent from it.",
+            "description": "Short description shown in the template list.",
+            "category": "Kind of document: onboarding, safety, contract or pev. Default onboarding.",
+            "content_html": "HTML body of a form-based template, with {{field_id}} placeholders for its fields. Give this, s3_key or overlay_config.",
+            "s3_key": "Storage key of the template's PDF, as returned by upload_esign_attachment. For PDF templates.",
+            "fields_definition": "JSON describing the signer roles and the sections of fields (id, label, type, required, signer_role, filled_by, auto_fill) the sender or signer fills. Default empty.",
+            "renderer_type": "How the document is built: html (form-based, default), pdf_overlay (fields placed over an uploaded PDF) or weasyprint.",
+            "overlay_config": "Field boxes (page, position, size, type) placed over the PDF for pdf_overlay; produced by AI detection (get_esign_overlay_ai_job result) or the editor.",
+            "is_importable": "Whether the platform library may offer it for import. Only matters for global templates; leave the default.",
+            "attachments": "Extra files bundled with the document, a list of {s3_key, filename, content_type, size_bytes}; upload each with upload_esign_attachment first and pass what it returns. They go out with every agreement from this template.",
+        },
+        server_owned={
+            "is_global": "The server always creates a carrier template and ignores this flag; only platform admins manage global templates.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template(
@@ -1300,6 +1485,11 @@ async def create_template(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Either s3_key (PDF upload), content_html (form-based), or overlay_config (PDF overlay) is required",
             )
+        require_own_template_keys(
+            client.id,
+            s3_key=template_in.s3_key,
+            attachments=template_in.attachments,
+        )
         template = EsignTemplate(
             client_id=client.id,
             is_global=False,
@@ -1323,7 +1513,26 @@ async def create_template(
     "/templates/{template_id}",
     response_model=EsignTemplateRead,
     operation_id="update_esign_template",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a template: name, category, content, fields, signing options or status (archived hides it). Refused when locked: copy_esign_template first. Sends nothing.",
+        params={
+            "template_id": "Id of the e-sign template; find it with list_esign_templates.",
+            "name": "New template name.",
+            "description": "New short description.",
+            "category": "Kind of document: onboarding, safety, contract or pev.",
+            "status": "active or archived. archived hides the template from sending (delete_esign_template does the same).",
+            "content_html": "New HTML body with {{field_id}} placeholders, for a form-based template. Replaces the old body.",
+            "s3_key": "Storage key of a replacement PDF, as returned by upload_esign_attachment.",
+            "fields_definition": "JSON describing the signer roles and the sections of fields (id, label, type, required, signer_role, filled_by, auto_fill) the sender or signer fills. Replaces the old definition.",
+            "is_importable": "Whether the platform library may offer it for import. Only matters for global templates; leave alone.",
+            "renderer_type": "How the document is built: html, pdf_overlay or weasyprint.",
+            "overlay_config": "Field boxes placed over the PDF for pdf_overlay, e.g. from get_esign_overlay_ai_job. Replaces the old config.",
+            "attachments": "Extra files bundled with the document, a list of {s3_key, filename, content_type, size_bytes}; upload each with upload_esign_attachment first and pass what it returns. Replaces the old list.",
+            "signing_mode": "What signers see: guided (step-by-step), inline (document with fields on it) or choice (signer picks).",
+            "default_signer_order_mode": "Default signing order for agreements from this template: sequential (one after another) or parallel (all at once).",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template(
@@ -1345,7 +1554,15 @@ async def update_template(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Template is locked and cannot be modified. Copy it first to make changes.",
             )
-        for key, value in template_in.model_dump(exclude_unset=True).items():
+        changes = template_in.model_dump(exclude_unset=True)
+        require_own_template_keys(
+            client.id,
+            s3_key=changes.get("s3_key"),
+            attachments=changes.get("attachments"),
+            existing_s3_key=template.s3_key,
+            existing_attachments=template.attachments,
+        )
+        for key, value in changes.items():
             setattr(template, key, value)
         await template.save(db)
         return template
@@ -1367,6 +1584,12 @@ async def update_template(
     "/templates/{template_id}/download",
     response_model=DownloadUrlResponse,
     operation_id="download_esign_template",
+    openapi_extra=agent_brief(
+        "Returns a one-hour download link for the PDF uploaded to a template (PDF templates only). The signed copy of a sent agreement: download_esign_agreement.",
+        params={
+            "template_id": "Id of the e-sign template; find it with list_esign_templates.",
+        },
+    ),
 )
 async def download_template(
     db: AsyncSessionDep,
@@ -1386,18 +1609,28 @@ async def download_template(
             status_code=404, detail="Template has no downloadable PDF file"
         )
 
+    # A row saved before the key check may hold another company's key. Answer
+    # exactly as for a missing file, before any storage call, so the response
+    # never shows whether that key exists.
+    safe_key = safe_template_key(template)
+    if safe_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File not found in storage",
+        )
+
     from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
 
-    if not s3_service.object_exists(template.s3_key):
+    if not s3_service.object_exists(safe_key):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found in storage",
         )
 
     url = s3_service.get_presigned_download_url(
-        object_name=template.s3_key,
+        object_name=safe_key,
         expiration=3600,
         filename=f"{template.name}.pdf",
     )
@@ -1415,7 +1648,14 @@ async def download_template(
     "/templates/{template_id}/preview",
     response_model=EsignTemplatePreviewResponse,
     operation_id="preview_esign_template",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Renders a form-based template's HTML with sample values. Sends and saves nothing. Not for PDF-only templates. A driver's real data: send_esign_preview.",
+        params={
+            "template_id": "Id of the e-sign template; find it with list_esign_templates.",
+            "body": "Optional {custom_values: {field_id: text}} that replaces generated sample values for those fields.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def preview_template(
@@ -1476,7 +1716,11 @@ async def preview_template(
     "/templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     operation_id="delete_esign_template",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="Archives (soft-deletes) an e-sign template so it is no longer offered; agreements already sent are untouched.",
+        params={"template_id": "Id of the e-sign template; list_esign_templates."},
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_template(
@@ -1513,7 +1757,13 @@ async def delete_template(
     "/templates/{template_id}/lock",
     response_model=EsignTemplateRead,
     operation_id="lock_esign_template",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Locks a template so it can no longer be edited; safe to repeat. No unlock exists: copy_esign_template makes an editable copy. Sent agreements are unaffected.",
+        params={
+            "template_id": "Id of the e-sign template; find it with list_esign_templates.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def lock_template(
@@ -1551,12 +1801,41 @@ async def lock_template(
         ) from exc
 
 
+async def _copy_file_for_carrier(
+    template: EsignTemplate, dest_client_id: int
+) -> str | None:
+    """Give a template copied into a carrier its own copy of the PDF file."""
+    if not template.s3_key:
+        return None
+    from fleetmule_core.integrations.s3 import get_s3_service
+
+    try:
+        return await asyncio.to_thread(
+            copy_template_file_for_carrier,
+            get_s3_service(),
+            template.s3_key,
+            source_client_id=template.client_id,
+            dest_client_id=dest_client_id,
+        )
+    except TemplateFileCopyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not copy the template file. Try again later.",
+        ) from exc
+
+
 @router.post(
     "/templates/{template_id}/copy",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="copy_esign_template",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Duplicates a template as a new, unlocked '(Copy)' template with its fields. Use it to change a locked template. Nothing is sent; the original is untouched.",
+        params={
+            "template_id": "Id of the e-sign template; find it with list_esign_templates. Library templates can be copied too.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def copy_template(
@@ -1582,6 +1861,7 @@ async def copy_template(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
             )
 
+        new_s3_key = await _copy_file_for_carrier(template, client.id)
         new_template = EsignTemplate(
             client_id=client.id,
             # Copies are always client-scoped; see docstring. Prevents a holder of
@@ -1592,7 +1872,7 @@ async def copy_template(
             name=f"{template.name} (Copy)",
             description=template.description,
             category=template.category,
-            s3_key=template.s3_key,
+            s3_key=new_s3_key,
             status=EsignStatus.active,
             content_html=template.content_html,
             fields_definition=copy.deepcopy(template.fields_definition),
@@ -1620,6 +1900,14 @@ async def copy_template(
     "/templates/{template_id}/send-preview",
     response_model=EsignSendPreview,
     operation_id="send_esign_preview",
+    openapi_extra=agent_brief(
+        "Shows what sending a template would pre-fill from a driver and which fields the sender must still supply. Sends NOTHING; sending is create_esign_agreement.",
+        params={
+            "template_id": "Id of the e-sign template; find it with list_esign_templates. Library templates work too.",
+            "entity_type": "Who the document is for: driver (default), employer or candidate. Only 'driver' with an entity_id pre-fills.",
+            "entity_id": "Id of the driver to pre-fill from (find it with list_drivers); 0 (default) pre-fills nothing from a driver.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def send_preview(
@@ -1768,7 +2056,13 @@ async def send_preview(
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="import_esign_global_template",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Copies a platform library template into this carrier as its own editable template. Nothing is sent. Browse the library with list_importable_esign_templates.",
+        params={
+            "global_template_id": "Id of the platform library template to import; find it with list_importable_esign_templates.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def import_global_template(
@@ -1791,12 +2085,13 @@ async def import_global_template(
                 detail="Global template not found",
             )
 
+        new_s3_key = await _copy_file_for_carrier(template, client.id)
         new_template = EsignTemplate(
             client_id=client.id,
             name=template.name,
             description=template.description,
             category=template.category,
-            s3_key=template.s3_key,
+            s3_key=new_s3_key,
             content_html=template.content_html,
             fields_definition=template.fields_definition,
             renderer_type=template.renderer_type,
@@ -1946,7 +2241,15 @@ async def _validate_template_ids_for_client(
     response_model=EsignTemplatePackageRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="create_esign_template_package",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Saves a named, ordered bundle of existing templates for reuse. Sends nothing; sending one is create_esign_package. archive_esign_template_package removes it.",
+        params={
+            "name": "Name of the bundle, shown in lists.",
+            "description": "Short description of what the bundle is for.",
+            "template_ids": "Ids of the templates in the bundle, in signing order; they must be this carrier's or library templates (list_esign_templates).",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template_package(
@@ -1998,6 +2301,13 @@ async def create_template_package(
     "/template-packages",
     response_model=FleetPage[EsignTemplatePackageListRead],
     operation_id="list_esign_template_packages",
+    openapi_extra=agent_brief(
+        "Lists saved template bundles (not sent documents), with template counts. Sent packages: list_esign_packages. Single templates: list_esign_templates.",
+        params={
+            "search": "Matches the bundle's name (substring, case-insensitive).",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_template_packages(
@@ -2060,6 +2370,12 @@ async def list_template_packages(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
     operation_id="get_esign_template_package",
+    openapi_extra=agent_brief(
+        "One template package (reusable bundle) with its templates in signing order. A bundle that was sent is an e-sign package: get_esign_package.",
+        params={
+            "template_package_id": "Id of the template package (a reusable bundle of templates); find it with list_esign_template_packages.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_template_package(
@@ -2084,7 +2400,16 @@ async def get_template_package(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
     operation_id="update_esign_template_package",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a template bundle's name, description or template list (template_ids replaces the whole ordered list). Sends nothing; already sent packages are untouched.",
+        params={
+            "template_package_id": "Id of the template package (a reusable bundle of templates); find it with list_esign_template_packages.",
+            "name": "New name of the bundle.",
+            "description": "New short description.",
+            "template_ids": "New ordered list of template ids (signing order); replaces the whole list. Omit to keep the current templates.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template_package(
@@ -2156,7 +2481,13 @@ async def update_template_package(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
     operation_id="archive_esign_template_package",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Archives (soft-deletes) a template package so it is no longer offered. Packages already sent are untouched; archive_esign_package archives a sent one.",
+        params={
+            "template_package_id": "Id of the template package (a reusable bundle of templates); find it with list_esign_template_packages."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_template_package(
@@ -2203,6 +2534,16 @@ async def archive_template_package(
     "/agreements",
     response_model=FleetPage[EsignAgreementListRead],
     operation_id="list_esign_agreements",
+    openapi_extra=agent_brief(
+        "Lists sent agreements (one document each), newest first, with status and signers. Documents sent together: list_esign_packages. Templates: list_esign_templates.",
+        params={
+            "archived": "true lists archived agreements instead of active ones (default false).",
+            "standalone": "true lists only agreements sent on their own, not those belonging to a package (default false).",
+            "status": "Only agreements in this status: pending, partially_signed, completed or voided.",
+            "search": "Matches agreement name, template name, or a signer's name or email (substring, case-insensitive).",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_agreements(
@@ -2290,7 +2631,20 @@ async def list_agreements(
     response_model=EsignAgreementRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="create_esign_agreement",
-    openapi_extra=agent_action("send_agreement"),
+    openapi_extra=agent_action(
+        "send_agreement",
+        brief="Creates one agreement and EMAILS the signing link (first signer if sequential, all if parallel). Stop: void_esign_agreement. Many files: create_esign_package",
+        params={
+            "template_id": "Id of the e-sign template; find it with list_esign_templates.",
+            "entity_type": "Who the document is about: driver, employer or candidate. Only 'driver' with a valid entity_id pre-fills driver and vehicle data.",
+            "entity_id": "Id of the driver the document is about (find it with list_drivers); 0 when it is not tied to a record.",
+            "signers": "People who sign: a list of {name, email, role, order}. role is 'signer' (default) or 'viewer'; order is the signing order, 1, 2, ... At least one signer is required. A signer whose email is the driver's gets the driver's name.",
+            "name": "Title shown to signers and in lists. Defaults to the template's name.",
+            "field_values": "Sender-supplied field values, {field_id: text}, which override auto-filled ones. Field ids and the sender-required fields are listed by send_esign_preview.",
+            "attachments": "Extra files bundled with the document, a list of {s3_key, filename, content_type, size_bytes}; upload each with upload_esign_attachment first and pass what it returns. Keys must be this carrier's own uploads.",
+            "signer_order_mode": "sequential: signers sign one after another and only the first is emailed now; parallel: all are emailed at once. Omit to use the template's default.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_agreement(
@@ -2405,7 +2759,23 @@ async def create_agreement(
 
         # Merge sender-provided field values (override auto-fill where present)
         if agreement_in.field_values:
-            pre_filled_values.update(agreement_in.field_values)
+            pre_filled_values.update(
+                _drop_non_sender_signature_values(
+                    template_for_autofill.fields_definition, agreement_in.field_values
+                )
+            )
+
+        invalid_signatures = await _normalize_sender_signature_values(
+            template_for_autofill.fields_definition, pre_filled_values
+        )
+        if invalid_signatures:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "message": "Sender signature is not a valid image",
+                    "invalid_fields": invalid_signatures,
+                },
+            )
 
         # Validate that all required sender fields have been supplied
         missing = validate_sender_required_fields(
@@ -2450,21 +2820,22 @@ async def create_agreement(
         agreement_data["signer_order_mode"] = effective_signer_order_mode
 
         # Inherit template attachments, then merge with request-level attachments.
-        # template_attachments come from the DB (trusted); only request_attachments
-        # need tenant validation.
+        # A template saved before the key check may hold a foreign key, so its
+        # attachments are filtered too: such an entry is skipped and logged.
         template_attachments: list[dict] = (
-            (template_for_autofill.attachments or []) if template_for_autofill else []
+            safe_attachments(
+                template_for_autofill.attachments,
+                client.id,
+                source="agreement_from_template",
+            )
+            if template_for_autofill
+            else []
         )
         request_attachments: list[EsignAttachmentItem] = agreement_in.attachments or []
 
         # Validate that every request attachment s3_key belongs to this carrier.
-        expected_prefix = f"esign/attachments/{client.id}/"
         for att in request_attachments:
-            if not att.s3_key.startswith(expected_prefix):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Attachment s3_key does not belong to this carrier: {att.s3_key}",
-                )
+            require_own_key(att.s3_key, client.id)
 
         # Convert typed attachment items to plain dicts for JSON column storage.
         request_attachment_dicts = [att.model_dump() for att in request_attachments]
@@ -2602,6 +2973,12 @@ async def create_agreement(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
     operation_id="get_esign_agreement",
+    openapi_extra=agent_brief(
+        "One agreement in full: status, signers with status, field values, attachments. list_esign_agreements gives summaries only. Package members: get_esign_package.",
+        params={
+            "agreement_id": "Id of the e-sign agreement (one document sent for signature); find it with list_esign_agreements.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_agreement(
@@ -2648,7 +3025,13 @@ async def get_agreement(
     "/agreements/{agreement_id}/void",
     response_model=EsignAgreementRead,
     operation_id="void_esign_agreement",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Voids a sent agreement so it can no longer be signed. Not archive (hides it) or delete (permanent). Confirm with the user first.",
+        params={
+            "agreement_id": "Id of the e-sign agreement to void; find it with list_esign_agreements."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_agreement(
@@ -2707,7 +3090,13 @@ async def void_agreement(
 @router.post(
     "/agreements/{agreement_id}/notify",
     operation_id="notify_esign_agreement",
-    openapi_extra=agent_action("send_agreement"),
+    openapi_extra=agent_action(
+        "send_agreement",
+        brief="EMAILS a reminder to the signer(s) still to sign (the next one if sequential, all if parallel); once per 15 minutes. Package members: notify_esign_package.",
+        params={
+            "agreement_id": "Id of the e-sign agreement (one document sent for signature); find it with list_esign_agreements. It must not belong to a package.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def notify_esign_agreement(
@@ -2864,6 +3253,12 @@ async def notify_esign_agreement(
     "/agreements/{agreement_id}/download",
     response_model=DownloadUrlResponse,
     operation_id="download_esign_agreement",
+    openapi_extra=agent_brief(
+        "Returns a one-hour download link for the SIGNED PDF of a completed agreement; fails until it is completed. The unsigned template PDF: download_esign_template.",
+        params={
+            "agreement_id": "Id of the e-sign agreement (one document sent for signature); find it with list_esign_agreements.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def download_agreement(
@@ -2925,6 +3320,167 @@ async def download_agreement(
     return {"url": url}
 
 
+#: A package is a handful of signed forms; this only stops a pathological one
+#: from being assembled in the API's memory.
+_PACKAGE_ZIP_MAX_BYTES = 100 * 1024**2
+_PACKAGE_ZIP_MISSING_NOTE = "Missing documents.txt"
+
+
+def _agreement_label(agreement: EsignAgreement) -> str:
+    """The name the MuleSign list shows for an agreement."""
+    if agreement.name:
+        return agreement.name
+    if agreement.template and agreement.template.name:
+        return agreement.template.name
+    return f"Agreement {agreement.id}"
+
+
+def _package_zip_entry_name(label: str, taken: set[str]) -> str:
+    """A unique, traversal-safe ``<label>.pdf`` for one agreement in the zip."""
+    # A slash in a document name ("W-4/W-9") is part of the name, not a path.
+    stem = sanitize_s3_segment(
+        label.replace("/", "-").replace("\\", "-"), fallback="Signed document"
+    )
+    stem = stem[:100].rstrip(". ") or "Signed document"
+    name = f"{stem}.pdf"
+    n = 2
+    # Compared case-insensitively: Windows and macOS extract "W-9.pdf" and
+    # "w-9.pdf" onto one file, the second overwriting the first.
+    while name.lower() in taken:
+        name = f"{stem} ({n}).pdf"
+        n += 1
+    taken.add(name.lower())
+    return name
+
+
+def _package_zip_filename(package: EsignPackage) -> str:
+    # ASCII only, and no quotes: it goes into the Content-Disposition header.
+    base = sanitize_s3_segment(package.name, fallback="")
+    base = base.encode("ascii", "ignore").decode().strip()
+    return f"{base or f'signing-package-{package.id}'}.zip"
+
+
+# Bytes, so off the agent:* router for the reason binder PDFs are: the agent
+# REST transport returns ``response.text``, and a tool built from this route
+# would pour the zip into the model's context.
+@pages_router.get(
+    "/packages/{package_id}/download",
+    operation_id="download_esign_package",
+    response_class=StreamingResponse,
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def download_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+) -> Any:
+    """Zip the signed PDF of every completed agreement in a package.
+
+    Agreements that are not completed are left out, as "Link All to Entity"
+    leaves them out. A completed one whose PDF cannot be fetched is named in a
+    note inside the zip rather than dropped silently.
+    """
+    from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.models.esign import EsignArtifact
+
+    result = await db.exec(
+        select(EsignPackage)
+        .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+        .options(
+            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+        )
+    )
+    package = result.one_or_none()
+    if package is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+        )
+
+    completed = [
+        agreement
+        for agreement in sorted(
+            package.agreements or [], key=lambda a: a.package_order or 0
+        )
+        if agreement.status == EsignAgreementStatus.completed
+    ]
+    if not completed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No documents in this package have been signed yet",
+        )
+
+    artifact_result = await db.exec(
+        select(EsignArtifact).where(
+            EsignArtifact.agreement_id.in_([a.id for a in completed]),
+            EsignArtifact.type == EsignArtifactType.final_pdf,
+        )
+    )
+    s3_keys = {a.agreement_id: a.s3_key for a in artifact_result.all()}
+
+    s3_service = get_s3_service()
+    buffer = BytesIO()
+    taken: set[str] = set()
+    missing: list[EsignAgreement] = []
+    total_bytes = 0
+    # Stored, not deflated: signed PDFs are compressed already.
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as zf:
+        for agreement in completed:
+            s3_key = s3_keys.get(agreement.id)
+            payload = (
+                await asyncio.to_thread(s3_service.download_file, s3_key)
+                if s3_key
+                else None
+            )
+            if payload is None:
+                missing.append(agreement)
+                continue
+            total_bytes += len(payload)
+            if total_bytes > _PACKAGE_ZIP_MAX_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=(
+                        "This package is too large to download at once. "
+                        "Download its documents one at a time."
+                    ),
+                )
+            zf.writestr(
+                _package_zip_entry_name(_agreement_label(agreement), taken), payload
+            )
+
+        if missing:
+            logger.warning(
+                "esign_package_download_missing_pdfs",
+                package_id=package.id,
+                client_id=client.id,
+                agreement_ids=[a.id for a in missing],
+            )
+            if len(missing) == len(completed):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Signed documents not found in storage",
+                )
+            zf.writestr(
+                _PACKAGE_ZIP_MISSING_NOTE,
+                "These documents are marked signed, but their signed PDFs could "
+                "not be retrieved, so they are not in this download:\n\n"
+                + "".join(f"- {_agreement_label(a)}\n" for a in missing)
+                + f'\nContact support and mention the package "{package.name}".\n',
+            )
+
+    buffer.seek(0)
+    return StreamingResponse(
+        buffer,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{_package_zip_filename(package)}"'
+            ),
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
 async def _validate_link_entity(
     db: AsyncSessionDep, client: ClientDep, body: EsignLinkToEntityRequest
 ) -> Any:
@@ -2934,12 +3490,11 @@ async def _validate_link_entity(
     """
     from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.document import EntityType
-    from fleetmule_core.models.driver import LifecycleStage, Vehicle
+    from fleetmule_core.models.driver import Vehicle
 
     entity_model_map: dict[EntityType, type] = {
         EntityType.driver: Driver,
         EntityType.vehicle: Vehicle,
-        EntityType.candidate: Driver,
         EntityType.carrier: Client,
     }
     model_cls = entity_model_map.get(body.entity_type)
@@ -2966,29 +3521,6 @@ async def _validate_link_entity(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"{body.entity_type.value} with id {body.entity_id} not found for this client",
-            )
-
-    # Validate entity_type matches the driver's lifecycle stage to prevent
-    # documents being filed under the wrong type (which breaks migration and
-    # frontend filtering).
-    if body.entity_type in (EntityType.driver, EntityType.candidate):
-        candidate_stages = {
-            LifecycleStage.lead,
-            LifecycleStage.screening,
-            LifecycleStage.background_check,
-            LifecycleStage.offer,
-            LifecycleStage.onboarding,
-        }
-        is_candidate = getattr(entity, "lifecycle_stage", None) in candidate_stages
-        if body.entity_type == EntityType.candidate and not is_candidate:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot link as candidate: driver is not in a hiring pipeline stage",
-            )
-        if body.entity_type == EntityType.driver and is_candidate:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot link as driver: driver is still in the hiring pipeline. Use entity_type 'candidate' instead",
             )
 
     return entity
@@ -3043,7 +3575,16 @@ async def _create_linked_document(
     "/agreements/{agreement_id}/link-to-entity",
     response_model=EsignLinkToEntityResponse,
     operation_id="link_esign_agreement_to_entity",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Files a COMPLETED agreement's signed PDF as a new document on a driver, candidate, vehicle or the carrier. Each call adds another copy. Not for sending.",
+        params={
+            "agreement_id": "Id of the e-sign agreement (one document sent for signature); find it with list_esign_agreements. It must be completed.",
+            "entity_type": "Record to file the signed PDF under: driver, candidate, vehicle or carrier (the carrier must be this one). A driver still in hiring is a candidate.",
+            "entity_id": "Id of that driver, candidate, vehicle or carrier.",
+            "document_type": "Document type to file it under (default 'eSign Agreement'), e.g. 'Lease Agreement'.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def link_agreement_to_entity(
@@ -3128,7 +3669,16 @@ async def link_agreement_to_entity(
     "/packages/{package_id}/link-to-entity",
     response_model=EsignBulkLinkToEntityResponse,
     operation_id="link_esign_package_to_entity",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Files the signed PDFs of a package's completed agreements as new documents on one record; unfinished ones are skipped. Each call adds copies again.",
+        params={
+            "package_id": "Id of the e-sign package (several documents sent in one signing session); find it with list_esign_packages.",
+            "entity_type": "Record to file the signed PDF under: driver, candidate, vehicle or carrier (the carrier must be this one). A driver still in hiring is a candidate.",
+            "entity_id": "Id of that driver, candidate, vehicle or carrier.",
+            "document_type": "Document type to file it under (default 'eSign Agreement'), e.g. 'Lease Agreement'.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def link_package_to_entity(
@@ -3230,7 +3780,11 @@ async def link_package_to_entity(
 @router.delete(
     "/agreements/{agreement_id}",
     operation_id="delete_esign_agreement",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes an e-sign agreement. No undo. Not archive_esign_agreement (hides) or void_esign_agreement (stops signing). Confirm first.",
+        params={"agreement_id": "Id of the e-sign agreement; list_esign_agreements."},
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_agreement(
@@ -3266,7 +3820,13 @@ async def delete_agreement(
 @router.post(
     "/agreements/{agreement_id}/archive",
     operation_id="archive_esign_agreement",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Archives an e-sign agreement (hidden, restore_esign_agreement undoes it). Not void_esign_agreement (stops signing) or delete_esign_agreement (permanent).",
+        params={
+            "agreement_id": "Id of the e-sign agreement; find it with list_esign_agreements."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_agreement(
@@ -3307,7 +3867,13 @@ async def archive_agreement(
 @router.post(
     "/agreements/{agreement_id}/restore",
     operation_id="restore_esign_agreement",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Restores an archived e-sign agreement to the list. Does not reopen a voided agreement.",
+        params={
+            "agreement_id": "Id of the ARCHIVED e-sign agreement; find it with list_esign_agreements."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_agreement(
@@ -3349,7 +3915,14 @@ async def restore_agreement(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
     operation_id="update_esign_agreement",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Renames an agreement; nothing else changes (signers, fields, status). To stop signing use void_esign_agreement. Sends nothing.",
+        params={
+            "agreement_id": "Id of the e-sign agreement (one document sent for signature); find it with list_esign_agreements.",
+            "name": "New title for the agreement, shown to signers and in lists.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_agreement(
@@ -3433,7 +4006,19 @@ def _build_package_read(package: EsignPackage) -> dict:
     response_model=EsignPackageRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="create_esign_package",
-    openapi_extra=agent_action("send_agreement"),
+    openapi_extra=agent_action(
+        "send_agreement",
+        brief="Sends several templates as one signing session and EMAILS the signer (each if parallel). Stop: void_esign_package. One document: create_esign_agreement.",
+        params={
+            "template_ids": "Ids of the templates to send, in signing order; find them with list_esign_templates. Give this or template_package_id, not both.",
+            "template_package_id": "Id of the template package (a reusable bundle of templates); find it with list_esign_template_packages. Sends all its templates in its order. Give this or template_ids, not both.",
+            "entity_type": "Who the document is about: driver, employer or candidate. Only 'driver' with a valid entity_id pre-fills driver and vehicle data.",
+            "entity_id": "Id of the driver the document is about (find it with list_drivers); 0 when it is not tied to a record.",
+            "signers": "People who sign: a list of {name, email, role, order}. role is 'signer' (default) or 'viewer'; order is the signing order, 1, 2, ... At least one signer is required. The first by order is the package signer who gets the package email.",
+            "name": "Package title. Defaults to 'Signing Package for <signer name>'.",
+            "field_values": "Sender-supplied values per document: {template_id as text: {field_id: value}}.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_package(
@@ -3656,7 +4241,25 @@ async def create_package(
             if package_in.field_values:
                 template_field_vals = package_in.field_values.get(str(template_id), {})
                 if template_field_vals:
-                    pre_filled_values.update(template_field_vals)
+                    pre_filled_values.update(
+                        _drop_non_sender_signature_values(
+                            template_for_autofill.fields_definition,
+                            template_field_vals,
+                        )
+                    )
+
+            invalid_signatures = await _normalize_sender_signature_values(
+                template_for_autofill.fields_definition, pre_filled_values
+            )
+            if invalid_signatures:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail={
+                        "message": "Sender signature is not a valid image",
+                        "invalid_fields": invalid_signatures,
+                        "template_id": template_id,
+                    },
+                )
 
             # Validate that all required sender fields have been supplied
             missing = validate_sender_required_fields(
@@ -3679,7 +4282,11 @@ async def create_package(
             }
 
             # Inherit template attachments for each agreement in the package
-            template_attachments = template_for_autofill.attachments or []
+            template_attachments = safe_attachments(
+                template_for_autofill.attachments,
+                client.id,
+                source="package_from_template",
+            )
             merged_attachments = template_attachments if template_attachments else None
 
             agreement = EsignAgreement(
@@ -3846,6 +4453,14 @@ async def create_package(
     "/packages",
     response_model=FleetPage[EsignPackageListRead],
     operation_id="list_esign_packages",
+    openapi_extra=agent_brief(
+        "Lists sent packages (several documents, one signing session), newest first, with each document's status. Single documents: list_esign_agreements.",
+        params={
+            "archived": "true lists archived packages instead of active ones (default false).",
+            "search": "Matches package name, signer name or signer email (substring, case-insensitive).",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_packages(
@@ -3908,6 +4523,12 @@ async def list_packages(
     "/packages/{package_id}",
     response_model=EsignPackageListRead,
     operation_id="get_esign_package",
+    openapi_extra=agent_brief(
+        "One package: signer, status and its documents with each one's status. The secret signing URL: get_esign_package_signing_link. All packages: list_esign_packages.",
+        params={
+            "package_id": "Id of the e-sign package (several documents sent in one signing session); find it with list_esign_packages.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_package(
@@ -3936,6 +4557,12 @@ async def get_package(
     "/packages/{package_id}/signing-link",
     response_model=EsignSigningLinkResponse,
     operation_id="get_esign_package_signing_link",
+    openapi_extra=agent_brief(
+        "Returns a package's secret signing URL so you can hand it over yourself. Anyone holding it can sign, so give it only to the signer. Sends nothing.",
+        params={
+            "package_id": "Id of the e-sign package (several documents sent in one signing session); find it with list_esign_packages.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_package_signing_link(
@@ -3964,8 +4591,15 @@ async def get_package_signing_link(
             status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
         )
 
+    # A sequential package's link is for whoever it is waiting on, so a link
+    # copied after the first recipient finished does not reach them again.
+    agreements = package.agreements or []
+    is_parallel = any(a.signer_order_mode == "parallel" for a in agreements)
+    waiting = [] if is_parallel else waiting_recipients(package, agreements)
+    signer_token = waiting[0].token if waiting else package.signer_token
+
     base = settings.FRONTEND_BASE_URL.rstrip("/")
-    signing_url = f"{base}/sign/package/{package.uuid}/{package.signer_token}"
+    signing_url = f"{base}/sign/package/{package.uuid}/{signer_token}"
 
     logger.info(
         "esign.signing_link.fetched",
@@ -3976,7 +4610,7 @@ async def get_package_signing_link(
 
     return EsignSigningLinkResponse(
         package_uuid=package.uuid,
-        signer_token=package.signer_token,
+        signer_token=signer_token,
         signing_url=signing_url,
     )
 
@@ -3984,7 +4618,13 @@ async def get_package_signing_link(
 @router.post(
     "/packages/{package_id}/notify",
     operation_id="notify_esign_package",
-    openapi_extra=agent_action("send_agreement"),
+    openapi_extra=agent_action(
+        "send_agreement",
+        brief="EMAILS a reminder for a package in signing (package signer if sequential, each pending signer if parallel); max once per 15 min. One: notify_esign_agreement",
+        params={
+            "package_id": "Id of the e-sign package (several documents sent in one signing session); find it with list_esign_packages.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def notify_esign_package(
@@ -3997,9 +4637,9 @@ async def notify_esign_package(
     """Re-send the signing email(s) for a pending/in-progress package.
 
     Rate-limited to once per NOTIFY_RATE_LIMIT via ``last_notified_at``.
-    Sequential packages re-send a single package-level email to
-    ``package.signer_email``; parallel packages re-send an individual
-    email per pending signer of each non-completed/voided child agreement.
+    Sequential packages re-send one package-level email to the recipient
+    whose turn it is; parallel packages re-send an individual email per
+    pending signer of each non-completed/voided child agreement.
     """
     try:
         from fleetmule_core.integrations.email import get_email_service
@@ -4126,7 +4766,10 @@ async def notify_esign_package(
                 db.add(email_event)
                 notified_count += 1
         else:
-            if not package.signer_email:
+            # Remind whoever the package is waiting on now — after the first
+            # recipient has signed everything, that is the next one, not them.
+            waiting = waiting_recipients(package, pkg_agreements)
+            if not waiting:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="No pending signers to notify",
@@ -4134,53 +4777,62 @@ async def notify_esign_package(
 
             _enforce_notify_rate_limit(package.last_notified_at)
 
-            signing_url = (
-                f"{settings.FRONTEND_BASE_URL}/sign/package"
-                f"/{package.uuid}/{package.signer_token}"
-            )
-            document_names = [
-                a.template.name if a.template else a.name for a in pkg_agreements
-            ]
             ts = int(datetime.now(UTC).timestamp())
-            try:
-                email_service.send_esign_package_request(
-                    signer_name=package.signer_name,
-                    signer_email=package.signer_email,
-                    package_name=package.name,
-                    document_count=len(pkg_agreements),
-                    document_names=document_names,
-                    signing_url=signing_url,
-                    client_name=client.name,
-                    idempotency_key=f"esign:pkg:{package.id}:notify:{ts}",
-                )
-            except MessageRejectedError as exc:
-                logger.warning(
-                    "esign_notify_package_email_bounced",
-                    signer_email=package.signer_email,
-                    error_body=str(exc.body),
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"Email could not be delivered to {package.signer_email} — recipient "
-                        "address has bounced. Please update the driver's email address."
-                    ),
-                ) from exc
+            for recipient in waiting:
+                open_docs = [
+                    agr
+                    for agr, signer in recipient_documents(pkg_agreements, recipient)
+                    if agr.status != EsignAgreementStatus.voided
+                    and signer.status != EsignSignerStatus.signed
+                ]
+                try:
+                    email_service.send_esign_package_request(
+                        signer_name=recipient.name,
+                        signer_email=recipient.email,
+                        package_name=package.name,
+                        document_count=len(open_docs),
+                        document_names=[
+                            a.template.name if a.template else a.name for a in open_docs
+                        ],
+                        signing_url=package_signing_url(
+                            settings.FRONTEND_BASE_URL, package, recipient
+                        ),
+                        client_name=client.name,
+                        idempotency_key=(
+                            f"esign:pkg:{package.id}:notify:{recipient.token}:{ts}"
+                        ),
+                    )
+                except MessageRejectedError as exc:
+                    logger.warning(
+                        "esign_notify_package_email_bounced",
+                        signer_email=recipient.email,
+                        error_body=str(exc.body),
+                    )
+                    # Keep reminders already sent in this batch, and the
+                    # rate-limit stamp with them (see the parallel branch).
+                    if notified_count > 0:
+                        await db.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"Email could not be delivered to {recipient.email} — recipient "
+                            "address has bounced. Please update the driver's email address."
+                        ),
+                    ) from exc
 
-            # Single email covers the whole package; stamp the rate limit
-            # and log one event per child agreement now that the send has
-            # actually succeeded.
-            package.last_notified_at = datetime.now(UTC)
-            db.add(package)
-            for agr in pkg_agreements:
-                email_event = EsignEvent(
-                    agreement_id=agr.id,
-                    type=EsignEventType.email_sent,
-                    description=f"Reminder sent to {package.signer_name} ({package.signer_email}) by {current_user.email}",
-                    ip_address=request.client.host if request.client else None,
-                )
-                db.add(email_event)
-            notified_count = 1
+                if notified_count == 0:
+                    package.last_notified_at = datetime.now(UTC)
+                    db.add(package)
+                for agr in open_docs:
+                    db.add(
+                        EsignEvent(
+                            agreement_id=agr.id,
+                            type=EsignEventType.email_sent,
+                            description=f"Reminder sent to {recipient.name} ({recipient.email}) by {current_user.email}",
+                            ip_address=request.client.host if request.client else None,
+                        )
+                    )
+                notified_count += 1
 
         await db.commit()
         await db.refresh(package)
@@ -4202,7 +4854,13 @@ async def notify_esign_package(
     "/packages/{package_id}/void",
     response_model=EsignPackageListRead,
     operation_id="void_esign_package",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Voids a package and every agreement in it not yet completed; signed ones stay. Not archive or delete. Confirm with the user first.",
+        params={
+            "package_id": "Id of the e-sign package to void; find it with list_esign_packages."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_package(
@@ -4258,7 +4916,11 @@ async def void_package(
 @router.delete(
     "/packages/{package_id}",
     operation_id="delete_esign_package",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes an e-sign package. No undo. Not archive_esign_package (hides) or void_esign_package (stops signing). Confirm first.",
+        params={"package_id": "Id of the e-sign package; list_esign_packages."},
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_package(
@@ -4297,7 +4959,13 @@ async def delete_package(
 @router.post(
     "/packages/{package_id}/archive",
     operation_id="archive_esign_package",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Archives an e-sign package and all its agreements (restorable). Not void_esign_package (stops signing) or delete_esign_package (permanent).",
+        params={
+            "package_id": "Id of the e-sign package; find it with list_esign_packages."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_package(
@@ -4351,7 +5019,13 @@ async def archive_package(
 @router.post(
     "/packages/{package_id}/restore",
     operation_id="restore_esign_package",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Restores an archived e-sign package and all its agreements.",
+        params={
+            "package_id": "Id of the ARCHIVED e-sign package; find it with list_esign_packages."
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_package(
@@ -4405,7 +5079,14 @@ async def restore_package(
     "/templates/ai-detect-overlay",
     response_model=OverlayAIDetectJobStatus,
     operation_id="ai_detect_esign_overlay_fields",
-    openapi_extra=agent_action("spend_credits"),
+    openapi_extra=agent_action(
+        "spend_credits",
+        brief="Starts an AI job that finds the fields on a template PDF (uses Document AI credits). Returns a job_id to poll with get_esign_overlay_ai_job. Saves nothing.",
+        params={
+            "s3_key": "Storage key of the template's PDF, as returned by upload_esign_attachment (esign/attachments/<carrier>/...). PDF only, up to 20 MB.",
+            "fields_definition": "Optional hint: the template's fields_definition (signer roles, sections with field ids and labels) so detected boxes are matched to those fields. Omit to let the AI name them.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
     tags=["agent:esign"],
 )
@@ -4461,6 +5142,12 @@ async def ai_detect_overlay_fields(
     "/templates/ai-detect-overlay/{job_id}",
     response_model=OverlayAIDetectJobStatus,
     operation_id="get_esign_overlay_ai_job",
+    openapi_extra=agent_brief(
+        "Polls an AI field-detection job you started: status, per-page progress and, when done, the overlay_config. Applying it to a template is update_esign_template.",
+        params={
+            "job_id": "Id of the AI detection job, as returned by ai_detect_esign_overlay_fields.",
+        },
+    ),
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
     tags=["agent:esign"],
 )
@@ -4535,8 +5222,17 @@ def _my_agreements_where(
         else EsignAgreement.archived_at.is_(None),
     ]
 
-    if search:
-        pattern = f"%{escape_ilike(search)}%"
+    search_clause = match_all_terms(
+        search,
+        [
+            EsignAgreement.name,
+            EsignTemplate.name,
+            Carrier.name,
+            EsignSigner.name,
+            EsignSigner.email,
+        ],
+    )
+    if search_clause is not None:
         matching_ids = (
             select(EsignAgreement.id)
             .outerjoin(
@@ -4551,16 +5247,7 @@ def _my_agreements_where(
                 Carrier,
                 Carrier.id == EsignAgreement.client_id,
             )
-            .where(
-                EsignAgreement.client_id.in_(carrier_ids),
-                or_(
-                    EsignAgreement.name.ilike(pattern),
-                    EsignTemplate.name.ilike(pattern),
-                    Carrier.name.ilike(pattern),
-                    EsignSigner.name.ilike(pattern),
-                    EsignSigner.email.ilike(pattern),
-                ),
-            )
+            .where(EsignAgreement.client_id.in_(carrier_ids), search_clause)
             .distinct()
         )
         clauses.append(EsignAgreement.id.in_(matching_ids))
@@ -4803,15 +5490,12 @@ async def list_my_packages(
     else:
         stmt = stmt.where(EsignPackage.archived_at.is_(None))
 
-    if search:
-        pattern = f"%{escape_ilike(search)}%"
-        stmt = stmt.where(
-            or_(
-                EsignPackage.name.ilike(pattern),
-                EsignPackage.signer_name.ilike(pattern),
-                EsignPackage.signer_email.ilike(pattern),
-            )
-        )
+    search_clause = match_all_terms(
+        search,
+        [EsignPackage.name, EsignPackage.signer_name, EsignPackage.signer_email],
+    )
+    if search_clause is not None:
+        stmt = stmt.where(search_clause)
 
     stmt = apply_sorting(
         stmt,

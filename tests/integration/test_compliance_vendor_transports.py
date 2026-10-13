@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.insurance_notification import (
     InsuranceNotification,
@@ -20,9 +20,11 @@ from fleetmule_core.models.insurance_notification import (
 )
 from fleetmule_core.models.pev import PevRequest, PevRequestStatus, PevResponse
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
+from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.services import compliance_sender, insurance_notification_service
+from fleetmule_core.services.agent_identity_service import MOLLY_DISPLAY_NAME
 from fleetmule_core.services.uc_inbox_defaults import ensure_carrier_default
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -68,7 +70,7 @@ async def _make_driver(db: AsyncSession, client_id: int) -> Driver:
         client_id=client_id,
         first_name="Gina",
         last_name="Grant",
-        lifecycle_stage=LifecycleStage.onboarding,
+        status=DriverStatus.onboarding,
     )
     await driver.save(db)
     return driver
@@ -241,6 +243,105 @@ class TestGmailApiCarrierInbox:
             )
         ).all()
         assert len(responses) == 1
+
+
+class TestComplianceMailNamesItsSender:
+    """The Inbox labels a compliance email with who sent it (ENG-1039).
+
+    The message used to be recorded without a name, and every viewer saw it as
+    sent by themselves.
+    """
+
+    async def _sent_message(
+        self, db: AsyncSession, admin_user: User, triggered_by_user_id: int | None
+    ) -> UcMessage:
+        carrier = await _make_carrier(db, admin_user)
+        driver = await _make_driver(db, carrier.id)
+        await _make_connected_inbox(db, carrier.id, "google")
+        contact = await _make_contact(db, carrier.id)
+
+        with (
+            patch(f"{_GMAIL}.ensure_access_token", return_value=("access-1", False)),
+            patch(f"{_GMAIL}._request", side_effect=_gmail_request),
+        ):
+            await insurance_notification_service.send_notices(
+                db,
+                carrier=carrier,
+                candidate=driver,
+                contacts=[contact],
+                ins_config={},
+                send_count=1,
+                triggered_by_user_id=triggered_by_user_id,
+            )
+
+        notification = await _notification(db, driver.id)
+        return (
+            await db.exec(
+                select(UcMessage).where(
+                    UcMessage.conversation_id == notification.uc_conversation_id
+                )
+            )
+        ).one()
+
+    @pytest.mark.asyncio
+    async def test_an_automatic_notice_is_sent_by_molly(
+        self, db: AsyncSession, admin_user: User, real_compliance_channel
+    ):
+        message = await self._sent_message(db, admin_user, None)
+
+        assert message.sender_id is None
+        assert message.sender_name == MOLLY_DISPLAY_NAME
+
+    @pytest.mark.asyncio
+    async def test_a_notice_someone_sent_carries_their_name(
+        self, db: AsyncSession, admin_user: User, real_compliance_channel
+    ):
+        message = await self._sent_message(db, admin_user, admin_user.id)
+
+        assert message.sender_id == admin_user.id
+        assert message.sender_name == "Admin User"
+        assert message.sender_email == admin_user.email
+
+
+class TestDeadMailboxGrant:
+    @pytest.mark.asyncio
+    async def test_failed_notice_says_the_mailbox_needs_reconnecting(
+        self, db: AsyncSession, admin_user: User, real_compliance_channel
+    ):
+        """ENG-1013: Gmail refusing the refresh token (``invalid_grant``) failed
+        every notice with "502: Failed to send email", which gave the recruiter
+        nothing to act on. The notice now records what will fix it."""
+        carrier = await _make_carrier(db, admin_user)
+        driver = await _make_driver(db, carrier.id)
+        inbox = await _make_connected_inbox(db, carrier.id, "google")
+        contact = await _make_contact(db, carrier.id)
+        # Access token lapsed, so the send has to renew it first.
+        email_oauth.store_tokens(
+            inbox,
+            provider_key="google",
+            tokens={"access_token": "access-1", "expires_in": 1},
+        )
+        await inbox.save(db)
+
+        refused = MagicMock(status_code=400)
+        refused.json.return_value = {
+            "error": "invalid_grant",
+            "error_description": "Token has been expired or revoked.",
+        }
+        with (
+            patch("src.services.unifiedchat_service.email_oauth.httpx.Client") as http,
+            patch(f"{_GMAIL}._request") as gmail_api,
+        ):
+            http.return_value.__enter__.return_value.post.return_value = refused
+            await _send_notice(db, carrier, driver, contact)
+
+        gmail_api.assert_not_called()
+        notification = await _notification(db, driver.id)
+        assert notification.success is False
+        assert (
+            f"The {CARRIER_ADDRESS} mailbox needs to be reconnected"
+            in notification.error_message
+        )
 
 
 class TestPevThreadCorrelation:

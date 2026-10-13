@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.insurance_notification import (
     InsuranceNotification,
@@ -61,18 +61,24 @@ async def _make_driver(
         client_id=client_id,
         first_name="Jane",
         last_name="Hire",
-        lifecycle_stage=LifecycleStage.onboarding,
+        status=DriverStatus.onboarding,
         recruiter_user_id=recruiter_user_id,
     )
     await driver.save(db)
     return driver
 
 
-async def _make_contact(db: AsyncSession, client_id: int) -> InsuranceContact:
+async def _make_contact(
+    db: AsyncSession,
+    client_id: int,
+    *,
+    agent_name: str = "Pat Agent",
+    agent_email: str = "agent@insureco.example.com",
+) -> InsuranceContact:
     contact = InsuranceContact(
         client_id=client_id,
-        agent_name="Pat Agent",
-        agent_email="agent@insureco.example.com",
+        agent_name=agent_name,
+        agent_email=agent_email,
         company_name="InsureCo",
     )
     await contact.save(db)
@@ -618,6 +624,75 @@ class TestSendsAreRecorded:
         assert notifications[0].triggered_by_user_id == admin_user.id
         assert notifications[0].contact_email == "agent@insureco.example.com"
         assert notifications[0].send_count == 1
+
+    @pytest.mark.asyncio
+    async def test_manual_send_emails_only_the_picked_contacts(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user)
+        driver = await _make_driver(db, carrier.id)
+        await _make_contact(db, carrier.id)
+        picked = await _make_contact(
+            db,
+            carrier.id,
+            agent_name="Sam Broker",
+            agent_email="broker@insureco.example.com",
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}"
+            "/send-insurance-notification",
+            json={"contact_ids": [picked.id]},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+
+        notifications = (
+            await db.exec(
+                select(InsuranceNotification).where(
+                    InsuranceNotification.driver_id == driver.id
+                )
+            )
+        ).all()
+        assert [n.contact_email for n in notifications] == [
+            "broker@insureco.example.com"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_manual_send_refuses_another_carriers_contact(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user)
+        other_carrier = await _make_carrier(db, admin_user)
+        driver = await _make_driver(db, carrier.id)
+        await _make_contact(db, carrier.id)
+        foreign = await _make_contact(db, other_carrier.id)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}"
+            "/send-insurance-notification",
+            json={"contact_ids": [foreign.id]},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 400
+        assert str(foreign.id) in resp.json()["detail"]
+
+        notifications = (
+            await db.exec(
+                select(InsuranceNotification).where(
+                    InsuranceNotification.driver_id == driver.id
+                )
+            )
+        ).all()
+        assert notifications == []
 
     @pytest.mark.asyncio
     async def test_auto_send_records_a_notification_with_trigger_step(

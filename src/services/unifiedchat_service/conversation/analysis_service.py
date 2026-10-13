@@ -65,7 +65,7 @@ from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_memory import CarrierMemory, CarrierMemorySource
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import (
     Task,
@@ -182,15 +182,15 @@ MAX_CARRIER_MEMORIES_FOR_PROMPT = 30
 # (logged) rather than applied.
 MAX_MEMORY_OPS = 5
 
-# Lifecycle stages that mark a person as a hiring-pipeline *candidate* rather
+# Statuses that mark a person as a hiring-pipeline *candidate* rather
 # than an active *driver* — used to label the pre-resolved linked entity.
 _CANDIDATE_STAGES = frozenset(
     {
-        LifecycleStage.lead,
-        LifecycleStage.screening,
-        LifecycleStage.background_check,
-        LifecycleStage.offer,
-        LifecycleStage.onboarding,
+        DriverStatus.lead,
+        DriverStatus.screening,
+        DriverStatus.background_check,
+        DriverStatus.offer,
+        DriverStatus.onboarding,
     }
 )
 
@@ -681,13 +681,14 @@ class ConversationAnalysisService:
             )
 
         if driver is not None:
-            entity_type = (
-                "candidate" if driver.lifecycle_stage in _CANDIDATE_STAGES else "driver"
-            )
+            # A candidate is linked as a driver (ENG-947); the word tells the
+            # model who it is talking about.
+            kind = "candidate" if driver.status in _CANDIDATE_STAGES else "driver"
             name = f"{driver.first_name} {driver.last_name}".strip()
             sections.append(
-                f"This conversation's contact is linked to {entity_type} "
-                f"id={driver.id} ({name}). Prefer this entity when the message "
+                f"This conversation's contact is {kind} {name} (link with "
+                f"linked_entity_type='driver', linked_entity_id={driver.id}). "
+                f"Prefer this entity when the message "
                 f"refers to the contact generically ('the driver', 'you'); look "
                 f"up the roster tools only when a different person is clearly "
                 f"named."
@@ -860,8 +861,7 @@ class ConversationAnalysisService:
             bits.append(f"email={d.email}")
         if d.phone:
             bits.append(f"phone={d.phone}")
-        bits.append(f"status={d.status}")
-        bits.append(f"stage={d.lifecycle_stage}")
+        bits.append(f"stage={d.status}")
         return "- " + ", ".join(bits)
 
     async def _load_prior_ai_tasks(
@@ -1279,8 +1279,7 @@ class ConversationAnalysisService:
     def _driver_link(driver: Driver | None) -> tuple[str | None, int | None]:
         if driver is None:
             return None, None
-        if driver.lifecycle_stage in _CANDIDATE_STAGES:
-            return "candidate", driver.id
+        # A candidate is linked as a driver (ENG-947).
         return "driver", driver.id
 
     @staticmethod
@@ -1636,6 +1635,7 @@ class ConversationAnalysisService:
                 input_tokens=usage["input_tokens"],
                 output_tokens=usage["output_tokens"],
                 model_spec=usage["model_spec"],
+                cost_usd=usage.get("cost_usd"),
                 inbox_id=conversation.inbox_id,
                 conversation_id=conversation.id,
                 driver_id=driver.id if driver else None,

@@ -4,7 +4,7 @@ Background
 ----------
 ``FastMCP.from_fastapi(app)`` generates MCP tools from the FastAPI OpenAPI
 spec.  When a tool is invoked, FastMCP sends an HTTP request through an
-in-process ``httpx.ASGITransport`` back into the same FastAPI app.
+in-process ``httpx2.ASGITransport`` back into the same FastAPI app.
 
 The bot's ``MCPServerStreamableHTTP`` connection already sends
 ``X-Fleetmule-User-Id`` and ``X-Fleetmule-Surface`` headers on every MCP
@@ -20,8 +20,9 @@ third missing, and ``get_current_user()`` returns 401.
 
 The fix
 -------
-Register a tiny ``httpx`` request event hook on the OpenAPI proxy's
-``AsyncClient``.  When the outgoing request already carries the bot's
+Register a tiny request event hook on the OpenAPI proxy's ``AsyncClient``
+(fastmcp 4 builds it on httpx2, so the hook receives ``httpx2.Request``, not
+``httpx.Request``).  When the outgoing request already carries the bot's
 ``X-Fleetmule-User-Id`` + ``X-Fleetmule-Surface`` headers, add the
 ``X-Bot-Api-Key`` shared-secret to complete the Path 2 auth triple.
 
@@ -35,7 +36,7 @@ Wired into ``src/main.py`` via
 
 from __future__ import annotations
 
-import httpx
+import httpx2
 import structlog
 
 from src.settings import get_settings
@@ -43,8 +44,8 @@ from src.settings import get_settings
 logger = structlog.get_logger(__name__)
 
 
-async def forward_bot_auth_to_internal_call(request: httpx.Request) -> None:
-    """httpx request hook: inject ``X-Bot-Api-Key`` on outgoing OpenAPI-proxy
+async def forward_bot_auth_to_internal_call(request: httpx2.Request) -> None:
+    """httpx2 request hook: inject ``X-Bot-Api-Key`` on outgoing OpenAPI-proxy
     calls that already carry the bot's ``X-Fleetmule-User-Id`` +
     ``X-Fleetmule-Surface`` headers, completing Path 2 shared-secret auth.
 

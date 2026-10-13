@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.task import Task
 from fleetmule_core.models.user import User
@@ -77,7 +77,7 @@ async def _make_candidate(
         license_number="DL987654",
         license_state="MS",
         date_of_birth=date(1990, 3, 20),
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
         recruiter_user_id=recruiter_user_id,
     )
     await driver.save(db)

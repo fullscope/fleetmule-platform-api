@@ -500,6 +500,9 @@ _SIGNATURE_DATA_PREFIX = "data:image/"
 class EsignSignatureCreate(SQLModel):
     signer_name: str
     signature_data: str
+    # Image of the signer's adopted initials. Stamped into their ``initials``
+    # fields; when omitted those fields fall back to ``signature_data``.
+    initials_data: str | None = None
     user_agent: str
     field_values: dict | None = None
     send_copy_email: str | None = None
@@ -525,6 +528,21 @@ class EsignSignatureCreate(SQLModel):
         if not v.startswith(_SIGNATURE_DATA_PREFIX):
             raise ValueError(
                 "signature_data must be a valid image data URI starting with 'data:image/'"
+            )
+        return v
+
+    @field_validator("initials_data")
+    @classmethod
+    def validate_initials_data(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if len(v) > _SIGNATURE_DATA_MAX_LENGTH:
+            raise ValueError(
+                f"initials_data exceeds maximum allowed size of {_SIGNATURE_DATA_MAX_LENGTH} characters"
+            )
+        if not v.startswith(_SIGNATURE_DATA_PREFIX):
+            raise ValueError(
+                "initials_data must be a valid image data URI starting with 'data:image/'"
             )
         return v
 

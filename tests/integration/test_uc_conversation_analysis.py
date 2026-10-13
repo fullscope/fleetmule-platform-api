@@ -20,7 +20,7 @@ from fleetmule_core.models.carrier_memory import (
     CarrierMemoryCategory,
     CarrierMemorySource,
 )
-from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.task import Task, TaskCreatedSource, TaskStatus
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
@@ -65,7 +65,6 @@ async def _make_driver(db: AsyncSession, *, client_id: int = CARRIER_ID) -> Driv
         first_name="Jane",
         last_name="Doe",
         status=DriverStatus.active,
-        lifecycle_stage=LifecycleStage.active,
     ).save(db)
 
 
@@ -396,7 +395,9 @@ class TestTaskCreation:
         assert t.client_id == CARRIER_ID
         assert t.module == "unifiedchat"
         assert t.ai_dedup_key == f"c{conv.id}:collect-cdl-andrew"
-        assert t.linked_entity_type == "candidate"
+        # The model said ``candidate``; a candidate is filed as a driver
+        # (ENG-947).
+        assert t.linked_entity_type == "driver"
         assert t.linked_entity_id == 99
 
         from fleetmule_core.models.subtask import Subtask
@@ -779,7 +780,7 @@ class TestEntityContext:
         carrier = await Client(
             id=CARRIER_ID, name="Acme Trucking", usdot_number="123456"
         ).save(db)
-        driver = await _make_driver(db)  # Jane Doe, lifecycle_stage = active
+        driver = await _make_driver(db)  # Jane Doe, status = active
         service, _ = _make_service(db)
 
         ctx = await service._build_entity_context(carrier.id, driver)
@@ -787,24 +788,31 @@ class TestEntityContext:
         # Carrier line + the conversation's default linked entity.
         assert f"linked_entity_type='carrier', linked_entity_id={carrier.id}" in ctx
         assert "Acme Trucking" in ctx
-        assert f"linked to driver id={driver.id}" in ctx
+        assert (
+            f"contact is driver Jane Doe (link with linked_entity_type='driver', "
+            f"linked_entity_id={driver.id})" in ctx
+        )
         # The wider roster is NOT inlined — it is fetched via the tools instead.
-        assert "linked_entity_type='driver'" not in ctx
+        assert ctx.count("linked_entity_type='driver'") == 1
         assert f"id={driver.id}, name=Jane Doe" not in ctx
 
-    async def test_hiring_stage_contact_labelled_candidate(self, db: AsyncSession):
+    async def test_hiring_stage_contact_named_a_candidate_and_linked_as_a_driver(
+        self, db: AsyncSession
+    ):
         driver = await Driver(
             client_id=CARRIER_ID,
             first_name="Andrew",
             last_name="Smith",
-            status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.screening,
+            status=DriverStatus.screening,
         ).save(db)
         service, _ = _make_service(db)
 
         ctx = await service._build_entity_context(CARRIER_ID, driver)
 
-        assert f"linked to candidate id={driver.id}" in ctx
+        assert (
+            f"contact is candidate Andrew Smith (link with "
+            f"linked_entity_type='driver', linked_entity_id={driver.id})" in ctx
+        )
 
     async def test_no_driver_still_lists_carrier(self, db: AsyncSession):
         from fleetmule_core.models.carrier import Carrier as Client
@@ -831,7 +839,6 @@ class TestRosterTools:
             first_name="Bob",
             last_name="Other",
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         ).save(db)
         # A person in a different carrier must never leak in.
         await Driver(
@@ -839,7 +846,6 @@ class TestRosterTools:
             first_name="Zoe",
             last_name="Foreign",
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.active,
         ).save(db)
         service, _ = _make_service(db)
 
@@ -854,8 +860,7 @@ class TestRosterTools:
             client_id=CARRIER_ID,
             first_name="Carla",
             last_name="Pending",
-            status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.offer,
+            status=DriverStatus.offer,
         ).save(db)
         service, _ = _make_service(db)
 
@@ -1615,6 +1620,45 @@ class TestWarrantedTaskIsRequired:
         roster = sorted(["_list_carrier_drivers", "_list_carrier_candidates"])
         assert self.tools_offered == [roster, [], []]
 
+    async def test_roster_tools_vanish_after_step_one_in_a_two_step_run(self, agent):
+        """Pins the per-tool ``prepare`` contract on the pydantic-ai floor: a
+        ``Tool`` whose ``prepare`` returns ``None`` is hidden from that request
+        (and emits no deprecation warning), so step 2 sees no function tools."""
+        offered: list[list[str]] = []
+        roster_calls: list[str] = []
+
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        def respond(messages, info):
+            offered.append(sorted(t.name for t in info.function_tools))
+            if len(offered) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart(t.name, {}) for t in info.function_tools]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        info.output_tools[0].name,
+                        {**_SUMMARY_ARGS, "task_warranted": False},
+                    )
+                ]
+            )
+
+        async def roster():
+            roster_calls.append("called")
+            return "- id=501, name=Thomas Jhonson"
+
+        with agent.override(model=FunctionModel(respond)):
+            result = await agent.run(
+                "transcript", deps=analysis_mod.AnalysisDeps(roster, roster)
+            )
+
+        both = sorted(["_list_carrier_drivers", "_list_carrier_candidates"])
+        assert offered == [both, []]
+        assert len(roster_calls) == 2
+        assert result.output.task is None
+
 
 # ---------------------------------------------------------------------------
 # Summary-only path (task creation disabled) — the LLM helper itself
@@ -1627,6 +1671,7 @@ class _FakeResult:
     def __init__(self, output):
         self.output = output
 
+    @property
     def usage(self):
         return SimpleNamespace(input_tokens=10, output_tokens=5)
 

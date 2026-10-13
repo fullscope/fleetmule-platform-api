@@ -325,7 +325,7 @@ class TestBotRestAuthRbacDenial:
             json={
                 "first_name": "Test",
                 "last_name": "Driver",
-                "lifecycle_stage": "prospect",
+                "status": "prospect",
                 "driver_type": "company",
             },
         )

@@ -1,6 +1,8 @@
 """Tier 1 — Deterministic automation task runner."""
 
+import time
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 
 import structlog
 from celery.exceptions import SoftTimeLimitExceeded
@@ -724,8 +726,9 @@ async def _handle_inactive_candidate_followup(db, task, _run):
     """
     from fleetmule_core.models.candidate import CandidateActivity
     from fleetmule_core.models.carrier import Activity
-    from fleetmule_core.models.driver import Driver, LifecycleStage
+    from fleetmule_core.models.driver import Driver, DriverStatus
     from fleetmule_core.models.driver_application import DriverApplication
+    from fleetmule_core.services import driver_archive
     from sqlmodel import func, select
 
     config = task.config or {}
@@ -738,15 +741,14 @@ async def _handle_inactive_candidate_followup(db, task, _run):
 
     # Pipeline stages considered "early" (candidates still being worked)
     early_stages = [
-        LifecycleStage.lead,
-        LifecycleStage.screening,
-        LifecycleStage.background_check,
+        DriverStatus.lead,
+        DriverStatus.screening,
+        DriverStatus.background_check,
     ]
 
     stmt = select(Driver).where(
         Driver.client_id == task.client_id,
-        Driver.archived_at.is_(None),
-        Driver.lifecycle_stage.in_(early_stages),
+        Driver.status.in_(early_stages),
     )
     result = await db.exec(stmt)
     candidates = result.all()
@@ -826,36 +828,37 @@ async def _handle_inactive_candidate_followup(db, task, _run):
         hours_inactive = int((now - last_seen).total_seconds() / 3600)
 
         if last_seen <= archive_cutoff:
-            # Auto-archive
-            driver.archived_at = now
-            driver.archived_reason = f"Auto-archived: no activity for {hours_inactive}h"
-            db.add(driver)
-            # Log it on the candidate's own timeline. Without this the driver
-            # page shows an archived candidate with no explanation, which is
-            # what made this look like an unattributed recruiter action.
-            db.add(
-                CandidateActivity(
-                    driver_id=driver.id,
-                    type="auto_archived",
-                    description=(
-                        "Auto-archived by the <b>Inactive Candidate Follow-up</b> "
-                        f"automation — no activity for {hours_inactive}h"
-                    ),
-                    metadata_={
-                        "auto": True,
-                        "scheduled_task_id": task.id,
-                        "hours_inactive": hours_inactive,
-                        "archive_after_hours": archive_after_hours,
-                    },
-                )
+            # Auto-archive. The archive entry on the candidate's own timeline
+            # says why — without one the driver page showed an archived
+            # candidate with no explanation, which read as an unattributed
+            # recruiter action. The report names the stage the candidate
+            # was archived from, so read it before archive() overwrites it.
+            stage = (
+                driver.status.value
+                if hasattr(driver.status, "value")
+                else str(driver.status)
+            )
+            await driver_archive.archive(
+                db,
+                driver=driver,
+                actor=None,
+                reason=(
+                    "Auto-archived by the Inactive Candidate Follow-up "
+                    f"automation — no activity for {hours_inactive}h"
+                ),
+                now=now,
+                extra_metadata={
+                    "auto": True,
+                    "scheduled_task_id": task.id,
+                    "hours_inactive": hours_inactive,
+                    "archive_after_hours": archive_after_hours,
+                },
             )
             archived_list.append(
                 {
                     "driver_id": driver.id,
                     "name": f"{driver.first_name} {driver.last_name}",
-                    "stage": driver.lifecycle_stage.value
-                    if hasattr(driver.lifecycle_stage, "value")
-                    else str(driver.lifecycle_stage),
+                    "stage": stage,
                     "hours_inactive": hours_inactive,
                 }
             )
@@ -864,9 +867,9 @@ async def _handle_inactive_candidate_followup(db, task, _run):
                 {
                     "driver_id": driver.id,
                     "name": f"{driver.first_name} {driver.last_name}",
-                    "stage": driver.lifecycle_stage.value
-                    if hasattr(driver.lifecycle_stage, "value")
-                    else str(driver.lifecycle_stage),
+                    "stage": driver.status.value
+                    if hasattr(driver.status, "value")
+                    else str(driver.status),
                     "hours_inactive": hours_inactive,
                 }
             )
@@ -902,7 +905,7 @@ async def _handle_inactive_candidate_followup(db, task, _run):
 async def _handle_weekly_kpi_report(db, task, _run):
     """Aggregate fleet KPIs over the configured rolling period."""
     from fleetmule_core.models.document import EntityDocument
-    from fleetmule_core.models.driver import Driver, LifecycleStage
+    from fleetmule_core.models.driver import Driver, DriverStatus
     from fleetmule_core.models.driver_application import DriverApplication
     from sqlmodel import func, select
 
@@ -940,7 +943,7 @@ async def _handle_weekly_kpi_report(db, task, _run):
     # May include drivers who were already active but had a profile update.
     stmt = select(func.count()).where(
         Driver.client_id == task.client_id,
-        Driver.lifecycle_stage == LifecycleStage.active,
+        Driver.status == DriverStatus.active,
         Driver.updated_at.isnot(None),
         Driver.updated_at >= period_start,
     )
@@ -1097,6 +1100,14 @@ async def _notify_new_fmcsa_inspections(
 # time limit on a carrier with a large document backlog.
 BACKFILL_BATCH_LIMIT = 50
 
+# Wall-clock budget per run. The backfill shares the default worker's two
+# slots with notifications and the domain-event relay; at ~30-45 s of model
+# time per document, 50 documents filled the whole 1800 s soft limit, and two
+# carriers' runs at once stalled both for half an hour (2026-10-13). A run
+# stops starting new documents once this is spent and leaves the rest for
+# the next run; newly uploaded documents are extracted on upload regardless.
+BACKFILL_TIME_BUDGET_SECONDS = 300
+
 # Repair-pass candidate window — matches the extraction plausibility bound
 # (``_is_plausible_expiry``'s ``max_past_days``) so any ``expiry_date`` this
 # far in the past on a document that already has extracted_data is treated
@@ -1160,9 +1171,13 @@ async def _persist_backfill_extraction_error(
         await db.rollback()
 
 
-async def _process_backfill_document(db, document_id: int, client_id: int) -> dict:
+async def _process_backfill_document(
+    db, document_id: int, client_id: int, *, trigger: str
+) -> dict:
     """Run AI extraction on one document; shared by the primary (never-
-    extracted) batch and the repair pass in :func:`_handle_document_ai_backfill`.
+    extracted) batch and the repair pass in :func:`_handle_document_ai_backfill`,
+    and by ``cdl_extraction`` for a CDL read when it is filed. ``trigger`` is
+    recorded on the usage row, so a read is attributed to what caused it.
 
     Records Document AI usage regardless of success/failure (partial usage
     still counts toward the carrier's credit limit) and, on failure, persists
@@ -1249,9 +1264,25 @@ async def _process_backfill_document(db, document_id: int, client_id: int) -> di
                     source=SOURCE_DOC_EXTRACTION,
                     input_tokens=total_input,
                     output_tokens=total_output,
+                    # The model that answered the last vision call (entries
+                    # are ``UsageEntry``: a 2-tuple that names its model).
+                    model_spec=next(
+                        (
+                            m
+                            for m in (
+                                getattr(t, "model_spec", None)
+                                for t in reversed(usage_out)
+                            )
+                            if m
+                        ),
+                        None,
+                    ),
+                    # Framework-priced; NULL (not silently low) when any
+                    # call of the document was unpriced.
+                    cost_usd=_total_cost(usage_out),
                     metadata={
                         "document_id": document_id,
-                        "trigger": "document_ai_backfill",
+                        "trigger": trigger,
                     },
                 )
             except SoftTimeLimitExceeded:
@@ -1265,6 +1296,14 @@ async def _process_backfill_document(db, document_id: int, client_id: int) -> di
                 )
 
     return result
+
+
+def _total_cost(usage_out) -> Decimal | None:
+    """Sum of the entries' ``cost``; ``None`` when any entry is unpriced."""
+    costs = [getattr(t, "cost", None) for t in usage_out]
+    if any(c is None for c in costs):
+        return None
+    return sum(costs, Decimal(0))
 
 
 def _repair_eligible(extracted_data) -> bool:
@@ -1303,10 +1342,10 @@ async def _handle_document_ai_backfill(db, task, _run):
     stored ``expiry_date`` looks like a bogus far-past extraction.
 
     Primary pass: selects up to ``BACKFILL_BATCH_LIMIT`` ``EntityDocument``
-    rows — oldest first — where ``extracted_data IS NULL``, excluding
-    rejected documents and documents with no attached files. A failed
-    extraction writes an ``{"error": ...}`` blob to ``extracted_data`` (see
-    ``_persist_backfill_extraction_error``), so broken documents are not
+    rows — CDLs first, then oldest first — where ``extracted_data IS NULL``,
+    excluding rejected documents and documents with no attached files. A
+    failed extraction writes an ``{"error": ...}`` blob to ``extracted_data``
+    (see ``_persist_backfill_extraction_error``), so broken documents are not
     re-attempted on every subsequent daily run.
 
     Repair pass: with whatever batch budget the primary pass didn't use,
@@ -1366,7 +1405,17 @@ async def _handle_document_ai_backfill(db, task, _run):
             EntityDocument.status != DocumentStatus.rejected,
             has_file_exists,
         )
-        .order_by(EntityDocument.created_at.asc())
+        # A licence first: a paid MVR or PSP is checked against the number
+        # read off the CDL on file, and with oldest-first alone a carrier with
+        # a backlog never reached a new CDL (ENG-952). A superset of the CDL
+        # slots, which only reorders and so costs nothing when it over-matches.
+        .order_by(
+            sa.case(
+                (sa.func.lower(EntityDocument.document_type).like("%cdl%"), 0),
+                else_=1,
+            ),
+            EntityDocument.created_at.asc(),
+        )
         .limit(BACKFILL_BATCH_LIMIT)
     )
     result = await db.exec(stmt)
@@ -1394,8 +1443,22 @@ async def _handle_document_ai_backfill(db, task, _run):
     # PendingRollbackError in the caller, turning a single bad document into
     # a run-ending crash even though the batch itself completed fine.
     any_rollback = False
+    deferred = 0
+    started = time.monotonic()
+
+    def _budget_spent() -> bool:
+        return time.monotonic() - started >= BACKFILL_TIME_BUDGET_SECONDS
 
     for i, doc_id in enumerate(doc_ids):
+        if _budget_spent():
+            deferred = scanned - i
+            logger.info(
+                "document_ai_backfill_time_budget_reached",
+                client_id=client_id,
+                deferred=deferred,
+                budget_seconds=BACKFILL_TIME_BUDGET_SECONDS,
+            )
+            break
         allowed, used, limit = await check_credit_limit(
             db, client_id, CATEGORY_DOCUMENT_AI
         )
@@ -1410,7 +1473,9 @@ async def _handle_document_ai_backfill(db, task, _run):
             )
             break
 
-        doc_result = await _process_backfill_document(db, doc_id, client_id)
+        doc_result = await _process_backfill_document(
+            db, doc_id, client_id, trigger="document_ai_backfill"
+        )
         if doc_result["status"] == "missing":
             continue
         if doc_result["status"] == "failed":
@@ -1430,7 +1495,7 @@ async def _handle_document_ai_backfill(db, task, _run):
     # limit (the first check_credit_limit in the repair loop would break
     # immediately anyway — don't waste the candidate queries).
     repair_budget = BACKFILL_BATCH_LIMIT - scanned
-    if repair_budget > 0 and not credit_blocked:
+    if repair_budget > 0 and not credit_blocked and not _budget_spent():
         repair_threshold = datetime.now(UTC) - timedelta(
             days=REPAIR_EXPIRY_THRESHOLD_DAYS
         )
@@ -1512,6 +1577,13 @@ async def _handle_document_ai_backfill(db, task, _run):
             cursor = (page_rows[-1][1], page_rows[-1][0])
 
         for i, doc_id in enumerate(repair_doc_ids):
+            if _budget_spent():
+                logger.info(
+                    "document_ai_repair_time_budget_reached",
+                    client_id=client_id,
+                    deferred=len(repair_doc_ids) - i,
+                )
+                break
             allowed, used, limit = await check_credit_limit(
                 db, client_id, CATEGORY_DOCUMENT_AI
             )
@@ -1529,7 +1601,9 @@ async def _handle_document_ai_backfill(db, task, _run):
                 )
                 break
 
-            doc_result = await _process_backfill_document(db, doc_id, client_id)
+            doc_result = await _process_backfill_document(
+                db, doc_id, client_id, trigger="document_ai_backfill"
+            )
             if doc_result["status"] == "missing":
                 continue
             if doc_result["status"] == "failed":
@@ -1574,12 +1648,14 @@ async def _handle_document_ai_backfill(db, task, _run):
         "credit_blocked": credit_blocked,
         "repaired": repaired,
         "repair_failed": repair_failed,
+        "deferred": deferred,
     }
     output_text = (
         f"Document analysis complete. Scanned: {scanned}, "
         f"Extracted: {extracted}, Expiry captured: {expiry_captured}, "
         f"Failed: {failed}, Credit blocked: {credit_blocked}, "
-        f"Repaired: {repaired}, Repair failed: {repair_failed}."
+        f"Repaired: {repaired}, Repair failed: {repair_failed}, "
+        f"Deferred to next run: {deferred}."
     )
 
     return {

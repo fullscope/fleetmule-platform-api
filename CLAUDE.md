@@ -31,10 +31,13 @@ alembic upgrade head                             # Apply migrations
 
 Workers live in `src/workers/` (app in `src/workers/celery_app.py`). Docker compose brings up `worker` (tasks) and `beat` (scheduler) alongside `api` + `redis`. A task module only registers if it is listed in `app.conf.include` — there is no autodiscovery.
 
-Two task modules run the Molly orchestrator headlessly, and both bootstrap it through `src/workers/agent_support.py` (workers never run the FastAPI lifespan, so agents are configured lazily on first use and run models are built fresh per task rather than from the process cache):
+Three task modules run the Molly orchestrator unattended, and all bootstrap it through `src/workers/agent_support.py` (workers never run the FastAPI lifespan, so agents are configured lazily on first use):
 
 - `tasks/agent_runner.py` — scheduled `cron_agent` automations, tracked in `scheduled_task_runs`.
-- `tasks/background_agent.py` — ad-hoc long jobs Molly routes off an interactive chat turn via `start_background_task`. Job state is Redis-only (`src/services/chat/background_tasks.py`); the result is delivered back into the originating conversation as an assistant message plus a notification. A job found already `running` is re-run, not skipped: one job is carried by one Celery message and the hard time limit sits under the broker's redelivery window, so redelivery means the previous worker died. Monthly Molly credit is checked once, at submission — never when the worker picks the job up, which would charge the job for the turn that queued it.
+- `tasks/event_agent_runner.py` — the LLM event trigger, tracked in the same table.
+- `tasks/agent_digests.py::polish_agent_digest` — the optional digest rewrite (one tool-less model call).
+
+There is no background-job worker: the `start_background_task` tool, `tasks/background_agent.py` and its Redis job store are gone (CS-20). A long job Molly is asked for runs inline under the chat time budget. `make_redis` (the Redis client for job state) lives in `services/document_export.py`, which is its only user.
 
 Routing lives in `app.conf.task_routes` (`celery_app.py`). Browser work goes to
 `permits` / `clearinghouse`; everything else defaults to `celery`. Two rules hold
@@ -44,7 +47,7 @@ there, and both fail silently when broken:
   broker.** Nothing raises, nothing retries, and no metric moves — it simply
   never runs until something subscribes. `APP_AGENT_QUEUE_NAME` (default
   `celery`) is what moves the agent families — `AGENT_TASK_GLOBS`:
-  `agent_runner`, `background_agent`, `autopilot`, `agent_actions`,
+  `agent_runner`, `event_agent_runner`, `autopilot`, `agent_actions`,
   `agent_digests` — onto a dedicated queue, and
   it stays on the default until a worker consuming `agents` is actually running
   in that environment. Setting it is a deploy-time change, not a code change,
@@ -68,8 +71,8 @@ to (see that repo's `CLAUDE.md`). **None of this is true at the pin in
 `pyproject.toml` until it moves past the `fleetmule-core` release carrying
 `domain_events`** — the table, the model and `emit_domain_event` all live
 there. `_outbox_available` is what makes that window survivable: nothing
-enforces the merge order (this repo's `test` job is `if: false`, so a branch
-landing before the pin bump still gets a green tick), and without the check
+enforces the merge order (a branch landing before the pin bump can still be
+green where its tests skip on the older core), and without the check
 beat would collect a `ModuleNotFoundError` four times a minute for as long as
 it lasted. With it the relay logs one line per process and does nothing; no row
 is written in that window either, so nothing is lost. Beat every 15s under a
@@ -131,13 +134,35 @@ it noticing things the moment the allowance ran out.
 
 `workers/headless_run.py` is what `event_agent_runner` and `agent_runner`
 share — the two callers that run a model unattended, not the deterministic
-one, which needs no identity at all. It carries membership, credit, the Gemini
-backoff, the turn note, and the one-shot output guard. The guard is the half
-that is easy to leave behind and the one that matters most: nobody is reading,
-so an answer ending in "Would you like me to?" is not a short report but no
-report, and without the guard it is recorded as a successful run and — on the
-scheduled path — delivered to a customer. It buys exactly one corrective turn
-and then fails the run. Identity is deliberately *not* shared: a scheduled
+one, which needs no identity at all. It carries identity, membership, credit and
+the pause check, and builds the deps (`build_headless_deps`, which marks the run
+`unattended`). It does **not** run the model: **an unattended run is one
+`Molly.run_unattended(UnattendedRequest(...))` call** (CS-20; `workers/unattended_run.py`
+holds the worker's `Molly` per usage source, `UnattendedUsageSink` and
+`failure_message`). That is the chat turn runner, so a run has chat's usage limits
+(`chat_usage_limits`, 50 requests, no token cap), the model chain's retries (no
+whole-run retry anywhere), the turn's wrap-up and tool-result clearing, and a time
+budget (`RUN_BUDGET_SECONDS`, 1400 s, under the 1500 s Celery soft limit). The
+runner's prefix goes in as the run's `instructions`.
+
+A run ends by *choosing* `Done`, `NeedsHuman` or `Proposed` (`fleetmule_agents.unattended`)
+rather than prose the platform greps: nobody is reading, so a report that asks a
+question is no report, and `NeedsHuman` is how Molly says so. `Done.output` carries
+the outcome and `Done.reply` its text. `NeedsHuman` is delivered like a report
+*and* opened as an owned task through `workers/headless_outcome.open_question_task`
+(`agent_task_service.create_or_touch`, keyed per automation and entity, assigned
+by suggested role with the carrier owners as fallback). An inconsistent outcome (empty, ending
+in a question, an unresolved sub-agent marker) is retried inside the same run by
+the outcome functions; there is no validator model and no corrective turn. A run
+that raises `UsageLimitExceeded` is **not** a failed run: the turn runs one wrap-up
+turn with tools off and the run delivers a `Done` whose report leads with "Stopped
+at budget", flagged `stopped_at_budget` on the run's `output_data`. A `Failed` turn
+becomes `UnattendedRunFailed`, which each runner's existing failure path records
+on the run row. The usage row is the turn's own (`UnattendedUsageSink`: core's
+`WebChatUsageSink` under `cron_agent` / `event_agent`, booked to the automation's
+author whoever the run acted as via `BILLED_USER_KEY`), so a run that fails its
+preflight books no row.
+Identity is deliberately *not* shared: a scheduled
 automation runs as its author or not at all, while a platform-seeded trigger
 has no author and stands in as an active `carrier_owner` via
 `resolve_system_run_identity`. Giving the scheduled path that fallback would
@@ -184,6 +209,117 @@ A dependency for a resource nested under another in its path resolves the parent
 3. Permission check: `require_carrier_permission("key")` or `require_system_permission("system.key")` on route `dependencies=[]`
 4. No admin bypass: **all users including `super_admin`/`admin` must have explicit `user_carrier_roles` membership** for the carrier. There is no automatic bypass — admins get access by being assigned `carrier_owner` via `auto_assign_carrier_owner()` or equivalent.
 
+### Web chat (CS-22)
+
+`routes/chat.py` is auth, the 404/409/429/503 checks, the run claim and the rows
+a turn leaves; the turn and its stream are `fleetmule_agents.Molly` (one per
+process, `services/chat/molly.py`, built from `WebSurface` + core's
+`DbHistoryStore` / `WebChatUsageSink`). Per request: `_build_deps` -> claim the
+conversation (409) -> `Molly.open_web_stream(ChatRequest, on_done=, on_failed=,
+before_turn=)` (credit check first: `TurnFailedError` with tag `credit_limit` ->
+HTTP 429, before any row or response exists) ->
+`StreamingResponse(stream, headers=stream.headers)`. The user row is written in
+`before_turn` (`TurnRecorder.store_user_message`, own session), first; a failure
+there fails the turn (error chunk, `on_failed`, model never called) and
+`on_failed` writes no tombstone because `user_row_stored` is false. The attachment
+offers are stored next, best-effort (`persist_chat_file_offers` catches its own errors). The stream (task, queue,
+ack, keepalive, screening, Vercel AI encoding, Stop) is agents'
+(`fleetmule_agents/web_stream.py`); do not rebuild any of it here. Do not add
+timeouts, retries, fallbacks, media reading or usage rows here: they are the
+facade's. The one thing the route passes is the turn's clock:
+`ChatRequest.budget_seconds = APP_CHAT_TURN_BUDGET_SECONDS` (default 300 s), so
+`turn_deadline` applies and a stalled leg ends the turn with a tag. `TurnRecorder`
+is the two hooks: `on_done` stores the assistant row from `TurnResult` (reply as
+shown, the file / approval cards beside it in `attachments`, the run id) and the
+turn's carrier; `on_failed` stores the tombstone (`TurnFailure.text`, plus
+carrier switches and guides) and the carrier a `Failed` carries. Both open
+sessions of their own. The history endpoint returns the stored cards as
+`attachments` (files) and `action_cards`; carrier switches (stored as
+`{"kind": "carrier_switch", id, name}`, in order; also on a failed turn's
+tombstone) come back as `carrier_switches: [{id, name}]` and guide cards
+(stored as `{"kind": "guide", ...payload}`) as `guides`, so the "Now working in
+X" divider and the guide steps survive a reload (the `data-guide`
+wire chunk stays transient). Suggested actions are not a web chat
+feature (agents keeps them off); a stored `kind: suggested_actions` entry is
+skipped on read. Wire chunks (`data-narration`, `-file-card`, `-action-card`,
+`-guide`, `-text-retracted`) are all `transient`;
+`data-credential-prompt` comes from agents' `CredentialPromptEvent` because
+`WebSurface` declares `CAP_CREDENTIAL_PROMPT` (transient via
+`is_transient_event`, never persisted). The facade opens the one `molly_turn`
+span; the route opens none. The conversation key is
+`history_key(conversation_id, user_row_id)` (the snapshot is saved on that row)
+and the 409 claim is a Redis `SET NX EX` with a process-local fallback. File and
+history caps (10 files, 25 MiB, 60 history messages) come from
+`src/settings/chat.py` and `configure_agents`. Uploaded files go to the facade as `FileInput(data, ref)`;
+the reference resolves later through `WebSurface.resolve_attachment`.
+
+**The turn has its own database session (SR-17).** `deps.db` is not the request's session (`get_db` never commits and a `StreamingResponse` can outlive it): `_stream_turn` opens a `TurnDb` (`services/chat/turn_session.py`, same factory as `TurnRecorder`) and the in-process Tier-1 writes (carrier memories, `upload_file_to_platform`, escalation audit rows) go through it. `on_done` **and** `on_failed` (a `Failed`, a crash, Stop) commit it before the recorder writes its rows, so a write a tool reported to the person is never silently rolled back (the Telegram handler does the same: it commits after a handled failure and rolls back only when an exception escapes). It rolls back, and logs, only when the session is in a failed state or the commit raises. It is closed by the settle, by the stream's done callback (backstop for a turn that ends without a hook) and when no stream was produced. `deps.user` is reloaded in that session. The request's `db` is used only before the stream (carrier resolution).
+
+A browser disconnect (reload, closed tab) does **not** cancel the turn: the
+`WebStream` owns the turn's task, keeps draining while discarding frames, and the
+hooks store the assistant row (or the tombstone) as if the client were connected.
+The run claim is released by `stream.add_done_callback`, so a send meanwhile still gets 409.
+The facade's turn budget is the upper bound; the web client polls for the reply.
+An explicit Stop is `POST /api/v1/chat/conversations/{id}/stop` (and the alias
+`/api/v1/carriers/{client_id}/chat/conversations/{id}/stop`): 204, idempotent, it
+calls `stream.cancel()` on the conversation's stream (`_live_streams`), the facade books
+the turn as cancelled and `on_failed` stores a `Stopped.` tombstone.
+Process-local: a stop that lands on another API process finds nothing to cancel.
+A stopped turn's carrier is not saved (no `TurnDoneEvent`): a `use_carrier` made in
+the stopped turn is lost and the next turn starts on the carrier from before.
+
+**The carrier is conversation state (CC-06).** The canonical routes are the
+user-scoped `/api/v1/chat/conversations*`; `/api/v1/carriers/{client_id}/chat/...`
+are aliases for one release. `chat_conversations.client_id` is the carrier Molly is
+working in (mutable, NULL until one is known) and `carrier_confirmed_at` is when
+the user last named it. Rules that bite:
+
+- **A conversation is found by id and owner only.** `_get_conversation_or_404` has
+  no carrier argument; the alias routes' `ClientDep` checks the user belongs to the
+  path carrier, and nothing compares it with the conversation's. Do not bring the
+  `conv.client_id == path` check back: `use_carrier` moves the row's carrier, so
+  the old URL would 404 a live conversation.
+- **`_build_deps` always fills `available_carriers`** (`_user_carriers`: the user's
+  live `user_carrier_roles` memberships, soft-deleted carriers left out, no admin
+  bypass), restores `client_id`, `active_carrier_name` and `carrier_selected_at`
+  from the row, and sets `carrier_confirmation_max_age_seconds` to 24h
+  (`CARRIER_CONFIRMATION_MAX_AGE_SECONDS`). The start carrier
+  (`_resolve_turn_carrier`) is, in order: the row's carrier while the user still
+  belongs to it; their only carrier (confirmed, every turn); the carrier of their
+  most recently active other conversation (unconfirmed: reads go ahead, the first
+  write asks once); none. A page carrier is the optional `carrier_id` on
+  `POST /api/v1/chat/conversations` (403 for a non-member) and stamps
+  `carrier_confirmed_at` at creation; the carrier alias create does the same with
+  its path carrier. Agents drops that stamp on the first turn when the user never
+  named the company and has 2+ carriers, so the first write there asks once.
+- **A conversation is created already carrying its start carrier** (`_start_carrier`:
+  hint, else the only carrier, else the last-used one stored unconfirmed, else NULL),
+  so the create response shows `carrier_id` / `carrier_confirmed` before the first
+  reply. `_create_conversation` reuses the user's newest non-archived conversation
+  with no messages (and no running turn) instead of inserting another, refreshing
+  its title, carrier and `updated_at`; the response is the same 201 either way.
+- **The turn's carrier is written back by `TurnRecorder`** (`persist_carrier` ->
+  `ChatService.set_conversation_carrier`) from `TurnDoneEvent.carrier_id` /
+  `carrier_confirmed_at`, and from `TurnFailedError.failed` when the failure carries
+  a carrier (never clears it). The row after a turn equals `Done.carrier_id`.
+- **Credit is checked per carrier.** `open_native` checks the start carrier
+  (`ChatRequest.credit_checked` is then set, so the turn does not ask again);
+  `_credit_ok` stays as `credit_check` so `use_carrier` asks it about the target. A
+  turn with no carrier is not checked. Its usage row is booked by core's
+  `WebChatUsageSink` with `carrier_id` NULL and the user id; the api readers of
+  `usage_records` (`prompt_evolution/signals.py` filters `carrier_id IN (...)`,
+  and `usage_categories.py` never read the column) tolerate it.
+- **Reads:** list/get return `carrier_id`, `carrier_name`, `carrier_confirmed` (the
+  user named it within 24h, or it is their only carrier) and `carrier_confirmed_at`.
+  A carrier the user no longer belongs to reads as NULL, and the canonical list
+  leaves such conversations out. The list takes an optional `carrier_id` filter;
+  the carrier alias list filters to its path carrier.
+- **`data-carrier`** (`CarrierChangedEvent`, `{id, name, confirmed_at}`) passes
+  through the web stream as an ordinary data chunk and, unlike the cards, is
+  **not** transient: it is the conversation's state. `TurnRecorder` also stores each
+  switch on the assistant row, so history returns `carrier_switches` (and `guides`)
+  and a reload redraws the dividers.
+
 ### App Lifespan (src/main.py)
 
 Startup sequence:
@@ -198,6 +334,35 @@ Startup sequence:
 9. UnifiedChat: `UcEventDispatcher` built from Redis + `AsyncSessionPool` + Celery, attached to `app.state.unifiedchat_dispatcher`; listeners registered via `register_listeners()`.
 
 The lifespan is composed inside `_mcp_http_app.lifespan(app)` so FastMCP's `StreamableHTTPSessionManager` starts first.
+
+### Telemetry (src/telemetry.py, PAI-B6)
+
+Logfire is bootstrapped per *process*, independent of chat config:
+`init_telemetry(service)` runs in the FastAPI lifespan (`fm-api`), Celery
+`worker_process_init` (`fm-worker`, or `fm-browser-worker` when the worker
+consumes only `clearinghouse`/`permits`) and `beat_init` (`fm-beat`). It calls
+fleetmule-agents' public `configure_observability(AgentsConfig)` rather than
+`logfire.configure` itself, so `include_content`, `include_binary_content=False`
+and the log-bridge denylist stay one code path; then `logfire.instrument_celery()`
+once. No-op unless `APP_LOGFIRE_ENABLED`; no export without `APP_LOGFIRE_TOKEN`.
+Rules that bite:
+
+- **Never configure in the Celery parent** (`worker_init`): the exporter thread
+  must live in the forking child. Flush is `worker_process_shutdown` (child
+  recycle at `worker_max_tasks_per_child`), `worker_shutdown` (solo pool) and
+  `task_failure` (soft limit); the hard `task_time_limit` SIGKILL cannot be flushed.
+- **Don't re-call `logfire.configure` to add options** (e.g. sampling): it
+  resets service name/token. Add a hook to agents' `configure_observability`.
+- `agents_setup.configure_agents` takes its `logfire_*` defaults from
+  `telemetry.logfire_defaults`, so its later `configure()` has the same
+  fingerprint and does not swap a worker's service name back to `fm-api`.
+- **Needs the `logfire[celery]` extra** (`opentelemetry-instrumentation-celery`).
+  Absent, `init_telemetry` logs `telemetry_init_failed` and carries on (spans
+  still export, just no task spans) - add the extra to `pyproject.toml` + lock in
+  the release flow.
+- **Sampling: none (100%).** The 15s relay pass is ~345k spans/month idle
+  (beat `apply_async` + worker `run`), and the acceptance check counts passes.
+  Escape hatch is described in `src/telemetry.py`.
 
 ### Settings (src/settings/)
 
@@ -278,7 +443,7 @@ Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`
 Carrier-nested: `/carriers/{client_id}/{drivers,candidates,documents,esign,vehicles,tasks,compliance,credentials,insurance-contacts,scheduled-tasks,search,users,bot-groups,bot-dms}`
 Deep-nested: `/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules`, `/carriers/{client_id}/candidates/{driver_id}/pev`
 UnifiedChat: `/unifiedchat/{conversations,contacts,inboxes,messages,attachments,ws}` + `/unifiedchat/webhooks/{telegram,agentmail,sms,calls}`
-Chat (mounted directly on `app`, not under `api_router`): `/api/v1/carriers/{client_id}/chat/conversations`, `/api/v1/chat`, `/api/v1/users/me/...` (preferences)
+Chat (mounted directly on `app`, not under `api_router`): `/api/v1/chat/conversations` (canonical), `/api/v1/carriers/{client_id}/chat/conversations` (alias for one release), `/api/v1/chat`, `/api/v1/users/me/...` (preferences)
 
 The chat conversation lists are the history a person goes back through, since
 every chat entry without `?c=` starts a new conversation in fm-web. So they
@@ -345,6 +510,15 @@ make every call fail. The guard, `VehicleNotesParams` and
 `requires_eng809_core` all go with the pin bump — the comment on the guard
 lists them.
 
+A truck's ELD tablets and toll transponders are `/carriers/{client_id}/equipment`
+(`endpoints/vehicle_equipment.py`, ENG-807), tagged `agent:fleet`, gated on
+`fleet.view` / `fleet.manage`. Each vehicle-list row and `get_vehicle` carry
+`equipment_types`; every other route answering with `VehicleRead` leaves it
+`null`, because `[]` there would say "no devices" about a truck nobody looked
+up. Every id a handler takes — the body's `vehicle_id`, a move's target, the
+path's `equipment_id` — is checked against the carrier, and the create and move
+targets against the unit being archived.
+
 The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
 ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
 `license_expiry` (`src/api/v1/person_date_params.py`, fm-core's
@@ -364,6 +538,37 @@ boundary. It has its own router rather than living on `usage`, because
 role; it is gated on `fleet.view` and `drivers.read` and tagged `agent:fleet`
 and `agent:driver_ops`.
 
+Pre-qualification questions (`/carriers/{client_id}/lead-prequal`) are
+untagged: the wording every applicant is asked is a recruiter's call, and Molly
+reads the answers on the candidate reads. `POST /public/apply/start` announces
+each new lead (`candidate_lead_created`) to the hiring roles after the lead
+commits, in a savepoint, so a failed notice never fails the lead.
+
+Winter-chain driver outreach (`endpoints/chains_outreach.py`, ENG-805) asks each
+unit's driver by SMS or email whether chains are on board and reads their reply.
+fleetmule-core owns who is asked and what an answer means; this repo owns the
+send and the ear. `driver_outreach_channel.send_to_driver` sends from the
+carrier's default inbox as a normal conversation, linking the contact to the
+driver — the reply is matched by that link — and it is registered with core at
+app startup and in each worker, since Molly's scheduled runs can start an
+outreach. The start route refuses (400/403) before anything is queued when the
+Inbox cannot send on a requested channel or the caller's role may not, rather
+than letting every driver come back `not_sent`. It sends nothing itself: it
+records the batch and hands it to `tasks/chains_outreach.send_outreach`, because
+one provider call per driver outlasts the agent surface's 30-second request
+timeout long before the cap, and a timed-out call reads to Molly as a failure
+while the messages go out anyway. If the hand-off fails, the route closes the
+queued rows and answers 503 saying nothing was sent.
+`events/listeners/chains_outreach_reply` enqueues `tasks/chains_outreach` only
+for an incoming message with text from a driver with an open question — on
+creation, or on the update that brings a call-back's transcript. Every incoming
+message event still costs a session and up to four indexed lookups (message,
+contact, sometimes conversation, then the open-question check); a sender with no
+open question costs no task and no model call. The routes are tagged
+`agent:fleet` alone, unlike the vehicles router: the fleet agent is the one
+taught to use them, as `start_chains_outreach` and
+`get_chains_outreach_results`.
+
 VIN decode answers at two paths and both are real. `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment, so the historical spelling is the doubled `/api/v1/vehicles/vehicles/vin-decode`; `/api/v1/vehicles/vin-decode` is registered alongside it as an alias for callers that write the URL by hand. Neither may be removed: the doubled one is what the committed agent tool manifest carries and `fleetmule-agents` consumes that manifest by pin, so it stays the only one in the OpenAPI schema — the alias is `include_in_schema=False` so the manifest sees one route rather than two tools for one call. When `fleetmule-agents` is next re-released off a regenerated manifest, the doubled path can become the alias and the tidy one the documented route.
 
 Until ENG-643 only the doubled path existed and the tidy one 404'd, which is what stopped the add-vehicle form filling Model. It ran that way unnoticed because the caller treats a failed decode as "the card's own fields stand" — `fleetmule-platform-web` now says so in the scan banner, but a 404 here is still easy to miss from this side. There is no server span for it: the `http_request` structlog record is the only place in Logfire it appears, carrying `attributes->>'path'`, `status_code` and `user_agent`.
@@ -380,6 +585,11 @@ committing a regenerated manifest: doing so drops the new values, and the next
 push to `main` after the pin bump regenerates them straight back, so the only
 thing achieved is a manifest that was briefly wrong in the other direction. Fix
 it by merging the pin bump, which is what the merge order in the PR says.
+That holds for a value inside a route the pin already mounts, not for a route
+mounted behind an `*_IN_CORE` flag: its entry must stay out of the committed
+manifest until the pin carries it, because
+`test_the_committed_marker_matches_the_live_schema_both_ways` looks every
+committed tool up in the live schema and fails on one that is not mounted.
 
 Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
 
@@ -509,6 +719,36 @@ held for approval) when none fits. `test_agent_action_declarations.py` pins
 that every write declares one and how the screening, messaging and payment
 routes are classified.
 
+**The same declaration says what the operation is for, and what an agent may
+not send** (CA-01, CA-02). `agent_action("x", brief="…", params={…},
+server_owned={…})` — or `agent_brief(...)` on a read — puts three more things
+in `openapi_extra`, and the generator copies them into the manifest:
+
+- `brief` is one line, at most 160 characters, and the list of every brief is
+  what a sub-agent reads before it chooses a tool. A write's states what it
+  changes, whether it messages someone or costs money, whether it can be undone,
+  and what it is NOT for (`archive_driver` is not termination). A brief that
+  only restates the tool name does not count.
+- `params` describes a parameter or body field whose schema cannot: most body
+  schemas live in `fleetmule-core`, so the route says it here. Say what format,
+  units and which document or record a field belongs to (`license_expiry` is the
+  CDL's, not the medical card's).
+- `server_owned` names body fields the platform moves itself — the hiring step
+  statuses, an archived or terminated `status`, `send_sms` on the application
+  links. The manifest does not offer them, and `AgentInputMiddleware` answers an
+  agent-originated call (one carrying the bot key) that sends one with a 422
+  naming the field and the reason. The web app is never affected. Check the
+  field against the code that writes it before listing it
+  (`api/v1/agent_person_fields.py` records what each was checked against).
+
+`generate_agent_tool_manifest.py` counts what is still missing per domain and
+prints it every run; `--coverage [--domain hiring]` lists the operations and
+parameters. While `BRIEFS_ENFORCED` / `PARAM_DESCRIPTIONS_ENFORCED` in that
+script are `False` the gap is only reported (`test_agent_manifest_briefs.py`
+xfails with the count); flip each when its count reaches zero and a missing one
+fails the build. A declaration naming a field the operation does not take fails
+the build at once.
+
 `src/middleware/agent_policy.py` is what reads them. It governs a write only
 when it carries `X-Bot-Api-Key` — the Tier-2 tools, the headless runners and the
 MCP proxy's in-process calls — to a route with a declared action, on a carrier
@@ -521,9 +761,27 @@ governed, and neither is a route with no carrier to consult (`/users/me/*`,
 approval, queued, or recorded only), 403 `AGENT_POLICY_DENIED` or 413 — or sent
 on and settled from its response. A run names itself with
 `X-Fleetmule-Agent-Source` — an unattended source such as `cron_agent` or
-`background_agent` proposes for days, while a missing or unknown name is read
+`event_agent` proposes for days, while a missing or unknown name is read
 as chat and lapses in five minutes — and its author with
 `X-Fleetmule-Requested-By`.
+
+**Whose permission a governed request is held against** is the acting user's,
+except for an unattended run acting as Molly: her own role is thin (no
+`hiring.manage`, `settings.manage`, `automations.manage`), so judged as herself
+every Tier-B write would be a 403 instead of a proposal. There the human named in
+`X-Fleetmule-Requested-By` is asked (`_requester`) and recorded as
+`requested_by_user_id`. That header is the bot key holder's to write, so it is
+honoured **only** when the acting user is the Molly service identity (flag and
+address, as core's `get_molly_user` matches her) and **only** for a named user who
+is active, not a service account, and holds a role on *this* carrier; from anyone
+else, or for anyone else, it is ignored and the acting user is the requester. It
+lends no authority: the row is proposed, and the approver's own RBAC governs the
+replay. A request with no valid requester from Molly is still the 403 Molly's role
+gives (P4R-37 changes that for system triggers, which have no requester).
+`Molly.run_unattended` then ends a run `Proposed` from the approval cards the run
+produced (it collects the `action_id` of every card the held writes drew, through
+`deps.action_card_callback`), not from what the model wrote and not from a query
+over `agent_actions` rows.
 
 `agent_actions.read_router` / `write_router` (`/carriers/{client_id}/agent-actions`)
 is the tag boundary again: the listing and detail are tagged `agent:tasks` so
@@ -615,8 +873,9 @@ and the pass delivers each as a `molly_digest` notification, in the app and by
 email or Telegram as the person's preferences say. With `APP_DIGEST_LLM_POLISH`
 on, each goes instead to `polish_agent_digest`, which `AGENT_TASK_GLOBS` routes
 to `APP_AGENT_QUEUE_NAME`, so turn it on only where a worker consumes that
-queue. It rewrites the list into a few sentences through
-`build_unattended_run_model` and the scheduled-run output guard, then refuses a
+queue. It rewrites the list into a few sentences with the orchestrator's model chain
+(built fresh, as outcomes `Done` / `NeedsHuman`) and a local reply-seeking
+guard (`_looks_interactive`, in the digest module), then refuses a
 question mark or a reply-seeking phrase wherever it sits, `[SUB_AGENT_` or
 `[ERROR:`, and anything longer than a summary; a refusal, a failed model call, a
 carrier out of credit, or a digest too near `POLISH_GRACE` for a rewrite to
@@ -666,9 +925,7 @@ then, with no usage row — and closes it too when the check itself fails. A run
 nobody ran — no start, or one instant as its start and its finish, which is how
 every close of an unworked run leaves it — takes this instant as both; one a
 worker had started keeps the times it recorded, and only running it again is
-refused. `background_agent` asks the
-same `headless_run.pause_refusal` before it builds a job's model, and posts the
-refusal into the conversation instead of a result. Elsewhere a pause is
+refused. Elsewhere a pause is
 recorded and holds nothing, like every other limit the policy keeps; the
 switched-on half of the check (`paused_policy()`, `src/api/agent_action.py`)
 reads settings alone, so a carrier nothing governs costs no query. Anything a
@@ -679,6 +936,30 @@ not governed by it — it has its own switches, described above — and neither 
 the deterministic event handlers, which `assistant.event_agents_enabled`
 switches, nor any scheduled automation but `cron_agent`: the daily brief and
 proactive follow-ups keep their own settings.
+**A paid MVR or PSP is refused when its licence number contradicts the CDL on
+file** (ENG-952). fm-core's `verify_license_against_cdl` makes the call — every
+MVR inside `hiring_service`, the PSP from `run-psp` itself, since that route
+orders straight from the provider — and the five order routes answer it with
+409 `license_mismatch` naming both numbers. `confirm_license_number=true` is
+how a person orders anyway; the routes' lead paragraphs tell the agent to ask
+first, and `test_license_confirmation_manifest.py` reads that back out of the
+committed manifest for every entry declaring `order_mvr` or `order_psp`. The
+check reads only what extraction already stored, so a CDL is read when it is
+filed: `documents/upload` queues `tasks/cdl_extraction` for a CDL Front/Back it
+files without `use_ai`, and the agents layer queues the same task by name
+through fm-core's `enqueue_cdl_read` (the contract is pinned in
+`test_cdl_extraction_on_upload.py`). The daily backfill reads CDLs before
+anything else, as the backstop for a door that queues nothing. The check is
+behind `_LICENSE_CHECK_IN_CORE` until the pin carries it; the reads are live.
+A misread CDL is fixed at the source rather than confirmed past on every
+order: `PATCH /carriers/{client_id}/documents/{document_id}/cdl-license-number`
+(`documents.cdl_correction_router`, `documents.upload`) calls fm-core's
+`correct_cdl_license_number`, and answers 503 on a core without it. It is
+**untagged and in `CRITICAL_OPERATION_IDS`**: it rewrites the number the
+check compares against, so a model able to call it could settle a mismatch by
+making the CDL agree with the order — silently and for every order after,
+where `confirm_license_number` waives one order, on that order.
+
 ### Portal logins — the one value that must never reach a model
 
 A carrier's state-permit-portal password is the one piece of its data Molly may
@@ -778,6 +1059,8 @@ A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's
 - **Bot API key (`fleetmule-agent-tgbot`)** — `BotApiKeyAuthMiddleware` converts `X-Bot-Api-Key` + `X-Telegram-User-Id` headers into signed synthetic JWTs that `BotTokenVerifier` accepts via FastMCP `MultiAuth`.
 
 Middleware stack (outermost → innermost): `MCPRateLimitMiddleware` → `MCPOriginMiddleware` → `AudBindingMiddleware` → `BotApiKeyAuthMiddleware` → `MCPSessionClientBindingMiddleware` → MCP app. Ordering is load-bearing — see the comment block in `src/main.py:~400`. `aud` is inspected *before* bot_auth replaces the Authorization header with a synthetic JWT. Origin/aud/rate-limit/session-binding all have `off | log_only | enforce` modes gated by settings. RFC 8414/9728 `/.well-known/*` routes are inserted at the root of the parent app.
+
+**Files over MCP go through `src/mcp/file_bridge.py`.** `from_fastapi` sends every tool call as JSON, so before it every `UploadFile` route on the surface read no form fields and answered 422 to external clients (ENG-962; Molly calls REST and was never affected). The bridge rewrites each multipart tool's file fields to take `{upload_id}` or `{content_base64, filename}`, and a request hook on the proxy's `httpx` client resolves them and re-encodes the call as multipart, so the routes themselves are unchanged and a new multipart route needs nothing here. `upload_id` comes from the native `create_upload_link` tool: a single-use link to `/api/v1/public/uploads/{token}` on this API (`endpoints/public_uploads.py`), bound to the MCP principal that minted it and staged in Redis (keyed on a SHA-256 of the token) and S3 under `mcp-uploads/`. A staged file is deleted once a call using it succeeds, and the hourly `sweep_mcp_uploads` beat deletes any past its link's hour. Inline content is capped at 256 KB because the model writes the base64 out itself, and one call's files at 50 MB in total, because the hook holds them in memory to re-encode them. The upload presigns and `record_task_attachment` are hidden from MCP (their REST routes and tags are unchanged): they hand a sandboxed client a storage host it cannot reach, and that host is ours to keep out of a customer's chat. A handler's docstring is its MCP tool description in full, so the upload routes keep storage and transport notes in comments.
 
 The endpoint is served with `stateless_http=True`: no `Mcp-Session-Id` is issued, so no state is pinned to the process that served a request and a deploy no longer strands live connectors. Two consequences. GET (the server-initiated SSE stream) and DELETE (session teardown) are answered `405`, which is what the transport spec allows a server without sessions to do — a tool needing progress updates, subscriptions or SSE resumability would require revisiting this. And `MCPSessionClientBindingMiddleware` cannot reject anything on this surface regardless of its mode, since it keys on a session ID and a `client_id` that no request here carries; tenant separation on MCP comes from RBAC. See the "Scope" section of `src/mcp/session_binding.py`.
 
@@ -913,6 +1196,10 @@ half as never equal.
 call site cannot be written the way the first twelve were. Keep the helper
 here rather than importing one from `fleetmule-core`: this repo consumes that
 package by pinned release, so the import would land days after the fix.
+
+### LLM models
+
+A job that makes a single model call asks `fleetmule_core.services.llm_models.profile_model("<profile>")` for its model — `analysis`, `classifier`, `call_summary`, `transcription`, `claim_analysis`, `overlay`, and so on — and never constructs a `GoogleModel`/`AnthropicModel`/`genai.Client`; `tests/unit/test_model_factory_adoption.py` greps `src/` for it. The chain, fallbacks, temperature, thinking budget and timeout belong to the profile (`fleetmule_agents/core/model_profiles.py`, overridable per deployment under `model_profiles` in `APP_AGENTS_CONFIG`), not to the call site. Workers that wrap their own legs use the public `fleetmule_agents.build_model_leg`, never the private `_build_single_model`. **The `model_spec` you record is the model that answered** — `answering_model_spec(result, default)` from `fleetmule_core.services.usage.llm_usage` — never the configured one: after a fallback they differ, and so does the price. Headless runs carry it on `HeadlessRunResult.model_spec` / `telemetry["model_spec"]`.
 
 ### Linting (Ruff)
 - Line length: 88, target: py312

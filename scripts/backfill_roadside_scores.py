@@ -58,7 +58,7 @@ _repo_root = Path(__file__).resolve().parents[1]
 if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
 
-from fleetmule_core.models.driver import Driver  # noqa: E402
+from fleetmule_core.models.driver import Driver, DriverStatus  # noqa: E402
 from fleetmule_core.services.driver_scoring_service import (  # noqa: E402
     compute_roadside_inspection_score,
     update_driver_all_scores,
@@ -118,7 +118,7 @@ async def _find_fabricated(
     "fabricated" instead of a second copy of its windowing rule.
     """
     stmt = select(Driver.id, Driver.client_id).where(
-        Driver.archived_at.is_(None),
+        Driver.status != DriverStatus.archived,
         Driver.safety_score_roadside_inspection == _FABRICATED,
     )
     if client_id is not None:

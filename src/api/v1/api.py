@@ -34,6 +34,7 @@ from src.api.v1.endpoints import (
     carrier_billing,
     carrier_memories,
     carriers,
+    chains_outreach,
     claim_pipeline,
     client_users,
     compliance,
@@ -50,6 +51,7 @@ from src.api.v1.endpoints import (
     insurance_contacts,
     integrations,
     integrations_hub,
+    lead_prequal,
     mcp_connectors,
     molly_memories,
     motive_oauth,
@@ -63,6 +65,7 @@ from src.api.v1.endpoints import (
     pev,
     public,
     public_binder,
+    public_uploads,
     research,
     safety_events,
     scheduled_tasks,
@@ -78,6 +81,7 @@ from src.api.v1.endpoints import (
     uc_inboxes,
     uc_messages,
     uc_ringcentral_voice,
+    uc_sender_rules,
     uc_twilio_voice,
     uc_webhook_agentmail,
     uc_webhook_calls,
@@ -90,6 +94,7 @@ from src.api.v1.endpoints import (
     user_connections,
     user_onboarding,
     users,
+    vehicle_equipment,
     vehicles,
     webhook_motive,
     webhooks,
@@ -319,6 +324,13 @@ api_router.include_router(
     prefix="/carriers/{client_id}/drivers",
     tags=["drivers", "agent:hiring", "agent:driver_ops"],
 )
+# archive_driver_post: the POST spelling of archive_driver, for the web app only
+# and deliberately NO ``agent:*`` tag (see ``drivers.untagged_router``).
+api_router.include_router(
+    drivers.untagged_router,
+    prefix="/carriers/{client_id}/drivers",
+    tags=["drivers"],
+)
 # Merging a second record into a driver or candidate: same prefixes,
 # deliberately NO ``agent:*`` tag. It archives a record and moves its whole
 # history for good, on a judgement that two records are one person — the
@@ -354,6 +366,13 @@ api_router.include_router(
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
 )
+# create_medstop_test_request: legacy alias of order_medstop_drug_test, web app
+# only, deliberately NO ``agent:*`` tag (see ``candidates.legacy_router``).
+api_router.include_router(
+    candidates.legacy_router,
+    prefix="/carriers/{client_id}/candidates",
+    tags=["candidates"],
+)
 # candidate PDF exports: same prefix, deliberately NO ``agent:*`` tag.
 #
 # The tag has two consumers — the Tier-2 manifest and the MCP tag filter —
@@ -380,6 +399,16 @@ api_router.include_router(
 api_router.include_router(
     application_questions.router,
     prefix="/carriers/{client_id}/application-questions",
+    tags=["candidates"],
+)
+# lead pre-qualification: a carrier's yes/no questions for drivers applying,
+# each with the answer it wants. Untagged for the same reason as the
+# application questions above: the wording every applicant is asked is a
+# recruiter's editorial decision, and the delete is destructive. What an agent
+# needs — how a candidate answered — is on the candidate and driver reads.
+api_router.include_router(
+    lead_prequal.router,
+    prefix="/carriers/{client_id}/lead-prequal",
     tags=["candidates"],
 )
 # pev: candidate-scoped concern, owned by hiring
@@ -409,6 +438,14 @@ api_router.include_router(
     prefix="/carriers/{client_id}/documents",
     tags=["documents", "agent:docs_esign", "agent:driver_ops"],
 )
+# documents: correcting the licence number read off a CDL. Untagged, so off
+# the agent tool surface — it rewrites what the ENG-952 licence check compares
+# paid orders against; see ``correct_cdl_license_number``.
+api_router.include_router(
+    documents.cdl_correction_router,
+    prefix="/carriers/{client_id}/documents",
+    tags=["documents"],
+)
 api_router.include_router(
     document_templates.generate_router,
     prefix="/carriers/{client_id}/documents",
@@ -424,9 +461,10 @@ api_router.include_router(
     prefix="/esign",
     tags=["esign"],
 )
-# Designer PDF page insert/delete: same prefix as esign.router but no agent:*
-# tag. Overlay remapping is browser-only; exposing this as a Molly tool would
-# let a model rewrite s3_key and silently shift every later placement.
+# Same prefix as esign.router but no agent:* tag. Designer PDF page
+# insert/delete: overlay remapping is browser-only; exposing this as a Molly
+# tool would let a model rewrite s3_key and silently shift every later
+# placement. Package "Download All": a zip, which a tool would read as text.
 api_router.include_router(
     esign_pages_router,
     prefix="/carriers/{client_id}/esign",
@@ -437,6 +475,16 @@ api_router.include_router(
     esign.router,
     prefix="/carriers/{client_id}/esign",
     tags=["esign", "agent:docs_esign"],
+)
+# chains outreach: ahead of vehicles.router, whose ``/{vehicle_id}`` would
+# otherwise take ``/chains-outreach`` and answer 422. Fleet only, unlike the
+# vehicles router: the fleet agent is the one whose prompt teaches these tools,
+# and a sub-agent holding a messaging tool it was never taught is how drivers
+# get texted without anyone meaning to.
+api_router.include_router(
+    chains_outreach.router,
+    prefix="/carriers/{client_id}/vehicles/chains-outreach",
+    tags=["vehicles", "agent:fleet"],
 )
 # vehicles scan: untagged on purpose (see vehicles.scan_router), and mounted
 # ahead of vehicles.router so a POST /{vehicle_id} added there later cannot
@@ -451,6 +499,14 @@ api_router.include_router(
     vehicles.router,
     prefix="/carriers/{client_id}/vehicles",
     tags=["vehicles", "agent:fleet", "agent:driver_ops"],
+)
+# vehicle equipment: a truck's tablets and toll transponders. ``agent:fleet``
+# only, like the binder: fleet already owns the vehicle, and driver_ops reaches
+# vehicles for assignments, which devices have nothing to do with.
+api_router.include_router(
+    vehicle_equipment.router,
+    prefix="/carriers/{client_id}/equipment",
+    tags=["vehicle-equipment", "agent:fleet"],
 )
 # truck binder: the per-truck digital permit book.
 #
@@ -495,6 +551,13 @@ api_router.include_router(
     incidents.router,
     prefix="/carriers/{client_id}/compliance",
     tags=["incidents", "agent:compliance", "agent:driver_ops", "agent:fleet"],
+)
+# presign_incident_attachment_upload: web-app only, deliberately NO ``agent:*``
+# tag (see ``incidents.untagged_router``).
+api_router.include_router(
+    incidents.untagged_router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["incidents"],
 )
 # claim pipeline: events, stakeholders, estimates per claim
 api_router.include_router(
@@ -876,6 +939,12 @@ api_router.include_router(public.router, prefix="/public", tags=["public"])
 api_router.include_router(
     public_binder.router, prefix="/public/binder", tags=["public"]
 )
+# Where an MCP client PUTs a file for an upload tool. Unauthenticated by
+# design — the single-use link IS the credential, minted by the MCP
+# ``create_upload_link`` tool. No `agent:*` tag: a model cannot send bytes.
+api_router.include_router(
+    public_uploads.router, prefix="/public/uploads", tags=["public"]
+)
 # The single-use page a state permit portal sign-in is typed into.
 # Unauthenticated by design — the setup token IS the credential, it works once
 # and expires in minutes. Deliberately no `agent:*` tag: the request body
@@ -914,6 +983,16 @@ api_router.include_router(
     uc_inboxes.router,
     prefix="/unifiedchat/inboxes",
     tags=["unifiedchat-inboxes"],
+    dependencies=_uc_gate,
+)
+# uc_sender_rules: which email senders a carrier files away without AI follow-up
+# (ENG-945). Carrier-scoped path rather than under /inboxes/{inbox_id}: the
+# rules apply to every inbox the carrier owns. Deliberately NO ``agent:*`` tag —
+# see the module docstring.
+api_router.include_router(
+    uc_sender_rules.router,
+    prefix="/carriers/{client_id}/unifiedchat/sender-rules",
+    tags=["unifiedchat-sender-rules"],
     dependencies=_uc_gate,
 )
 api_router.include_router(

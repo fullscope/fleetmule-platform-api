@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.insurance_notification import (
     InsuranceNotification,
     InsuranceResponse,
@@ -76,7 +76,7 @@ async def _make_driver(db: AsyncSession, client_id: int, user: User) -> Driver:
         client_id=client_id,
         first_name="Ivan",
         last_name="Imap",
-        lifecycle_stage=LifecycleStage.screening,
+        status=DriverStatus.screening,
         recruiter_user_id=user.id,
     )
     await driver.save(db)

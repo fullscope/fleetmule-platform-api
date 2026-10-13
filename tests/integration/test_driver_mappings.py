@@ -15,7 +15,7 @@ from fleetmule_core.models.carrier_integration import (
     IntegrationStatus,
     TelematicsProvider,
 )
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.telematics_driver_mapping import TelematicsDriverMapping
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -67,9 +67,8 @@ async def _make_driver(
         first_name="Test",
         last_name="Driver",
         email=email,
-        status="active",
         driver_type="company",
-        lifecycle_stage=LifecycleStage.active,
+        status=DriverStatus.active,
     )
     await driver.save(db)
     return driver

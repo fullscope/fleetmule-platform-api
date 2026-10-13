@@ -9,7 +9,7 @@ from fleetmule_core.schemas.vehicle import (  # noqa: F401
     VehicleCreate,
     VehicleUpdate,
 )
-from sqlmodel import SQLModel
+from sqlmodel import Field, SQLModel
 
 from src.schemas.driver import DriverRead
 
@@ -35,6 +35,9 @@ class VehicleListItem(SQLModel):
     model: str | None = None
     status: VehicleStatus
     odometer_miles: int | None = None
+    # The list's Plate column reads these; without them every row is blank.
+    license_plate: str | None = None
+    license_plate_state: str | None = None
     # On the list and not only VehicleRead: the list is what ``search`` and
     # ``has_notes`` answer, and a row that matched on its note without
     # carrying it gives the caller no way to see why it came back.
@@ -56,6 +59,9 @@ class VehicleListItem(SQLModel):
     # has no permit portals configured, so the UI renders nothing.
     permits_ready: int | None = None
     permits_total: int | None = None
+    # Kinds of device on the unit (``tablet``, ``prepass``, ``ezpass``, …),
+    # sorted and distinct. Empty for a unit with none.
+    equipment_types: list[str] = Field(default_factory=list)
 
 
 class VehicleRead(SQLModel):
@@ -102,4 +108,19 @@ class VehicleRead(SQLModel):
     chains_last_chased_at: datetime | None = None
     chains_chase_count: int = 0
 
+    # Kinds of device on the unit, as on the list. Filled by ``get_vehicle``
+    # only: every write route answers with this shape too, and ``[]`` there
+    # would say "no devices" about a truck nobody looked at — so ``None`` is
+    # "not reported here" and ``[]`` is "none".
+    equipment_types: list[str] | None = None
+
     current_driver: DriverRead | None = None
+
+
+class VehicleMoveRead(VehicleAssignmentRead):
+    """The new assignment, plus what ``replace_current`` ended to make room.
+
+    ``ended_assignments`` is additive: empty unless the request moved a driver.
+    """
+
+    ended_assignments: list[VehicleAssignmentRead] = Field(default_factory=list)

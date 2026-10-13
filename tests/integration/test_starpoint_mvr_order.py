@@ -26,7 +26,7 @@ from fleetmule_core.integrations.starpoint.failures import (
 )
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_screening_account import ScreeningAccountProvider
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
@@ -70,7 +70,7 @@ async def _make_candidate(db: AsyncSession, client_id: int) -> Driver:
         license_state="TX",
         date_of_birth=date(1985, 3, 12),
         phone="2145550199",
-        lifecycle_stage=LifecycleStage.background_check,
+        status=DriverStatus.background_check,
     )
     await driver.save(db)
     await DriverApplication(
@@ -105,10 +105,13 @@ def _auth(token: str) -> dict[str, str]:
 
 
 def _detail(resp) -> str:
+    """The human-readable text of an error response, whatever its shape:
+    a portal failure answers ``{"code", "message"}``, the 429 from
+    ``_raise_domain_error`` ``{"error_message"}``, everything else a string."""
     body = resp.json()
     detail = body.get("detail") if isinstance(body, dict) else None
     if isinstance(detail, dict):
-        return str(detail.get("error_message", detail))
+        return str(detail.get("message") or detail.get("error_message") or detail)
     return str(detail)
 
 
@@ -332,7 +335,14 @@ class TestOrderStarpointMvrFailureModes:
         import src.api.v1.endpoints.candidates as candidates_module
 
         async def _fake_order_starpoint_mvr(
-            db, *, actor, client_id, candidate, redis=None, capsolver_api_key=""
+            db,
+            *,
+            actor,
+            client_id,
+            candidate,
+            redis=None,
+            capsolver_api_key="",
+            license_confirmed=False,
         ):
             raise StarpointOperationError(
                 already_in_flight_failure(
@@ -360,6 +370,13 @@ class TestOrderStarpointMvrFailureModes:
         )
 
         assert resp.status_code == 409, resp.text
+        # ``code`` is what tells this harmless double tap apart from the
+        # other two 409s (``already_ordered``, ``order_outcome_unknown``).
+        detail = resp.json()["detail"]
+        assert detail["code"] == "already_in_flight"
+        assert detail["message"].startswith(
+            "Another MVR order request for this driver is already in progress."
+        )
 
     @pytest.mark.asyncio
     async def test_portal_login_failure_returns_4xx_not_500(
@@ -395,6 +412,49 @@ class TestOrderStarpointMvrFailureModes:
 
         assert resp.status_code < 500, resp.text
         assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert detail["code"] == "invalid_credentials"
+        # The suggested action is folded in for a 400 too — it is the half
+        # that tells the carrier what to fix.
+        assert "update them, then retry" in detail["message"]
+
+    @pytest.mark.asyncio
+    async def test_run_mvr_outcome_unknown_is_a_409_the_client_can_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """``run-mvr``'s StarPoint branch answers through the same mapper as
+        the order route. ``order_outcome_unknown`` is the 409 that must never
+        read as "already in flight": the order may have been placed and
+        charged, and the message says to check the portal first."""
+        from fleetmule_core.integrations.starpoint.failures import (
+            order_outcome_unknown_failure,
+        )
+
+        async def _fake_order_mvr(self, applicant, *, reference, confirm=False):
+            raise StarpointOperationError(
+                order_outcome_unknown_failure(reference), confirm_sent=True
+            )
+
+        carrier = await _make_carrier(db, admin_user, usdot="SPORDER10")
+        candidate = await _make_candidate(db, carrier.id)
+        await _make_screening_account(db, carrier.id, admin_user.id)
+        _patch_order_wizard(monkeypatch)
+        monkeypatch.setattr(StarpointClient, "order_mvr", _fake_order_mvr)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-mvr",
+            headers=_auth(admin_token),
+        )
+
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        assert detail["code"] == "order_outcome_unknown"
+        assert "verify in the Starpoint portal before re-ordering" in detail["message"]
 
 
 # ---------------------------------------------------------------------------

@@ -20,13 +20,14 @@ from fleetmule_core.db.utils import (
     parse_date_search_term,
 )
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import or_, select
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, CarrierScope, ClientDep, CurrentUser
 from src.schemas.search import ActionItem, SearchResponse, SearchResultItem
 
@@ -199,11 +200,8 @@ def _build_driver_result(
         title=title,
         subtitle=subtitle,
         status=driver.status.value if driver.status else None,
-        lifecycle_stage=(
-            driver.lifecycle_stage.value if driver.lifecycle_stage else None
-        ),
         url=f"/carriers/{client_id}/drivers/{driver.id}",
-        archived=driver.archived_at is not None,
+        archived=driver.status == DriverStatus.archived,
         carrier_id=client_id,
         carrier_name=carrier_name,
         email=driver.email,
@@ -241,7 +239,6 @@ def _build_vehicle_result(
         title=title,
         subtitle=subtitle,
         status=vehicle.status.value if vehicle.status else None,
-        lifecycle_stage=None,
         url=f"/carriers/{client_id}/vehicles/{vehicle.id}",
         archived=vehicle.archived_at is not None,
         carrier_id=client_id,
@@ -447,7 +444,18 @@ async def _get_matching_actions(
     return matches
 
 
-@router.get("/", response_model=SearchResponse, operation_id="search_carrier")
+@router.get(
+    "/",
+    response_model=SearchResponse,
+    operation_id="search_carrier",
+    openapi_extra=agent_brief(
+        "Finds drivers and vehicles by name, phone, email, CDL, unit, VIN, plate or notes; archived too. Full lists: list_drivers, list_vehicles.",
+        params={
+            "type": "Search only 'driver' or only 'vehicle'; omit to search both.",
+            "limit": "Max results per type (drivers, vehicles), 1-50, default 20.",
+        },
+    ),
+)
 async def search_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,

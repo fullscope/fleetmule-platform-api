@@ -2,6 +2,7 @@ from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 
 from .autopilot_triage import on_message_event_for_triage
+from .chains_outreach_reply import on_message_event_for_chains_reply
 from .conversation_analysis import on_message_event_for_analysis
 from .uc_realtime_listener import on_realtime_event
 
@@ -32,3 +33,9 @@ def register_listeners(dispatcher: UcEventDispatcher):
     # receipts — a message with a real classification is never triaged twice.
     dispatcher.register(UcEventType.MESSAGE_CREATED, on_message_event_for_triage)
     dispatcher.register(UcEventType.MESSAGE_UPDATED, on_message_event_for_triage)
+
+    # Winter-chain outreach: a driver asked about chains has their next inbound
+    # message read as the answer. Updates too, for a driver who calls back: the
+    # call's transcript lands on a MESSAGE_UPDATED, as for triage above.
+    dispatcher.register(UcEventType.MESSAGE_CREATED, on_message_event_for_chains_reply)
+    dispatcher.register(UcEventType.MESSAGE_UPDATED, on_message_event_for_chains_reply)

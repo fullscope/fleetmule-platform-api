@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.uc_contact import UcContact
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -198,14 +198,14 @@ async def _make_driver(
     carrier_id: int,
     phone: str | None,
     first_name: str = "Test",
-    archived_at: datetime | None = None,
+    archived: bool = False,
 ) -> Driver:
     driver = Driver(
         first_name=first_name,
         last_name="Driver",
         client_id=carrier_id,
         phone=phone,
-        archived_at=archived_at,
+        status=DriverStatus.archived if archived else DriverStatus.lead,
     )
     await driver.save(db)
     return driver
@@ -286,7 +286,7 @@ class TestFindDriverForPhone:
             carrier_id=1,
             phone="3479682822",
             first_name="Archived",
-            archived_at=datetime.now(UTC),
+            archived=True,
         )
         rehired = await _make_driver(
             db, carrier_id=1, phone="+13479682822", first_name="Rehired"
@@ -306,7 +306,7 @@ class TestFindDriverForPhone:
             db,
             carrier_id=1,
             phone="2125550100",
-            archived_at=datetime.now(UTC),
+            archived=True,
         )
         found = await find_driver_for_phone(
             db, carrier_id=1, phone_number="+12125550100"
@@ -324,12 +324,11 @@ class TestFindDriverForPhone:
         assert found is None
 
     async def test_two_archived_drivers_remain_ambiguous(self, db: AsyncSession):
-        now = datetime.now(UTC)
         await _make_driver(
-            db, carrier_id=1, phone="5105550000", first_name="A", archived_at=now
+            db, carrier_id=1, phone="5105550000", first_name="A", archived=True
         )
         await _make_driver(
-            db, carrier_id=1, phone="+15105550000", first_name="B", archived_at=now
+            db, carrier_id=1, phone="+15105550000", first_name="B", archived=True
         )
         found = await find_driver_for_phone(
             db, carrier_id=1, phone_number="+15105550000"

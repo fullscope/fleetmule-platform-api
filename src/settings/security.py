@@ -142,6 +142,16 @@ class SecuritySettings(BaseSettings):
     #   APP_PUBLIC_RATE_LIMIT_BINDER=60/minute
     PUBLIC_RATE_LIMIT_BINDER: str = "60/minute"
 
+    # Per-IP limit for the single-use upload links MCP clients PUT file bytes
+    # to (``/public/uploads/{token}``). A client filing a folder sends one PUT
+    # per file in quick succession, so this is sized like the binder's. Each
+    # link is minted by an authenticated, already rate-limited tool call and
+    # works once, so this only caps how fast one address can probe tokens.
+    #
+    # Override via env var:
+    #   APP_PUBLIC_RATE_LIMIT_UPLOAD=60/minute
+    PUBLIC_RATE_LIMIT_UPLOAD: str = "60/minute"
+
     # When True, the legacy ``bot:<id>:<hmac>`` token format and the
     # ``X-Telegram-User-Id`` header are still accepted.  All callers
     # (fleetmule-agent-tgbot Phase 4) have migrated to JWTs, so this

@@ -288,6 +288,51 @@ class TestDocumentAiBackfillSelection:
 
         assert processed_order == [older.id, newer.id]
 
+    async def test_a_new_cdl_is_read_ahead_of_a_full_backlog(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """ENG-952: oldest-first alone left a new CDL unread for as long as a
+        batch's worth of older documents was waiting, and a paid MVR or PSP is
+        checked against the CDL's reading."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9991004")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        for i in range(BACKFILL_BATCH_LIMIT):
+            backlog = await _make_document(
+                db, carrier.id, entity_id=200 + i, document_type="Medical card"
+            )
+            backlog.created_at = datetime.now(UTC) - timedelta(days=30)
+            await backlog.save(db)
+        cdl = await _make_document(
+            db, carrier.id, entity_id=999, document_type="CDL Front"
+        )
+
+        processed: list[int] = []
+
+        async def _fake_extract(db_, document_id, usage_out=None):
+            processed.append(document_id)
+            doc = await EntityDocument.find(db_, document_id)
+            doc.extracted_data = {"field": "value"}
+            await doc.save(db_)
+            return doc.extracted_data
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_fake_extract),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            await _handle_document_ai_backfill(db, task, run)
+
+        assert processed[0] == cdl.id
+        assert len(processed) == BACKFILL_BATCH_LIMIT
+
 
 class TestDocumentAiBackfillFailureHandling:
     async def test_failure_on_one_doc_continues_to_next(
@@ -615,6 +660,69 @@ class TestDocumentAiBackfillRepairCreditLimit:
         assert result["output_data"]["repaired"] == 0
         assert result["output_data"]["repair_failed"] == 0
         assert result["output_data"]["credit_blocked"] == 2
+
+
+class TestDocumentAiBackfillTimeBudget:
+    async def test_spent_budget_defers_the_rest_to_the_next_run(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """Once the run's time budget is spent no new document is started:
+        the backfill must not hold a shared worker slot for half an hour."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9991015")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        await _make_document(db, carrier.id, entity_id=1)
+        await _make_document(db, carrier.id, entity_id=2)
+
+        extract = AsyncMock(side_effect=_ok_extract())
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.BACKFILL_TIME_BUDGET_SECONDS", 0
+            ),
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=extract,
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["scanned"] == 2
+        assert result["output_data"]["extracted"] == 0
+        assert result["output_data"]["deferred"] == 2
+        assert extract.await_count == 0
+        assert "Deferred to next run: 2" in result["output_text"]
+
+    async def test_budget_not_spent_processes_the_batch(
+        self, sqlmodel_db: AsyncSession
+    ):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9991016")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        await _make_document(db, carrier.id, entity_id=1)
+        await _make_document(db, carrier.id, entity_id=2)
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["extracted"] == 2
+        assert result["output_data"]["deferred"] == 0
 
 
 class TestDocumentAiBackfillOutputShape:
