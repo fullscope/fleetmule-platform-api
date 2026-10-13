@@ -571,3 +571,241 @@ class TestAgentSurface:
             assert method == "get"
             assert "agent:safety" in tags
             assert AGENT_BRIEF_KEY in op
+
+
+class FakeMotive:
+    """Payloads shaped like Motive's documented responses."""
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+
+    async def fetch_vehicle_locations(self, api_key, vehicle_ids=None):
+        self.calls.append(("locations", api_key))
+        return (
+            [
+                {
+                    "vehicle": {
+                        "id": 5,
+                        "number": "77",
+                        "current_location": {
+                            "lat": 40.0,
+                            "lon": -105.0,
+                            "speed": 12,
+                            "located_at": "2026-10-13T11:58:00Z",
+                            "description": "Denver, CO",
+                        },
+                        "current_driver": {
+                            "id": 11,
+                            "first_name": "Bob",
+                            "last_name": "Mapped",
+                        },
+                    }
+                }
+            ],
+            False,
+        )
+
+    async def fetch_available_time(self, api_key, driver_ids=None):
+        self.calls.append(("clocks", api_key, driver_ids))
+        return (
+            [
+                {
+                    "user": {
+                        "id": 11,
+                        "first_name": "Bob",
+                        "last_name": "Mapped",
+                        "duty_status": "on_duty",
+                        "available_time": {
+                            "drive": 39600,
+                            "shift": 50400,
+                            "cycle": 252000,
+                        },
+                    }
+                }
+            ],
+            False,
+        )
+
+
+async def _motive_integration(db, carrier) -> CarrierIntegration:
+    from fleetmule_core.services import motive_credential_service
+
+    row = CarrierIntegration(client_id=carrier.id, provider=IntegrationProvider.motive)
+    motive_credential_service.store_api_key(row, "motive-key", get_encryption_service())
+    await row.save(db)
+    return row
+
+
+class TestMotiveAndMerge:
+    async def _member(self, db, admin_user, test_user, usdot):
+        carrier = await _carrier(db, usdot)
+        await give_carrier_access(db, admin_user, carrier)
+        await _join_as(db, test_user, carrier, role="fleet_manager", actor=admin_user)
+        return carrier
+
+    async def test_motive_api_key_is_read_from_settings_and_clocks_are_mapped(
+        self, client, db, admin_user, test_user, test_token, monkeypatch
+    ):
+        carrier = await self._member(db, admin_user, test_user, "8360040")
+        integration = await _motive_integration(db, carrier)
+        driver = await _driver(db, carrier, "Bob")
+        await TelematicsDriverMapping(
+            integration_id=integration.id, driver_id=driver.id, external_driver_id="11"
+        ).save(db)
+        fake = FakeMotive()
+        monkeypatch.setattr(telematics_service, "get_motive_service", lambda: fake)
+
+        response = await client.get(
+            BASE.format(cid=carrier.id) + f"/hos/clocks?driver_id={driver.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+        (row,) = response.json()["data"]
+        assert row["provider"] == "motive"
+        assert row["driver_id"] == driver.id
+        assert row["drive_remaining_minutes"] == 660
+        assert fake.calls == [("clocks", "motive-key", [11])]
+
+    async def test_non_numeric_motive_driver_id_never_asks_for_every_driver(
+        self, client, db, admin_user, test_user, test_token, monkeypatch
+    ):
+        carrier = await self._member(db, admin_user, test_user, "8360041")
+        integration = await _motive_integration(db, carrier)
+        driver = await _driver(db, carrier, "Bob")
+        await TelematicsDriverMapping(
+            integration_id=integration.id,
+            driver_id=driver.id,
+            external_driver_id="abc",
+        ).save(db)
+        fake = FakeMotive()
+        monkeypatch.setattr(telematics_service, "get_motive_service", lambda: fake)
+
+        response = await client.get(
+            BASE.format(cid=carrier.id) + f"/hos/clocks?driver_id={driver.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["data"] == []
+        assert body["warnings"][0]["code"] == "driver_not_mapped"
+        assert fake.calls == []
+
+    async def test_two_providers_are_merged_with_their_own_provider_field(
+        self, client, db, admin_user, test_user, test_token, fake_samsara, monkeypatch
+    ):
+        carrier = await self._member(db, admin_user, test_user, "8360042")
+        await _integration(db, carrier, IntegrationProvider.samsara)
+        await _motive_integration(db, carrier)
+        monkeypatch.setattr(
+            telematics_service, "get_motive_service", lambda: FakeMotive()
+        )
+
+        response = await client.get(
+            BASE.format(cid=carrier.id) + "/vehicles/locations",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["connected_providers"] == ["motive", "samsara"]
+        assert sorted(r["provider"] for r in body["data"]) == ["motive", "samsara"]
+
+    async def test_one_provider_failing_keeps_the_other_providers_rows(
+        self, client, db, admin_user, test_user, test_token, monkeypatch
+    ):
+        carrier = await self._member(db, admin_user, test_user, "8360043")
+        await _integration(db, carrier, IntegrationProvider.samsara)
+        await _motive_integration(db, carrier)
+        monkeypatch.setattr(
+            telematics_service,
+            "get_samsara_service",
+            lambda: FakeSamsara(scope_error=True),
+        )
+        monkeypatch.setattr(
+            telematics_service, "get_motive_service", lambda: FakeMotive()
+        )
+
+        response = await client.get(
+            BASE.format(cid=carrier.id) + "/vehicles/locations",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        body = response.json()
+        assert [r["provider"] for r in body["data"]] == ["motive"]
+        assert [w["code"] for w in body["warnings"]] == ["missing_scope"]
+
+
+class TestVehicleMatchingSafety:
+    async def _setup(self, db, admin_user, test_user, usdot):
+        carrier = await _carrier(db, usdot)
+        await give_carrier_access(db, admin_user, carrier)
+        await _join_as(db, test_user, carrier, role="fleet_manager", actor=admin_user)
+        await _integration(db, carrier, IntegrationProvider.samsara)
+        return carrier
+
+    async def test_duplicate_unit_number_is_not_linked_and_is_explained(
+        self, client, db, admin_user, test_user, test_token, fake_samsara
+    ):
+        carrier = await self._setup(db, admin_user, test_user, "8360050")
+        for _ in range(2):
+            await Vehicle(
+                client_id=carrier.id, unit_number="42", type=VehicleType.tractor
+            ).save(db)
+
+        response = await client.get(
+            BASE.format(cid=carrier.id) + "/vehicles/locations",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        body = response.json()
+        (row,) = body["data"]
+        assert row["vehicle_id"] is None
+        assert any(w["code"] == "vehicle_not_mapped" for w in body["warnings"])
+
+    async def test_archived_unit_is_not_linked(
+        self, client, db, admin_user, test_user, test_token, fake_samsara
+    ):
+        carrier = await self._setup(db, admin_user, test_user, "8360051")
+        await Vehicle(
+            client_id=carrier.id,
+            unit_number="42",
+            type=VehicleType.tractor,
+            archived_at=datetime.now(UTC),
+        ).save(db)
+
+        response = await client.get(
+            BASE.format(cid=carrier.id) + "/vehicles/locations",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.json()["data"][0]["vehicle_id"] is None
+
+    async def test_a_trailer_with_the_same_number_is_not_linked_to_the_truck(
+        self, client, db, admin_user, test_user, test_token, fake_samsara
+    ):
+        carrier = await self._setup(db, admin_user, test_user, "8360052")
+        await Vehicle(
+            client_id=carrier.id, unit_number="42", type=VehicleType.trailer
+        ).save(db)
+
+        response = await client.get(
+            BASE.format(cid=carrier.id) + "/vehicles/locations",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.json()["data"][0]["vehicle_id"] is None
+
+    async def test_dvirs_since_in_the_future_is_422(
+        self, client, db, admin_user, test_user, test_token, fake_samsara
+    ):
+        carrier = await self._setup(db, admin_user, test_user, "8360053")
+        future = (datetime.now(UTC) + timedelta(days=2)).isoformat()
+        response = await client.get(
+            BASE.format(cid=carrier.id) + "/dvirs",
+            params={"since": future},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 422
+        assert "future" in response.text

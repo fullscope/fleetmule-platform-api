@@ -101,16 +101,18 @@ async def get_vehicle_locations(
 ) -> Any:
     """Last known location of the carrier's vehicles from live telematics.
 
-    Use this for "where is truck 1042?" or "which trucks are near Reno?".
+    Use this for "where is truck 1042?" or "which trucks are near Reno?". With no
+    Samsara/Motive integration it answers empty with a ``hint`` - tell the user
+    to connect one in Carrier Integrations rather than retrying.
+
     Each row has the provider, the vendor's vehicle id, the Fleetmule
     ``vehicle_id`` when the unit number matches one, latitude/longitude, speed in
     mph, the reverse-geocoded address and when the point was recorded
     (``located_at``, ISO 8601 with timezone). Motive rows also name the current
     driver. Positions are cached for about 45 seconds per carrier.
 
-    When the carrier has no Samsara or Motive integration the answer is empty
-    with ``connected_providers: []`` and a ``hint`` - tell the user to connect
-    one in Carrier Integrations rather than retrying.
+    A unit number used by more than one active Fleetmule unit is not linked to a
+    ``vehicle_id`` (a warning says so).
     """
     if vehicle_id is not None:
         await _require_vehicle(db, client.id, vehicle_id)
@@ -216,7 +218,7 @@ async def list_hos_logs(
     openapi_extra=agent_brief(
         "Driver vehicle inspection reports (DVIRs) from the ELD since a date, newest first, with defects. Read-only; cannot sign or resolve a DVIR.",
         params={
-            "since": "Earliest inspection time, ISO 8601, e.g. '2026-10-06T00:00:00Z'. No zone means UTC. Default 7 days ago; max 31 days back.",
+            "since": "Earliest inspection time, ISO 8601, e.g. '2026-10-06T00:00:00Z'. No zone means UTC. Default 7 days ago; max 31 days back (older is clamped, with a warning); not in the future.",
             "vehicle_id": "Only this Fleetmule vehicle; find the id with list_vehicles.",
             "defects_only": "True returns only reports with at least one defect.",
             "limit": "Max rows, 1-200 (default 50).",
@@ -244,14 +246,17 @@ async def list_dvirs(
     """
     if vehicle_id is not None:
         await _require_vehicle(db, client.id, vehicle_id)
-    result = await telematics_service.get_dvirs(
-        db,
-        client.id,
-        since=_aware(since),
-        vehicle_id=vehicle_id,
-        defects_only=defects_only,
-        limit=limit,
-    )
+    try:
+        result = await telematics_service.get_dvirs(
+            db,
+            client.id,
+            since=_aware(since),
+            vehicle_id=vehicle_id,
+            defects_only=defects_only,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     return _explain_empty(result)
 
 
@@ -283,7 +288,8 @@ async def list_fault_codes(
     the DTC like P0420), a ``description`` when the vendor gives one, the
     ``source``, ``severity`` and ``status`` (open/closed on Motive; Samsara reports
     only what is currently active), first/last observed times and occurrence
-    count. Samsara has no history here - it is a current snapshot.
+    count. Samsara has no history here - it is a current snapshot. With
+    ``active_only`` Motive open codes are looked up over the last 90 days.
     """
     if vehicle_id is not None:
         await _require_vehicle(db, client.id, vehicle_id)
