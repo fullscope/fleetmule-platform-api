@@ -233,3 +233,88 @@ class TestWorkOrderRules:
         await db.refresh(defect)
         assert defect.status == DVIRDefectStatus.acknowledged
         assert defect.work_order_id is None
+
+
+@requires_a7_core
+class TestSeatRules:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replace_current", [False, True])
+    async def test_assign_an_archived_driver_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        replace_current: bool,
+    ):
+        tc, vehicle = await _carrier_with_unit(
+            db, admin_user, f"FR40000{int(replace_current)}"
+        )
+        driver = await _make_driver(db, tc.id)
+        driver.status = DriverStatus.archived
+        await driver.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/assign",
+            params={"replace_current": str(replace_current).lower()},
+            headers=_auth(admin_token),
+            json={"driver_id": driver.id, "role": "primary"},
+        )
+
+        assert response.status_code == 400
+        assert "cannot be assigned" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_new_primary_reports_the_displaced_incumbent(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle = await _carrier_with_unit(db, admin_user, "FR400003")
+        first = await _make_driver(db, tc.id, first_name="First")
+        second = await _make_driver(db, tc.id, first_name="Second")
+        for d in (first, second):
+            d.status = DriverStatus.active
+            await d.save(db)
+        url = f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/assign"
+        await client.post(url, headers=_auth(admin_token), json={"driver_id": first.id})
+
+        response = await client.post(
+            url, headers=_auth(admin_token), json={"driver_id": second.id}
+        )
+
+        assert response.status_code == 200, response.text
+        [ended] = response.json()["ended_assignments"]
+        assert ended["driver_id"] == first.id
+        assert ended["ended_by_user_id"] == admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_archiving_a_vehicle_ends_its_seats(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle = await _carrier_with_unit(db, admin_user, "FR400004")
+        driver = await _make_driver(db, tc.id)
+        driver.status = DriverStatus.active
+        await driver.save(db)
+        seat = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=driver.id,
+            client_id=tc.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await seat.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/archive",
+            headers=_auth(admin_token),
+        )
+
+        assert response.status_code == 200, response.text
+        rows = (
+            await db.exec(
+                select(VehicleAssignment).where(
+                    VehicleAssignment.vehicle_id == vehicle.id
+                )
+            )
+        ).all()
+        assert [r.status for r in rows] == [AssignmentStatus.ended]

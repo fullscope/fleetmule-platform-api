@@ -1718,6 +1718,13 @@ def _make_early_candidate(
     return candidate
 
 
+def _no_seats() -> MagicMock:
+    """An ``execute()`` result holding no active vehicle assignments."""
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = []
+    return result
+
+
 def _followup_exec_results(
     candidates,
     *,
@@ -1824,6 +1831,8 @@ class TestInactiveCandidateFollowup:
 
         # No activity of any kind for this candidate
         mock_db.exec = AsyncMock(side_effect=_followup_exec_results([mock_candidate]))
+        # driver_archive.archive ends the person's vehicle seats: none here.
+        mock_db.execute = AsyncMock(return_value=_no_seats())
         mock_db.add = MagicMock()
         mock_db.commit = AsyncMock()
 
@@ -2020,6 +2029,8 @@ class TestInactiveCandidateFollowup:
         )
 
         mock_db.exec = AsyncMock(side_effect=_followup_exec_results([mock_candidate]))
+        # driver_archive.archive ends the person's vehicle seats: none here.
+        mock_db.execute = AsyncMock(return_value=_no_seats())
         added: list = []
         mock_db.add = MagicMock(side_effect=added.append)
         mock_db.commit = AsyncMock()

@@ -120,7 +120,9 @@ class VehicleRead(SQLModel):
 class VehicleMoveRead(VehicleAssignmentRead):
     """The new assignment, plus what ``replace_current`` ended to make room.
 
-    ``ended_assignments`` is additive: empty unless the request moved a driver.
+    ``ended_assignments`` is additive: the assignments this request ended — the
+    driver's old seat on a move, and on any assign the incumbent it displaced
+    from the same role (a core that predates A7 reports only moves).
     """
 
     ended_assignments: list[VehicleAssignmentRead] = Field(default_factory=list)

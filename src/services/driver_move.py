@@ -28,13 +28,18 @@ from fleetmule_core.models.driver import (
     VehicleAssignment,
 )
 from fleetmule_core.models.user import User
-from fleetmule_core.services import audit_service
+from fleetmule_core.services import audit_service, fleet_service
 from fleetmule_core.services.binder import share_service as binder_share_service
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 logger = structlog.get_logger()
+
+#: Whether the pinned fleetmule-core carries the driver-status seat rule
+#: (``fleet_service.require_assignable_driver``, A7). Delete it, and the guard
+#: on its one use, in the commit that moves the pin past that release.
+SEAT_RULE_IN_CORE = hasattr(fleet_service, "require_assignable_driver")
 
 
 async def _insert_assignment(
@@ -141,6 +146,12 @@ async def move_driver_to_vehicle(
     driver = await Driver.find(db, driver_id)
     if not driver or driver.client_id != vehicle.client_id:
         raise NotFound("Driver not found or doesn't belong to the same client.")
+    # Same seat rule as core's plain assign: no candidate, terminated or
+    # archived (merged-away included) record is put on a truck. At a core pin
+    # that predates the rule (A7) the move runs as it did; see
+    # ``SEAT_RULE_IN_CORE``.
+    if SEAT_RULE_IN_CORE:
+        fleet_service.require_assignable_driver(driver)
 
     now = datetime.now(UTC)
     ended: list[tuple[VehicleAssignment, Vehicle]] = []
