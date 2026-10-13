@@ -246,13 +246,20 @@ class TestMotiveEventProcessing:
     async def test_dedup_key_distinguishes_retry_from_update(self):
         from fleetmule_core.services import motive_safety_event_service as svc
 
+        # Through the worker's helper: core's ``build_dedup_key`` takes a
+        # required ``integration_id`` from the release that scopes the key.
+        from src.workers.tasks.motive_safety_event import _build_dedup_key
+
+        def key(payload: dict) -> str:
+            return _build_dedup_key(svc, payload, 1)
+
         p = _payload()
         # Identical delivery -> identical key (retry suppressed)
-        assert svc.build_dedup_key(p) == svc.build_dedup_key(dict(p))
+        assert key(p) == key(dict(p))
         # Genuine update (new end_time) -> different key (not suppressed)
         p2 = dict(p)
         p2["end_time"] = "2026-07-30T01:28:59Z"
-        assert svc.build_dedup_key(p) != svc.build_dedup_key(p2)
+        assert key(p) != key(p2)
 
     async def test_driver_id_not_regressed_by_later_unmatched_delivery(
         self, db, test_user
