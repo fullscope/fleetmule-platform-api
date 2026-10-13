@@ -173,3 +173,63 @@ class TestDateBasedPMAlerts:
             )
         ).json()
         assert alerts == []
+
+
+class TestWorkOrderRules:
+    @requires_a7_core
+    @pytest.mark.asyncio
+    async def test_complete_an_open_work_order_returns_400(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle = await _carrier_with_unit(db, admin_user, "FR300001")
+        wo = (
+            await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+                headers=_auth(admin_token),
+                json={"title": "Brakes"},
+            )
+        ).json()
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo['id']}/complete",
+            headers=_auth(admin_token),
+        )
+
+        assert response.status_code == 400
+        assert "open to completed" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_deleting_a_work_order_frees_its_defect(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle = await _carrier_with_unit(db, admin_user, "FR300002")
+        wo = WorkOrder(
+            vehicle_id=vehicle.id,
+            client_id=tc.id,
+            work_order_number="WO-000001",
+            title="Brakes",
+        )
+        await wo.save(db)
+        dvir = DVIRReport(vehicle_id=vehicle.id, client_id=tc.id)
+        await dvir.save(db)
+        defect = DVIRDefect(
+            client_id=tc.id,
+            dvir_id=dvir.id,
+            vehicle_id=vehicle.id,
+            category=DVIRDefectCategory.brakes,
+            severity=DVIRDefectSeverity.major,
+            description="Air leak",
+            status=DVIRDefectStatus.work_order_created,
+            work_order_id=wo.id,
+        )
+        await defect.save(db)
+
+        response = await client.delete(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo.id}",
+            headers=_auth(admin_token),
+        )
+
+        assert response.status_code == 204
+        await db.refresh(defect)
+        assert defect.status == DVIRDefectStatus.acknowledged
+        assert defect.work_order_id is None

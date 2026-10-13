@@ -834,10 +834,10 @@ async def change_work_order_status(
     operation_id="complete_work_order",
     openapi_extra=agent_action(
         "other",
-        brief="Closes a work order as completed now, with optional resolution notes and final cost. Refused if already completed or cancelled; it cannot be reopened.",
+        brief="Closes an in-progress work order as completed, with optional notes and final cost. Refused while open (start it first) or once closed; cannot be reopened.",
         params={
             "work_order_id": "Id of the work order; find it with list_work_orders.",
-            "resolution_notes": "What was done. Replaces any existing resolution notes (leaving it out clears them).",
+            "resolution_notes": "What was done. Replaces any existing resolution notes; left out keeps them.",
             "actual_cost": "Final cost in US dollars, e.g. 245.50. Left out keeps the existing actual cost.",
         },
     ),
@@ -915,14 +915,33 @@ async def delete_work_order(
     wo: WorkOrderDep,
     db: AsyncSessionDep,
 ):
+    wo_id, client_id = wo.id, wo.client_id
     try:
+        # A defect waiting on this repair goes back to acknowledged: the FK
+        # nulls its work_order_id, and left at work_order_created it claimed a
+        # repair that no longer exists and could never get another.
+        defects = await db.exec(
+            select(DVIRDefect).where(
+                DVIRDefect.client_id == client_id,
+                DVIRDefect.work_order_id == wo_id,
+                DVIRDefect.status == DVIRDefectStatus.work_order_created,
+            )
+        )
+        for defect in defects.all():
+            defect.status = DVIRDefectStatus.acknowledged
+            defect.work_order_id = None
+            db.add(defect)
         await db.delete(wo)
+        await db.flush()
+        if MAINTENANCE_ALERT_SYNC_IN_CORE:
+            await fleet_service.sync_maintenance_alerts(db, client_id=client_id)
         await db.commit()
     except HTTPException:
         raise
     except Exception as exc:
+        await db.rollback()
         logger.exception(
-            "delete_work_order_failed", work_order_id=wo.id, error=str(exc)
+            "delete_work_order_failed", work_order_id=wo_id, error=str(exc)
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
