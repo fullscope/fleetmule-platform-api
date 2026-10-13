@@ -78,7 +78,11 @@ class TestCatalogShape:
     def test_labels_and_default_selects_are_allowed_columns(self):
         for spec in get_catalog().values():
             if spec.label_field:
-                assert spec.columns[spec.label_field].exposure is Exposure.ALLOWED
+                # The label may be a derived field (full_name) once DERIVED is merged.
+                if spec.label_field in spec.derived:
+                    assert spec.derived[spec.label_field].requires_permission is None
+                else:
+                    assert spec.columns[spec.label_field].exposure is Exposure.ALLOWED
             for name in spec.default_select:
                 assert spec.columns[name].exposure is Exposure.ALLOWED, spec.name
 
