@@ -8,38 +8,29 @@ from datetime import UTC, date, datetime
 from io import BytesIO
 
 import pytest
-
-nrcme = pytest.importorskip(
-    "fleetmule_core.integrations.nrcme",
-    reason="fleetmule-core pin predates the NRCME lookup",
-)
-pytest.importorskip(
-    "fleetmule_core.services.medical_examiner_verification_service",
-    reason="fleetmule-core pin predates examiner verification",
-)
-
-from fleetmule_core.models.carrier import Carrier as Client  # noqa: E402
-from fleetmule_core.models.carrier import UserClientMembership  # noqa: E402
-from fleetmule_core.models.document import (  # noqa: E402
+from fleetmule_core.integrations import nrcme
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
     EntityDocumentFile,
     EntityType,
 )
-from fleetmule_core.models.driver import Driver  # noqa: E402
-from fleetmule_core.models.medical_examiner_verification import (  # noqa: E402
+from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.medical_examiner_verification import (
     MedicalExaminerVerificationRecord,
 )
-from fleetmule_core.models.user import User  # noqa: E402
-from fleetmule_core.rbac.carrier_role_service import assign_carrier_role  # noqa: E402
-from httpx import AsyncClient  # noqa: E402
-from pypdf import PdfReader, PdfWriter  # noqa: E402
-from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
-from sqlmodel import select  # noqa: E402
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
+from httpx import AsyncClient
+from pypdf import PdfReader, PdfWriter
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
-from src.services import examiner_verification as service  # noqa: E402
-from src.services import nrcme as nrcme_service  # noqa: E402
-from tests.conftest import give_carrier_access  # noqa: E402
+from src.services import examiner_verification as service
+from src.services import nrcme as nrcme_service
+from tests.conftest import give_carrier_access
 
 NR = "1623249899"
 OTHER_NR = "1111111111"

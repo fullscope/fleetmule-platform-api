@@ -7,21 +7,16 @@ replaced per test. Core's client and rules have their own tests.
 from datetime import UTC, date, datetime
 
 import pytest
+from fleetmule_core.integrations import nrcme
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
-nrcme = pytest.importorskip(
-    "fleetmule_core.integrations.nrcme",
-    reason="fleetmule-core pin predates the NRCME lookup",
-)
-
-from fleetmule_core.models.carrier import Carrier as Client  # noqa: E402
-from fleetmule_core.models.carrier import UserClientMembership  # noqa: E402
-from fleetmule_core.models.user import User  # noqa: E402
-from fleetmule_core.rbac.carrier_role_service import assign_carrier_role  # noqa: E402
-from httpx import AsyncClient  # noqa: E402
-from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
-
-from src.services import nrcme as nrcme_service  # noqa: E402
-from tests.conftest import give_carrier_access  # noqa: E402
+from src.services import nrcme as nrcme_service
+from tests.conftest import give_carrier_access
 
 NR = "1623249899"
 

@@ -10,6 +10,9 @@ calls the registry.
 ``documents.view``.
 
 **No ``agent:*`` tag**, for the reason given in ``medical_examiners.py``.
+
+Requires fleetmule-core >= the release that ships ``integrations.nrcme`` and
+``medical_examiner_verifications``.
 """
 
 from datetime import date

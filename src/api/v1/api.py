@@ -54,6 +54,7 @@ from src.api.v1.endpoints import (
     integrations_hub,
     lead_prequal,
     mcp_connectors,
+    medical_examiners,
     molly_memories,
     motive_oauth,
     notification_automations,
@@ -158,14 +159,6 @@ _DRIVER_MERGE_IN_CORE = (
 )
 if _DRIVER_MERGE_IN_CORE:
     from src.api.v1.endpoints import driver_merges  # noqa: E402
-
-#: Same three-merge window, same reasoning, for the FMCSA National Registry
-#: medical-examiner lookup (``fleetmule_core.integrations.nrcme``).
-_NRCME_IN_CORE = (
-    importlib.util.find_spec("fleetmule_core.integrations.nrcme") is not None
-)
-if _NRCME_IN_CORE:
-    from src.api.v1.endpoints import medical_examiners  # noqa: E402
 
 api_router = APIRouter()
 
@@ -349,12 +342,11 @@ if _DRIVER_MERGE_IN_CORE:
     )
 # FMCSA National Registry medical-examiner lookup: deliberately NO ``agent:*``
 # tag (unofficial API behind a paid captcha solve; see the endpoint module).
-if _NRCME_IN_CORE:
-    api_router.include_router(
-        medical_examiners.router,
-        prefix="/carriers/{client_id}/medical-examiners",
-        tags=["medical-examiners"],
-    )
+api_router.include_router(
+    medical_examiners.router,
+    prefix="/carriers/{client_id}/medical-examiners",
+    tags=["medical-examiners"],
+)
 # candidates: pre-driver, owned by hiring
 api_router.include_router(
     candidates.router,
