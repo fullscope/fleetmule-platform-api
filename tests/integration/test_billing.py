@@ -453,6 +453,59 @@ class TestAutoTopupConfig:
         assert body["amount_cents"] == 10000
         assert body["is_active"] is False
 
+    async def test_turning_off_works_whatever_is_left_in_the_fields(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        """ENG-1135: the card sends its fields along with the switch. A
+        half-typed amount used to be refused, which left auto top-up on while
+        the switch showed off."""
+        await self._owner(db, test_user, "9990024")
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.auto_topup_enabled = True
+        account.auto_topup_threshold_cents = 2000
+        account.auto_topup_amount_cents = 10000
+        account.auto_topup_payment_method_id = "pm_saved"
+        await account.save(db)
+
+        put = await client.put(
+            "/api/v1/users/me/billing/auto-topup",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "enabled": False,
+                "threshold_cents": -500,
+                "amount_cents": 0,
+                "payment_method_id": "pm_saved",
+            },
+        )
+
+        assert put.status_code == 200
+        body = put.json()
+        assert body["enabled"] is False
+        assert body["is_active"] is False
+        # The unusable numbers are dropped rather than stored.
+        assert body["threshold_cents"] is None
+        assert body["amount_cents"] is None
+        await db.refresh(account)
+        assert account.auto_topup_enabled is False
+
+    async def test_the_same_numbers_are_still_refused_when_turning_on(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        await self._owner(db, test_user, "9990025")
+
+        put = await client.put(
+            "/api/v1/users/me/billing/auto-topup",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "enabled": True,
+                "threshold_cents": -500,
+                "amount_cents": 10000,
+                "payment_method_id": "pm_saved",
+            },
+        )
+
+        assert put.status_code == 422
+
 
 class _FakeIntent:
     def __init__(self, intent_id: str, status: str = "succeeded"):
@@ -652,6 +705,50 @@ class TestAutoTopupTrigger:
         # Balance is untouched by a failed charge and the error is surfaced.
         assert refreshed.balance_cents == -5000
         assert refreshed.auto_topup_last_error is not None
+
+    async def test_a_failed_auto_topup_is_emailed_to_everyone_who_manages_billing(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        """ENG-1135: the only trace of a failed auto top-up was an error line
+        on the settings card. The owner heard first from the delinquency
+        notice."""
+        from src.services import billing_service
+
+        carrier = await _make_carrier(db, usdot="9990036")
+        await give_carrier_access(db, test_user, carrier)
+        delegate = await _make_user(db, "auto-topup-delegate@example.com")
+        await _assign_carrier_role(db, delegate, carrier.id, "carrier_admin")
+        await _assign_carrier_role(db, delegate, carrier.id, "billing_manager")
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.stripe_customer_id = "cus_test"
+        account.auto_topup_enabled = True
+        account.auto_topup_threshold_cents = 2000
+        account.auto_topup_amount_cents = 10000
+        account.auto_topup_payment_method_id = "pm_saved"
+        await account.save(db)
+        monkeypatch.setattr(
+            billing_service, "get_stripe_service", lambda: _DecliningStripe()
+        )
+        mock_email = MagicMock()
+        mock_email.get_inbox = MagicMock(return_value="notifications@fleetmule.com")
+        mock_email._send_email_raw = MagicMock(return_value=True)
+        monkeypatch.setattr(billing_service, "get_email_service", lambda: mock_email)
+
+        topup = await billing_service.maybe_trigger_auto_topup(db, test_user.id)
+
+        assert topup is None
+        sent = [c.kwargs for c in mock_email._send_email_raw.call_args_list]
+        assert {c["to"] for c in sent} == {test_user.email, delegate.email}
+        first = sent[0]
+        assert first["subject"] == (
+            "Action needed: auto top-up could not charge your card"
+        )
+        assert "$100.00" in first["html"]
+        assert "Your card was declined." in first["html"]
+        assert BRANDED_FOOTER_MARKER in first["html"]
+        assert first["unsubscribable"] is False
+        # One email a day per person, however many attempts fail.
+        assert first["idempotency_key"].startswith("auto-topup-failed:")
 
 
 # ---------------------------------------------------------------------------
@@ -1168,6 +1265,70 @@ class TestPaymentMethods:
             headers={"Authorization": f"Bearer {test_token}"},
         )
         assert res.status_code == 404
+
+    async def test_removing_the_auto_topup_card_turns_auto_topup_off(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        """ENG-1135: a detached card cannot be charged, but auto top-up kept
+        reading as on and active with that card."""
+        carrier = await _make_carrier(db, usdot="9990052")
+        await give_carrier_access(db, test_user, carrier)
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.stripe_customer_id = "cus_test"
+        account.default_payment_method_id = "pm_other"
+        account.auto_topup_enabled = True
+        account.auto_topup_threshold_cents = 2000
+        account.auto_topup_amount_cents = 10000
+        account.auto_topup_payment_method_id = "pm_auto"
+        await account.save(db)
+        fake = _EndpointStripe(methods=[{"id": "pm_auto"}, {"id": "pm_other"}])
+        _patch_stripe(monkeypatch, fake)
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.delete(
+            "/api/v1/users/me/billing/payment-methods/pm_auto", headers=headers
+        )
+
+        assert res.status_code == 204
+        assert fake.detached == ["pm_auto"]
+        config = (
+            await client.get("/api/v1/users/me/billing/auto-topup", headers=headers)
+        ).json()
+        assert config["enabled"] is False
+        assert config["is_active"] is False
+        assert config["payment_method_id"] is None
+        assert "was removed" in config["last_error"]
+        # The other card, and its place as the default, are untouched.
+        await db.refresh(account)
+        assert account.default_payment_method_id == "pm_other"
+
+    async def test_removing_another_card_leaves_auto_topup_alone(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="9990053")
+        await give_carrier_access(db, test_user, carrier)
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.stripe_customer_id = "cus_test"
+        account.auto_topup_enabled = True
+        account.auto_topup_threshold_cents = 2000
+        account.auto_topup_amount_cents = 10000
+        account.auto_topup_payment_method_id = "pm_auto"
+        await account.save(db)
+        _patch_stripe(
+            monkeypatch,
+            _EndpointStripe(methods=[{"id": "pm_auto"}, {"id": "pm_other"}]),
+        )
+
+        res = await client.delete(
+            "/api/v1/users/me/billing/payment-methods/pm_other",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert res.status_code == 204
+        await db.refresh(account)
+        assert account.auto_topup_enabled is True
+        assert account.auto_topup_payment_method_id == "pm_auto"
+        assert account.auto_topup_last_error is None
 
 
 class TestReceipt:

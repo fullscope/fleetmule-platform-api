@@ -300,6 +300,9 @@ async def _fail_topup(db: AsyncSession, topup: Topup, reason: str) -> None:
         if account is not None:
             account.auto_topup_last_error = clean
             await account.save(db)
+        await notify_auto_topup_failed(
+            db, owner_id=topup.user_id, amount_cents=topup.amount_cents, reason=clean
+        )
 
 
 async def _reconcile_topup(db: AsyncSession, topup: Topup, now: datetime) -> str:
@@ -431,17 +434,108 @@ async def reconcile_pending_topups(
 # ---------------------------------------------------------------------------
 # Auto top-up
 # ---------------------------------------------------------------------------
+# Shown on the settings card when the card auto top-up charged is removed.
+AUTO_TOPUP_CARD_REMOVED = (
+    "The card used for auto top-up was removed, so auto top-up has been turned "
+    "off. Choose another card to turn it back on."
+)
+
+
+def _auto_topup_failed_email_html(amount_cents: int, reason: str, link: str) -> str:
+    safe_amount = html.escape(f"${amount_cents / 100:,.2f}")
+    safe_reason = html.escape(reason)
+    safe_link = html.escape(link)
+    return (
+        f"<p>We tried to add <strong>{safe_amount}</strong> to your Fleetmule "
+        f"prepaid balance with your saved card, and the charge did not go "
+        f"through.</p>"
+        f"<p><strong>Reason:</strong> {safe_reason}</p>"
+        f"<p>Auto top-up will not try again for a few hours, and your balance "
+        f"may go negative in the meantime. "
+        f'<a href="{safe_link}">Open billing settings</a> to update the card or '
+        f"add funds.</p>"
+    )
+
+
+async def notify_auto_topup_failed(
+    db: AsyncSession, *, owner_id: int, amount_cents: int, reason: str | None
+) -> int:
+    """Email the owner and their billing managers that an auto top-up failed.
+
+    A failed auto top-up used to leave one trace: an error line on the settings
+    card.  The balance then ran negative and the first the owner heard of it
+    was the delinquency notice.  This tells everyone who can fix the card, at
+    most once a day per person (date-stamped idempotency key) since attempts
+    repeat every cooldown.  Best-effort: returns the number emailed, never
+    raises.
+    """
+    try:
+        owner = await User.find(db, owner_id)
+        if owner is None:
+            return 0
+        recipients = await balance_service.billing_manager_users(db, owner_id)
+        if all(r.id != owner_id for r in recipients):
+            recipients.append(owner)
+
+        email_service = get_email_service()
+        subject = "Action needed: auto top-up could not charge your card"
+        link = _low_balance_notify_link()
+        rendered = render_branded_email(
+            title=subject,
+            body_html=_auto_topup_failed_email_html(
+                amount_cents, reason or "The payment was not completed.", link
+            ),
+            cta=Cta(label="Open billing settings", url=link),
+        )
+        from_email = email_service.get_inbox("notifications")
+        today = datetime.now(UTC).date().isoformat()
+
+        notified = 0
+        for recipient in recipients:
+            if not recipient.email:
+                continue
+            try:
+                await asyncio.to_thread(
+                    email_service._send_email_raw,
+                    to=recipient.email,
+                    subject=subject,
+                    html=rendered.html,
+                    text=rendered.text,
+                    from_email=from_email,
+                    idempotency_key=f"auto-topup-failed:{recipient.id}:{today}",
+                    # Account-status alert: an opt-out would hide the only
+                    # warning before the balance goes negative.
+                    unsubscribable=False,
+                )
+                notified += 1
+            except Exception:
+                logger.warning(
+                    "auto_topup_failed_email_failed",
+                    owner_id=owner_id,
+                    recipient_id=recipient.id,
+                    exc_info=True,
+                )
+        logger.info("auto_topup_failed_notified", owner_id=owner_id, notified=notified)
+        return notified
+    except Exception:
+        logger.warning(
+            "auto_topup_failed_notify_error", owner_id=owner_id, exc_info=True
+        )
+        return 0
+
+
 async def _fail_auto_topup(
     db: AsyncSession,
     account: UserBillingAccount,
     topup: Topup,
     reason: str,
 ) -> None:
-    """Mark an auto top-up failed and record the error on the account.
+    """Mark an auto top-up failed, record the error, and tell the owner.
 
     The error is surfaced in the billing UI so the owner knows their saved card
-    needs attention; the failed attempt's timestamp (already stamped before the
-    charge) throttles the next retry.
+    needs attention, and emailed to everyone who manages the account; the
+    failed attempt's timestamp (already stamped before the charge) throttles the
+    next retry.
     """
     clean = (reason or "")[:512] or None
     topup.status = TopupStatus.failed
@@ -449,6 +543,9 @@ async def _fail_auto_topup(
     await topup.save(db)
     account.auto_topup_last_error = clean
     await account.save(db)
+    await notify_auto_topup_failed(
+        db, owner_id=topup.user_id, amount_cents=topup.amount_cents, reason=clean
+    )
 
 
 def _auto_topup_due(account: UserBillingAccount, now: datetime) -> bool:

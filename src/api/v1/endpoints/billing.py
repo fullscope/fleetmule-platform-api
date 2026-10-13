@@ -334,8 +334,20 @@ async def delete_payment_method(
         )
 
     await asyncio.to_thread(svc.detach_payment_method, payment_method_id)
+    changed = False
     if account.default_payment_method_id == payment_method_id:
         account.default_payment_method_id = None
+        changed = True
+    if account.auto_topup_payment_method_id == payment_method_id:
+        # A detached card cannot be charged. Left as it was, auto top-up kept
+        # reading as on and active, and every attempt failed where nobody saw.
+        # Turn it off and say why on the settings card.
+        account.auto_topup_payment_method_id = None
+        if account.auto_topup_enabled:
+            account.auto_topup_enabled = False
+            account.auto_topup_last_error = billing_service.AUTO_TOPUP_CARD_REMOVED
+        changed = True
+    if changed:
         await account.save(db)
 
 
