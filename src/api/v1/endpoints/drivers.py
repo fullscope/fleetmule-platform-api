@@ -25,6 +25,7 @@ from fleetmule_core.services import (
     driver_service,
     fleet_service,
     hiring_service,
+    medical_examiner_verification_service,
 )
 from sqlalchemy import func
 from sqlmodel import select
@@ -165,6 +166,9 @@ async def list_drivers(
     - ``dot_medical_expiration`` — DOT medical card expiry, from the driver's
       uploaded Medical-card document and nowhere else
     - ``medical_card_status`` — ``valid`` / ``expiring_soon`` / ``expired`` / null
+    - ``medical_examiner_status`` — outcome of the latest National Registry
+      examiner check: ``verified`` / ``not_found`` / ``removed`` /
+      ``not_certified_on_exam_date`` / null (never checked)
     - ``drug_test_status`` — pre-employment drug test status
     - ``clearinghouse_status`` — FMCSA Clearinghouse query status
     - ``mvr_status`` — provider-agnostic MVR screening status
@@ -260,6 +264,17 @@ async def list_drivers(
         for d in enriched:
             if d.get("license_expiry") is None and d["id"] in cdl_map:
                 d["license_expiry"] = cdl_map[d["id"]]
+
+        # Latest examiner verification per driver: one batched query, none for
+        # an empty page. The service skips checks of rejected cards.
+        examiner_latest = (
+            await medical_examiner_verification_service.latest_for_driver_ids(
+                db, client_id=client.id, driver_ids=driver_ids
+            )
+        )
+        for d in enriched:
+            record = examiner_latest.get(d["id"])
+            d["medical_examiner_status"] = record.outcome if record else None
 
         for d in enriched:
             # Only the Medical-card document decides this. There is a
