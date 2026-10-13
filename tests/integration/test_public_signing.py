@@ -2487,8 +2487,8 @@ class TestLinkDocumentOnSigning:
         assert response.json()["status"] == "success"
 
     @pytest.mark.asyncio
-    async def test_pev_upload_uses_candidate_entity_type(self, client: AsyncClient, db):
-        """PEV document is linked with entity_type=candidate."""
+    async def test_pev_upload_is_filed_as_the_driver_s(self, client: AsyncClient, db):
+        """PEV document is filed as the driver's (ENG-947)."""
         from fleetmule_core.models.document import EntityType as DocEntityType
 
         (
@@ -2536,7 +2536,7 @@ class TestLinkDocumentOnSigning:
 
         assert response.status_code == 200
         call_kwargs = mock_upload.call_args.kwargs
-        assert call_kwargs["entity_type"] == DocEntityType.candidate
+        assert call_kwargs["entity_type"] == DocEntityType.driver
 
 
 class TestSendCopyEmailOnSigning:
@@ -3274,7 +3274,7 @@ class TestDateSignedAutofillScope:
             client_id=test_client.id,
             name="Overlay Date Template",
             category=EsignCategory.contract,
-            s3_key="docs/overlay-date-test.pdf",
+            s3_key=f"clients/{test_client.id}/overlay-date-test.pdf",
             renderer_type=RendererType.pdf_overlay,
             overlay_config=overlay_config,
             fields_definition={

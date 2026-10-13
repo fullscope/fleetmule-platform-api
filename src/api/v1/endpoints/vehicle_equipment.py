@@ -16,7 +16,7 @@ from fleetmule_core.models.vehicle_equipment import VehicleEquipment
 from fleetmule_core.schemas.vehicle_equipment import EquipmentTypeField
 from fleetmule_core.services import vehicle_equipment_service
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.vehicle_equipment import (
@@ -69,6 +69,14 @@ async def _equipment(db, client_id: int, equipment_id: int) -> VehicleEquipment:
     response_model=VehicleEquipmentPage,
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
     operation_id="list_vehicle_equipment",
+    openapi_extra=agent_brief(
+        "Lists ELD tablets and toll transponders (PrePass, E-ZPass...) with unit, serial, IMEI; search by unit, serial or IMEI. Winter chains are a vehicle tag.",
+        params={
+            "equipment_type": "Only this kind of device, e.g. an ELD tablet or a toll transponder type.",
+            "limit": "Page size, 1 to 200. Default 50.",
+            "offset": "How many matches to skip, for paging. Default 0.",
+        },
+    ),
 )
 async def list_vehicle_equipment(
     client: ClientDep,
@@ -111,7 +119,14 @@ async def list_vehicle_equipment(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="create_vehicle_equipment",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Records an ELD tablet or toll transponder on a unit. Sends nothing. A serial/IMEI already on file is refused: move it with update_vehicle_equipment.",
+        params={
+            "serial_number": "Serial number printed on the device; spaces are removed and letters upper-cased. A different number than the IMEI.",
+            "notes": "Free-text note, e.g. 'mounted behind seat'.",
+        },
+    ),
 )
 async def create_vehicle_equipment(
     body: VehicleEquipmentCreateRequest,
@@ -145,7 +160,15 @@ async def create_vehicle_equipment(
     response_model=VehicleEquipmentRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="update_vehicle_equipment",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a device record or moves it to another unit via vehicle_id; a move resets activation to unknown unless sent. Removal: delete_vehicle_equipment.",
+        params={
+            "equipment_id": "Id of the device record; find it with list_vehicle_equipment.",
+            "serial_number": "New serial number; spaces are removed and letters upper-cased. Send only to change it.",
+            "notes": "New free-text note. Send only to change it.",
+        },
+    ),
 )
 async def update_vehicle_equipment(
     equipment_id: int,
@@ -178,7 +201,11 @@ async def update_vehicle_equipment(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="delete_vehicle_equipment",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes a tablet or toll-transponder record (lost, returned, scrapped). A device moved to another truck: update it instead.",
+        params={"equipment_id": "Id of the device record; list_vehicle_equipment."},
+    ),
 )
 async def delete_vehicle_equipment(
     equipment_id: int,

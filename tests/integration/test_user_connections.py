@@ -259,7 +259,7 @@ async def test_authorize_503_when_oauth_unconfigured(
     )
 
     assert response.status_code == 503
-    assert "not configured" in response.json()["detail"]
+    assert "isn't available" in response.json()["detail"]
 
 
 # ── multi-provider routing ───────────────────────────────────────────────────
@@ -454,7 +454,7 @@ async def test_callback_no_body_return_to_settings_still_redirects_to_settings(
 
     assert response.status_code == 302
     location = response.headers["location"]
-    assert "/settings?" in location
+    assert "/settings/connectors?" in location
     assert "connected=google_calendar" in location
 
 

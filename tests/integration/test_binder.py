@@ -781,6 +781,79 @@ class TestReadiness:
         )
         assert bad.status_code == 422
 
+    @pytest.mark.asyncio
+    async def test_document_type_filter_keeps_only_that_gap(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, "BD000032")
+        good = await _make_vehicle(db, carrier.id, "3001")
+        await _make_vehicle(db, carrier.id, "3002")  # nothing on file
+        await _make_doc(
+            db,
+            client_id=carrier.id,
+            entity_type=EntityType.vehicle,
+            entity_id=good.id,
+            document_type="Lease agreement",
+            expiry=datetime.now(UTC) + timedelta(days=400),
+        )
+
+        r = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/readiness",
+            params={"document_type": "Lease agreement"},
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        # Only the truck missing the lease remains, with that one gap.
+        assert [v["unit_number"] for v in body["vehicles"]] == ["3002"]
+        assert [g["document_type"] for g in body["vehicles"][0]["gaps"]] == [
+            "Lease agreement"
+        ]
+        assert body["total"] == 1
+        assert body["gaps"] == 1
+
+    @pytest.mark.asyncio
+    async def test_unknown_document_type_returns_422_listing_types(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, "BD000033")
+        await _make_vehicle(db, carrier.id, "3101")
+
+        r = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/readiness",
+            params={"document_type": "Definitely not a type"},
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 422
+        assert "Configured types:" in r.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_status_filter_totals_describe_returned_rows(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, "BD000034")
+        await _make_vehicle(db, carrier.id, "3201")
+        await _make_vehicle(db, carrier.id, "3202")
+
+        r = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/readiness",
+            params={"status": "gaps"},
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["total"] == len(body["vehicles"]) == 2
+        assert body["gaps"] == 2
+        assert body["complete"] == 0
+
+        none = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/readiness",
+            params={"status": "complete"},
+            headers=_auth(admin_token),
+        )
+        assert none.json()["total"] == 0
+        assert none.json()["gaps"] == 0
+
 
 # ---------------------------------------------------------------------------
 # Settings
@@ -2013,6 +2086,7 @@ class TestBinderUploadLayers:
         assert len(ids) == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("broker_dispatch_inline")
     async def test_filing_into_a_binder_rescans_the_carriers_alerts(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
@@ -2039,6 +2113,7 @@ class TestBinderUploadLayers:
         scan.delay.assert_called_once_with(carrier.id)
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("broker_dispatch_inline")
     async def test_a_bulk_filing_rescans_once_and_only_when_something_landed(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):

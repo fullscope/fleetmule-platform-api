@@ -77,6 +77,30 @@ class TelegramIncomingMessageService:
 
         sender_id_str = str(sender["id"])
 
+        if prepared is not None:
+            # Media-group finalize supplies the content + attachments array.
+            content = prepared.content
+            content_type = prepared.content_type
+            base_attrs = dict(prepared.content_attributes)
+        else:
+            content, content_type, media_attrs = await self._extract_content(
+                message_data
+            )
+            base_attrs = media_attrs or {}
+
+        # A message with nothing to show is a Telegram service event — a
+        # member joining or leaving the group, a pinned message, a title or
+        # photo change — or a kind the inbox does not render (poll, dice).
+        # Stored, it rendered as an empty bubble in the thread, so it is
+        # dropped before it creates a contact, a conversation or a message.
+        if not content and not base_attrs:
+            logger.info(
+                "telegram_message_ignored_no_content",
+                chat_id=self.chat_id,
+                message_id=message_data.get("message_id"),
+            )
+            return
+
         # For group/supergroup chats, the contact is identified by the
         # sender's user ID, not the group chat_id.  For private chats
         # chat_id == sender_id so behaviour is unchanged.
@@ -130,16 +154,6 @@ class TelegramIncomingMessageService:
         await self._ensure_channel_telegram()
 
         # Step 4: create message
-        if prepared is not None:
-            # Media-group finalize supplies the content + attachments array.
-            content = prepared.content
-            content_type = prepared.content_type
-            base_attrs = dict(prepared.content_attributes)
-        else:
-            content, content_type, media_attrs = await self._extract_content(
-                message_data
-            )
-            base_attrs = media_attrs or {}
         message_id = str(message_data.get("message_id", ""))
 
         # For group chats, resolve sender name and store extra info

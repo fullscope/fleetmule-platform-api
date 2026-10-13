@@ -26,6 +26,7 @@ from the notification block's ``db.commit()``.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 
 import structlog
@@ -147,6 +148,9 @@ async def _run_screening_ai_review_async(
         review_result = None
         input_tokens = 0
         output_tokens = 0
+        # The model that answered (differs from ``MODEL_NAME`` after a fallback).
+        answered_by: str | None = None
+        review_cost: Decimal | None = None
 
         if document_id:
             doc_bytes, doc_media_types = await _download_document_files(
@@ -154,11 +158,7 @@ async def _run_screening_ai_review_async(
             )
             if doc_bytes:
                 try:
-                    (
-                        review_result,
-                        input_tokens,
-                        output_tokens,
-                    ) = await review_screening_document(
+                    outcome = await review_screening_document(
                         google_api_key=google_api_key,
                         candidate_name=candidate_name,
                         screening_type=screening_type,
@@ -166,6 +166,9 @@ async def _run_screening_ai_review_async(
                         document_media_types=doc_media_types,
                         carrier_requirements=carrier_requirements,
                     )
+                    review_result, input_tokens, output_tokens = outcome
+                    answered_by = getattr(outcome, "model_spec", None)
+                    review_cost = getattr(outcome, "cost", None)
                     used_document = True
                 except SoftTimeLimitExceeded:
                     raise
@@ -211,17 +214,16 @@ async def _run_screening_ai_review_async(
                 return
 
             try:
-                (
-                    review_result,
-                    input_tokens,
-                    output_tokens,
-                ) = await review_screening(
+                outcome = await review_screening(
                     google_api_key=google_api_key,
                     candidate_name=candidate_name,
                     screening_type=screening_type,
                     screening_data=screening_data,
                     carrier_requirements=carrier_requirements,
                 )
+                review_result, input_tokens, output_tokens = outcome
+                answered_by = getattr(outcome, "model_spec", None)
+                review_cost = getattr(outcome, "cost", None)
             except SoftTimeLimitExceeded:
                 raise  # Let Celery's retry machinery handle timeouts
             except Exception:
@@ -250,7 +252,7 @@ async def _run_screening_ai_review_async(
                 "risk_factors": review_result.risk_factors,
                 "score": review_result.score,
                 "reviewed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "model": MODEL_NAME,
+                "model": answered_by or MODEL_NAME,
                 "document_id": document_id if used_document else None,
                 "source": source,
             }
@@ -335,7 +337,8 @@ async def _run_screening_ai_review_async(
                 source=SOURCE_SCREENING_REVIEW,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                model_spec=MODEL_NAME,
+                model_spec=answered_by or MODEL_NAME,
+                cost_usd=review_cost,
             )
 
             logger.info(

@@ -40,6 +40,7 @@ from src.api.v1.endpoints import (
     compliance,
     compliance_disputes,
     credentials,
+    document_examiner_verification,
     document_exports,
     document_templates,
     documents,
@@ -53,7 +54,9 @@ from src.api.v1.endpoints import (
     integrations_hub,
     lead_prequal,
     mcp_connectors,
+    medical_examiners,
     molly_memories,
+    molly_query,
     motive_oauth,
     notification_automations,
     notification_preferences,
@@ -81,6 +84,7 @@ from src.api.v1.endpoints import (
     uc_inboxes,
     uc_messages,
     uc_ringcentral_voice,
+    uc_sender_rules,
     uc_twilio_voice,
     uc_webhook_agentmail,
     uc_webhook_calls,
@@ -158,6 +162,28 @@ _DRIVER_MERGE_IN_CORE = (
 if _DRIVER_MERGE_IN_CORE:
     from src.api.v1.endpoints import driver_merges  # noqa: E402
 
+#: Same three-merge window, same reasoning, for the Molly connectors directory
+#: (catalog, generic OAuth engine): it needs ``fleetmule_core.connectors`` and
+#: the ``mcp_oauth_clients`` storage from the core release.
+_CONNECTORS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.connectors") is not None
+    and importlib.util.find_spec("fleetmule_core.services.mcp_oauth_client_service")
+    is not None
+)
+if _CONNECTORS_IN_CORE:
+    from src.api.v1.endpoints import connectors  # noqa: E402
+
+#: Same three-merge window, same reasoning, for the live read-only telematics
+#: routes (locations, HOS, DVIRs, fault codes, roster search) Molly reads
+#: through the agent tool manifest. Until the pin carries the service the
+#: router is not mounted, so the committed manifest must not list its tools
+#: either.
+_TELEMATICS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.telematics_service") is not None
+)
+if _TELEMATICS_IN_CORE:
+    from src.api.v1.endpoints import telematics  # noqa: E402
+
 api_router = APIRouter()
 
 # ``agent:*`` tags classify routes for the Telegram bot's per-domain
@@ -206,6 +232,20 @@ api_router.include_router(
     prefix="/connections",
     tags=["user_connections"],
 )
+# Molly connectors directory — user-scoped, no agent:* tags (Molly must never
+# list, connect, sever or read credentials of connectors via the MCP surface).
+# The callback is unauthenticated: identity comes from the signed state token.
+if _CONNECTORS_IN_CORE:
+    api_router.include_router(
+        connectors.router,
+        prefix="/users/me/connectors",
+        tags=["connectors"],
+    )
+    api_router.include_router(
+        connectors.public_router,
+        prefix="/connectors",
+        tags=["connectors"],
+    )
 # Per-user custom MCP servers — same policy as connections: no agent:* tags
 # on ANY of these routes, so Molly can never manage the servers it is later
 # handed tools from.
@@ -309,12 +349,33 @@ api_router.include_router(
     tags=["carriers"],
 )
 
+# Molly Query: one governed read-only query over a company's data (and across
+# the user's companies). ``agent:query`` is hand-written in the agents repo; the
+# Tier-2 tool generator skips it. Gated per entity inside the engine.
+api_router.include_router(
+    molly_query.carrier_router,
+    prefix="/carriers/{client_id}/query",
+    tags=["molly_query", "agent:query"],
+)
+api_router.include_router(
+    molly_query.router,
+    prefix="/query",
+    tags=["molly_query", "agent:query"],
+)
+
 # Nested under Carrier
 # drivers: hiring converts candidate→driver; driver_ops owns day-to-day
 api_router.include_router(
     drivers.router,
     prefix="/carriers/{client_id}/drivers",
     tags=["drivers", "agent:hiring", "agent:driver_ops"],
+)
+# archive_driver_post: the POST spelling of archive_driver, for the web app only
+# and deliberately NO ``agent:*`` tag (see ``drivers.untagged_router``).
+api_router.include_router(
+    drivers.untagged_router,
+    prefix="/carriers/{client_id}/drivers",
+    tags=["drivers"],
 )
 # Merging a second record into a driver or candidate: same prefixes,
 # deliberately NO ``agent:*`` tag. It archives a record and moves its whole
@@ -331,6 +392,13 @@ if _DRIVER_MERGE_IN_CORE:
         prefix="/carriers/{client_id}/candidates",
         tags=["candidates"],
     )
+# FMCSA National Registry medical-examiner lookup: deliberately NO ``agent:*``
+# tag (unofficial API behind a paid captcha solve; see the endpoint module).
+api_router.include_router(
+    medical_examiners.router,
+    prefix="/carriers/{client_id}/medical-examiners",
+    tags=["medical-examiners"],
+)
 # candidates: pre-driver, owned by hiring
 api_router.include_router(
     candidates.router,
@@ -342,6 +410,13 @@ api_router.include_router(
     candidates.internal_router,
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
+)
+# create_medstop_test_request: legacy alias of order_medstop_drug_test, web app
+# only, deliberately NO ``agent:*`` tag (see ``candidates.legacy_router``).
+api_router.include_router(
+    candidates.legacy_router,
+    prefix="/carriers/{client_id}/candidates",
+    tags=["candidates"],
 )
 # candidate PDF exports: same prefix, deliberately NO ``agent:*`` tag.
 #
@@ -402,11 +477,26 @@ api_router.include_router(
     prefix="/carriers/{client_id}/documents/exports",
     tags=["documents"],
 )
+# document examiner verification: untagged (live, paid registry lookup). Mounted
+# before documents.router, whose /{document_id} routes are a sibling prefix.
+api_router.include_router(
+    document_examiner_verification.router,
+    prefix="/carriers/{client_id}/documents/{document_id}/examiner-verification",
+    tags=["documents"],
+)
 # documents: docs_esign owns workflow; driver_ops attaches/lists CDLs, MVRs
 api_router.include_router(
     documents.router,
     prefix="/carriers/{client_id}/documents",
     tags=["documents", "agent:docs_esign", "agent:driver_ops"],
+)
+# documents: correcting the licence number read off a CDL. Untagged, so off
+# the agent tool surface — it rewrites what the ENG-952 licence check compares
+# paid orders against; see ``correct_cdl_license_number``.
+api_router.include_router(
+    documents.cdl_correction_router,
+    prefix="/carriers/{client_id}/documents",
+    tags=["documents"],
 )
 api_router.include_router(
     document_templates.generate_router,
@@ -513,6 +603,13 @@ api_router.include_router(
     incidents.router,
     prefix="/carriers/{client_id}/compliance",
     tags=["incidents", "agent:compliance", "agent:driver_ops", "agent:fleet"],
+)
+# presign_incident_attachment_upload: web-app only, deliberately NO ``agent:*``
+# tag (see ``incidents.untagged_router``).
+api_router.include_router(
+    incidents.untagged_router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["incidents"],
 )
 # claim pipeline: events, stakeholders, estimates per claim
 api_router.include_router(
@@ -668,6 +765,14 @@ api_router.include_router(
     prefix="/carriers/{client_id}/safety-events",
     tags=["safety-events", "agent:safety"],
 )
+# Live telematics reads (Samsara / Motive / roster search) - read-only, tagged
+# for Molly like the stored safety events they complement.
+if _TELEMATICS_IN_CORE:
+    api_router.include_router(
+        telematics.router,
+        prefix="/carriers/{client_id}/telematics",
+        tags=["telematics", "agent:safety", "agent:fleet"],
+    )
 # Driver mappings (per-integration)
 api_router.include_router(
     driver_mappings.router,
@@ -949,6 +1054,16 @@ api_router.include_router(
     uc_inboxes.router,
     prefix="/unifiedchat/inboxes",
     tags=["unifiedchat-inboxes"],
+    dependencies=_uc_gate,
+)
+# uc_sender_rules: which email senders a carrier files away without AI follow-up
+# (ENG-945). Carrier-scoped path rather than under /inboxes/{inbox_id}: the
+# rules apply to every inbox the carrier owns. Deliberately NO ``agent:*`` tag —
+# see the module docstring.
+api_router.include_router(
+    uc_sender_rules.router,
+    prefix="/carriers/{client_id}/unifiedchat/sender-rules",
+    tags=["unifiedchat-sender-rules"],
     dependencies=_uc_gate,
 )
 api_router.include_router(

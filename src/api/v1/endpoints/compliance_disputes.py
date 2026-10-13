@@ -50,7 +50,7 @@ from fleetmule_core.schemas.dispute import (
 from fleetmule_core.services import audit_service, dispute_service
 from sqlmodel import select
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser, get_uc_dispatcher
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
@@ -92,6 +92,13 @@ router = APIRouter()
     response_model=FleetPage[LawyerRead],
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
     operation_id="list_lawyers",
+    openapi_extra=agent_brief(
+        "Lists the carrier's lawyer contacts (name, firm, email, phone, active). Source of the lawyer_id escalate_dispute needs.",
+        params={
+            "is_active": "True for active lawyers only, false for deactivated only; omit for all.",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_lawyers(
     db: AsyncSessionDep,
@@ -121,7 +128,19 @@ async def list_lawyers(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.lawyers.manage"))],
     operation_id="create_lawyer",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Adds a lawyer to the carrier's contacts for dispute escalation; sends nothing. Undo: update_lawyer with is_active=false or delete_lawyer. Not a driver or user.",
+        params={
+            "name": "Lawyer's full name.",
+            "email": "Lawyer's email address. Required: escalate_dispute emails this address.",
+            "firm": "Law firm name.",
+            "phone": "Lawyer's phone number; if set, escalate_dispute also texts it. Include area code, e.g. '+15125550123'.",
+            "bar_number": "State bar number.",
+            "notes": "Free-text notes about the lawyer.",
+            "is_active": "False hides the lawyer from escalation (default true).",
+        },
+    ),
 )
 async def create_lawyer(
     db: AsyncSessionDep,
@@ -162,7 +181,20 @@ async def _get_lawyer_or_404(
     response_model=LawyerRead,
     dependencies=[Depends(require_carrier_permission("compliance.lawyers.manage"))],
     operation_id="update_lawyer",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a lawyer contact's details or active flag; sends nothing. Only the fields sent change. Removing from use: delete_lawyer or is_active=false.",
+        params={
+            "lawyer_id": "Id of the lawyer; find it with list_lawyers.",
+            "name": "Lawyer's full name.",
+            "email": "Lawyer's email address; escalate_dispute emails it.",
+            "firm": "Law firm name.",
+            "phone": "Lawyer's phone number, e.g. '+15125550123'; if set, escalations also text it.",
+            "bar_number": "State bar number.",
+            "notes": "Free-text notes about the lawyer.",
+            "is_active": "False deactivates the lawyer so they cannot be escalated to; true reactivates.",
+        },
+    ),
 )
 async def update_lawyer(
     db: AsyncSessionDep,
@@ -193,7 +225,11 @@ async def update_lawyer(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("compliance.lawyers.manage"))],
     operation_id="delete_lawyer",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="Deactivates a lawyer (kept for past disputes, no longer offered for escalation); sends nothing. Undo: update_lawyer is_active=true. Confirm first.",
+        params={"lawyer_id": "Id of the lawyer; list_lawyers."},
+    ),
 )
 async def delete_lawyer(
     db: AsyncSessionDep,
@@ -258,6 +294,16 @@ async def _get_violation_for_carrier(
     response_model=FleetPage[DisputeRead],
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
     operation_id="list_disputes",
+    openapi_extra=agent_brief(
+        "Lists the carrier's violation disputes (DataQs-style challenges tracked in Fleetmule), newest first, filterable. Details and history: get_dispute.",
+        params={
+            "status_filter": "Only disputes in this status: open, under_review, awaiting_response, escalated, resolved, rejected or withdrawn.",
+            "violation_id": "Only disputes about this violation; find the id with get_violations.",
+            "inspection_id": "Only disputes about violations of this inspection; find the id with get_inspections.",
+            "lawyer_id": "Only disputes escalated to this lawyer; find the id with list_lawyers.",
+            "size": "Page size, 1-100 (default 50).",
+        },
+    ),
 )
 async def list_disputes(
     db: AsyncSessionDep,
@@ -348,7 +394,16 @@ async def list_disputes(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
     operation_id="open_dispute",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Opens a dispute record on one violation in Fleetmule; sends nothing and does NOT file with FMCSA. Lawyer hand-off: escalate_dispute. Close: resolve_dispute.",
+        params={
+            "violation_id": "Id of the violation to dispute; find it with get_violations or get_inspection_violations.",
+            "summary": "Short statement of why the violation is wrong or what is challenged.",
+            "initial_note": "First note stored in the dispute history.",
+            "due_date": "Target date for the dispute, ISO format YYYY-MM-DD.",
+        },
+    ),
 )
 async def open_dispute(
     db: AsyncSessionDep,
@@ -375,6 +430,12 @@ async def open_dispute(
     response_model=DisputeDetailRead,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
     operation_id="get_dispute",
+    openapi_extra=agent_brief(
+        "One dispute in full: status, resolution, lawyer, linked violation and inspection, event history and documents. Many at once: list_disputes.",
+        params={
+            "dispute_id": "Id of the dispute; find it with list_disputes.",
+        },
+    ),
 )
 async def get_dispute(
     db: AsyncSessionDep,
@@ -460,7 +521,17 @@ async def get_dispute(
     response_model=DisputeRead,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
     operation_id="update_dispute",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Edits a dispute's status, summary or due date, or adds a history note; sends nothing. Closing with an outcome: resolve_dispute. Lawyer: escalate_dispute.",
+        params={
+            "dispute_id": "Id of the dispute; find it with list_disputes.",
+            "status": "New status: open, under_review, awaiting_response, escalated, resolved, rejected or withdrawn. Moving off resolved clears the recorded resolution.",
+            "summary": "New summary text; replaces the old one.",
+            "due_date": "New due date, ISO format YYYY-MM-DD.",
+            "note": "Note stored in the dispute history (with the status change, if any).",
+        },
+    ),
 )
 async def update_dispute(
     db: AsyncSessionDep,
@@ -491,7 +562,16 @@ async def update_dispute(
     response_model=DisputeRead,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.escalate"))],
     operation_id="escalate_dispute",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Escalates a dispute to a lawyer: sets status escalated, EMAILS the lawyer (texts if a phone is on file), adds a follow-up task for you. Not for resolved ones.",
+        params={
+            "dispute_id": "Id of the dispute; find it with list_disputes.",
+            "lawyer_id": "Id of an ACTIVE lawyer of this carrier; find it with list_lawyers.",
+            "message_to_lawyer": "Message sent to the lawyer and saved in the dispute history, e.g. what to challenge and the deadline.",
+            "due_date": "Follow-up deadline, ISO date YYYY-MM-DD; also sets the dispute's due date.",
+        },
+    ),
 )
 async def escalate_dispute(
     db: AsyncSessionDep,
@@ -536,7 +616,15 @@ async def escalate_dispute(
     response_model=DisputeRead,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
     operation_id="resolve_dispute",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Closes a dispute with an outcome (removed, modified, upheld, partially_removed); sends nothing. Reopen: update_dispute with a new status. Not for escalation.",
+        params={
+            "dispute_id": "Id of the dispute; find it with list_disputes.",
+            "resolution": "Outcome: removed, modified, upheld or partially_removed.",
+            "notes": "Explanation stored in the dispute history.",
+        },
+    ),
 )
 async def resolve_dispute(
     db: AsyncSessionDep,
@@ -570,6 +658,12 @@ async def resolve_dispute(
     response_model=list[DisputeDocumentRead],
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
     operation_id="list_dispute_documents",
+    openapi_extra=agent_brief(
+        "Lists the files attached to one dispute (name, type, size, whether the lawyer's), newest first. For a link to open one: download_dispute_document.",
+        params={
+            "dispute_id": "Id of the dispute; find it with list_disputes.",
+        },
+    ),
 )
 async def list_dispute_documents(
     db: AsyncSessionDep,
@@ -594,7 +688,15 @@ async def list_dispute_documents(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
     operation_id="upload_dispute_document",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Attaches a file (PDF, image or similar, max 25 MB) to a dispute for the record; sends nothing to anyone. Not for inspection or driver documents.",
+        params={
+            "dispute_id": "Id of the dispute; find it with list_disputes.",
+            "file": "The file to attach, as multipart upload.",
+            "is_lawyer_doc": "True if the file comes from or is for the lawyer (default false).",
+        },
+    ),
 )
 async def upload_dispute_document(
     db: AsyncSessionDep,
@@ -675,6 +777,14 @@ async def upload_dispute_document(
     "/disputes/{dispute_id}/documents/{document_id}/download",
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
     operation_id="download_dispute_document",
+    openapi_extra=agent_brief(
+        "Returns a temporary download link for one dispute document. Read-only; the link expires. Documents of a dispute: list_dispute_documents.",
+        params={
+            "dispute_id": "Id of the dispute; find it with list_disputes.",
+            "document_id": "Id of the dispute document; find it with list_dispute_documents.",
+            "disposition": "'attachment' (default, downloads the file) or 'inline' (opens in the browser).",
+        },
+    ),
 )
 async def download_dispute_document(
     db: AsyncSessionDep,

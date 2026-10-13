@@ -23,6 +23,7 @@ from fleetmule_core.models.carrier_integration import (
 from fleetmule_core.services import motive_credential_service
 from sqlmodel import select
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.integration import (
@@ -136,6 +137,9 @@ def _enqueue_driver_sync(integration_id: int | None) -> None:
     tags=["agent:safety"],
     dependencies=[Depends(require_carrier_permission("integrations.view"))],
     operation_id="get_motive_status",
+    openapi_extra=agent_brief(
+        "Says whether this carrier's Motive connection has an API key saved and its safety-event webhook registered. Read-only; does not call Motive."
+    ),
 )
 async def get_motive_status(
     db: AsyncSessionDep,
