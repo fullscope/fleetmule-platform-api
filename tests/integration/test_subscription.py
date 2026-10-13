@@ -667,6 +667,72 @@ class _FakeSupersedeStripe:
         return {"id": subscription_id}
 
 
+class TestInvoicePlanLine:
+    """ENG-1137: an invoice is read by its plan line, not by its first line."""
+
+    async def test_period_and_tier_come_from_the_plan_line(
+        self, db: AsyncSession, test_user
+    ):
+        carrier = await _make_carrier(db, usdot="8880114")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tiers[1].stripe_price_id = "price_tier_2"
+        await tiers[1].save(db)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_plan_line",
+        )
+        await sub.save(db)
+
+        await subscription_webhook.process_stripe_event(
+            db,
+            {
+                "type": "invoice.payment_succeeded",
+                "data": {
+                    "object": {
+                        "id": "in_catch_up_first",
+                        "subscription": "sub_plan_line",
+                        "amount_paid": 130_000,
+                        "lines": {
+                            "data": [
+                                {
+                                    # The one-off catch-up: a different period,
+                                    # and no plan price.
+                                    "amount": 30_000,
+                                    "type": "invoiceitem",
+                                    "proration": False,
+                                    "period": {
+                                        "start": 1_700_000_000,
+                                        "end": 1_700_000_000,
+                                    },
+                                    "price": {"id": "price_one_off"},
+                                },
+                                {
+                                    "amount": 100_000,
+                                    "type": "subscription",
+                                    "proration": False,
+                                    "period": {
+                                        "start": 1_700_000_000,
+                                        "end": 1_702_592_000,
+                                    },
+                                    "price": {"id": "price_tier_2"},
+                                },
+                            ]
+                        },
+                    }
+                },
+            },
+        )
+
+        await db.refresh(sub)
+        assert int(sub.current_period_end.replace(tzinfo=UTC).timestamp()) == (
+            1_702_592_000
+        )
+        assert sub.tier_id == tiers[1].id
+
+
 class TestSupersededSubscription:
     """ENG-1125: when two sessions were both paid, the app keeps the later
     subscription — the earlier one must stop renewing, not bill on unseen."""
@@ -1115,9 +1181,15 @@ class TestAdminCustomPrice:
 class _FakeCancelStripe:
     configured = True
 
-    def __init__(self):
+    def __init__(self, invoices: dict[str, dict] | None = None):
         self.refund_calls: list[dict] = []
         self.cancel_calls: list[dict] = []
+        # Invoices as Stripe holds them, by id. One that is not here cannot be
+        # read, and the refund falls back to what the payment row holds.
+        self.invoices = invoices or {}
+
+    def get_invoice(self, invoice_id):
+        return self.invoices[invoice_id]
 
     def refund_payment_intent(
         self, *, payment_intent_id, amount_cents=None, idempotency_key=None
@@ -1220,6 +1292,198 @@ class TestAdminCancelSubscription:
             )
         ).all()
         assert len(notes) == 1
+
+    async def _paid_period(
+        self, db, user, usdot, *, amount_cents, invoice_id, payment_intent_id=None
+    ):
+        """A live subscription 10 days into a paid 30-day period (2/3 unused)."""
+        carrier = await _make_carrier(db, usdot=usdot)
+        await give_carrier_access(db, user, carrier)
+        await _seed_account(db, user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        now = datetime.now(UTC)
+        sub = CarrierSubscription(
+            user_id=user.id,
+            tier_id=tiers[2].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id=f"sub_{invoice_id}",
+            current_period_start=now - timedelta(days=10),
+            current_period_end=now + timedelta(days=20),
+        )
+        await sub.save(db)
+        payment = await subscription_service.record_payment(
+            db,
+            user_id=user.id,
+            subscription_id=sub.id,
+            tier_id=tiers[2].id,
+            tier_name=tiers[2].name,
+            amount_cents=amount_cents,
+            status="paid",
+            stripe_invoice_id=invoice_id,
+            stripe_payment_intent_id=payment_intent_id,
+            period_start=now - timedelta(days=10),
+            period_end=now + timedelta(days=20),
+            paid_at=now - timedelta(days=10),
+        )
+        return sub, payment
+
+    def _use(self, monkeypatch, fake) -> None:
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+    async def test_refund_finds_the_payment_the_webhook_did_not_record(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        """ENG-1137: newer Stripe invoices carry no payment_intent, so the
+        payment row has none. The refund used to find "nothing refundable",
+        cancel anyway and report refund_issued=false."""
+        _sub, payment = await self._paid_period(
+            db, test_user, "8880110", amount_cents=150_000, invoice_id="in_new_shape"
+        )
+        fake = _FakeCancelStripe(
+            invoices={
+                "in_new_shape": {
+                    "id": "in_new_shape",
+                    "payments": {
+                        "data": [
+                            {
+                                "status": "paid",
+                                "payment": {"payment_intent": "pi_found"},
+                            }
+                        ]
+                    },
+                    "lines": {"data": []},
+                }
+            }
+        )
+        self._use(monkeypatch, fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert res.status_code == 200
+        body = res.json()
+        assert body["refund_issued"] is True
+        assert 99_900 <= body["refunded_cents"] <= 100_100
+        assert fake.refund_calls[0]["payment_intent_id"] == "pi_found"
+        await db.refresh(payment)
+        assert payment.stripe_payment_intent_id == "pi_found"
+
+    async def test_nothing_is_cancelled_when_the_payment_cannot_be_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        sub, _payment = await self._paid_period(
+            db, test_user, "8880111", amount_cents=150_000, invoice_id="in_no_payment"
+        )
+        fake = _FakeCancelStripe(
+            invoices={"in_no_payment": {"id": "in_no_payment", "lines": {"data": []}}}
+        )
+        self._use(monkeypatch, fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert res.status_code == 409
+        assert "Nothing was cancelled" in res.json()["detail"]
+        assert fake.refund_calls == []
+        assert fake.cancel_calls == []
+        await db.refresh(sub)
+        assert sub.status == SubscriptionStatus.active
+
+    async def test_the_same_subscription_can_still_be_cancelled_without_a_refund(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        await self._paid_period(
+            db, test_user, "8880112", amount_cents=150_000, invoice_id="in_no_payment"
+        )
+        fake = _FakeCancelStripe(
+            invoices={"in_no_payment": {"id": "in_no_payment", "lines": {"data": []}}}
+        )
+        self._use(monkeypatch, fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"refund": False},
+        )
+
+        assert res.status_code == 200
+        assert res.json()["refund_issued"] is False
+        assert len(fake.cancel_calls) == 1
+
+    async def test_refund_leaves_out_the_one_off_catch_up(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        """The first invoice also collected $300 for use before subscribing.
+        Those days were used; only the plan's unused time is given back."""
+        await self._paid_period(
+            db,
+            test_user,
+            "8880113",
+            amount_cents=180_000,
+            invoice_id="in_first",
+            payment_intent_id="pi_first",
+        )
+        fake = _FakeCancelStripe(
+            invoices={
+                "in_first": {
+                    "id": "in_first",
+                    "lines": {
+                        "data": [
+                            {
+                                "amount": 30_000,
+                                "parent": {
+                                    "type": "invoice_item_details",
+                                    "invoice_item_details": {},
+                                },
+                            },
+                            {
+                                "amount": 150_000,
+                                "parent": {
+                                    "type": "subscription_item_details",
+                                    "subscription_item_details": {"proration": False},
+                                },
+                            },
+                        ]
+                    },
+                }
+            }
+        )
+        self._use(monkeypatch, fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert res.status_code == 200
+        # 2/3 of the $1,500 plan, not of the $1,800 invoice.
+        assert 99_900 <= res.json()["refunded_cents"] <= 100_100
+        assert fake.refund_calls[0]["payment_intent_id"] == "pi_first"
 
     async def test_cancel_without_refund_keeps_the_charge(
         self,

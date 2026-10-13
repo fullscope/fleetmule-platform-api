@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fleetmule_core.integrations.stripe import get_stripe_service
+from fleetmule_core.integrations.stripe import StripeService, get_stripe_service
 from fleetmule_core.models.onboarding import (
     ONBOARDING_STEP_ORDER,
     CarrierOnboardingState,
@@ -605,9 +605,14 @@ def _invoice_subscription_metadata(invoice: Any) -> dict:
 
 
 def _invoice_period(invoice: Any) -> tuple[datetime | None, datetime | None]:
-    lines = (invoice.get("lines") or {}).get("data") or []
-    if lines:
-        period = lines[0].get("period") or {}
+    """The billing period an invoice paid for: its plan line's period.
+
+    An invoice can carry other lines (the one-off catch-up on a first invoice,
+    prorations after a plan change), and the plan line is not always first.
+    """
+    line = StripeService.invoice_plan_line(invoice)
+    if line is not None:
+        period = line.get("period") or {}
         return _ts(period.get("start")), _ts(period.get("end"))
     return _ts(invoice.get("period_start")), _ts(invoice.get("period_end"))
 
@@ -618,15 +623,14 @@ def _invoice_discount(invoice: Any) -> int:
 
 
 def _invoice_price_id(invoice: Any) -> str | None:
-    """The Stripe Price id billed on a subscription invoice's first line.
+    """The Stripe Price id billed on a subscription invoice's plan line.
 
     Newer API versions replace the line's ``price``/``plan`` object with a
     ``pricing.price_details.price`` id string.
     """
-    lines = (invoice.get("lines") or {}).get("data") or []
-    if not lines:
+    line = StripeService.invoice_plan_line(invoice)
+    if line is None:
         return None
-    line = lines[0]
     price = line.get("price") or line.get("plan") or {}
     if price.get("id"):
         return price.get("id")

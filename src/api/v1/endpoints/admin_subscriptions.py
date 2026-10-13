@@ -1136,6 +1136,17 @@ async def cancel_client_subscription(
 
     try:
         result = await subscription_billing.cancel_immediately(db, sub, refund=refund)
+    except subscription_billing.RefundUnavailable as exc:
+        log.warning("admin_subscription_refund_unavailable", target_user_id=user_id)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "The payment for the current period could not be found at "
+                "Stripe, so it cannot be refunded from here. Nothing was "
+                "cancelled. Refund it in the Stripe dashboard and cancel "
+                "without a refund, or try again."
+            ),
+        ) from exc
     except Exception as exc:  # noqa: BLE001
         log.exception("admin_subscription_cancel_failed", target_user_id=user_id)
         raise HTTPException(
