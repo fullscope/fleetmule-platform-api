@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
 from typing import Any
@@ -42,9 +42,11 @@ from src.services.molly_query.compiler import (
 from src.services.molly_query.errors import EntityPermissionDenied, QueryError
 from src.services.molly_query.schemas import (
     CROSS_COMPANY_CAP,
+    EXPORT_ROW_CAP,
     CompanyResult,
     CrossCompanyQuery,
     CrossCompanyResponse,
+    ExportOut,
     QueryRequest,
     QueryResponse,
 )
@@ -53,18 +55,21 @@ from src.services.molly_query.types import EntitySpec
 log = structlog.get_logger()
 
 STATEMENT_TIMEOUT = "3s"
+#: An export reads up to EXPORT_ROW_CAP rows, so it gets a longer leash.
+EXPORT_STATEMENT_TIMEOUT = "15s"
 AUDIT_ACTION = "molly_query.run"
 AUDIT_TARGET = "molly_query"
 _PG_TIMEOUT_SQLSTATE = "57014"
 
 
-def transaction_preamble(dialect: str) -> list[str]:
+def transaction_preamble(dialect: str, export: bool = False) -> list[str]:
     """Statements that open the guarded transaction. PostgreSQL only."""
     if dialect != POSTGRES:
         return []
+    timeout = EXPORT_STATEMENT_TIMEOUT if export else STATEMENT_TIMEOUT
     return [
         "SET TRANSACTION READ ONLY",
-        f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'",
+        f"SET LOCAL statement_timeout = '{timeout}'",
     ]
 
 
@@ -169,7 +174,10 @@ def _is_timeout(exc: DBAPIError) -> bool:
 
 
 async def _fetch(
-    session: AsyncSession, dialect: str, compiled: CompiledQuery
+    session: AsyncSession,
+    dialect: str,
+    compiled: CompiledQuery,
+    export: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """Run the row and count statements; returns ``(rows, total)``."""
     if dialect == POSTGRES:
@@ -182,7 +190,7 @@ async def _fetch(
         # request's transaction (which the audit row is written in afterwards).
         async with bind.connect() as conn:
             async with conn.begin():
-                for stmt in transaction_preamble(dialect):
+                for stmt in transaction_preamble(dialect, export):
                     await conn.exec_driver_sql(stmt)
                 rows = (await conn.execute(compiled.rows)).mappings().all()
                 total = await _total(conn.execute, compiled, len(rows))
@@ -227,8 +235,13 @@ async def run_query(
     client_id: int,
     user: User,
     request: QueryRequest,
+    *,
+    row_cap: int | None = None,
 ) -> QueryResponse:
     """Run ``request`` in carrier ``client_id`` as ``user``.
+
+    With ``request.export`` the page is ignored: up to ``row_cap`` (at most
+    ``EXPORT_ROW_CAP``) rows come back and ``export`` names the spreadsheet.
 
     The caller has already established membership (``ClientDep``, or the
     membership list in :func:`run_cross_company`); ``client_id`` never comes
@@ -253,8 +266,9 @@ async def run_query(
                 client_id=client_id,
                 permissions=permissions,
                 dialect=dialect,
+                row_cap=row_cap,
             )
-            raw, total = await _fetch(session, dialect, compiled)
+            raw, total = await _fetch(session, dialect, compiled, request.export)
         except EntityPermissionDenied:
             raise
         except QueryError as exc:
@@ -298,7 +312,8 @@ async def run_query(
             {name: _jsonable(row.get(name), types[name]) for name in types}
             for row in raw
         ]
-        truncated = total > request.offset + len(rows)
+        offset = 0 if request.export else request.offset
+        truncated = total > offset + len(rows)
         duration = _ms(started)
         span.set_attribute("row_count", len(rows))
         span.set_attribute("total", total)
@@ -328,9 +343,18 @@ async def run_query(
             rows=rows,
             total=total,
             truncated=truncated,
-            next_offset=request.offset + len(rows) if truncated else None,
+            next_offset=offset + len(rows)
+            if truncated and not request.export
+            else None,
+            export=_export_out(request) if request.export else None,
             notes=compiled.notes,
         )
+
+
+def _export_out(request: QueryRequest) -> ExportOut:
+    """The spreadsheet the caller builds from ``rows``: ``<entity>-<date>.xlsx``."""
+    stamp = datetime.now(UTC).date().isoformat()
+    return ExportOut(status="ready", file_name=f"{request.entity}-{stamp}.xlsx")
 
 
 def _ms(started: float) -> int:
@@ -355,6 +379,8 @@ async def run_cross_company(
     wanted = wanted[:CROSS_COMPANY_CAP]
 
     results: list[CompanyResult] = []
+    # One export shares EXPORT_ROW_CAP across companies, in the order asked.
+    budget = EXPORT_ROW_CAP
     for cid in wanted:
         if cid not in members:
             results.append(
@@ -367,8 +393,29 @@ async def run_cross_company(
             )
             continue
         name = members[cid]
+        if body.query.export and budget <= 0:
+            results.append(
+                CompanyResult(
+                    client_id=cid,
+                    company_name=name,
+                    status="error",
+                    error=(
+                        f"Export limit of {EXPORT_ROW_CAP} rows reached before "
+                        "this company. Narrow the query or pick fewer companies."
+                    ),
+                )
+            )
+            continue
         try:
-            response = await run_query(session, cid, user, body.query)
+            response = await run_query(
+                session,
+                cid,
+                user,
+                body.query,
+                row_cap=budget if body.query.export else None,
+            )
+            if body.query.export:
+                budget -= len(response.rows)
             results.append(
                 CompanyResult(
                     client_id=cid, company_name=name, status="ok", response=response

@@ -419,11 +419,42 @@ class TestCaps:
         sql, _ = _pg(_compile({"entity": "drivers", "limit": 10, "offset": 20}).rows)
         assert "LIMIT" in sql and "OFFSET" in sql
 
-    def test_export_is_not_available_yet(self):
+    def test_export_ignores_limit_and_offset_and_takes_the_export_cap(self):
+        q = _compile({"entity": "drivers", "export": True, "limit": 5, "offset": 20})
+        sql, params = _pg(q.rows)
+        assert "LIMIT" in sql and 10_000 in params.values()
+        assert 20 not in params.values()
+
+    def test_export_row_cap_can_be_lowered_never_raised(self):
+        body = QueryRequest.model_validate({"entity": "drivers", "export": True})
+
+        def params_for(cap):
+            q = compile_query(
+                body,
+                catalog=build_catalog(),
+                client_id=CLIENT,
+                permissions=VIEWER,
+                dialect="postgresql",
+                row_cap=cap,
+            )
+            return _pg(q.rows)[1]
+
+        assert 7 in params_for(7).values()
+        assert 10_000 in params_for(50_000).values()
+
+    def test_export_keeps_the_guards(self):
+        with pytest.raises(EntityPermissionDenied):
+            _compile({"entity": "drivers", "export": True}, perms={"documents.read"})
         with pytest.raises(QueryError) as err:
-            _compile({"entity": "drivers", "export": True})
-        assert err.value.code == "bad_value"
-        assert "not available yet" in err.value.message
+            _compile({"entity": "drivers", "export": True, "select": ["email"]})
+        assert err.value.code == "not_allowed"
+        sql, _ = _pg(_compile({"entity": "drivers", "export": True}).rows)
+        assert "client_id" in sql
+
+    def test_export_preamble_has_the_longer_timeout(self):
+        assert "15s" in transaction_preamble("postgresql", export=True)[1]
+        assert "3s" in transaction_preamble("postgresql")[1]
+        assert transaction_preamble("sqlite", export=True) == []
 
     def test_rows_are_ordered_stably_for_paging(self):
         sql, _ = _pg(_compile({"entity": "drivers"}).rows)

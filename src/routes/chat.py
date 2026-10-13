@@ -1707,6 +1707,7 @@ async def _stream_turn(
     from src.services.chat.molly import get_molly  # noqa: PLC0415
     from src.services.chat.turn_recorder import TurnRecorder  # noqa: PLC0415
     from src.services.chat.turn_session import TurnDb  # noqa: PLC0415
+    from src.services.chat.web_surface import EXPORT_CARDS_KEY  # noqa: PLC0415
 
     assert user.id is not None
     conversation_id = conv.id
@@ -1772,7 +1773,11 @@ async def _stream_turn(
             # wrap-up and ``Failed`` path end it instead of an unbounded run.
             budget_seconds=_settings_module.get_settings().CHAT_TURN_BUDGET_SECONDS,
         )
-        recorder = TurnRecorder(ChatService(), conversation_id)
+        recorder = TurnRecorder(
+            ChatService(),
+            conversation_id,
+            extra_file_cards=lambda: deps.metadata.get(EXPORT_CARDS_KEY, []),
+        )
         user_attachments = (
             [
                 {"filename": f.filename or "", "mediaType": f.mediaType}

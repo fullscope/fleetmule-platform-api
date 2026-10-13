@@ -26570,7 +26570,7 @@
           },
           "export": {
             "default": false,
-            "description": "Not available yet; send false.",
+            "description": "true to get up to 10000 rows for a spreadsheet instead of a page (limit and offset are ignored). Hand the rows to the surface's file export; do not read them out.",
             "title": "Export",
             "type": "boolean"
           },
