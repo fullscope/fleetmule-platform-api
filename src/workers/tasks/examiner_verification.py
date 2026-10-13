@@ -22,7 +22,9 @@ from src.workers.celery_app import app
 
 logger = structlog.get_logger(__name__)
 
-#: Seconds before retry 1, 2 and 3 (``max_retries=3``).
+#: Seconds before retry 1, 2 and 3 (``max_retries=3``). Every value must stay
+#: under the Redis broker's 3600 s visibility timeout: a longer ETA is
+#: redelivered while still waiting and would run more than once.
 RETRY_COUNTDOWNS = (300, 900, 2700)
 
 
@@ -113,7 +115,9 @@ async def _verify(document_id: int, client_id: int, source: str) -> dict:
             )
         except (NrcmeInvalidRegistryNumberError, ExaminerVerificationNotApplicable):
             return {"status": "skipped"}
-        if existing is not None:
+        # A row filed under another document of the same driver (a re-scanned
+        # card) is the same check: nothing was looked up or written.
+        if existing is not None or row.document_id != document.id:
             return {"status": "already_verified"}
         await db.commit()
         return {"status": "verified", "outcome": str(row.outcome)}

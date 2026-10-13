@@ -375,6 +375,16 @@ async def verify_document_examiner(
         existing = await store.find_for_key(
             db, document_id=document.id, registry_number=number, exam_date=when
         )
+        if existing is None:
+            # The same card scanned again files a new document (a new key); the
+            # driver's earlier check of that number and date still stands.
+            existing = await _driver_check(
+                db,
+                client_id=client.id,
+                driver_id=document.entity_id,
+                registry_number=number,
+                exam_date=when,
+            )
         if existing is not None:
             return existing
 
@@ -426,6 +436,32 @@ async def verify_document_examiner(
             await db.refresh(row)
     await db.flush()
     return row
+
+
+async def _driver_check(
+    db: AsyncSession,
+    *,
+    client_id: int,
+    driver_id: int,
+    registry_number: str,
+    exam_date: date | None,
+) -> MedicalExaminerVerificationRecord | None:
+    """A stored check of this number and exam date from any of the driver's cards."""
+    result = await db.exec(
+        select(MedicalExaminerVerificationRecord)
+        .where(
+            MedicalExaminerVerificationRecord.client_id == client_id,
+            MedicalExaminerVerificationRecord.driver_id == driver_id,
+            MedicalExaminerVerificationRecord.registry_number == registry_number,
+            (
+                col(MedicalExaminerVerificationRecord.exam_date).is_(None)
+                if exam_date is None
+                else MedicalExaminerVerificationRecord.exam_date == exam_date
+            ),
+        )
+        .order_by(col(MedicalExaminerVerificationRecord.id).desc())
+    )
+    return result.first()
 
 
 def _normalize_override(value: str) -> str:
