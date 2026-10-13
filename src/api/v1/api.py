@@ -158,6 +158,17 @@ _DRIVER_MERGE_IN_CORE = (
 if _DRIVER_MERGE_IN_CORE:
     from src.api.v1.endpoints import driver_merges  # noqa: E402
 
+#: Same three-merge window, same reasoning, for the Molly connectors directory
+#: (catalog, generic OAuth engine): it needs ``fleetmule_core.connectors`` and
+#: the ``mcp_oauth_clients`` storage from the core release.
+_CONNECTORS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.connectors") is not None
+    and importlib.util.find_spec("fleetmule_core.services.mcp_oauth_client_service")
+    is not None
+)
+if _CONNECTORS_IN_CORE:
+    from src.api.v1.endpoints import connectors  # noqa: E402
+
 api_router = APIRouter()
 
 # ``agent:*`` tags classify routes for the Telegram bot's per-domain
@@ -206,6 +217,20 @@ api_router.include_router(
     prefix="/connections",
     tags=["user_connections"],
 )
+# Molly connectors directory — user-scoped, no agent:* tags (Molly must never
+# list, connect, sever or read credentials of connectors via the MCP surface).
+# The callback is unauthenticated: identity comes from the signed state token.
+if _CONNECTORS_IN_CORE:
+    api_router.include_router(
+        connectors.router,
+        prefix="/users/me/connectors",
+        tags=["connectors"],
+    )
+    api_router.include_router(
+        connectors.public_router,
+        prefix="/connectors",
+        tags=["connectors"],
+    )
 # Per-user custom MCP servers — same policy as connections: no agent:* tags
 # on ANY of these routes, so Molly can never manage the servers it is later
 # handed tools from.

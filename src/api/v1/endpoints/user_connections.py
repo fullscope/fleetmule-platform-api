@@ -96,6 +96,12 @@ async def list_my_connections(
 ) -> list[UserConnectionRead]:
     """All external tool connections for the authenticated user."""
     connections = await user_connection_service.list_connections(db, current_user.id)
+    # Catalog connectors (Notion, ...) share the table but not this legacy,
+    # Google-only response shape; they are listed by /connectors/catalog.
+    google = {p.value for p in ConnectorProvider}
+    connections = [
+        c for c in connections if getattr(c.provider, "value", c.provider) in google
+    ]
     return [
         UserConnectionRead(
             provider=c.provider,

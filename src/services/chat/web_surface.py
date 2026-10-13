@@ -50,6 +50,48 @@ def _metadata(deps: Any) -> dict[str, Any]:
     return metadata if isinstance(metadata, dict) else {}
 
 
+async def connector_headers_for_user(user_id: int, slug: str) -> dict[str, str]:
+    """Wire headers for catalog connector *slug*, minted in-process.
+
+    Opens its OWN session (the run's session is shared by concurrently running
+    tools). Returns ``{}`` when the user has no working connection, so the
+    agent side can answer "not connected" without an exception crossing the
+    boundary.
+    """
+    from src.services.connectors import credentials  # noqa: PLC0415
+    from src.services.connectors.errors import ConnectorError  # noqa: PLC0415
+
+    async with AsyncSessionPool() as token_db:
+        try:
+            return await credentials.headers_for(token_db, user_id, slug)
+        except ConnectorError:
+            return {}
+        finally:
+            await token_db.commit()
+
+
+def attach_connector_headers(deps: Any) -> bool:
+    """Give *deps* the in-process ``connector_headers_for_slug`` provider.
+
+    The field arrives with the ``fleetmule-agents`` release carrying the
+    generic connector runtime; at an older pin the deps object does not know
+    it, so this is a guarded no-op there (``False``) and nothing breaks before
+    the pin bump.
+    """
+    user_id = getattr(getattr(deps, "user", None), "id", None)
+    if user_id is None or not hasattr(deps, "connector_headers_for_slug"):
+        return False
+
+    async def _provider(slug: str) -> dict[str, str]:
+        return await connector_headers_for_user(user_id, slug)
+
+    try:
+        deps.connector_headers_for_slug = _provider
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
 class WebSurface(BaseChatSurface):
     """See the module docstring."""
 
