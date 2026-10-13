@@ -458,6 +458,63 @@ class TestCheckout:
         assert res.status_code == 409
 
 
+class TestCheckoutFromOnboarding:
+    """ENG-1128: the carrier whose onboarding started the checkout must be one
+    the billing account pays for. The webhook completes that carrier's plan
+    step from the id, so an unchecked one let any carrier's step be marked."""
+
+    async def test_a_carrier_on_the_account_is_stamped_on_the_session(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880098")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tiers[0].id,
+                "terms_accepted": True,
+                "carrier_id": carrier.id,
+            },
+        )
+
+        assert res.status_code == 200
+        call = fake.checkout_calls[0]
+        assert call["metadata"]["carrier_id"] == str(carrier.id)
+        assert f"/onboarding/{carrier.id}?checkout=success" in call["success_url"]
+
+    async def test_someone_elses_carrier_is_refused(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        mine = await _make_carrier(db, usdot="8880099")
+        await give_carrier_access(db, test_user, mine)
+        await _seed_account(db, test_user.id)
+        other_owner = await _make_user(db, "other-owner-onboarding@example.com")
+        theirs = await _make_carrier(db, usdot="8880100")
+        await give_carrier_access(db, other_owner, theirs)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tiers[0].id,
+                "terms_accepted": True,
+                "carrier_id": theirs.id,
+            },
+        )
+
+        assert res.status_code == 403
+        assert fake.checkout_calls == []
+
+
 class TestOneSubscriptionPerCustomer:
     """ENG-1125: a checkout must not leave the customer with two subscriptions.
 

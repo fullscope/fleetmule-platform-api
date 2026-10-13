@@ -376,6 +376,18 @@ async def create_checkout(
             detail="You must accept the terms to subscribe.",
         )
 
+    # ``carrier_id`` says which carrier's onboarding started this checkout. It
+    # ends up in the Stripe metadata, and the webhook marks that carrier's plan
+    # step complete from it — so it has to be a carrier this account pays for,
+    # not whatever id the request carried.
+    if payload.carrier_id and payload.carrier_id not in (
+        await balance_service.list_owned_carrier_ids(db, owner.id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="That carrier is not on this billing account.",
+        )
+
     interval = payload.billing_interval
     interval_enum = SubscriptionInterval(interval)
     # A flat per-month discount covers the whole period of a longer cadence.
