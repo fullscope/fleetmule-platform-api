@@ -454,7 +454,7 @@ async def test_callback_no_body_return_to_settings_still_redirects_to_settings(
 
     assert response.status_code == 302
     location = response.headers["location"]
-    assert "/settings?" in location
+    assert "/settings/connectors?" in location
     assert "connected=google_calendar" in location
 
 

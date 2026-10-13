@@ -108,6 +108,47 @@ def _export_filename(name: str) -> str:
     return stem if stem.lower().endswith(".xlsx") else f"{stem}.xlsx"
 
 
+def unavailable_connector_slugs() -> frozenset[str] | None:
+    """Catalog slugs this deployment cannot connect right now.
+
+    Availability is computed from the Settings-backed env mapping (this API
+    reads ``.env`` through pydantic settings, not ``os.environ``). ``None``
+    when the pinned core has no connectors catalog.
+    """
+    try:
+        from fleetmule_core.connectors.catalog import (  # noqa: PLC0415
+            connector_availability,
+            list_connectors,
+        )
+        from fleetmule_core.connectors.types import (  # noqa: PLC0415
+            ConnectorAvailability,
+        )
+
+        from src.services.connectors.env import connector_env  # noqa: PLC0415
+    except ImportError:
+        return None
+    env = connector_env()
+    return frozenset(
+        d.slug
+        for d in list_connectors()
+        if connector_availability(d, env) != ConnectorAvailability.AVAILABLE
+    )
+
+
+def attach_unavailable_connectors(deps: Any) -> bool:
+    """Tell Molly which connectors are not set up (guarded for older agents)."""
+    if not hasattr(deps, "unavailable_connectors"):
+        return False
+    slugs = unavailable_connector_slugs()
+    if slugs is None:
+        return False
+    try:
+        deps.unavailable_connectors = slugs
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
 class WebSurface(BaseChatSurface):
     """See the module docstring."""
 
@@ -217,3 +258,45 @@ class WebSurface(BaseChatSurface):
             )
             await token_db.commit()
             return token
+
+    async def connector_headers_for_slug(
+        self, deps: Any, slug: str
+    ) -> dict[str, str] | None:
+        """Wire headers for catalog connector *slug*, minted in-process.
+
+        ``None`` = the user has no connection (or the connector is unknown /
+        unconfigured). Raises ``ConnectorReconnectRequired`` when the grant is
+        dead; any other exception means "unavailable" to the agent. Opens its
+        OWN session (the run's session is shared by concurrent tools).
+        """
+        user_id = getattr(getattr(deps, "user", None), "id", None)
+        if user_id is None:
+            return None
+        from src.services.connectors import credentials  # noqa: PLC0415
+        from src.services.connectors.errors import (  # noqa: PLC0415
+            ConnectorUnavailable,
+            NotConnected,
+            ReconnectRequired,
+        )
+
+        try:
+            from fleetmule_agents.connectors import (  # noqa: PLC0415
+                ConnectorReconnectRequired,
+            )
+        except ImportError:  # pinned agents predates the exception
+            ConnectorReconnectRequired = ReconnectRequired  # noqa: N806
+
+        async with AsyncSessionPool() as token_db:
+            try:
+                headers = await credentials.headers_for(token_db, user_id, slug)
+                await token_db.commit()
+                return headers
+            except (NotConnected, ConnectorUnavailable):
+                await token_db.rollback()
+                return None
+            except ReconnectRequired as exc:
+                # headers_for already committed the error flag.
+                raise ConnectorReconnectRequired(slug) from exc
+            except Exception:
+                await token_db.rollback()
+                raise
