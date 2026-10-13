@@ -643,3 +643,32 @@ class TestDriverListScreeningFields:
         assert item["drug_test_status"] is None
         assert item["clearinghouse_status"] is None
         assert item["mvr_status"] is None
+
+
+class TestDriverListMiddleName:
+    """The list carries middle_name so a caller need not open each profile."""
+
+    @pytest.mark.asyncio
+    async def test_middle_name_returned_when_set_and_null_when_not(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8810090")
+        await _give_access(db, admin_user, carrier)
+
+        with_middle = await _make_active_driver(db, carrier, suffix="mn1")
+        with_middle.middle_name = "Quincy"
+        await with_middle.save(db)
+        without_middle = await _make_active_driver(db, carrier, suffix="mn2")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        by_id = {i["id"]: i for i in resp.json()["items"]}
+        assert by_id[with_middle.id]["middle_name"] == "Quincy"
+        assert by_id[without_middle.id]["middle_name"] is None

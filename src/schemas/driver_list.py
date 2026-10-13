@@ -71,6 +71,7 @@ class DriverListItemExtended(SQLModel):
     id: int
     client_id: int
     first_name: str
+    middle_name: str | None = None
     last_name: str
     email: str | None = None
     status: DriverStatus
