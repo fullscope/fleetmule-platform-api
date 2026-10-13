@@ -546,13 +546,13 @@ class TestComplete:
             token_status=400,
             token_body={"error": "invalid_grant"},
         )
+        user_id = test_user.id
         state = _state_of(await _authorize(client, test_token))
         response = await _complete(client, test_token, state)
         assert response.status_code == 400
         assert response.json()["detail"]["code"] == "exchange_failed"
         assert (
-            await user_connection_service.get_connection(db, test_user.id, "notion")
-            is None
+            await user_connection_service.get_connection(db, user_id, "notion") is None
         )
 
     async def test_token_endpoint_redirect_is_never_followed(
@@ -598,12 +598,21 @@ class TestComplete:
             client_id="dyn-client-2",
             redirect_uri="http://localhost:8000/api/v1/connectors/notion/callback",
         )
+        # The endpoint rolls back on failure and shares this session, which
+        # undoes every row in this test's transaction, so the registration
+        # cannot be read back afterwards: assert nothing tried to delete it.
+        deleted: list[str] = []
+
+        async def _spy_delete(_db, slug):
+            deleted.append(slug)
+            return True
+
+        monkeypatch.setattr(mcp_oauth_client_service, "delete", _spy_delete)
         response = await _complete(client, test_token, state)
         assert response.status_code == 400
         assert response.json()["detail"]["code"] == "registration_stale"
         assert world.token_requests() == []
-        row = await mcp_oauth_client_service.get_by_slug(db, "notion")
-        assert row is not None and row.client_id == "dyn-client-2"
+        assert deleted == []
 
     async def test_invalid_client_for_current_registration_drops_it(
         self, client, db, test_user, test_token, monkeypatch
@@ -973,6 +982,21 @@ class TestProbeClassification:
         assert probe.is_auth_failure(RuntimeError("Client error '401 Unauthorized'"))
         assert not probe.is_auth_failure(RuntimeError("connection reset"))
         assert not probe.is_auth_failure(RuntimeError("timeout after 4010 ms"))
+
+    def test_json_rpc_invalid_token_message_is_an_auth_failure(self):
+        # Zapier's real reply to a bad key once the HTTP status is lost (mcp 2.3).
+        msg = "Invalid OAuth token - please re-authenticate"
+        assert probe.is_auth_failure(RuntimeError(msg))
+        assert not probe.is_auth_failure(RuntimeError("502 bad gateway"))
+
+    def test_json_rpc_auth_error_status_is_read_from_data(self):
+        class _Err:
+            data = {"authError": {"status": 401}}
+
+        class _McpError(Exception):
+            error = _Err()
+
+        assert probe.is_auth_failure(_McpError("opaque"))
 
     def test_exception_groups_are_searched(self):
         inner = RuntimeError("upstream replied 403")

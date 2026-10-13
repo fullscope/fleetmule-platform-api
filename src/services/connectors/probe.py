@@ -21,7 +21,10 @@ logger = structlog.get_logger(__name__)
 
 PROBE_TIMEOUT_SECONDS = 15.0
 _AUTH_MARKER_RE = re.compile(
-    r"\b(401|403)\b|unauthorized|forbidden|invalid api key", re.IGNORECASE
+    r"\b(401|403)\b|unauthori[sz]ed|forbidden|invalid (oauth |api |access )?"
+    r"(key|token)|re-?authenticate|authentication (failed|required)|"
+    r"not authenticated|bad credentials",
+    re.IGNORECASE,
 )
 
 
@@ -59,7 +62,20 @@ def is_auth_failure(exc: BaseException) -> bool:
             return True
         if _AUTH_MARKER_RE.search(str(item)):
             return True
+        if _json_rpc_auth_status(item) in (401, 403):
+            return True
     return False
+
+
+def _json_rpc_auth_status(exc: BaseException) -> int | None:
+    """``error.data.authError.status`` of a JSON-RPC error, when present."""
+    error = getattr(exc, "error", None)
+    data = getattr(error, "data", None)
+    if isinstance(data, dict):
+        auth = data.get("authError")
+        if isinstance(auth, dict) and isinstance(auth.get("status"), int):
+            return auth["status"]
+    return None
 
 
 async def list_tool_names(url: str, headers: dict[str, str]) -> list[str]:
