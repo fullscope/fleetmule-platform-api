@@ -176,6 +176,10 @@ class DelinquencyStepInput(SQLModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    # The step this entry edits. Send it back for every step read from the
+    # flow: it is what lets a rename or a reorder keep the same row, and so
+    # keep the accounts that are on it. Omit it for a new step.
+    id: int | None = Field(default=None, ge=1)
     name: str = Field(min_length=1, max_length=80)
     # Exit threshold in signed cents (negative for the usual below-zero
     # thresholds; positive values are also accepted).
