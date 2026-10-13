@@ -5,9 +5,12 @@ number printed on a driver's DOT medical certificate against the FMCSA
 National Registry of Certified Medical Examiners, and optionally whether the
 examiner was certified on the exam date.
 
-**Permission.** ``documents.view``: the lookup is read-only and answers a
-question about a document the caller can already see (the medical
-certificate). recruiter, driver_ops and viewer hold it; fleet_manager does not.
+**Permission.** ``documents.upload``: this is a live lookup and every cold
+one is a paid captcha solve, so it needs the permission to file documents
+rather than the read-only ``documents.view``. Persisted results are readable
+with ``documents.view`` through the document routes
+(``GET /documents/{document_id}/examiner-verification`` and the
+``examiner_verification`` field of a document).
 
 **No ``agent:*`` tag.** The registry is an unofficial API protected by a
 captcha we solve through a paid service; it is kept to people checking a
@@ -37,7 +40,7 @@ router = APIRouter()
 @router.get(
     "/{registry_number}",
     response_model=MedicalExaminerVerification,
-    dependencies=[Depends(require_carrier_permission("documents.view"))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="verify_medical_examiner",
     responses={
         502: {"description": "The FMCSA National Registry could not be reached."}

@@ -119,7 +119,8 @@ class TestMedicalExaminerAccess:
         assert response.status_code in (403, 404)
         assert calls == []
 
-    async def test_role_without_documents_view_returns_403(
+    @pytest.mark.parametrize("role", ["fleet_manager", "viewer"])
+    async def test_role_without_documents_upload_returns_403(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -127,18 +128,19 @@ class TestMedicalExaminerAccess:
         test_user: User,
         test_token: str,
         calls,
+        role: str,
     ):
-        carrier = await _carrier(db, "8460003")
+        carrier = await _carrier(db, f"84600{len(role):02d}")
         await give_carrier_access(db, admin_user, carrier)
-        await _join_as(db, test_user, carrier, role="fleet_manager", actor=admin_user)
+        await _join_as(db, test_user, carrier, role=role, actor=admin_user)
         response = await client.get(
             _url(carrier), headers={"Authorization": f"Bearer {test_token}"}
         )
         assert response.status_code == 403
         assert calls == []
 
-    @pytest.mark.parametrize("role", ["recruiter", "driver_ops", "viewer"])
-    async def test_document_readers_are_answered(
+    @pytest.mark.parametrize("role", ["recruiter", "driver_ops", "carrier_admin"])
+    async def test_document_uploaders_are_answered(
         self,
         client: AsyncClient,
         db: AsyncSession,
