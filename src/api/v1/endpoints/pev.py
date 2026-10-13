@@ -296,6 +296,42 @@ async def _get_pev_request_or_404(
     return pev_req
 
 
+async def _latest_email_attempt(
+    db: AsyncSession, pev_request_id: int, *, since: datetime
+) -> PevAttempt | None:
+    """The newest email attempt on a request logged at or after ``since``."""
+    result = await db.exec(
+        select(PevAttempt)
+        .where(
+            PevAttempt.pev_request_id == pev_request_id,
+            PevAttempt.method != PevAttemptMethod.phone_call,
+            PevAttempt.sent_at >= since,
+        )
+        .order_by(PevAttempt.sent_at.desc())
+        .limit(1)
+    )
+    return result.first()
+
+
+async def _raise_if_delivery_failed(
+    pev_req: PevRequest, attempt: PevAttempt | None
+) -> None:
+    """Answer 502 when the email provider refused the send.
+
+    ``send_pev_email`` records a failed attempt and returns normally, so a
+    refused address used to come back as a 200 the UI toasted as "sent" while
+    the request stayed pending (B5-08). The attempt is already committed, so
+    the request's log shows the failure whatever the caller does next.
+    """
+    if attempt is None or attempt.success:
+        return
+    reason = attempt.error_message or "the email provider refused it"
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f"The email to {pev_req.employer_email} was not sent: {reason}",
+    )
+
+
 async def _sync_pev_with_employment(
     db: AsyncSession, driver_id: int, client_id: int
 ) -> None:
@@ -660,25 +696,38 @@ async def send_pev_request(
         pev_req.employer_email = body.employer_email
         await pev_req.save(db)
 
+    # ``send_pev_email`` returns quietly when there is no address, so without
+    # this the caller was told "sent" about an email that never left (B5-08).
+    if not pev_req.employer_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Add the employer's email before sending",
+        )
+
     # If already linked to a completed/voided agreement use void_and_resend
     if pev_req.esign_agreement_id:
         agreement = await EsignAgreement.find(db, pev_req.esign_agreement_id)
         if agreement and agreement.status.value in ("completed", "voided"):
+            started_at = datetime.now(UTC)
             await pev_service.void_and_resend(
                 db=db,
                 pev_request=pev_req,
                 triggered_by_user_id=current_user.id,
             )
             await db.refresh(pev_req)
+            await _raise_if_delivery_failed(
+                pev_req, await _latest_email_attempt(db, pev_req.id, since=started_at)
+            )
             return await _enrich_pev_request(db, pev_req)
 
-    await pev_service.send_pev_email(
+    attempt = await pev_service.send_pev_email(
         db=db,
         pev_request=pev_req,
         method=PevAttemptMethod.manual,
         triggered_by_user_id=current_user.id,
     )
     await db.refresh(pev_req)
+    await _raise_if_delivery_failed(pev_req, attempt)
     return await _enrich_pev_request(db, pev_req)
 
 
@@ -991,12 +1040,21 @@ async def send_all_pev_requests(
             skipped += 1
             continue
         try:
-            await pev_service.send_pev_email(
+            attempt = await pev_service.send_pev_email(
                 db=db,
                 pev_request=pev_req,
                 method=PevAttemptMethod.manual,
                 triggered_by_user_id=current_user.id,
             )
+            # A refused address is recorded as a failed attempt, not raised,
+            # and used to be counted here as sent (B5-08).
+            if attempt is not None and not attempt.success:
+                errors.append(
+                    f"{pev_req.employer_name or 'Employer'} "
+                    f"({pev_req.employer_email}): "
+                    f"{attempt.error_message or 'email was not sent'}"
+                )
+                continue
             sent += 1
         except Exception as exc:
             error_msg = f"Failed for pev_request_id={pev_req.id}"
