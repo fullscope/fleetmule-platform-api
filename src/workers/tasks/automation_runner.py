@@ -1245,13 +1245,21 @@ async def _process_backfill_document(
 
         # A medical card the backfill just read gets its examiner checked
         # against the National Registry in the background. Own best-effort
-        # block; already inside a worker, so a plain ``.delay``.
+        # block; already inside a worker, so a plain ``.delay``. An already
+        # expired card (the repair pass re-reads cards up to two years old) is
+        # not worth a paid lookup.
         try:
             from src.services.examiner_verification import (
                 dispatch_examiner_verification,
             )
 
-            dispatch_examiner_verification(doc, source="backfill", off_request=False)
+            expiry = doc.expiry_date
+            if expiry is not None and expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=UTC)
+            if expiry is None or expiry >= datetime.now(UTC):
+                dispatch_examiner_verification(
+                    doc, source="backfill", off_request=False
+                )
         except Exception:
             logger.warning(
                 "examiner_verification_dispatch_failed",
