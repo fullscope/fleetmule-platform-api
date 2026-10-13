@@ -480,12 +480,53 @@ async def _applicants_uploads(db: AsyncSession, driver: Driver) -> list[EntityDo
     return [doc for doc in result.scalars().all() if _is_applicants_upload(doc)]
 
 
+def _arrived_for(request: DocumentRequest, uploads: list[EntityDocument]) -> set[str]:
+    """The filed document types ``request`` has received.
+
+    Only an upload made after the request counts toward it, and not one the
+    carrier has rejected: asking again for a CDL they turned down, or for a
+    medical card that has since expired, is asking for a new file. The one
+    rule behind both a request's status and what the upload page shows as
+    received, so the two cannot disagree.
+    """
+    asked_at = request.created_at.replace(tzinfo=None)
+    return {
+        doc.document_type
+        for doc in uploads
+        if doc.status != DocumentStatus.rejected
+        and doc.created_at.replace(tzinfo=None) >= asked_at
+    }
+
+
+def _received_document_types(
+    requests: list[DocumentRequest], uploads: list[EntityDocument]
+) -> list[str]:
+    """The requested types every request asking for them has received.
+
+    Named as the requests named them, in the order they were asked for.
+    """
+    arrived = {request.id: _arrived_for(request, uploads) for request in requests}
+    received: list[str] = []
+    for request in requests:
+        for document_type in request.document_types:
+            if not document_type or document_type in received:
+                continue
+            filed = _filed_document_type(document_type)
+            if all(
+                filed in arrived[other.id]
+                for other in requests
+                if document_type in other.document_types
+            ):
+                received.append(document_type)
+    return received
+
+
 async def _settle_document_requests(db: AsyncSession, driver: Driver) -> None:
     """Mark each request completed once everything it asked for has arrived.
 
     Nothing did this: a request stayed "sent" however many files the driver
-    uploaded. Only an upload made after the request counts toward it, and a
-    request whose upload the driver has since removed goes back to open.
+    uploaded. What counts as arrived is :func:`_arrived_for`, and a request
+    whose upload the driver has since removed goes back to open.
     """
     requests = await _live_document_requests(db, driver)
     if not requests:
@@ -493,15 +534,8 @@ async def _settle_document_requests(db: AsyncSession, driver: Driver) -> None:
     uploads = await _applicants_uploads(db, driver)
     now = datetime.now(UTC)
     for request in requests:
-        asked_at = request.created_at.replace(tzinfo=None)
-        arrived = {
-            doc.document_type
-            for doc in uploads
-            if doc.status != DocumentStatus.rejected
-            and doc.created_at.replace(tzinfo=None) >= asked_at
-        }
         wanted = {_filed_document_type(t) for t in request.document_types if t}
-        complete = bool(wanted) and wanted <= arrived
+        complete = bool(wanted) and wanted <= _arrived_for(request, uploads)
         if complete and request.status != DocumentRequestStatus.completed:
             request.status = DocumentRequestStatus.completed
             request.completed_at = now
@@ -4774,6 +4808,13 @@ async def get_document_request(
     Read by the upload page a document request links to. ``uploads_open`` is
     false when nothing is being asked for through this link — the page says
     so instead of offering an upload the API would refuse.
+
+    ``received_document_types`` is which of them have arrived, by the rule
+    that completes a request (:func:`_arrived_for`). The page reads it rather
+    than working it out from the list of uploads: that list also holds files
+    from before the request and ones the carrier rejected, and a page that
+    counted those told a driver asked for their CDL again that everything
+    had been received.
     """
     result = await db.exec(
         select(Driver)
@@ -4795,10 +4836,12 @@ async def get_document_request(
         for document_type in row.document_types:
             if document_type and document_type not in requested:
                 requested.append(document_type)
+    uploads = await _applicants_uploads(db, driver) if requests else []
     return {
         "driver_name": f"{driver.first_name} {driver.last_name}".strip(),
         "client_name": driver.client.name if driver.client else "",
         "requested_document_types": requested,
+        "received_document_types": _received_document_types(requests, uploads),
         "uploads_open": _documents_open(driver, requests),
     }
 
@@ -4831,6 +4874,9 @@ async def list_application_documents(
             "status": d.status,
             "created_at": d.created_at.isoformat(),
             "filename": d.files[0].filename if d.files else None,
+            # What DELETE below will accept: once someone has reviewed a
+            # file it is the carrier's record of what was sent.
+            "can_remove": d.status == DocumentStatus.pending_review,
         }
         for d in await _applicants_uploads(db, driver)
     ]

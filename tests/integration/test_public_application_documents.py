@@ -235,6 +235,7 @@ async def test_the_request_page_is_told_what_was_asked_for(
         "driver_name": "Ivy Applicant",
         "client_name": "Application Docs Co",
         "requested_document_types": ["medical_card", "w9", "cdl"],
+        "received_document_types": [],
         "uploads_open": True,
     }
 
@@ -366,3 +367,136 @@ async def test_a_document_type_wider_than_its_column_is_refused(
     response = await _upload(client, driver, "x" * 51)
 
     assert response.status_code == 422
+
+
+# ── What counts as received (review of ENG-1115) ─────────────────────────────
+
+
+async def _received(client: AsyncClient, driver: Driver) -> list[str]:
+    response = await client.get(f"{_url(driver)}/request")
+    assert response.status_code == 200, response.text
+    return response.json()["received_document_types"]
+
+
+async def _earlier_upload(
+    db: AsyncSession,
+    driver: Driver,
+    *,
+    document_type: str,
+    status: DocumentStatus,
+) -> EntityDocument:
+    """A file the driver sent before the request, since reviewed by a person."""
+    doc = await _document(
+        db, driver, status=status, uploaded_by_id=None, document_type=document_type
+    )
+    doc.reviewed_by_id = "5"
+    doc.created_at = datetime.now(UTC) - timedelta(days=30)
+    await doc.save(db)
+    return doc
+
+
+@pytest.mark.parametrize(
+    ("asked_for", "filed_as", "earlier_status"),
+    [
+        # The carrier rejected the CDL and asks for it again.
+        ("cdl", "CDL Front", DocumentStatus.rejected),
+        # A medical card accepted last year has expired.
+        ("medical_card", "Medical card", DocumentStatus.expired),
+        ("medical_card", "Medical card", DocumentStatus.valid),
+    ],
+)
+async def test_a_file_from_before_the_request_is_not_received(
+    client: AsyncClient,
+    db: AsyncSession,
+    asked_for: str,
+    filed_as: str,
+    earlier_status: DocumentStatus,
+):
+    """The page must not tell a driver asked again that everything is in."""
+    driver = await _driver(db, DriverStatus.active)
+    earlier = await _earlier_upload(
+        db, driver, document_type=filed_as, status=earlier_status
+    )
+    request = await _request(db, driver, [asked_for])
+
+    assert await _received(client, driver) == []
+    # It is still theirs, so still listed — as something they cannot remove.
+    listed = (await client.get(_url(driver))).json()
+    assert [(d["id"], d["document_type"], d["can_remove"]) for d in listed] == [
+        (earlier.id, asked_for, False)
+    ]
+
+    uploaded = await _upload(client, driver, asked_for)
+
+    assert uploaded.status_code == 201, uploaded.text
+    assert await _received(client, driver) == [asked_for]
+    await db.refresh(request)
+    assert request.status == DocumentRequestStatus.completed
+    listed = {d["id"]: d["can_remove"] for d in (await client.get(_url(driver))).json()}
+    assert listed == {earlier.id: False, uploaded.json()["id"]: True}
+
+
+async def test_an_upload_the_carrier_rejected_is_not_received(
+    client: AsyncClient, db: AsyncSession
+):
+    driver = await _driver(db, DriverStatus.screening)
+    request = await _request(db, driver, ["cdl"])
+    uploaded = await _upload(client, driver, "cdl")
+    assert await _received(client, driver) == ["cdl"]
+
+    doc = await db.get(EntityDocument, uploaded.json()["id"])
+    doc.status = DocumentStatus.rejected
+    doc.reviewed_by_id = "5"
+    await doc.save(db)
+
+    assert await _received(client, driver) == []
+    # The next upload settles the request against what now counts.
+    await _upload(client, driver, "w9")
+    await db.refresh(request)
+    assert request.status == DocumentRequestStatus.sent
+
+
+async def test_a_type_asked_for_twice_is_received_when_the_later_request_is(
+    client: AsyncClient, db: AsyncSession
+):
+    """What the page shows and what each request's status says agree."""
+    driver = await _driver(db, DriverStatus.active)
+    first = await _request(db, driver, ["cdl"])
+    first.created_at = datetime.now(UTC) - timedelta(days=5)
+    await first.save(db)
+    answered = await _document(
+        db,
+        driver,
+        status=DocumentStatus.pending_review,
+        uploaded_by_id=None,
+        document_type="CDL Front",
+    )
+    answered.created_at = datetime.now(UTC) - timedelta(days=4)
+    await answered.save(db)
+    second = await _request(db, driver, ["cdl", "w9"])
+
+    # In for the first request, not for the one that asked again.
+    assert await _received(client, driver) == []
+
+    await _upload(client, driver, "cdl")
+
+    assert await _received(client, driver) == ["cdl"]
+    await db.refresh(first)
+    await db.refresh(second)
+    assert first.status == DocumentRequestStatus.completed
+    assert second.status == DocumentRequestStatus.sent
+
+
+async def test_nothing_is_received_when_nothing_is_asked_for(
+    client: AsyncClient, db: AsyncSession
+):
+    driver = await _driver(db, DriverStatus.screening)
+    await _document(
+        db,
+        driver,
+        status=DocumentStatus.pending_review,
+        uploaded_by_id=None,
+        document_type="CDL Front",
+    )
+
+    assert await _received(client, driver) == []
