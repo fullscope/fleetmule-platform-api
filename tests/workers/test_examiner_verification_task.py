@@ -211,3 +211,49 @@ class TestRetries:
             task_module.verify_medical_card_examiner.run(1, 2, "upload")
 
         assert retried.call_args.kwargs["countdown"] == 300
+
+
+class TestComplianceRescan:
+    def _run_with(self, monkeypatch, result: dict):
+        def _fake(coro):
+            coro.close()
+            return result
+
+        monkeypatch.setattr(task_module, "run_async", _fake)
+        return task_module.verify_medical_card_examiner.run(1, 2, "upload")
+
+    def test_verified_triggers_exactly_one_rescan(self, monkeypatch, rescan):
+        self._run_with(monkeypatch, {"status": "verified", "outcome": "verified"})
+        rescan.assert_called_once_with(2)
+
+    @pytest.mark.parametrize("status", ["already_verified", "skipped", "missing"])
+    def test_other_results_do_not_rescan(self, monkeypatch, rescan, status):
+        self._run_with(monkeypatch, {"status": status})
+        rescan.assert_not_called()
+
+
+class TestAcrossDocuments:
+    async def test_rescanned_card_does_not_look_up_again(
+        self, db, admin_user, s3, lookups
+    ):
+        carrier, driver, card = await _setup(db, admin_user, "9530010", s3)
+        again = await _document(
+            db,
+            carrier,
+            driver,
+            s3,
+            extracted_data={"registry_number": NR, "exam_date": "2026-03-01"},
+        )
+
+        first = await task_module._verify(card.id, carrier.id, "upload")
+        second = await task_module._verify(again.id, carrier.id, "upload")
+
+        assert first["status"] == "verified"
+        assert second["status"] == "already_verified"
+        assert len(lookups) == 1
+        assert len(await _rows(db, carrier)) == 1
+        assert len(await _registry_docs(db, carrier)) == 1
+
+
+def test_retry_countdowns_stay_under_the_redis_visibility_timeout():
+    assert max(task_module.RETRY_COUNTDOWNS) < 3600

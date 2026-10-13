@@ -8,7 +8,7 @@ patched, so nothing reaches a broker or the registry.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -258,6 +258,21 @@ class TestBackfillHook:
 
         assert result["status"] == "success"
         delay.assert_called_once_with(doc.id, carrier.id, "backfill")
+
+    async def test_already_expired_card_is_not_queued(self, db, admin_user, s3, delay):
+        carrier, candidate = await _carrier_and_candidate(db, admin_user, "9540204")
+        doc = await _document(
+            db,
+            carrier,
+            candidate,
+            s3,
+            expiry_date=datetime(2020, 1, 1, tzinfo=UTC),
+        )
+
+        result = await self._run(db, carrier, doc, {"registry_number": NR})
+
+        assert result["status"] == "success"
+        delay.assert_not_called()
 
     async def test_cdl_and_numberless_cards_are_not_queued(
         self, db, admin_user, s3, delay
