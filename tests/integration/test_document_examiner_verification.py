@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
 
 import pytest
+import pytest_asyncio
 from fleetmule_core.integrations import nrcme
 from fleetmule_core.models.carrier import (
     Alert,
@@ -900,7 +901,7 @@ class TestFilingGuards:
         (new_file,) = await _files(db, second["generated_document_id"])
         assert new_file.s3_key != old_file.s3_key
         assert s3.objects[old_file.s3_key] is original
-        assert str(first["id"]) in new_file.filename
+        assert f"-{first['id']}-" in new_file.filename
 
 
 class TestAlertAndTask:
@@ -950,7 +951,7 @@ class TestAlertAndTask:
         assert alert.status == AlertStatus.resolved
         (task,) = await self._tasks(db, carrier)
         await db.refresh(task)
-        assert task.status != TaskStatus.todo
+        assert task.status == TaskStatus.done
 
     async def test_a_verified_first_check_raises_nothing(
         self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
@@ -959,3 +960,125 @@ class TestAlertAndTask:
         await client.post(_url(carrier, card), headers=_auth(admin_token))
         assert await self._alerts(db, carrier) == []
         assert await self._tasks(db, carrier) == []
+
+
+class TestAlertSyncFailure:
+    """The sync runs after the row and PDF are committed; its failure costs
+    neither, and the caller can still read the row."""
+
+    @pytest_asyncio.fixture(autouse=True)
+    async def _rollback_only_expires(self, db, monkeypatch):
+        """Stand in for a real rollback of just the failed sync.
+
+        The shared ``db`` fixture joins the test's outer transaction, so a real
+        ``rollback()`` would also wipe the test's setup and the "committed" row.
+        What matters here is its ORM effect: every loaded object is expired.
+        """
+
+        async def rollback():
+            db.expire_all()
+
+        monkeypatch.setattr(db, "rollback", rollback)
+
+    async def _alerts(self, db, carrier):
+        r = await db.exec(select(Alert).where(Alert.client_id == carrier.id))
+        return list(r.all())
+
+    async def test_a_copied_bad_check_raises_the_alert_on_the_new_card(
+        self, db, admin_user, s3, rescans, monkeypatch
+    ):
+        from fleetmule_core.services import compliance_service
+
+        monkeypatch.setattr(nrcme_service, "verify_examiner", _lookup_with("2"))
+        carrier, driver, card = await _setup(db, admin_user, "8470079", s3)
+        real_sync = compliance_service.sync_examiner_alert
+
+        async def broken(*_a, **_k):
+            raise RuntimeError("alert sync down")
+
+        # The first check stores its row but its alert sync fails: no alert yet.
+        monkeypatch.setattr(compliance_service, "sync_examiner_alert", broken)
+        await service.verify_document_examiner(
+            db, **_verify_kwargs(carrier, card, force=False)
+        )
+        await db.refresh(carrier)
+        await db.refresh(driver)
+        assert await self._alerts(db, carrier) == []
+        monkeypatch.setattr(compliance_service, "sync_examiner_alert", real_sync)
+
+        again = await _document(
+            db,
+            carrier,
+            driver,
+            s3,
+            extracted_data={"registry_number": NR, "exam_date": "2026-03-01"},
+        )
+        copy = await service.verify_document_examiner(
+            db, **_verify_kwargs(carrier, again, force=False)
+        )
+
+        await db.refresh(carrier)
+        assert copy.document_id == again.id
+        (alert,) = await self._alerts(db, carrier)
+        assert alert.category == "examiner:Medical Card"
+        assert alert.status == AlertStatus.active
+
+    async def test_a_failing_alert_sync_loses_neither_row_nor_pdf(
+        self,
+        client: AsyncClient,
+        db,
+        admin_user,
+        admin_token,
+        s3,
+        lookups,
+        rescans,
+        monkeypatch,
+    ):
+        from fleetmule_core.services import compliance_service
+
+        async def broken(*_a, **_k):
+            raise RuntimeError("alert sync down")
+
+        monkeypatch.setattr(compliance_service, "sync_examiner_alert", broken)
+        carrier, _, card = await _setup(db, admin_user, "8470080", s3)
+
+        r = await client.post(_url(carrier, card), headers=_auth(admin_token))
+
+        assert r.status_code == 200, r.text
+        assert r.json()["outcome"] == "verified"
+        await db.refresh(carrier)
+        assert len(await _rows(db, carrier)) == 1
+        (doc,) = await _registry_docs(db, carrier)
+        assert len(await _files(db, doc.id)) == 1
+
+    async def test_a_failing_alert_sync_on_a_copy_still_returns_the_row(
+        self, db, admin_user, s3, lookups, rescans, monkeypatch
+    ):
+        from fleetmule_core.services import compliance_service
+
+        carrier, driver, card = await _setup(db, admin_user, "8470081", s3)
+        await service.verify_document_examiner(
+            db, **_verify_kwargs(carrier, card, force=False)
+        )
+        again = await _document(
+            db,
+            carrier,
+            driver,
+            s3,
+            extracted_data={"registry_number": NR, "exam_date": "2026-03-01"},
+        )
+
+        async def broken(*_a, **_k):
+            raise RuntimeError("alert sync down")
+
+        monkeypatch.setattr(compliance_service, "sync_examiner_alert", broken)
+        copy = await service.verify_document_examiner(
+            db, **_verify_kwargs(carrier, again, force=False)
+        )
+
+        await db.refresh(again)
+        await db.refresh(carrier)
+        assert copy.document_id == again.id
+        assert copy.checked_at is not None
+        assert len(await _rows(db, carrier)) == 2
+        assert len(await _registry_docs(db, carrier)) == 1

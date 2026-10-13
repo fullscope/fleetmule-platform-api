@@ -106,8 +106,9 @@ async def _verify(document_id: int, client_id: int, source: str) -> dict:
             exam_date=store.extracted_exam_date(document),
         )
         # A check of the same number and date stored under another of the
-        # driver's cards is copied onto this one: no lookup, nothing new to
-        # tell the carrier, but the copy must be committed.
+        # driver's cards is copied onto this one: no lookup and no new PDF
+        # (the copy still syncs the examiner alert), and the status reported
+        # is ``already_verified``.
         reused = existing is not None or (
             await stored_driver_check(
                 db,
@@ -129,6 +130,8 @@ async def _verify(document_id: int, client_id: int, source: str) -> dict:
             )
         except (NrcmeInvalidRegistryNumberError, ExaminerVerificationNotApplicable):
             return {"status": "skipped"}
+        # The service already committed the row and PDF; this commits whatever
+        # the alert sync or a no-op path left pending.
         await db.commit()
         if reused:
             return {"status": "already_verified"}

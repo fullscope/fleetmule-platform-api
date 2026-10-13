@@ -11,6 +11,7 @@ from fnmatch import fnmatch
 from unittest.mock import MagicMock
 
 import pytest
+import pytest_asyncio
 from celery.exceptions import Retry
 from fleetmule_core.integrations import nrcme
 
@@ -221,6 +222,40 @@ class TestComplianceRescan:
     def test_other_results_do_not_rescan(self, monkeypatch, rescan, status):
         self._run_with(monkeypatch, {"status": status})
         rescan.assert_not_called()
+
+
+class TestAlertSyncFailure:
+    @pytest_asyncio.fixture(autouse=True)
+    async def _rollback_only_expires(self, db, monkeypatch):
+        """Stand in for a real rollback of just the failed sync.
+
+        The shared ``db`` fixture joins the test's outer transaction, so a real
+        ``rollback()`` would also wipe the test's setup and the "committed" row.
+        What matters here is its ORM effect: every loaded object is expired.
+        """
+
+        async def rollback():
+            db.expire_all()
+
+        monkeypatch.setattr(db, "rollback", rollback)
+
+    async def test_a_failing_alert_sync_still_verifies_and_files_the_pdf(
+        self, db, admin_user, s3, lookups, monkeypatch
+    ):
+        from fleetmule_core.services import compliance_service
+
+        async def broken(*_a, **_k):
+            raise RuntimeError("alert sync down")
+
+        monkeypatch.setattr(compliance_service, "sync_examiner_alert", broken)
+        carrier, _driver, card = await _setup(db, admin_user, "9530002", s3)
+
+        result = await task_module._verify(card.id, carrier.id, "upload")
+
+        assert result == {"status": "verified", "outcome": "verified"}
+        await db.refresh(carrier)
+        assert len(await _rows(db, carrier)) == 1
+        assert len(await _registry_docs(db, carrier)) == 1
 
 
 class TestAcrossDocuments:

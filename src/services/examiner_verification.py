@@ -10,13 +10,15 @@ combined verification PDF as the driver's "FMCSA National Registry" document.
 Registry failures (``NrcmeError``) propagate before anything is written, so a
 failed lookup is never recorded as "not found".
 
-Writes flush and never commit; the caller commits and then dispatches the
-compliance rescan.
+The row and its PDF are flushed, then committed together just before the
+driver's examiner alert is synced (see ``_after_persist``); the caller commits
+anything further and then dispatches the compliance rescan.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy as copy_module
 import uuid
 from datetime import UTC, date, datetime
 
@@ -246,13 +248,6 @@ async def _file_pdf(
     if existing is not None:
         from fleetmule_core.integrations.s3 import get_s3_service
 
-        taken = {f.filename for f in existing.files}
-        if filename in taken:
-            stem = filename.removesuffix(".pdf")
-            n = len(existing.files) + 1
-            while f"{stem}-{n}.pdf" in taken:
-                n += 1
-            filename = f"{stem}-{n}.pdf"
         s3_key = (
             f"clients/{client_id}/drivers/{driver.id}/"
             f"{FMCSA_NATIONAL_REGISTRY_DOC_TYPE}/{filename}"
@@ -320,7 +315,8 @@ async def _after_persist(
     alert path audits through ``audit_service.record``, which commits, and a
     commit inside ``begin_nested`` invalidates it. Committing first also means
     a failure here (logged, then rolled back) never costs the verification
-    that was just stored.
+    that was just stored. After a failed sync the session is rolled back and
+    ``row`` refreshed, so callers can still read it.
     """
     from fleetmule_core.services import compliance_service
 
@@ -344,6 +340,7 @@ async def _after_persist(
             exc_info=True,
         )
         await db.rollback()
+        await db.refresh(row)
 
 
 async def _build_and_file_pdf(
@@ -450,7 +447,6 @@ async def verify_document_examiner(
         source=source,
         checked_by_user_id=user.id if user else None,
     )
-    await _after_persist(db, row)
 
     # A stale lookup (a newer check already stored) leaves the row untouched:
     # nothing new to file.
@@ -480,6 +476,9 @@ async def verify_document_examiner(
             )
             await db.refresh(row)
     await db.flush()
+    # Last, so the row and its PDF are committed together and a failing alert
+    # sync can lose neither.
+    await _after_persist(db, row)
     return row
 
 
@@ -488,7 +487,7 @@ async def _copy_check(
     source_row: MedicalExaminerVerificationRecord,
     document: EntityDocument,
 ) -> MedicalExaminerVerificationRecord:
-    """The earlier check, as this document's own row (flushed, not committed)."""
+    """The earlier check as this document's own row, committed with the alert sync."""
     copy = MedicalExaminerVerificationRecord(
         client_id=source_row.client_id,
         document_id=document.id,
@@ -498,7 +497,7 @@ async def _copy_check(
         found=source_row.found,
         status=source_row.status,
         certified_on_date=source_row.certified_on_date,
-        examiner_snapshot=source_row.examiner_snapshot,
+        examiner_snapshot=copy_module.deepcopy(source_row.examiner_snapshot),
         checked_at=source_row.checked_at,
         checked_by_user_id=source_row.checked_by_user_id,
         source=source_row.source,
