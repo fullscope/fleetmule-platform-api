@@ -748,7 +748,7 @@ async def create_document(
             .where(EntityDocument.id == document.id)
             .options(selectinload(EntityDocument.files))
         )
-        return result.one()
+        return await _with_examiner_verification(db, result.one())
     except HTTPException:
         raise
     except DomainValidationError as exc:
@@ -1123,7 +1123,7 @@ async def add_document_label(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.patch(
@@ -1176,7 +1176,7 @@ async def update_document_label(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.delete(
@@ -1223,7 +1223,7 @@ async def delete_document_label(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.post(
@@ -1565,7 +1565,7 @@ async def correct_cdl_license_number(
         .options(selectinload(EntityDocument.files))
         .execution_options(populate_existing=True)
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.post(
@@ -1877,7 +1877,7 @@ async def link_document(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 def _validate_telegram_config(
