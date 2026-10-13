@@ -230,6 +230,10 @@ async def auto_match_drivers(
             get_samsara_service(),
             encryption_svc,
         )
+    # Both services flush and leave committing to the caller, and the request
+    # session never commits on its own: without this the mappings and the
+    # event back-fill the response just reported were rolled back on close.
+    await db.commit()
     logger.info(
         "driver_auto_match_triggered",
         integration_id=integration_id,

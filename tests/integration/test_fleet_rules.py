@@ -318,3 +318,31 @@ class TestSeatRules:
             )
         ).all()
         assert [r.status for r in rows] == [AssignmentStatus.ended]
+
+
+class TestAutoMatchCommits:
+    @pytest.mark.asyncio
+    async def test_auto_match_commits_what_it_reports(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="1700901")
+        integration = await _make_integration(db, carrier)
+        result = {"matched": 1, "unmatched": 0, "unmatched_names": []}
+
+        with (
+            patch("src.api.v1.endpoints.driver_mappings.safety_event_service") as svc,
+            patch(
+                "src.api.v1.endpoints.driver_mappings.get_samsara_service",
+                return_value=MagicMock(),
+            ),
+            patch.object(db, "commit", wraps=db.commit) as commit,
+        ):
+            svc.auto_match_drivers = AsyncMock(return_value=result)
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/"
+                f"{integration.id}/driver-mappings/auto-match",
+                headers=_auth(admin_token),
+            )
+
+        assert response.status_code == 200, response.text
+        assert commit.await_count >= 1
