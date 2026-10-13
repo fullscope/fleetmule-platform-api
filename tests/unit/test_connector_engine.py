@@ -463,3 +463,53 @@ class TestPkceAssumed:
         install_http(monkeypatch, handler)
         with pytest.raises(DiscoveryError, match="S256"):
             await discovery.discover(MCP, pkce_assumed=True)
+
+
+class TestUnavailableConnectors:
+    def test_slugs_come_from_settings_backed_env(self, monkeypatch):
+        from fleetmule_core.connectors.catalog import get_connector
+
+        from src.services.chat.web_surface import unavailable_connector_slugs
+
+        monkeypatch.delenv("APP_GOOGLE_MAPS_MCP_API_KEY", raising=False)
+        assert "google_maps" in unavailable_connector_slugs()
+
+        monkeypatch.setenv("APP_GOOGLE_MAPS_MCP_API_KEY", "k")
+        assert "google_maps" not in unavailable_connector_slugs()
+
+        # A preregistered vendor with its credentials set is available.
+        slack = get_connector("slack")
+        if not slack.coming_soon:
+            monkeypatch.setenv(slack.oauth.client_id_env, "id")
+            monkeypatch.setenv(slack.oauth.client_secret_env, "secret")
+            assert "slack" not in unavailable_connector_slugs()
+            monkeypatch.delenv(slack.oauth.client_id_env)
+            assert "slack" in unavailable_connector_slugs()
+
+    def test_coming_soon_is_unavailable(self):
+        from fleetmule_core.connectors.catalog import list_connectors
+
+        from src.services.chat.web_surface import unavailable_connector_slugs
+
+        unavailable = unavailable_connector_slugs()
+        for defn in list_connectors():
+            if defn.coming_soon:
+                assert defn.slug in unavailable
+
+    def test_attach_sets_a_frozenset_when_the_field_exists(self):
+        from types import SimpleNamespace
+
+        from src.services.chat.web_surface import attach_unavailable_connectors
+
+        deps = SimpleNamespace(unavailable_connectors=None)
+        assert attach_unavailable_connectors(deps) is True
+        assert isinstance(deps.unavailable_connectors, frozenset)
+
+    def test_attach_is_a_noop_on_an_older_agents_pin(self):
+        from types import SimpleNamespace
+
+        from src.services.chat.web_surface import attach_unavailable_connectors
+
+        deps = SimpleNamespace()
+        assert attach_unavailable_connectors(deps) is False
+        assert not hasattr(deps, "unavailable_connectors")

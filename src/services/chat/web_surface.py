@@ -50,6 +50,47 @@ def _metadata(deps: Any) -> dict[str, Any]:
     return metadata if isinstance(metadata, dict) else {}
 
 
+def unavailable_connector_slugs() -> frozenset[str] | None:
+    """Catalog slugs this deployment cannot connect right now.
+
+    Availability is computed from the Settings-backed env mapping (this API
+    reads ``.env`` through pydantic settings, not ``os.environ``). ``None``
+    when the pinned core has no connectors catalog.
+    """
+    try:
+        from fleetmule_core.connectors.catalog import (  # noqa: PLC0415
+            connector_availability,
+            list_connectors,
+        )
+        from fleetmule_core.connectors.types import (  # noqa: PLC0415
+            ConnectorAvailability,
+        )
+
+        from src.services.connectors.env import connector_env  # noqa: PLC0415
+    except ImportError:
+        return None
+    env = connector_env()
+    return frozenset(
+        d.slug
+        for d in list_connectors()
+        if connector_availability(d, env) != ConnectorAvailability.AVAILABLE
+    )
+
+
+def attach_unavailable_connectors(deps: Any) -> bool:
+    """Tell Molly which connectors are not set up (guarded for older agents)."""
+    if not hasattr(deps, "unavailable_connectors"):
+        return False
+    slugs = unavailable_connector_slugs()
+    if slugs is None:
+        return False
+    try:
+        deps.unavailable_connectors = slugs
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
 class WebSurface(BaseChatSurface):
     """See the module docstring."""
 
