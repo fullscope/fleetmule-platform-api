@@ -371,6 +371,8 @@ app.conf.include = [
     "src.workers.tasks.permit_automation",
     "src.workers.tasks.irp_extraction",
     "src.workers.tasks.cdl_extraction",
+    # National Registry check of a read medical card; default queue.
+    "src.workers.tasks.examiner_verification",
     "src.workers.tasks.permit_renewal",
     "src.workers.tasks.permit_sync",
     "src.workers.tasks.permit_poll",

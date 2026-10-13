@@ -7,7 +7,11 @@ with two additional surface areas that the new-UI Drivers table needs:
 1. **Medical card** — ``dot_medical_expiration`` (date, from the driver's
    uploaded **"Medical card"** ``EntityDocument`` ``expiry_date``) plus a
    derived ``medical_card_status``
-   (``"valid"`` / ``"expiring_soon"`` / ``"expired"`` / ``None``).
+   (``"valid"`` / ``"expiring_soon"`` / ``"expired"`` / ``None``), plus
+   ``medical_examiner_status`` — the ``outcome`` of the driver's latest
+   National Registry examiner verification (``"verified"`` / ``"not_found"`` /
+   ``"removed"`` / ``"not_certified_on_exam_date"``), ``None`` when the driver
+   has never been checked (or only on a since-rejected card).
 
 2. **Screening** — ``drug_test_status`` / ``clearinghouse_status`` /
    ``mvr_status`` already exist on the ``Driver`` model, so they are
@@ -32,6 +36,9 @@ from fleetmule_core.models.driver import (
     DriverType,
     DrugTestStatus,
     HiringSource,
+)
+from fleetmule_core.schemas.medical_examiner_verification import (
+    ExaminerVerificationOutcome,
 )
 from sqlmodel import SQLModel
 
@@ -61,6 +68,7 @@ class DriverListItemExtended(SQLModel):
     Extends ``fleetmule_core.schemas.driver.DriverListItem`` with:
     - ``dot_medical_expiration`` — from ``driver_applications``
     - ``medical_card_status``   — derived from expiry date
+    - ``medical_examiner_status`` — latest examiner-verification outcome
     - ``drug_test_status``      — from ``Driver``
     - ``clearinghouse_status``  — from ``Driver``
     - ``mvr_status``            — from ``Driver``
@@ -106,6 +114,7 @@ class DriverListItemExtended(SQLModel):
     # Medical — sourced from the driver's "Medical card" EntityDocument expiry_date
     dot_medical_expiration: date | None = None
     medical_card_status: MedicalCardStatus | None = None
+    medical_examiner_status: ExaminerVerificationOutcome | None = None
 
     # Screening — sourced directly from the Driver model
     drug_test_status: DrugTestStatus | None = None

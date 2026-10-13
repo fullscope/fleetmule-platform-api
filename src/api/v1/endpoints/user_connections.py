@@ -82,7 +82,7 @@ def _oauth_redirect(return_to: ReturnTo, query: str) -> RedirectResponse:
     existing behaviour, unchanged for every caller that never opts in.
     """
     base = get_settings().FRONTEND_BASE_URL
-    path = "/welcome" if return_to == "onboarding" else "/settings"
+    path = "/welcome" if return_to == "onboarding" else "/settings/connectors"
     return RedirectResponse(
         url=f"{base}{path}?{query}",
         status_code=status.HTTP_302_FOUND,
@@ -96,6 +96,12 @@ async def list_my_connections(
 ) -> list[UserConnectionRead]:
     """All external tool connections for the authenticated user."""
     connections = await user_connection_service.list_connections(db, current_user.id)
+    # Catalog connectors (Notion, ...) share the table but not this legacy,
+    # Google-only response shape; they are listed by /connectors/catalog.
+    google = {p.value for p in ConnectorProvider}
+    connections = [
+        c for c in connections if getattr(c.provider, "value", c.provider) in google
+    ]
     return [
         UserConnectionRead(
             provider=c.provider,
