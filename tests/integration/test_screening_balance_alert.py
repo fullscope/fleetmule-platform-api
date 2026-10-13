@@ -14,7 +14,7 @@ All external calls (FMCSA PSP, S3, email) are mocked.
 from __future__ import annotations
 
 from datetime import date
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.billing import LedgerEntryType
@@ -221,6 +221,51 @@ class TestNotifyOwnerEndpoint:
         assert call_kwargs["text"]
         assert "ran a screening that left your Fleetmule prepaid" in call_kwargs["text"]
         assert call_kwargs["unsubscribable"] is False
+
+    @pytest.mark.asyncio
+    async def test_a_deactivated_owner_is_not_added_back(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, test_user: User
+    ):
+        """ENG-1096: core leaves a deactivated owner out of the manager list;
+        the notify path must not put them back."""
+        carrier = await _make_carrier(db, admin_user, usdot="ALERT0006")
+        await assign_carrier_role(
+            db, test_user, carrier.id, "recruiter", actor=admin_user
+        )
+        member_token = create_access_token(subject=test_user.id)
+        await balance_service.debit(
+            db,
+            admin_user.id,
+            1000,
+            entry_type=LedgerEntryType.psp,
+            description="seed debit",
+            created_by=admin_user.id,
+        )
+        admin_user.is_active = False
+        await admin_user.save(db)
+
+        mock_email = MagicMock()
+        mock_email.get_inbox = MagicMock(return_value="notifications@fleetmule.com")
+        mock_email._send_email_raw = MagicMock(return_value=True)
+        with (
+            patch(
+                "src.services.billing_service.get_email_service",
+                return_value=mock_email,
+            ),
+            patch(
+                "src.services.billing_service.balance_service.billing_manager_users",
+                AsyncMock(return_value=[]),
+            ) as managers,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/billing/notify-owner",
+                headers={"Authorization": f"Bearer {member_token}"},
+            )
+
+        assert resp.status_code == 200
+        managers.assert_awaited_once_with(ANY, admin_user.id)
+        assert resp.json()["notified"] == 0
+        mock_email._send_email_raw.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_notify_owner_noop_when_balance_positive(

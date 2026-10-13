@@ -150,11 +150,11 @@ async def generate_and_deliver_receipt(db: AsyncSession, topup: Topup) -> None:
         topup
     )
 
-    # Email it to everyone who can manage the owner's billing — the owner plus
-    # any delegated manager (Admin + Billing Manager) — so whoever handles
+    # Email it to everyone who can manage the owner's billing — the owner, while
+    # active, plus any delegated manager (Admin + Billing Manager) — so whoever handles
     # payments gets the receipt. Raw bytes; providers handle encoding.
     recipients = await balance_service.billing_manager_users(db, user.id)
-    if all(r.id != user.id for r in recipients):
+    if user.is_active and all(r.id != user.id for r in recipients):
         recipients.append(user)
 
     email_service = get_email_service()
@@ -428,8 +428,8 @@ async def notify_billing_owner_low_balance(
 
     Triggered by a non-owner member via the post-screening "Notify owner" button.
     Resolves the billing owner via ``carriers.owner_id`` (RBV2.9 —
-    single-carrier-owner) and emails everyone who can add funds: the owner plus
-    any delegated manager (holding both the Admin and Billing Manager roles on
+    single-carrier-owner) and emails everyone who can add funds: the owner, while
+    active, plus any delegated manager (holding both the Admin and Billing Manager roles on
     one of the owner's carriers). A no-op (returns 0) if the carrier has no
     owner, or the owner's balance is not actually negative. Each send is
     throttled to once per recipient per day through a date-stamped idempotency
@@ -472,7 +472,7 @@ async def notify_billing_owner_low_balance(
     from_email = email_service.get_inbox("notifications")
 
     recipients = await balance_service.billing_manager_users(db, owner.id)
-    if all(r.id != owner.id for r in recipients):
+    if owner.is_active and all(r.id != owner.id for r in recipients):
         recipients.append(owner)
 
     notified = 0

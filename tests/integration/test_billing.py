@@ -3,7 +3,7 @@
 import re
 from datetime import UTC, datetime
 from io import BytesIO
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 import stripe
@@ -1436,3 +1436,47 @@ class TestReceiptEmailContent:
         assert call_kwargs["unsubscribable"] is False
         # The attachment path is untouched by the wrapper migration.
         assert call_kwargs["attachments"][0]["filename"] == "FM-RCPT-0001.pdf"
+
+    async def test_a_deactivated_payer_is_not_added_back(
+        self, db: AsyncSession, test_user
+    ):
+        """ENG-1096: core leaves a deactivated owner out of the manager list;
+        this caller must not put them back."""
+        from src.services import billing_service
+
+        test_user.is_active = False
+        await test_user.save(db)
+        topup = Topup(
+            user_id=test_user.id,
+            amount_cents=500,
+            status=TopupStatus.succeeded,
+            receipt_number="FM-RCPT-0002",
+        )
+        await topup.save(db)
+
+        mock_email = MagicMock()
+        mock_email.get_inbox = MagicMock(return_value="notifications@fleetmule.com")
+        mock_email._send_email_raw = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "src.services.billing_service.receipt_service.build_receipt_pdf",
+                return_value=b"%PDF-fake",
+            ),
+            patch(
+                "src.services.billing_service.get_s3_service",
+                return_value=MagicMock(upload_file=MagicMock(return_value=True)),
+            ),
+            patch(
+                "src.services.billing_service.get_email_service",
+                return_value=mock_email,
+            ),
+            patch(
+                "src.services.billing_service.balance_service.billing_manager_users",
+                AsyncMock(return_value=[]),
+            ) as managers,
+        ):
+            await billing_service.generate_and_deliver_receipt(db, topup)
+
+        managers.assert_awaited_once_with(ANY, test_user.id)
+        mock_email._send_email_raw.assert_not_called()
