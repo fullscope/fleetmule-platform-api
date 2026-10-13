@@ -2,10 +2,17 @@
 
 What the web channel supplies and nothing more: the response-style prompt, the
 page context, and the host actions a tool needs an *answer* from
-(attachment lookup, the Google connector token). Files arrive
+(attachment lookup, the Google connector token, the spreadsheet export). Files arrive
 as ``data-file-card`` events (no ``deliver_file``); the portal-login form is asked for by
 declaring ``CAP_CREDENTIAL_PROMPT`` (agents then emits a ``CredentialPromptEvent``,
 sent as a transient ``data-credential-prompt`` chunk and never persisted).
+
+``export_rows`` (Molly Query's spreadsheet, the same host action Telegram has) builds
+the XLSX, stores it under the carrier's prefix, signs a download link and keeps the
+file card on ``deps.metadata[EXPORT_CARDS_KEY]``. A host action has no run context to
+emit from, so ``TurnRecorder`` stores the card with the assistant row (the browser
+shows it on the refetch after the turn), and a tool that can ``emit_event`` may show
+it live too (the recorder keeps one card per link).
 
 One surface object serves every conversation: per-request state travels on the
 turn's ``PlatformDeps`` (``deps.user``, ``deps.client_id``, ``deps.metadata``).
@@ -13,12 +20,16 @@ turn's ``PlatformDeps`` (``deps.user``, ``deps.client_id``, ``deps.metadata``).
 
 from __future__ import annotations
 
+import asyncio
+import io
+import re
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import structlog
 from fleetmule_agents import CAP_CREDENTIAL_PROMPT, BaseChatSurface
 from fleetmule_core.db.session import AsyncSessionPool
+from fleetmule_core.integrations.s3 import get_s3_service
 
 from src.services.chat.attachments import ChatFileOffer, resolve_reference
 
@@ -43,11 +54,58 @@ Response style (web interface):
 
 #: ``deps.metadata`` keys the route sets for the surface.
 FILE_OFFERS_KEY = "web_chat_file_offers"
+#: ``deps.metadata`` key the surface fills: file cards (``{"filename", "mime",
+#: "signed_url"}``) for the spreadsheets built this turn.
+EXPORT_CARDS_KEY = "web_chat_export_file_cards"
+
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+#: Same ceiling as Telegram's export; checked before openpyxl allocates a cell.
+MAX_EXPORT_ROWS = 10_000
+#: Same size ceiling as a chat upload (25 MiB).
+MAX_EXPORT_BYTES = 25 * 1024 * 1024
+_EXPORT_URL_SECONDS = 3600
+
+# Excel runs a cell starting with one of these as a formula, so a driver named
+# ``=HYPERLINK(...)`` would execute. A leading apostrophe keeps it text.
+_FORMULA_LEADERS = frozenset("=+-@\t\r")
+_UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9._ -]+")
 
 
 def _metadata(deps: Any) -> dict[str, Any]:
     metadata = getattr(deps, "metadata", None)
     return metadata if isinstance(metadata, dict) else {}
+
+
+def _neutralize_formula(text: str) -> str:
+    return f"'{text}" if text[:1] in _FORMULA_LEADERS else text
+
+
+def build_xlsx(columns: list[str], rows: list[dict[str, Any]]) -> bytes:
+    """Rows as a workbook. Missing keys are empty cells, other types go through
+    ``str()``, and text that would run as a formula is neutralised."""
+    from openpyxl import Workbook  # noqa: PLC0415
+
+    def cell(row: dict[str, Any], col: str) -> Any:
+        val = row.get(col)
+        if val is None:
+            return ""
+        if isinstance(val, (int, float, bool)):
+            return val
+        return _neutralize_formula(val if isinstance(val, str) else str(val))
+
+    wb = Workbook()
+    ws = wb.active
+    ws.append([_neutralize_formula(str(c)) for c in columns])
+    for r in rows:
+        ws.append([cell(r, c) for c in columns])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _export_filename(name: str) -> str:
+    stem = _UNSAFE_NAME_CHARS.sub("_", name.strip()).strip(" .") or "export"
+    return stem if stem.lower().endswith(".xlsx") else f"{stem}.xlsx"
 
 
 class WebSurface(BaseChatSurface):
@@ -71,6 +129,68 @@ class WebSurface(BaseChatSurface):
         return await resolve_reference(
             ref, conversation_id=conversation_id, in_turn=offers
         )
+
+    async def export_rows(
+        self,
+        deps: Any,
+        filename: str,
+        columns: list[str],
+        rows: list[dict[str, Any]],
+    ) -> str:
+        """Build a spreadsheet from ``rows`` and hand it to the person.
+
+        Same contract as Telegram's: the ack starts ``Sent '`` when the file is
+        on its way (the model reads that as "it landed") and an ``[ERROR:...]``
+        sentinel otherwise. The file goes to S3 under the carrier's prefix and
+        its file card is left on ``deps.metadata[EXPORT_CARDS_KEY]``.
+        """
+        if not rows:
+            return "[ERROR:EXPORT_EMPTY] no rows to export."
+        if len(rows) > MAX_EXPORT_ROWS:
+            return (
+                f"[ERROR:EXPORT_TOO_LARGE] {len(rows)} rows exceeds the "
+                f"{MAX_EXPORT_ROWS}-row export cap. Narrow the filter and try again."
+            )
+        metadata = _metadata(deps)
+        client_id = getattr(deps, "client_id", None)
+        if client_id is None:
+            return "[ERROR:EXPORT_FAILED] no company is selected for this file."
+        name = _export_filename(filename)
+        content = await asyncio.to_thread(build_xlsx, columns, rows)
+        if len(content) > MAX_EXPORT_BYTES:
+            return (
+                f"[ERROR:EXPORT_TOO_LARGE] {len(content) // 1024 // 1024} MB exceeds "
+                f"the {MAX_EXPORT_BYTES // 1024 // 1024} MB file cap. "
+                "Narrow the filter and try again."
+            )
+        scope = str(metadata.get("conversation_id") or "export")
+        key = f"clients/{client_id}/chat-exports/{scope}/{uuid4().hex}/{name}"
+        url: str | None = None
+        try:
+            s3 = get_s3_service()
+            if await asyncio.to_thread(s3.upload_file, content, key, XLSX_MIME):
+                url = await asyncio.to_thread(
+                    s3.get_presigned_download_url,
+                    key,
+                    _EXPORT_URL_SECONDS,
+                    name,
+                    XLSX_MIME,
+                    "attachment",
+                )
+        except Exception:
+            logger.warning("web_export_rows.storage_failed", exc_info=True)
+        if not url:
+            return "[ERROR:EXPORT_FAILED] Could not store the file. Try again."
+        metadata.setdefault(EXPORT_CARDS_KEY, []).append(
+            {"filename": name, "mime": XLSX_MIME, "signed_url": url}
+        )
+        logger.info(
+            "web_export_rows.stored",
+            client_id=client_id,
+            row_count=len(rows),
+            size_bytes=len(content),
+        )
+        return f"Sent '{name}' ({len(rows)} rows) to the chat."
 
     async def connector_token(self, deps: Any, provider: str) -> str | None:
         """A short-lived Google access token for this user.
