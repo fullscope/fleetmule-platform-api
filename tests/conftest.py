@@ -16,9 +16,11 @@ import authlib.deprecate  # noqa: F401
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
+import faulthandler  # noqa: E402
 import importlib.util  # noqa: E402
 import inspect  # noqa: E402
 import os  # noqa: E402
+import sys  # noqa: E402
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
@@ -67,6 +69,14 @@ from src.db.models import (  # noqa: F401 — registers UC tables with SQLModel.
 )
 from src.main import app
 from src.settings import Settings, get_settings
+
+# A hung CI job is cancelled at its timeout and GitHub then returns no log for
+# it, so the cause is never visible. faulthandler's watchdog runs in a C thread
+# (it needs neither the GIL nor a live event loop), so it still fires when a
+# test, a lingering thread or interpreter shutdown is stuck: every thread's
+# stack goes to the job log well before the step's own timeout.
+if os.environ.get("GITHUB_ACTIONS") == "true":
+    faulthandler.dump_traceback_later(660, repeat=True, file=sys.__stderr__)
 
 #: Whether the pinned ``fleetmule-core`` carries Molly's service identity and the
 #: agent autonomy policy. ``users.is_service``, the identity service and the
@@ -389,6 +399,24 @@ def broker_dispatch_inline(monkeypatch):
             fn(*args, **kwargs)
 
     monkeypatch.setattr(broker_dispatch, "_executor", _InlineExecutor())
+
+
+@pytest.fixture(autouse=True)
+def broker_dispatch_noop(monkeypatch):
+    """Keep post-save dispatches off the broker unless a test opts in.
+
+    An unpatched ``.delay`` behind ``dispatch_off_request`` opens a real Redis
+    connection from a background thread, and the suite has no broker. Tests
+    that assert on the enqueue request ``broker_dispatch_inline`` (which
+    replaces this after it, as it is requested explicitly).
+    """
+    from src.utils import broker_dispatch
+
+    class _NoopExecutor:
+        def submit(self, fn, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(broker_dispatch, "_executor", _NoopExecutor())
 
 
 @pytest.fixture

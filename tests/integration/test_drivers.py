@@ -871,6 +871,7 @@ class TestDriversUpdateEndpoint:
         assert data["email"] == "updated@example.com"
         assert data["status"] == "inactive"
 
+    @pytest.mark.usefixtures("broker_dispatch_inline")
     @pytest.mark.asyncio
     async def test_update_compliance_field_dispatches_compliance_scan(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
@@ -920,6 +921,7 @@ class TestDriversUpdateEndpoint:
         mock_scan.delay.assert_called_once_with(test_client.id)
         mock_relink.delay.assert_not_called()
 
+    @pytest.mark.usefixtures("broker_dispatch_inline")
     @pytest.mark.asyncio
     async def test_update_cdl_field_dispatches_both_tasks(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
