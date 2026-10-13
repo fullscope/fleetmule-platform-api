@@ -89,6 +89,7 @@ from src.schemas.document import (
 from src.schemas.document_request import DocumentRequestCreate, DocumentRequestRead
 from src.services.compliance_rescan import dispatch_compliance_rescan
 from src.services.document_names import entity_names
+from src.services.examiner_verification import attach_examiner_verification
 from src.settings import get_settings
 from src.utils.filenames import (
     is_inline_unsafe,
@@ -208,6 +209,16 @@ async def _fetch_global_documents_for_entity(
         read_doc.global_source_entity_type = EntityType.carrier.value
         matches.append(read_doc)
     return matches
+
+
+async def _with_examiner_verification(
+    db: AsyncSession, document: EntityDocument
+) -> EntityDocumentRead:
+    """One document as a read, carrying its latest National Registry result."""
+    reads = await attach_examiner_verification(
+        db, client_id=document.client_id, documents=[document]
+    )
+    return reads[0]
 
 
 def _dispatch_cdl_extraction(document_id: int, client_id: int) -> None:
@@ -415,6 +426,9 @@ async def list_documents(
                 page.items = [*new_globals, *page.items]
                 page.total = (page.total or 0) + len(new_globals)
 
+    page.items = await attach_examiner_verification(
+        db, client_id=client.id, documents=list(page.items)
+    )
     return page
 
 
@@ -948,7 +962,7 @@ async def upload_document(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.post(
@@ -1023,7 +1037,7 @@ async def extract_document_data_endpoint(
         .where(EntityDocument.id == document_id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.post(
@@ -1376,7 +1390,7 @@ async def get_document(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.patch(
@@ -1426,7 +1440,7 @@ async def update_document(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 # Not an agent tool: on ``cdl_correction_router``, which ``api.py`` mounts
