@@ -26,7 +26,7 @@ from fleetmule_core.models.dispute import (
     DisputeStatus,
     Lawyer,
 )
-from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle
 from fleetmule_core.models.fmcsa import (
     FmcsaCrash,
     FmcsaDataType,
@@ -2046,6 +2046,49 @@ class TestLinkDriverToInspection:
         )
 
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("driver_status", "usdot"),
+        [
+            (DriverStatus.inactive, "7400006"),
+            (DriverStatus.terminated, "7400007"),
+            (DriverStatus.archived, "7400008"),
+        ],
+    )
+    async def test_link_former_driver_keeps_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        driver_status: DriverStatus,
+        usdot: str,
+    ):
+        """A former driver links as-is: no restore first, status untouched."""
+        carrier = await _make_client_with_dot(db, usdot=usdot)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(
+            db, carrier.id, report_number=f"RPT-LINK-{driver_status.value}"
+        )
+        driver = await _make_driver(
+            db,
+            carrier.id,
+            first_name="Former",
+            last_name="Driver",
+            status=driver_status,
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+            json={"driver_id": driver.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["driver_id"] == driver.id
+        await db.refresh(driver)
+        assert driver.status == driver_status
 
 
 # ---------------------------------------------------------------------------
