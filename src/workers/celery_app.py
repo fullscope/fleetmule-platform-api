@@ -255,6 +255,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.quest_sites.sync_quest_sites_full_monthly",
         "schedule": crontab(hour=4, minute=0, day_of_month=1),
     },
+    "sync-maintenance-alerts-daily": {
+        # Date-based PM schedules fall due and work orders age with nobody
+        # writing anything; every write already syncs its own carrier. 06:30
+        # UTC lands before the US working day starts on either coast.
+        "task": "src.workers.tasks.maintenance_alerts.sync_all_maintenance_alerts",
+        "schedule": crontab(hour=6, minute=30),
+    },
     "scan-chains-chase-daily": {
         # Winter-chain reminders. 15:00 UTC = 7:00 AM PST / 9:00 AM CST during
         # chain season (Nov-Mar), so the driver SMS lands in the working day
@@ -427,6 +434,8 @@ app.conf.include = [
     "src.workers.tasks.quest_sites",
     # Fleet — daily seasonal winter-chain chase (team summary + driver nudge)
     "src.workers.tasks.chains_chase",
+    # Fleet — daily maintenance-alert sync (date-based PM, aging work orders)
+    "src.workers.tasks.maintenance_alerts",
     # Fleet — read a driver's reply to an on-demand winter-chain question
     "src.workers.tasks.chains_outreach",
     # Prompt evolution — daily telemetry analysis + proposal drafting

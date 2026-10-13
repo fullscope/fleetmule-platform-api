@@ -111,3 +111,65 @@ class TestTypedPMSchedule:
             json={"service_name": "  ", "interval_days": 0},
         )
         assert response.status_code == 422
+
+
+@requires_a7_core
+class TestDateBasedPMAlerts:
+    @pytest.mark.asyncio
+    async def test_days_only_schedule_alerts_on_its_date(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle = await _carrier_with_unit(db, admin_user, "FR200001")
+        vehicle.odometer_miles = 400_000
+        await vehicle.save(db)
+        due = (datetime.now(UTC) - timedelta(days=12)).date()
+
+        created = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers=_auth(admin_token),
+            json={
+                "service_name": "Annual",
+                "interval_days": 365,
+                "next_due_date": due.isoformat(),
+            },
+        )
+        assert created.status_code == 200, created.text
+        assert created.json()["status"] == "overdue"
+
+        alerts = (
+            await client.get(
+                f"/api/v1/carriers/{tc.id}/maintenance-alerts",
+                headers=_auth(admin_token),
+            )
+        ).json()
+        assert len(alerts) == 1
+        assert alerts[0]["message"] == f"Was due {due.isoformat()} (12 days overdue)"
+
+    @pytest.mark.asyncio
+    async def test_deleting_the_schedule_removes_its_alert(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle = await _carrier_with_unit(db, admin_user, "FR200002")
+        vehicle.odometer_miles = 100_000
+        await vehicle.save(db)
+        pm = (
+            await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+                headers=_auth(admin_token),
+                json={"service_name": "Oil", "next_due_miles": 99_000},
+            )
+        ).json()
+
+        deleted = await client.delete(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules/{pm['id']}",
+            headers=_auth(admin_token),
+        )
+
+        assert deleted.status_code == 204
+        alerts = (
+            await client.get(
+                f"/api/v1/carriers/{tc.id}/maintenance-alerts",
+                headers=_auth(admin_token),
+            )
+        ).json()
+        assert alerts == []

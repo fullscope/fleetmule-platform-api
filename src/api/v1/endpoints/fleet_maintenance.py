@@ -70,6 +70,14 @@ from src.schemas.fleet_maintenance import (
 logger = structlog.get_logger()
 
 # Routes nested under /carriers/{client_id}/vehicles
+#: Whether the pinned fleetmule-core keeps maintenance alerts in step with the
+#: writes that move them (``fleet_service.sync_maintenance_alerts``, A7). At a
+#: pin that predates it the two deletes below behave as they did — the alert of
+#: a deleted schedule or work order is left for the next recompute — rather than
+#: answering 500. Delete this, its two uses and ``requires_a7_core`` in
+#: ``tests/conftest.py`` in the commit that moves the pin past that release.
+MAINTENANCE_ALERT_SYNC_IN_CORE = hasattr(fleet_service, "sync_maintenance_alerts")
+
 vehicle_router = APIRouter()
 
 # Routes nested under /carriers/{client_id}
@@ -416,14 +424,20 @@ async def delete_pm_schedule(
     schedule: PMScheduleDep,
     db: AsyncSessionDep,
 ):
+    schedule_id, client_id = schedule.id, schedule.client_id
     try:
         await db.delete(schedule)
+        await db.flush()
+        # Its alerts go with it; the FK only nulls their schedule id.
+        if MAINTENANCE_ALERT_SYNC_IN_CORE:
+            await fleet_service.sync_maintenance_alerts(db, client_id=client_id)
         await db.commit()
     except HTTPException:
         raise
     except Exception as exc:
+        await db.rollback()
         logger.exception(
-            "delete_pm_schedule_failed", schedule_id=schedule.id, error=str(exc)
+            "delete_pm_schedule_failed", schedule_id=schedule_id, error=str(exc)
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
