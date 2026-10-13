@@ -1,9 +1,8 @@
 # Molly connectors directory
 
 Connectors let Molly read from a user's own tools (Google Workspace, Notion,
-Stripe, ...) and from platform services. Everything is **read-only**: scopes
-are requested read-only where the vendor allows it, and tools are filtered by
-`fleetmule_core.connectors.policy.is_read_only_tool` on the agents side.
+Stripe, ...) and from platform services. Molly gets all tools of a connected
+connector.
 
 The catalog (what exists, auth kind, MCP URL) lives in
 `fleetmule-core/src/fleetmule_core/connectors/`. This repo holds the engine
@@ -34,9 +33,8 @@ in `src/services/connectors/` and the HTTP surface in
    `mcp_oauth_clients`. Re-registered if the redirect URI changes or the
    server answers `invalid_client`.
 4. Authorize URL with PKCE S256 and `resource` (RFC 8707). Scopes: the catalog
-   entry's `scopes`, else the scope named in the server's 401 challenge, else
-   none (server default). We deliberately never request the server's whole
-   `scopes_supported`, which would include write/admin scopes.
+   entry's `scopes`; with none, no `scope` parameter is sent and the server's
+   default grant applies. `offline_access` is added when the server lists it.
 5. State is a signed JWT (10 min) carrying user, slug, return target, nonce
    and the **Fernet-encrypted PKCE verifier**: stateless and multi-worker safe.
 6. `GET /api/v1/connectors/{slug}/callback` exchanges the code, stores tokens
@@ -74,16 +72,12 @@ per-product `/api/v1/connections/{google-slug}/callback` URIs.
 ## Wave B: preregistered vendor apps
 
 These stay "not configured" / "coming soon" until the env vars are set. Create
-an OAuth app at the vendor, register the redirect URI above, request only
-read scopes, then set:
+an OAuth app at the vendor, register the redirect URI above, then set:
 
 | Connector | Redirect URI slug | Env |
 |---|---|---|
 | Slack | `slack` | `APP_SLACK_OAUTH_CLIENT_ID`, `APP_SLACK_OAUTH_CLIENT_SECRET` |
-| Atlassian (Jira + Confluence) | `atlassian` | `APP_ATLASSIAN_OAUTH_CLIENT_ID`, `APP_ATLASSIAN_OAUTH_CLIENT_SECRET` |
 | Box | `box` | `APP_BOX_OAUTH_CLIENT_ID`, `APP_BOX_OAUTH_CLIENT_SECRET` |
-| ClickUp | `clickup` | `APP_CLICKUP_OAUTH_CLIENT_ID`, `APP_CLICKUP_OAUTH_CLIENT_SECRET` |
-| Close CRM | `close` | `APP_CLOSE_OAUTH_CLIENT_ID`, `APP_CLOSE_OAUTH_CLIENT_SECRET` |
 
 Platform key: `APP_GOOGLE_MAPS_MCP_API_KEY` (Google Maps Platform key with the
 Maps Grounding Lite API enabled). Empty = the Google Maps connector reads

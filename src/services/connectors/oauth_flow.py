@@ -152,11 +152,7 @@ def _secret_of(row: Any) -> str | None:
 
 
 def _client_from_registration(row: Any, defn: ConnectorDefinition) -> OAuthClient:
-    metadata = getattr(row, "metadata_", None) or getattr(row, "metadata", None) or {}
-    challenge_scope = (
-        metadata.get("challenge_scope") if isinstance(metadata, dict) else None
-    )
-    scopes = defn.scopes or (tuple(challenge_scope.split()) if challenge_scope else ())
+    scopes = defn.scopes
     return OAuthClient(
         client_id=row.client_id,
         client_secret=_secret_of(row),
@@ -219,9 +215,8 @@ async def resolve_client(
 
 def _scope_param(client: OAuthClient) -> str | None:
     scopes = list(client.scopes)
-    # Only ask for explicit scopes (catalog / server challenge). Requesting all
-    # ``scopes_supported`` would include write and admin scopes, which this
-    # read-only product must never request.
+    # Catalog scopes only; with none, no scope parameter is sent and the
+    # server's default grant applies.
     if scopes and "offline_access" in client.scopes_supported:
         if "offline_access" not in scopes:
             scopes.append("offline_access")

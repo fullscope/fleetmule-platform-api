@@ -117,7 +117,6 @@ class TestCatalogEndpoint:
         by_slug = {c["slug"]: c for c in body["connectors"]}
         notion = by_slug["notion"]
         assert notion["auth_kind"] == "mcp_oauth"
-        assert notion["read_only"] is True
         assert notion["molly_hint"]
         assert notion["connection"]["status"] == "not_connected"
         assert notion["carrier_integration"] is None

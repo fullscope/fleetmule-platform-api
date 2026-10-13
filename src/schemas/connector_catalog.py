@@ -51,7 +51,6 @@ class ConnectorCard(SQLModel):
     vendor_domain: str
     auth_kind: AuthKindLiteral
     availability: AvailabilityLiteral
-    read_only: Literal[True] = True
     docs_url: str | None = None
     api_key_label: str | None = None
     api_key_help_url: str | None = None

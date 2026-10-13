@@ -1,7 +1,6 @@
 """Generic connector engine for the Molly connectors directory.
 
-The catalog itself (what connectors exist, their auth kind, MCP url, read-only
-policy) lives in ``fleetmule_core.connectors``. This package is the API-side
+The catalog itself (what connectors exist, their auth kind, MCP url) lives in ``fleetmule_core.connectors``. This package is the API-side
 machinery that turns a catalog entry into working credentials:
 
 - ``discovery``     RFC 9728 / RFC 8414 / OIDC metadata discovery for MCP servers.

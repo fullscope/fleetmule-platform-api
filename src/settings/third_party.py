@@ -445,14 +445,8 @@ class ThirdPartySettings(BaseSettings):
     # catalog's ``OAuthVendorConfig`` points at (``APP_<VENDOR>_OAUTH_*``).
     SLACK_OAUTH_CLIENT_ID: str = ""
     SLACK_OAUTH_CLIENT_SECRET: SecretStr = SecretStr("")
-    ATLASSIAN_OAUTH_CLIENT_ID: str = ""
-    ATLASSIAN_OAUTH_CLIENT_SECRET: SecretStr = SecretStr("")
     BOX_OAUTH_CLIENT_ID: str = ""
     BOX_OAUTH_CLIENT_SECRET: SecretStr = SecretStr("")
-    CLICKUP_OAUTH_CLIENT_ID: str = ""
-    CLICKUP_OAUTH_CLIENT_SECRET: SecretStr = SecretStr("")
-    CLOSE_OAUTH_CLIENT_ID: str = ""
-    CLOSE_OAUTH_CLIENT_SECRET: SecretStr = SecretStr("")
 
     # Email — global default inboxes (provider-agnostic fallbacks)
     email_default_provider: Literal["resend", "agentmail"] = "agentmail"
