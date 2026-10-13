@@ -1263,7 +1263,10 @@ async def _process_backfill_document(
             if expiry is not None and expiry.tzinfo is None:
                 expiry = expiry.replace(tzinfo=UTC)
             # By calendar day: a card expiring today is still valid.
-            if expiry is None or expiry.date() >= datetime.now(UTC).date():
+            if (
+                expiry is None
+                or expiry.astimezone(UTC).date() >= datetime.now(UTC).date()
+            ):
                 dispatch_examiner_verification(
                     doc, source="backfill", off_request=False
                 )
