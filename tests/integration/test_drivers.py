@@ -2451,7 +2451,9 @@ class TestGetDriverActivitiesGate:
         member = await _make_carrier_member(
             db, admin_user, carrier, f"act-{role}@example.com", role=role
         )
-        token = create_access_token(subject=member.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=member.id, expires_delta=timedelta(hours=1)
+        )
 
         resp = await client.get(
             f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",

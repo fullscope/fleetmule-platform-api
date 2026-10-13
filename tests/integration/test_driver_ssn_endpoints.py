@@ -90,7 +90,9 @@ async def _driver_ops_headers(
         role_name="driver_ops",
         actor=super_admin_user,
     )
-    return {"Authorization": f"Bearer {create_access_token(subject=operator.id)}"}
+    return {
+        "Authorization": f"Bearer {create_access_token(token_version=0, subject=operator.id)}"
+    }
 
 
 class TestDriverSsnEntry:

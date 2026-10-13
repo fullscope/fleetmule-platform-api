@@ -376,7 +376,9 @@ class TestCorrectCdlLicenseNumberAccess:
             role_name="viewer",
             actor=admin_user,
         )
-        token = create_access_token(subject=viewer.id, expires_delta=timedelta(hours=1))
+        token = create_access_token(
+            token_version=0, subject=viewer.id, expires_delta=timedelta(hours=1)
+        )
         stub = core_stub()
 
         resp = await client.patch(

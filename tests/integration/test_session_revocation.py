@@ -25,8 +25,6 @@ from src.settings import get_settings
 from src.settings.security import SecuritySettings
 from tests.conftest import requires_session_revocation_core
 
-pytestmark = pytest.mark.asyncio
-
 PASSWORD = "Test-passw0rd"
 NEW_PASSWORD = "N3w-passw0rd!"
 

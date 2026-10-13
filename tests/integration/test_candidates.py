@@ -3097,7 +3097,9 @@ def _bearer_for(user: User) -> dict[str, str]:
 
     from src.core.security import create_access_token
 
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    token = create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+    )
     return {"Authorization": f"Bearer {token}"}
 
 

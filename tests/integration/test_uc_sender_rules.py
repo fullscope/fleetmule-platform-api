@@ -69,7 +69,9 @@ async def _user_with_role(
         UserCarrierRole(user_id=user.id, carrier_id=carrier.id, carrier_role_id=role.id)
     )
     await db.commit()
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    token = create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+    )
     return user, {"Authorization": f"Bearer {token}"}
 
 
