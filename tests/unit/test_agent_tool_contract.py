@@ -198,6 +198,9 @@ class TestAgentToolContract:
             "safety",
             "settings",
             "inbox",
+            # Molly Query: hand-written in fleetmule-agents, skipped by the
+            # Tier-2 generator; present on the manifest for the agent tool.
+            "query",
             # Personal, per-user notification settings. Deliberately its own
             # domain rather than "settings": the orchestrator refuses it in
             # group conversations, and that gate is per-delegation, so the

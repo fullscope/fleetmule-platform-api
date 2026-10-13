@@ -540,6 +540,19 @@ boundary. It has its own router rather than living on `usage`, because
 role; it is gated on `fleet.view` and `drivers.read` and tagged `agent:fleet`
 and `agent:driver_ops`.
 
+Live fleet telematics (`endpoints/telematics.py`, `/carriers/{client_id}/telematics/*`:
+`vehicles/locations`, `hos/clocks`, `hos/logs`, `dvirs`, `fault-codes`,
+`assets/search`) are read-only GETs over `fleetmule_core.services.telematics_service`,
+gated on `safety.view` and tagged `agent:safety` + `agent:fleet`. A carrier with no
+Samsara/Motive integration gets 200 with `connected_providers: []` and a `hint`; a
+provider that cannot be read (token missing a scope, outage) is a `warnings` entry
+and `hint`, never a 500, and the other providers' rows still come back. `raw`
+vendor payloads are never exposed on the agent surface (the Samsara driver roster
+carries licence numbers). Locations and clocks are cached ~45 s per integration in
+the core service. The router is mounted only when the pin carries the service
+(`_TELEMATICS_IN_CORE` in `api.py`), so its tools stay out of the committed manifest
+until the pin bump; the tests `importorskip` the service.
+
 Pre-qualification questions (`/carriers/{client_id}/lead-prequal`) are
 untagged: the wording every applicant is asked is a recruiter's call, and Molly
 reads the answers on the candidate reads. `POST /public/apply/start` announces
