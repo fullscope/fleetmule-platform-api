@@ -2068,3 +2068,103 @@ class TestPevEmployerPhoneField:
         assert resp.status_code == 200
         data = resp.json()
         assert data["employer_phone"] == "555-111-2222"
+
+
+# ---------------------------------------------------------------------------
+# TestPevSigningLinkVisibility
+# ---------------------------------------------------------------------------
+
+
+class TestPevSigningLinkVisibility:
+    """The employer's signing link is a credential, not a read-only field.
+
+    Whoever holds it can open the form and submit the verification as the
+    employer, so the ``hiring.view`` reads return it only to a caller who also
+    holds ``hiring.manage`` (B5-17).
+    """
+
+    async def _pev_with_live_link(
+        self, db: AsyncSession, owner: User
+    ) -> tuple[Client, Driver, PevRequest]:
+        carrier = await _make_carrier(db, owner, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        template = await _make_pev_esign_template(db)
+        agreement = await _make_esign_agreement(db, carrier.id, driver.id, template.id)
+        await _make_esign_signer(
+            db, agreement.id, name="Old Trucking Co", email="hr@oldtrucking.example.com"
+        )
+        pev = PevRequest(
+            driver_id=driver.id,
+            client_id=carrier.id,
+            employment_history_id=entry.id,
+            employer_name="Old Trucking Co",
+            employer_email="hr@oldtrucking.example.com",
+            status=PevRequestStatus.sent,
+            esign_agreement_id=agreement.id,
+        )
+        await pev.save(db)
+        await db.flush()
+        db.expunge(agreement)
+        return carrier, driver, pev
+
+    async def _as_viewer(self, db: AsyncSession, user: User, carrier: Client) -> None:
+        from fleetmule_core.models.carrier_role import CarrierRole
+        from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+        role = (
+            await db.exec(
+                select(CarrierRole).where(
+                    CarrierRole.name == "viewer", CarrierRole.carrier_id.is_(None)
+                )
+            )
+        ).first()
+        assert role is not None, "built-in viewer role not seeded"
+        await UserCarrierRole(
+            user_id=user.id, carrier_id=carrier.id, carrier_role_id=role.id
+        ).save(db)
+
+    @pytest.mark.asyncio
+    async def test_a_manager_still_gets_the_link(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier, driver, pev = await self._pev_with_live_link(db, admin_user)
+        base = f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        listed = await client.get(f"{base}/", headers=headers)
+        detail = await client.get(f"{base}/{pev.id}", headers=headers)
+
+        assert listed.status_code == 200
+        assert listed.json()[0]["esign_signing_url"]
+        assert detail.status_code == 200
+        assert detail.json()["esign_signing_url"]
+
+    @pytest.mark.asyncio
+    async def test_a_viewer_reads_the_pev_without_the_link(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        test_user: User,
+        test_token: str,
+    ):
+        carrier, driver, pev = await self._pev_with_live_link(db, admin_user)
+        await self._as_viewer(db, test_user, carrier)
+        base = f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev"
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        listed = await client.get(f"{base}/", headers=headers)
+        detail = await client.get(f"{base}/{pev.id}", headers=headers)
+
+        assert listed.status_code == 200
+        (row,) = listed.json()
+        assert row["id"] == pev.id
+        assert row["esign_agreement_status"] == "pending"
+        assert row["esign_signing_url"] is None
+        assert detail.status_code == 200
+        assert detail.json()["esign_signing_url"] is None
