@@ -837,10 +837,11 @@ class TestDriverListExaminerStatus:
         await _give_access(db, admin_user, carrier)
         driver = await _make_active_driver(db, carrier, suffix="n1")
         now = datetime.now(UTC)
+        # Newer check inserted first: a higher id must not mask a checked_at bug.
+        await _verification(db, carrier, driver, checked_at=now)
         await _verification(
             db, carrier, driver, status="removed", checked_at=now - timedelta(days=2)
         )
-        await _verification(db, carrier, driver, checked_at=now)
 
         items = await _list_by_id(client, carrier, admin_token)
         assert items[driver.id]["medical_examiner_status"] == "verified"
@@ -885,9 +886,14 @@ class TestDriverListExaminerStatus:
         # A row stamped with the other carrier's id is no evidence for this
         # carrier's list, even if it names this carrier's driver.
         await _verification(db, other, driver, status="removed")
+        # A sibling driver of the same carrier proves the lookup does surface
+        # this carrier's own checks, so the None above is not vacuous.
+        sibling = await _make_active_driver(db, mine, suffix="t3")
+        await _verification(db, mine, sibling, status="removed")
 
         items = await _list_by_id(client, mine, admin_token)
         assert items[driver.id]["medical_examiner_status"] is None
+        assert items[sibling.id]["medical_examiner_status"] == "removed"
 
     async def test_statement_count_is_constant_across_page_size(
         self,
@@ -925,4 +931,5 @@ class TestDriverListExaminerStatus:
 
         statements = await _list_statements(db, client, carrier, admin_token)
 
+        assert any("drivers" in s for s in statements)
         assert not any("medical_examiner_verifications" in s for s in statements)
