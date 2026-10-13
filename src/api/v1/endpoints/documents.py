@@ -244,6 +244,29 @@ def _dispatch_cdl_extraction(document_id: int, client_id: int) -> None:
         )
 
 
+async def _dispatch_examiner_verification(
+    db: AsyncSession, document: EntityDocument, *, source: str
+) -> None:
+    """Queue the National Registry check of a medical card just read.
+
+    Best-effort: never fails the request. The document is refreshed first
+    because extraction writes ``extracted_data`` through its own load of the row.
+    """
+    try:
+        from src.services.examiner_verification import (
+            dispatch_examiner_verification,
+        )
+
+        await db.refresh(document)
+        dispatch_examiner_verification(document, source=source, off_request=True)
+    except Exception:
+        logger.warning(
+            "examiner_verification_dispatch_failed",
+            document_id=getattr(document, "id", None),
+            exc_info=True,
+        )
+
+
 async def _resolve_entity_display_name(
     db: AsyncSession,
     entity_type: str,
@@ -927,6 +950,8 @@ async def upload_document(
             structlog.get_logger(__name__).warning(
                 "auto_extraction_failed", document_id=document.id, error=str(exc)
             )
+        else:
+            await _dispatch_examiner_verification(db, document, source="upload")
     elif is_cdl_slot(document_type):
         # An MVR or PSP order is checked against the number read off the CDL
         # on file, so a CDL is read now rather than whenever the backfill
@@ -1037,7 +1062,11 @@ async def extract_document_data_endpoint(
         .where(EntityDocument.id == document_id)
         .options(selectinload(EntityDocument.files))
     )
-    return await _with_examiner_verification(db, result.one())
+    reloaded = result.one()
+    # A medical card that now carries a registry number is verified in the
+    # background (best-effort; the Celery task is idempotent per triple).
+    await _dispatch_examiner_verification(db, reloaded, source="upload")
+    return await _with_examiner_verification(db, reloaded)
 
 
 @router.post(
