@@ -4093,6 +4093,12 @@ async def sign_esign_document(
             pev_req = pev_result.first()
             if pev_req and signed_pdf_bytes:
                 employer_name = pev_req.employer_name or "employer"
+                # The S3 key is built from this filename, so it must name the
+                # signed agreement: two PEVs to one employer name (a driver who
+                # worked there twice), or a re-sent form, otherwise land on one
+                # key and the later PDF overwrites the earlier signed one
+                # under every document that points at it (B5-14).
+                safe_employer = employer_name.replace(" ", "_")
                 async with db.begin_nested():
                     await upload_system_document(
                         db,
@@ -4101,7 +4107,7 @@ async def sign_esign_document(
                         entity_id=pev_req.driver_id,
                         document_type="Pre-employment verification",
                         pdf_bytes=signed_pdf_bytes,
-                        filename=f"PEV_{employer_name.replace(' ', '_')}.pdf",
+                        filename=f"PEV_{safe_employer}_{agreement.id}.pdf",
                         notes=f"Auto-generated PEV from {employer_name}",
                         commit=False,
                     )
