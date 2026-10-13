@@ -84,6 +84,7 @@ def _card(
         slug=defn.slug,
         name=defn.name,
         description=defn.description,
+        molly_hint=defn.molly_hint,
         category=_value(defn.category),
         logo=defn.logo,
         vendor_domain=defn.vendor_domain,

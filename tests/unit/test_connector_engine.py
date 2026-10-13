@@ -224,22 +224,14 @@ class TestTokenCacheFallback:
         assert await token_cache.get(1, "notion") is None
 
 
-class TestWebSurfaceGuard:
-    def test_attach_is_noop_when_deps_lack_the_field(self):
+class TestWebSurfaceHeaders:
+    async def test_no_user_returns_none(self):
         from types import SimpleNamespace
 
-        from src.services.chat.web_surface import attach_connector_headers
+        from src.services.chat.web_surface import WebSurface
 
-        deps = SimpleNamespace(user=SimpleNamespace(id=1))
-        assert attach_connector_headers(deps) is False
-
-    def test_attach_sets_provider_when_field_exists(self):
-        from types import SimpleNamespace
-
-        from src.services.chat.web_surface import attach_connector_headers
-
-        deps = SimpleNamespace(
-            user=SimpleNamespace(id=1), connector_headers_for_slug=None
+        surface = WebSurface()
+        assert (
+            await surface.connector_headers_for_slug(SimpleNamespace(user=None), "x")
+            is None
         )
-        assert attach_connector_headers(deps) is True
-        assert callable(deps.connector_headers_for_slug)

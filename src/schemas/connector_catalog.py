@@ -45,6 +45,7 @@ class ConnectorCard(SQLModel):
     slug: str
     name: str
     description: str
+    molly_hint: str = ""
     category: str
     logo: str
     vendor_domain: str

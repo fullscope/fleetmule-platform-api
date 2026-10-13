@@ -118,6 +118,7 @@ class TestCatalogEndpoint:
         notion = by_slug["notion"]
         assert notion["auth_kind"] == "mcp_oauth"
         assert notion["read_only"] is True
+        assert notion["molly_hint"]
         assert notion["connection"]["status"] == "not_connected"
         assert notion["carrier_integration"] is None
         assert by_slug["google_maps"]["connection"]["status"] == "built_in"
