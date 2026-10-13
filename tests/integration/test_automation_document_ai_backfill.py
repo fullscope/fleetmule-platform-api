@@ -662,6 +662,69 @@ class TestDocumentAiBackfillRepairCreditLimit:
         assert result["output_data"]["credit_blocked"] == 2
 
 
+class TestDocumentAiBackfillTimeBudget:
+    async def test_spent_budget_defers_the_rest_to_the_next_run(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """Once the run's time budget is spent no new document is started:
+        the backfill must not hold a shared worker slot for half an hour."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9991015")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        await _make_document(db, carrier.id, entity_id=1)
+        await _make_document(db, carrier.id, entity_id=2)
+
+        extract = AsyncMock(side_effect=_ok_extract())
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.BACKFILL_TIME_BUDGET_SECONDS", 0
+            ),
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=extract,
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["scanned"] == 2
+        assert result["output_data"]["extracted"] == 0
+        assert result["output_data"]["deferred"] == 2
+        assert extract.await_count == 0
+        assert "Deferred to next run: 2" in result["output_text"]
+
+    async def test_budget_not_spent_processes_the_batch(
+        self, sqlmodel_db: AsyncSession
+    ):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9991016")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        await _make_document(db, carrier.id, entity_id=1)
+        await _make_document(db, carrier.id, entity_id=2)
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["extracted"] == 2
+        assert result["output_data"]["deferred"] == 0
+
+
 class TestDocumentAiBackfillOutputShape:
     async def test_output_data_has_expected_keys(self, sqlmodel_db: AsyncSession):
         """output_data must always contain the five documented count keys."""
