@@ -17,10 +17,18 @@ compliance rescan.
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 import structlog
-from fleetmule_core.models.document import EntityDocument, EntityDocumentFile
+from fleetmule_core.constants.required_documents import (
+    FMCSA_NATIONAL_REGISTRY_DOC_TYPE,
+)
+from fleetmule_core.models.document import (
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.medical_examiner_verification import (
     ExaminerVerificationSource,
@@ -33,6 +41,7 @@ from fleetmule_core.services.docs.pdf.examiner_verification_pdf import (
     render_examiner_verification_pdf,
 )
 from fleetmule_core.services.screening_report_service import attach_screening_report
+from sqlalchemy import exists, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlmodel import col, select
@@ -40,10 +49,6 @@ from sqlmodel import col, select
 from src.services import nrcme as nrcme_service
 
 logger = structlog.get_logger(__name__)
-
-#: The required-document slot this PDF satisfies. Must match
-#: ``fleetmule_core.constants.required_documents`` exactly.
-FMCSA_NATIONAL_REGISTRY_DOC_TYPE = "FMCSA National Registry"
 
 
 class ExaminerVerificationNotApplicable(ValueError):
@@ -143,15 +148,48 @@ def _pdf_filename(row: MedicalExaminerVerificationRecord) -> str:
     return f"fmcsa-national-registry-{row.registry_number}-{row.checked_at:%Y%m%d}.pdf"
 
 
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _is_reusable(
+    document: EntityDocument,
+    *,
+    client_id: int,
+    driver_id: int,
+    entity_type: EntityType,
+) -> bool:
+    return (
+        document.client_id == client_id
+        and document.entity_type == entity_type
+        and document.entity_id == driver_id
+        and document.status != DocumentStatus.rejected
+    )
+
+
 async def _driver_registry_document(
-    db: AsyncSession, client_id: int, driver_id: int
+    db: AsyncSession, client_id: int, driver_id: int, entity_type: EntityType
 ) -> EntityDocument | None:
+    """The driver's registry document that *we* filed and that is still usable.
+
+    A hand-uploaded document in the same slot (no verification points at it) or
+    a rejected one is never reused: the PDF would land where the checklist does
+    not count it.
+    """
+    slot = " ".join(FMCSA_NATIONAL_REGISTRY_DOC_TYPE.lower().split())
+    filed_by_us = exists().where(
+        col(MedicalExaminerVerificationRecord.generated_document_id)
+        == col(EntityDocument.id)
+    )
     result = await db.exec(
         select(EntityDocument)
         .where(
             EntityDocument.client_id == client_id,
+            EntityDocument.entity_type == entity_type,
             EntityDocument.entity_id == driver_id,
-            EntityDocument.document_type == FMCSA_NATIONAL_REGISTRY_DOC_TYPE,
+            func.lower(func.trim(EntityDocument.document_type)) == slot,
+            col(EntityDocument.status) != DocumentStatus.rejected,
+            filed_by_us,
         )
         .order_by(col(EntityDocument.id).desc())
         .options(selectinload(EntityDocument.files))
@@ -169,6 +207,7 @@ async def _file_pdf(
     filename: str,
     checked_at: datetime,
     user: User | None,
+    entity_type: EntityType = EntityType.driver,
 ) -> None:
     """File ``pdf`` on the row's generated document, or create it.
 
@@ -181,15 +220,26 @@ async def _file_pdf(
         if row.generated_document_id
         else None
     )
-    if existing is None or existing.client_id != client_id:
+    if existing is not None and not _is_reusable(
+        existing, client_id=client_id, driver_id=driver.id, entity_type=entity_type
+    ):
+        existing = None
+    if existing is None:
         # A different (number, exam date) check of the same driver's card joins
         # the document already filed for that driver: one slot, one document.
-        existing = await _driver_registry_document(db, client_id, driver.id)
-    if existing is not None and existing.client_id == client_id:
+        existing = await _driver_registry_document(
+            db, client_id, driver.id, entity_type
+        )
+    if existing is not None:
         from fleetmule_core.integrations.s3 import get_s3_service
 
-        if any(f.filename == filename for f in existing.files):
-            filename = filename.removesuffix(".pdf") + f"-{checked_at:%H%M%S}.pdf"
+        taken = {f.filename for f in existing.files}
+        if filename in taken:
+            stem = filename.removesuffix(".pdf")
+            n = len(existing.files) + 1
+            while f"{stem}-{n}.pdf" in taken:
+                n += 1
+            filename = f"{stem}-{n}.pdf"
         s3_key = (
             f"clients/{client_id}/drivers/{driver.id}/"
             f"{FMCSA_NATIONAL_REGISTRY_DOC_TYPE}/{filename}"
@@ -197,22 +247,37 @@ async def _file_pdf(
         await asyncio.to_thread(
             get_s3_service().upload_file, pdf, s3_key, "application/pdf"
         )
-        for f in existing.files:
-            if f.is_primary:
-                f.is_primary = False
-                db.add(f)
-        db.add(
-            EntityDocumentFile(
-                document_id=existing.id,
-                s3_key=s3_key,
-                filename=filename,
-                mime_type="application/pdf",
-                size_bytes=len(pdf),
-                is_primary=True,
-                uploaded_at=checked_at,
-                uploaded_by_id=uploaded_by,
-            )
+        # Demote in SQL (``existing.files`` can be stale within one session) and
+        # keep the loaded list current so the next re-check sees this file.
+        await db.execute(
+            update(EntityDocumentFile)
+            .where(col(EntityDocumentFile.document_id) == existing.id)
+            .values(is_primary=False)
         )
+        new_file = EntityDocumentFile(
+            document_id=existing.id,
+            s3_key=s3_key,
+            filename=filename,
+            mime_type="application/pdf",
+            size_bytes=len(pdf),
+            is_primary=True,
+            uploaded_at=checked_at,
+            uploaded_by_id=uploaded_by,
+        )
+        for f in existing.files:
+            f.is_primary = False
+        existing.files.append(new_file)
+        db.add(new_file)
+        # The slot is satisfied again by this check: undo an expiry and drop a
+        # past expiry date (a registry verification does not expire).
+        existing.status = DocumentStatus.valid
+        existing.reviewed_at = checked_at
+        existing.reviewed_by_id = uploaded_by
+        if existing.expiry_date is not None and _aware(
+            existing.expiry_date
+        ) < datetime.now(UTC):
+            existing.expiry_date = None
+        db.add(existing)
         row.generated_document_id = existing.id
         db.add(row)
         await db.flush()
@@ -225,6 +290,7 @@ async def _file_pdf(
         document_type=FMCSA_NATIONAL_REGISTRY_DOC_TYPE,
         filename=filename,
         uploaded_by_id=uploaded_by,
+        entity_type=entity_type,
     )
     row.generated_document_id = doc_id
     db.add(row)
@@ -264,6 +330,7 @@ async def _build_and_file_pdf(
         filename=_pdf_filename(row),
         checked_at=row.checked_at,
         user=user,
+        entity_type=document.entity_type,
     )
 
 
@@ -284,6 +351,10 @@ async def verify_document_examiner(
     ``NrcmeInvalidRegistryNumberError`` (422) or another ``NrcmeError`` (502,
     nothing persisted).
     """
+    if document.client_id != client.id:
+        raise ExaminerVerificationNotApplicable(
+            "The medical card does not belong to this carrier."
+        )
     if not store.is_medical_card_document(document):
         raise ExaminerVerificationNotApplicable(
             "Only a driver's or candidate's medical card can be verified."
@@ -326,19 +397,33 @@ async def verify_document_examiner(
     )
     await _after_persist(db, row)
 
-    try:
-        async with db.begin_nested():
-            await _build_and_file_pdf(
-                db, client=client, document=document, driver=driver, row=row, user=user
+    # A stale lookup (a newer check already stored) leaves the row untouched:
+    # nothing new to file.
+    stale = lookup.checked_at is not None and _aware(row.checked_at) != _aware(
+        lookup.checked_at
+    )
+    # Read before the savepoint: its rollback expires the ORM objects.
+    row_id = row.id
+    document_id = document.id
+    if not stale:
+        try:
+            async with db.begin_nested():
+                await _build_and_file_pdf(
+                    db,
+                    client=client,
+                    document=document,
+                    driver=driver,
+                    row=row,
+                    user=user,
+                )
+        except Exception as exc:
+            logger.warning(
+                "examiner_verification_pdf_failed",
+                document_id=document_id,
+                verification_id=row_id,
+                error=type(exc).__name__,
             )
-    except Exception as exc:
-        logger.warning(
-            "examiner_verification_pdf_failed",
-            document_id=document.id,
-            verification_id=row.id,
-            error=type(exc).__name__,
-            exc_info=True,
-        )
+            await db.refresh(row)
     await db.flush()
     return row
 
