@@ -43,10 +43,10 @@ GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 
-# Per-provider read-only OAuth scopes for Google's hosted MCP servers.
-# Only read scopes are ever requested: the connectors are read-only end to
-# end (scopes here, tool allowlist in fleetmule-agents), so a compromise of
-# either layer alone still cannot write to a user's account.
+# Per-provider OAuth scopes for Google's hosted MCP servers. These are
+# currently read scopes; the agent layer no longer filters tools, so these
+# scopes are what bound what Molly can do in a Google account. Widening them
+# is a separate product decision (and a Google verification matter).
 #
 # ``userinfo.email`` rides along on every provider so the UI can show which
 # Google account is connected.

@@ -1,11 +1,16 @@
 """Tier 1 — Deterministic automation task runner."""
 
+import time
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import structlog
 from celery.exceptions import SoftTimeLimitExceeded
-from fleetmule_core.models.carrier import CDL_CATEGORY, DOC_CATEGORY_PREFIX
+from fleetmule_core.models.carrier import (
+    CDL_CATEGORY,
+    DOC_CATEGORY_PREFIX,
+    MEDICAL_EXAMINER_ALERT_CATEGORY,
+)
 from fleetmule_core.models.scheduled_task import ScheduledTaskType
 
 from src.settings import settings
@@ -405,6 +410,8 @@ def _humanize_category(cat: str) -> str:
         return "CDL"
     if cat.startswith(DOC_CATEGORY_PREFIX):
         return cat[len(DOC_CATEGORY_PREFIX) :]
+    if cat == MEDICAL_EXAMINER_ALERT_CATEGORY:
+        return "Medical examiner"
     return cat
 
 
@@ -1104,6 +1111,14 @@ async def _notify_new_fmcsa_inspections(
 # time limit on a carrier with a large document backlog.
 BACKFILL_BATCH_LIMIT = 50
 
+# Wall-clock budget per run. The backfill shares the default worker's two
+# slots with notifications and the domain-event relay; at ~30-45 s of model
+# time per document, 50 documents filled the whole 1800 s soft limit, and two
+# carriers' runs at once stalled both for half an hour (2026-10-13). A run
+# stops starting new documents once this is spent and leaves the rest for
+# the next run; newly uploaded documents are extracted on upload regardless.
+BACKFILL_TIME_BUDGET_SECONDS = 300
+
 # Repair-pass candidate window — matches the extraction plausibility bound
 # (``_is_plausible_expiry``'s ``max_past_days``) so any ``expiry_date`` this
 # far in the past on a document that already has extracted_data is treated
@@ -1238,6 +1253,34 @@ async def _process_backfill_document(
         )
 
         await link_and_dispatch_screening_review(db, doc)
+
+        # A medical card the backfill just read gets its examiner checked
+        # against the National Registry in the background. Own best-effort
+        # block; already inside a worker, so a plain ``.delay``. An already
+        # expired card (the repair pass re-reads cards up to two years old) is
+        # not worth a paid lookup.
+        try:
+            from src.services.examiner_verification import (
+                dispatch_examiner_verification,
+            )
+
+            expiry = doc.expiry_date
+            if expiry is not None and expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=UTC)
+            # By calendar day: a card expiring today is still valid.
+            if (
+                expiry is None
+                or expiry.astimezone(UTC).date() >= datetime.now(UTC).date()
+            ):
+                dispatch_examiner_verification(
+                    doc, source="backfill", off_request=False
+                )
+        except Exception:
+            logger.warning(
+                "examiner_verification_dispatch_failed",
+                document_id=doc.id,
+                exc_info=True,
+            )
         result = {
             "status": "success",
             "expiry_before": expiry_before,
@@ -1439,8 +1482,22 @@ async def _handle_document_ai_backfill(db, task, _run):
     # PendingRollbackError in the caller, turning a single bad document into
     # a run-ending crash even though the batch itself completed fine.
     any_rollback = False
+    deferred = 0
+    started = time.monotonic()
+
+    def _budget_spent() -> bool:
+        return time.monotonic() - started >= BACKFILL_TIME_BUDGET_SECONDS
 
     for i, doc_id in enumerate(doc_ids):
+        if _budget_spent():
+            deferred = scanned - i
+            logger.info(
+                "document_ai_backfill_time_budget_reached",
+                client_id=client_id,
+                deferred=deferred,
+                budget_seconds=BACKFILL_TIME_BUDGET_SECONDS,
+            )
+            break
         allowed, used, limit = await check_credit_limit(
             db, client_id, CATEGORY_DOCUMENT_AI
         )
@@ -1477,7 +1534,7 @@ async def _handle_document_ai_backfill(db, task, _run):
     # limit (the first check_credit_limit in the repair loop would break
     # immediately anyway — don't waste the candidate queries).
     repair_budget = BACKFILL_BATCH_LIMIT - scanned
-    if repair_budget > 0 and not credit_blocked:
+    if repair_budget > 0 and not credit_blocked and not _budget_spent():
         repair_threshold = datetime.now(UTC) - timedelta(
             days=REPAIR_EXPIRY_THRESHOLD_DAYS
         )
@@ -1559,6 +1616,13 @@ async def _handle_document_ai_backfill(db, task, _run):
             cursor = (page_rows[-1][1], page_rows[-1][0])
 
         for i, doc_id in enumerate(repair_doc_ids):
+            if _budget_spent():
+                logger.info(
+                    "document_ai_repair_time_budget_reached",
+                    client_id=client_id,
+                    deferred=len(repair_doc_ids) - i,
+                )
+                break
             allowed, used, limit = await check_credit_limit(
                 db, client_id, CATEGORY_DOCUMENT_AI
             )
@@ -1623,12 +1687,14 @@ async def _handle_document_ai_backfill(db, task, _run):
         "credit_blocked": credit_blocked,
         "repaired": repaired,
         "repair_failed": repair_failed,
+        "deferred": deferred,
     }
     output_text = (
         f"Document analysis complete. Scanned: {scanned}, "
         f"Extracted: {extracted}, Expiry captured: {expiry_captured}, "
         f"Failed: {failed}, Credit blocked: {credit_blocked}, "
-        f"Repaired: {repaired}, Repair failed: {repair_failed}."
+        f"Repaired: {repaired}, Repair failed: {repair_failed}, "
+        f"Deferred to next run: {deferred}."
     )
 
     return {
