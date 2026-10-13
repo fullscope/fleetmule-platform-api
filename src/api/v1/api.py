@@ -40,6 +40,7 @@ from src.api.v1.endpoints import (
     compliance,
     compliance_disputes,
     credentials,
+    document_examiner_verification,
     document_exports,
     document_templates,
     documents,
@@ -53,6 +54,7 @@ from src.api.v1.endpoints import (
     integrations_hub,
     lead_prequal,
     mcp_connectors,
+    medical_examiners,
     molly_memories,
     molly_query,
     motive_oauth,
@@ -353,6 +355,13 @@ if _DRIVER_MERGE_IN_CORE:
         prefix="/carriers/{client_id}/candidates",
         tags=["candidates"],
     )
+# FMCSA National Registry medical-examiner lookup: deliberately NO ``agent:*``
+# tag (unofficial API behind a paid captcha solve; see the endpoint module).
+api_router.include_router(
+    medical_examiners.router,
+    prefix="/carriers/{client_id}/medical-examiners",
+    tags=["medical-examiners"],
+)
 # candidates: pre-driver, owned by hiring
 api_router.include_router(
     candidates.router,
@@ -429,6 +438,13 @@ api_router.include_router(
 api_router.include_router(
     document_exports.router,
     prefix="/carriers/{client_id}/documents/exports",
+    tags=["documents"],
+)
+# document examiner verification: untagged (live, paid registry lookup). Mounted
+# before documents.router, whose /{document_id} routes are a sibling prefix.
+api_router.include_router(
+    document_examiner_verification.router,
+    prefix="/carriers/{client_id}/documents/{document_id}/examiner-verification",
     tags=["documents"],
 )
 # documents: docs_esign owns workflow; driver_ops attaches/lists CDLs, MVRs

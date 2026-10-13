@@ -32,9 +32,13 @@ from fleetmule_core.models.driver import (
     DriverStatus,
     DrugTestStatus,
 )
+from fleetmule_core.models.medical_examiner_verification import (
+    MedicalExaminerVerificationRecord,
+)
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # ---------------------------------------------------------------------------
@@ -732,3 +736,200 @@ class TestDriverListLicenseExpiryFromCdlDocument:
         assert by_id[from_doc.id]["license_expiry"][:10] == doc_expiry.isoformat()
         assert by_id[own.id]["license_expiry"][:10] == own_expiry.isoformat()
         assert by_id[rejected.id]["license_expiry"] is None
+
+
+# ---------------------------------------------------------------------------
+# medical_examiner_status: latest National Registry verification outcome
+# ---------------------------------------------------------------------------
+
+
+async def _verification(
+    db: AsyncSession,
+    carrier: Client,
+    driver: Driver,
+    *,
+    found: bool = True,
+    status: str | None = "certified",
+    certified_on_date: bool | None = True,
+    checked_at: datetime | None = None,
+    doc_status: DocumentStatus = DocumentStatus.pending_review,
+) -> MedicalExaminerVerificationRecord:
+    doc = await _attach_medical_card_document(
+        db, carrier, driver, None, status=doc_status
+    )
+    record = MedicalExaminerVerificationRecord(
+        client_id=carrier.id,
+        document_id=doc.id,
+        driver_id=driver.id,
+        registry_number="1623249899",
+        found=found,
+        status=status,
+        certified_on_date=certified_on_date,
+        checked_at=checked_at or datetime.now(UTC),
+        source="manual",
+    )
+    await record.save(db)
+    return record
+
+
+async def _list_by_id(client: AsyncClient, carrier: Client, token: str) -> dict:
+    resp = await client.get(
+        f"/api/v1/carriers/{carrier.id}/drivers/?size=100",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 200
+    return {i["id"]: i for i in resp.json()["items"]}
+
+
+async def _list_statements(
+    db: AsyncSession, client: AsyncClient, carrier: Client, token: str
+) -> list[str]:
+    statements: list[str] = []
+
+    def _record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        await _list_by_id(client, carrier, token)
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+    return statements
+
+
+class TestDriverListExaminerStatus:
+    async def test_outcomes_and_null_surface_per_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8810101")
+        await _give_access(db, admin_user, carrier)
+        never = await _make_active_driver(db, carrier, suffix="x0")
+        ok = await _make_active_driver(db, carrier, suffix="x1")
+        gone = await _make_active_driver(db, carrier, suffix="x2")
+        missing = await _make_active_driver(db, carrier, suffix="x3")
+        late = await _make_active_driver(db, carrier, suffix="x4")
+        await _verification(db, carrier, ok)
+        await _verification(db, carrier, gone, status="removed")
+        await _verification(db, carrier, missing, found=False, status=None)
+        await _verification(db, carrier, late, certified_on_date=False)
+
+        items = await _list_by_id(client, carrier, admin_token)
+
+        assert items[never.id]["medical_examiner_status"] is None
+        assert items[ok.id]["medical_examiner_status"] == "verified"
+        assert items[gone.id]["medical_examiner_status"] == "removed"
+        assert items[missing.id]["medical_examiner_status"] == "not_found"
+        assert items[late.id]["medical_examiner_status"] == "not_certified_on_exam_date"
+
+    async def test_newest_check_wins(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8810102")
+        await _give_access(db, admin_user, carrier)
+        driver = await _make_active_driver(db, carrier, suffix="n1")
+        now = datetime.now(UTC)
+        # Newer check inserted first: a higher id must not mask a checked_at bug.
+        await _verification(db, carrier, driver, checked_at=now)
+        await _verification(
+            db, carrier, driver, status="removed", checked_at=now - timedelta(days=2)
+        )
+
+        items = await _list_by_id(client, carrier, admin_token)
+        assert items[driver.id]["medical_examiner_status"] == "verified"
+
+    async def test_check_of_rejected_card_is_ignored(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8810103")
+        await _give_access(db, admin_user, carrier)
+        driver = await _make_active_driver(db, carrier, suffix="r1")
+        now = datetime.now(UTC)
+        await _verification(db, carrier, driver, checked_at=now - timedelta(days=2))
+        await _verification(
+            db,
+            carrier,
+            driver,
+            status="removed",
+            checked_at=now,
+            doc_status=DocumentStatus.rejected,
+        )
+
+        items = await _list_by_id(client, carrier, admin_token)
+        assert items[driver.id]["medical_examiner_status"] == "verified"
+
+    async def test_other_carriers_records_never_leak(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        mine = await _make_carrier(db, usdot="8810104")
+        other = await _make_carrier(db, usdot="8810105", name="Other Co")
+        await _give_access(db, admin_user, mine)
+        driver = await _make_active_driver(db, mine, suffix="t1")
+        foreign = await _make_active_driver(db, other, suffix="t2")
+        await _verification(db, other, foreign, status="removed")
+        # A row stamped with the other carrier's id is no evidence for this
+        # carrier's list, even if it names this carrier's driver.
+        await _verification(db, other, driver, status="removed")
+        # A sibling driver of the same carrier proves the lookup does surface
+        # this carrier's own checks, so the None above is not vacuous.
+        sibling = await _make_active_driver(db, mine, suffix="t3")
+        await _verification(db, mine, sibling, status="removed")
+
+        items = await _list_by_id(client, mine, admin_token)
+        assert items[driver.id]["medical_examiner_status"] is None
+        assert items[sibling.id]["medical_examiner_status"] == "removed"
+
+    async def test_statement_count_is_constant_across_page_size(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8810106")
+        await _give_access(db, admin_user, carrier)
+
+        first = await _make_active_driver(db, carrier, suffix="q0")
+        await _verification(db, carrier, first)
+        one = await _list_statements(db, client, carrier, admin_token)
+        for i in range(1, 12):
+            d = await _make_active_driver(db, carrier, suffix=f"q{i}")
+            await _verification(db, carrier, d, status="removed")
+        many = await _list_statements(db, client, carrier, admin_token)
+
+        def examiner(stmts: list[str]) -> int:
+            return sum("medical_examiner_verifications" in s for s in stmts)
+
+        assert examiner(one) == examiner(many) == 1
+        assert len(one) == len(many)
+
+    async def test_empty_page_runs_no_examiner_query(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8810107")
+        await _give_access(db, admin_user, carrier)
+
+        statements = await _list_statements(db, client, carrier, admin_token)
+
+        assert any("drivers" in s for s in statements)
+        assert not any("medical_examiner_verifications" in s for s in statements)
