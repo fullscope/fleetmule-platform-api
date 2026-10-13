@@ -23,6 +23,7 @@ from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.stripe import get_stripe_service
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.subscription import (
+    CarrierSubscription,
     ClientDiscount,
     SubscriptionInterval,
     SubscriptionPayment,
@@ -255,6 +256,110 @@ async def list_tiers(
     return [_tier_read(t) for t in tiers]
 
 
+# Stripe statuses under which a subscription is billing, or will bill again.
+_STRIPE_BILLING_STATUSES = ("active", "trialing", "past_due", "paused")
+# Left open by a first payment that never completed, or by dunning that ran
+# out. Nothing is being collected, but the subscription has not ended either.
+_STRIPE_LEFTOVER_STATUSES = ("incomplete", "unpaid")
+
+
+def _is_live(sub: CarrierSubscription | None) -> bool:
+    """Whether *sub* is a Stripe subscription a plan change can modify in place."""
+    return bool(
+        sub is not None
+        and sub.stripe_subscription_id
+        and sub.status in (SubscriptionStatus.active, SubscriptionStatus.past_due)
+    )
+
+
+async def _adopt_stripe_subscription(
+    db: AsyncSessionDep,
+    svc: Any,
+    owner_id: int,
+    customer_id: str,
+    existing: CarrierSubscription | None,
+) -> CarrierSubscription | None:
+    """Make our row match the subscription Stripe already has for the customer.
+
+    Called when our row is not live. If Stripe holds a billing subscription
+    for the customer, the row is pointed at it and marked live, so the caller
+    changes that subscription in place. If Stripe holds only leftovers — an
+    unpaid subscription, or a first payment that never completed — they are
+    cancelled, so the Checkout about to open is the customer's only one.
+
+    Returns the (possibly updated) row. Raises 502 when Stripe cannot be asked:
+    opening a Checkout without knowing is how a second subscription gets made.
+    """
+    try:
+        subs = await asyncio.to_thread(svc.list_customer_subscriptions, customer_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("subscription_list_failed", user_id=owner_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not start checkout",
+        ) from exc
+
+    billing = [s for s in subs if s.get("status") in _STRIPE_BILLING_STATUSES]
+    if not billing:
+        for leftover in subs:
+            if leftover.get("status") not in _STRIPE_LEFTOVER_STATUSES:
+                continue
+            try:
+                await asyncio.to_thread(
+                    lambda sid=leftover["id"]: svc.cancel_subscription(
+                        sid, at_period_end=False
+                    )
+                )
+                logger.info(
+                    "subscription_leftover_cancelled",
+                    user_id=owner_id,
+                    stripe_subscription_id=leftover["id"],
+                    stripe_status=leftover.get("status"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(
+                    "subscription_leftover_cancel_failed",
+                    user_id=owner_id,
+                    stripe_subscription_id=leftover.get("id"),
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Could not start checkout",
+                ) from exc
+        return existing
+
+    if len(billing) > 1:
+        # Already duplicated (from before this check existed). Nothing here can
+        # decide which one the customer should keep; say so loudly.
+        logger.error(
+            "subscription_duplicates_on_stripe",
+            user_id=owner_id,
+            stripe_subscription_ids=[s.get("id") for s in billing],
+        )
+    linked_id = existing.stripe_subscription_id if existing is not None else None
+    current = next((s for s in billing if s.get("id") == linked_id), billing[0])
+
+    sub = existing or await subscription_service.get_or_create_subscription(
+        db, owner_id
+    )
+    sub.stripe_subscription_id = current["id"]
+    sub.status = (
+        SubscriptionStatus.past_due
+        if current.get("status") == "past_due"
+        else SubscriptionStatus.active
+    )
+    if sub.started_at is None:
+        sub.started_at = datetime.now(UTC)
+    await sub.save(db)
+    logger.warning(
+        "subscription_adopted_from_stripe",
+        user_id=owner_id,
+        stripe_subscription_id=current["id"],
+        stripe_status=current.get("status"),
+    )
+    return sub
+
+
 @router.post("/subscription/checkout", response_model=CheckoutUrlRead)
 async def create_checkout(
     payload: CheckoutCreate, owner: BillingManagerDep, db: AsyncSessionDep
@@ -401,11 +506,16 @@ async def create_checkout(
     # Proration credits the unused portion of the current plan and bills only the
     # difference on the next invoice, so the full price is never re-collected.
     existing = await subscription_service.get_subscription(db, owner.id)
-    if (
-        existing is not None
-        and existing.stripe_subscription_id
-        and existing.status in (SubscriptionStatus.active, SubscriptionStatus.past_due)
-    ):
+    if not _is_live(existing):
+        # Our row says there is nothing to change in place — but it only learns
+        # of a subscription when the webhook arrives. Ask Stripe before opening
+        # another Checkout: a customer who has already paid (in another tab, or
+        # a moment ago) must have that subscription changed, not a second one
+        # created beside it.
+        existing = await _adopt_stripe_subscription(
+            db, svc, owner.id, account.stripe_customer_id, existing
+        )
+    if _is_live(existing):
         try:
             await asyncio.to_thread(
                 lambda: svc.modify_subscription_price(
@@ -490,6 +600,19 @@ async def create_checkout(
             catchup_cents=catchup_cents,
             free_use_ended_at=lapsed_at.isoformat(),
         )
+
+    # One payable session at a time: each open subscription Checkout can be
+    # paid on its own, and each payment creates a subscription.
+    try:
+        await asyncio.to_thread(
+            svc.expire_open_checkout_sessions, account.stripe_customer_id
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("subscription_checkout_expire_failed", user_id=owner.id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not start checkout",
+        ) from exc
 
     base = _frontend_base()
     if payload.carrier_id:

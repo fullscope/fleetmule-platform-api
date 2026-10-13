@@ -73,6 +73,10 @@ def _ts(value: Any) -> datetime | None:
     return datetime.fromtimestamp(int(value), tz=UTC)
 
 
+# Local statuses under which the row's Stripe subscription is still billing.
+_LIVE_STATUSES = (SubscriptionStatus.active, SubscriptionStatus.past_due)
+
+
 def _map_status(stripe_status: str | None) -> SubscriptionStatus:
     return _STATUS_MAP.get(stripe_status or "", SubscriptionStatus.incomplete)
 
@@ -127,6 +131,17 @@ async def _resolve_subscription_for_invoice(
     sub = await subscription_service.get_or_create_subscription(db, user_id)
     changed = False
     if stripe_subscription_id and sub.stripe_subscription_id != stripe_subscription_id:
+        if sub.stripe_subscription_id and sub.status in _LIVE_STATUSES:
+            # The row is on another live subscription. This invoice belongs to
+            # one the app does not track (a duplicate); linking to it would
+            # flip the row back and forth between the two with every invoice.
+            logger.error(
+                "stripe_invoice_for_untracked_subscription",
+                user_id=user_id,
+                tracked=sub.stripe_subscription_id,
+                invoiced=stripe_subscription_id,
+            )
+            return sub
         sub.stripe_subscription_id = stripe_subscription_id
         changed = True
     tier_id = _safe_int(meta.get("tier_id"))
@@ -242,6 +257,15 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
     stripe_subscription_id = session.get("subscription")
 
     sub = await subscription_service.get_or_create_subscription(db, user_id)
+    if (
+        sub.stripe_subscription_id
+        and stripe_subscription_id
+        and sub.stripe_subscription_id != stripe_subscription_id
+        and sub.status in _LIVE_STATUSES
+    ):
+        await _retire_superseded_subscription(
+            user_id, sub.stripe_subscription_id, stripe_subscription_id
+        )
     sub.stripe_subscription_id = stripe_subscription_id
     if is_custom:
         # Negotiated custom price — no tier, exempt from truck-count upgrade.
@@ -290,6 +314,43 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
         await _complete_onboarding_step(db, carrier_id, OnboardingStep.select_plan)
 
     logger.info("subscription_activated", user_id=user_id, tier_id=tier_id)
+
+
+async def _retire_superseded_subscription(
+    user_id: int, old_subscription_id: str, new_subscription_id: str
+) -> None:
+    """Stop the subscription a newly completed Checkout has replaced.
+
+    The row is about to point at the new subscription; the old one would keep
+    billing in Stripe with nothing in the app able to show, change or cancel it.
+    It is set to end at its period end (no further charges) rather than cut off,
+    since the customer has paid for that period. Logged as an error because the
+    customer has now paid for two overlapping periods and someone should decide
+    about the difference. Best-effort: never blocks the activation.
+    """
+    svc = get_stripe_service()
+    try:
+        old = _to_plain(
+            await asyncio.to_thread(svc.get_subscription, old_subscription_id)
+        )
+        if old.get("status") not in ("active", "trialing", "past_due", "paused"):
+            return
+        await asyncio.to_thread(
+            lambda: svc.cancel_subscription(old_subscription_id, at_period_end=True)
+        )
+        logger.error(
+            "subscription_superseded",
+            user_id=user_id,
+            retired=old_subscription_id,
+            kept=new_subscription_id,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "subscription_supersede_failed",
+            user_id=user_id,
+            retired=old_subscription_id,
+            kept=new_subscription_id,
+        )
 
 
 async def _apply_setup_payment_method(
