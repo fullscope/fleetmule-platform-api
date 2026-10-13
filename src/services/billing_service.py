@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import html
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import stripe
 import structlog
@@ -20,7 +20,6 @@ from fleetmule_core.integrations.email import get_email_service
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
 from fleetmule_core.models.billing import (
-    LedgerEntryType,
     Topup,
     TopupStatus,
     UserBillingAccount,
@@ -35,9 +34,19 @@ from fleetmule_core.services.email_templates import (
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.core.billing_constants import AUTO_TOPUP_COOLDOWN_SECONDS
+from src.core.billing_constants import (
+    AUTO_TOPUP_COOLDOWN_SECONDS,
+    TOPUP_IN_FLIGHT_SECONDS,
+    TOPUP_UNCONFIRMED_GIVE_UP_SECONDS,
+)
 
 logger = structlog.get_logger()
+
+# Stripe errors that leave the outcome of a charge unknown: the request may
+# have reached Stripe and been carried out before the connection failed. A
+# top-up that ends this way is left ``pending`` for the reconciliation sweep to
+# settle from Stripe's record — calling it failed would invite a second charge.
+CHARGE_OUTCOME_UNKNOWN = (stripe.APIConnectionError, stripe.APIError)
 
 
 def topup_idempotency_key(topup: Topup) -> str:
@@ -217,32 +226,33 @@ async def generate_and_deliver_receipt(db: AsyncSession, topup: Topup) -> None:
 async def finalize_topup_succeeded(
     db: AsyncSession, payment_intent_id: str
 ) -> Topup | None:
-    """Mark a topup succeeded, credit the balance, and email a receipt.
-
-    Idempotent: a topup already in ``succeeded`` state is returned unchanged so
-    a retried confirmation never double-credits the balance.
-    """
+    """Settle the top-up that created *payment_intent_id* (see :func:`finalize_topup`)."""
     topup = await _find_topup_by_intent(db, payment_intent_id)
     if topup is None:
         logger.warning("topup_finalize_unknown_intent", intent=payment_intent_id)
         return None
-    if topup.status == TopupStatus.succeeded:
-        return topup
+    return await finalize_topup(db, topup.id, payment_intent_id)
 
-    topup.status = TopupStatus.succeeded
-    topup.receipt_number = receipt_service.generate_receipt_number(topup)
-    await topup.save(db)
 
-    await balance_service.credit(
-        db,
-        topup.user_id,
-        topup.amount_cents,
-        entry_type=LedgerEntryType.topup,
-        description=f"Balance top-up {topup.receipt_number}",
-        topup_id=topup.id,
-        reference=payment_intent_id,
-        created_by=topup.created_by,
+async def finalize_topup(
+    db: AsyncSession, topup_id: int, payment_intent_id: str | None = None
+) -> Topup | None:
+    """Mark a topup succeeded, credit the balance, and email a receipt.
+
+    Idempotent: the status change and the credit are one transaction in core
+    (``balance_service.settle_topup``), and a topup already ``succeeded`` is
+    returned unchanged, so the request that made the charge and the
+    reconciliation sweep can both arrive here without double-crediting.
+    """
+    topup, entry = await balance_service.settle_topup(
+        db, topup_id, payment_intent_id=payment_intent_id
     )
+    if topup is None:
+        logger.warning("topup_finalize_unknown_topup", topup_id=topup_id)
+        return None
+    if entry is None:
+        return topup  # settled earlier — nothing more to do
+
     logger.info(
         "topup_succeeded",
         topup_id=topup.id,
@@ -274,6 +284,148 @@ async def finalize_topup_succeeded(
         logger.warning("topup_receipt_enqueue_failed", topup_id=topup.id, exc_info=True)
 
     return topup
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation — top-ups whose outcome we never learned
+# ---------------------------------------------------------------------------
+async def _fail_topup(db: AsyncSession, topup: Topup, reason: str) -> None:
+    """Mark *topup* failed; an auto top-up also shows the reason on its card."""
+    clean = (reason or "")[:512] or None
+    topup.status = TopupStatus.failed
+    topup.failure_reason = clean
+    await topup.save(db)
+    if topup.is_auto:
+        account = await balance_service.get_account(db, topup.user_id)
+        if account is not None:
+            account.auto_topup_last_error = clean
+            await account.save(db)
+
+
+async def _reconcile_topup(db: AsyncSession, topup: Topup, now: datetime) -> str:
+    """Bring one stale ``pending`` top-up in line with what Stripe did.
+
+    Returns what happened: ``settled`` (Stripe took the money — credited now),
+    ``failed`` (no charge was made, or it did not complete), or ``waiting``
+    (still in progress at Stripe, or too early to give up on).
+    """
+    svc = get_stripe_service()
+    created = topup.created_at or now
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
+    gave_up = (now - created).total_seconds() >= TOPUP_UNCONFIRMED_GIVE_UP_SECONDS
+
+    if topup.stripe_payment_intent_id:
+        intent = await asyncio.to_thread(
+            svc.get_payment_intent, topup.stripe_payment_intent_id
+        )
+    else:
+        # The request died before the PaymentIntent id was saved. The charge was
+        # stamped with this top-up's id, so look for it on the customer.
+        account = await balance_service.get_account(db, topup.user_id)
+        intent = None
+        if account is not None and account.stripe_customer_id:
+            intent = await asyncio.to_thread(
+                lambda: svc.find_topup_payment_intent(
+                    customer_id=account.stripe_customer_id,
+                    topup_id=topup.id,
+                    # A margin for clock difference between us and Stripe.
+                    created_after=int(created.timestamp()) - 300,
+                )
+            )
+
+    if intent is None:
+        if not gave_up:
+            return "waiting"
+        await _fail_topup(db, topup, "The payment was not completed.")
+        return "failed"
+
+    status = intent.get("status")
+    if status == "succeeded":
+        if intent.get("amount") != topup.amount_cents:
+            # Never credit an amount other than the one Stripe charged for this
+            # top-up; leave it for a person to look at.
+            logger.error(
+                "topup_reconcile_amount_mismatch",
+                topup_id=topup.id,
+                intent=intent.get("id"),
+                charged_cents=intent.get("amount"),
+                topup_cents=topup.amount_cents,
+            )
+            return "waiting"
+        await finalize_topup(db, topup.id, intent.get("id"))
+        return "settled"
+    if status in ("requires_payment_method", "canceled"):
+        await _fail_topup(
+            db, topup, intent.get("error") or "The payment was not completed."
+        )
+        return "failed"
+    if status == "processing" or not gave_up:
+        return "waiting"
+    # requires_action / requires_confirmation / requires_capture, long past the
+    # point anyone could still complete it.
+    await _fail_topup(db, topup, "The payment was not completed.")
+    return "failed"
+
+
+async def reconcile_pending_topups(
+    db: AsyncSession,
+    *,
+    user_id: int | None = None,
+    now: datetime | None = None,
+    limit: int = 200,
+    recover_session: bool = False,
+) -> dict[str, int]:
+    """Settle or fail top-ups left ``pending`` after their request ended.
+
+    A top-up is confirmed inline by the request that charges the card. When
+    that request dies between the charge and the credit, or loses its
+    connection to Stripe, the top-up stays ``pending`` and nothing else would
+    ever look at it. This asks Stripe what happened to each one older than the
+    in-flight window and acts on the answer (see :func:`_reconcile_topup`).
+
+    Run on a schedule for everyone, and for one owner (*user_id*) before they
+    are charged again. Returns counts by outcome. An error on one top-up is
+    logged and counted, and the rest are still checked.
+
+    *recover_session* is for the sweep, which owns its session: after an error
+    it rolls back so one bad row cannot poison the transaction for the others.
+    A request must not ask for it — a rollback expires every object the request
+    is still holding.
+    """
+    counts = {"settled": 0, "failed": 0, "waiting": 0, "error": 0}
+    if not get_stripe_service().configured:
+        return counts
+
+    now = now or datetime.now(UTC)
+    stmt = (
+        select(Topup.id)
+        .where(
+            Topup.status == TopupStatus.pending,
+            Topup.created_at < now - timedelta(seconds=TOPUP_IN_FLIGHT_SECONDS),
+        )
+        .order_by(Topup.id)
+        .limit(limit)
+    )
+    if user_id is not None:
+        stmt = stmt.where(Topup.user_id == user_id)
+    topup_ids = list((await db.exec(stmt)).all())
+
+    for topup_id in topup_ids:
+        try:
+            topup = await Topup.find(db, topup_id)
+            if topup is None or topup.status != TopupStatus.pending:
+                continue
+            counts[await _reconcile_topup(db, topup, now)] += 1
+        except Exception:
+            counts["error"] += 1
+            logger.warning("topup_reconcile_failed", topup_id=topup_id, exc_info=True)
+            if recover_session:
+                await db.rollback()
+
+    if topup_ids:
+        logger.info("topup_reconcile_complete", user_id=user_id, **counts)
+    return counts
 
 
 # ---------------------------------------------------------------------------
@@ -395,6 +547,11 @@ async def maybe_trigger_auto_topup(
         await _fail_auto_topup(db, account, topup, exc.user_message or str(exc))
         logger.info("auto_topup_card_declined", topup_id=topup.id, user_id=owner_id)
         return None
+    except CHARGE_OUTCOME_UNKNOWN:
+        # Stripe may have charged the card. Leave the top-up pending; the
+        # reconciliation sweep credits or fails it from Stripe's record.
+        logger.warning("auto_topup_outcome_unknown", topup_id=topup.id, exc_info=True)
+        return None
     except (stripe.StripeError, StripeNotConfigured):
         await _fail_auto_topup(db, account, topup, "Payment processing failed")
         logger.warning("auto_topup_charge_failed", topup_id=topup.id, exc_info=True)
@@ -406,7 +563,7 @@ async def maybe_trigger_auto_topup(
     if intent.status == "succeeded":
         account.auto_topup_last_error = None
         await account.save(db)
-        await finalize_topup_succeeded(db, intent.id)
+        await finalize_topup(db, topup.id, intent.id)
         await db.refresh(topup)
         logger.info(
             "auto_topup_succeeded",

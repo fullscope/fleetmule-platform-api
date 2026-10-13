@@ -680,12 +680,25 @@ class _EndpointStripe:
 
     configured = True
 
-    def __init__(self, *, intent_status="succeeded", charge_error=None, methods=None):
+    def __init__(
+        self,
+        *,
+        intent_status="succeeded",
+        charge_error=None,
+        methods=None,
+        stripe_record=None,
+        lookup_error=None,
+    ):
         self._intent_status = intent_status
         self._charge_error = charge_error
         self._methods = methods if methods is not None else []
+        # What Stripe has on file for an earlier top-up, as reconciliation sees
+        # it: ``{id, status, amount, metadata, error}``, or None for no charge.
+        self._stripe_record = stripe_record
+        self._lookup_error = lookup_error
         self.detached: list[str] = []
         self.intents: list[dict] = []
+        self.lookups: list[tuple] = []
 
     def ensure_customer(self, **kwargs):
         return "cus_endpoint"
@@ -705,15 +718,45 @@ class _EndpointStripe:
     def detach_payment_method(self, pm_id):
         self.detached.append(pm_id)
 
+    def get_payment_intent(self, payment_intent_id):
+        self.lookups.append(("get", payment_intent_id))
+        if self._lookup_error is not None:
+            raise self._lookup_error
+        return self._stripe_record
+
+    def find_topup_payment_intent(self, *, customer_id, topup_id, created_after=None):
+        self.lookups.append(("find", customer_id, topup_id))
+        if self._lookup_error is not None:
+            raise self._lookup_error
+        return self._stripe_record
+
 
 def _patch_stripe(monkeypatch, fake) -> None:
-    """Point both the endpoint and core at *fake* so no real Stripe calls run."""
+    """Point the endpoint, the billing service and core at *fake* so no real
+    Stripe calls run."""
     import fleetmule_core.integrations.stripe as core_stripe
 
     from src.api.v1.endpoints import billing as billing_ep
+    from src.services import billing_service
 
     monkeypatch.setattr(billing_ep, "get_stripe_service", lambda: fake)
+    monkeypatch.setattr(billing_service, "get_stripe_service", lambda: fake)
     monkeypatch.setattr(core_stripe, "get_stripe_service", lambda: fake)
+
+
+async def _stale_pending_topup(
+    db: AsyncSession, user_id: int, *, age_seconds: int, **fields
+) -> Topup:
+    """A top-up left ``pending`` by a request that ended *age_seconds* ago."""
+    from datetime import timedelta
+
+    topup = Topup(
+        user_id=user_id, status=TopupStatus.pending, created_by=user_id, **fields
+    )
+    await topup.save(db)
+    topup.created_at = datetime.now(UTC) - timedelta(seconds=age_seconds)
+    await topup.save(db)
+    return topup
 
 
 class TestTopupCharge:
@@ -855,6 +898,145 @@ class TestTopupCharge:
         key = fake.intents[0]["idempotency_key"]
         assert key == billing_service.topup_idempotency_key(topup)
         assert key.startswith(f"topup-{topup.id}-")
+
+    async def test_lost_connection_leaves_the_topup_pending(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        """A connection error does not say the charge failed — Stripe may have
+        taken the money. Calling it failed would invite a second payment
+        (ENG-1122)."""
+        await self._owner(db, test_user, "9990050")
+        fake = _EndpointStripe(charge_error=stripe.APIConnectionError("reset by peer"))
+        _patch_stripe(monkeypatch, fake)
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+
+        assert res.status_code == 502
+        assert "could not confirm" in res.json()["detail"]
+        history = await client.get("/api/v1/users/me/billing/topups", headers=headers)
+        assert [t["status"] for t in history.json()["items"]] == [TopupStatus.pending]
+
+        # ...and while it is unresolved, an immediate retry is refused.
+        retry = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+        assert retry.status_code == 409
+        assert len(fake.intents) == 1
+
+    async def test_a_refused_request_is_still_a_failure(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        await self._owner(db, test_user, "9990051")
+        _patch_stripe(
+            monkeypatch,
+            _EndpointStripe(
+                charge_error=stripe.InvalidRequestError("No such customer", "customer")
+            ),
+        )
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+
+        assert res.status_code == 502
+        assert res.json()["detail"] == "Payment processing failed"
+        history = await client.get("/api/v1/users/me/billing/topups", headers=headers)
+        assert [t["status"] for t in history.json()["items"]] == [TopupStatus.failed]
+
+    async def test_a_payment_still_processing_stays_pending(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        await self._owner(db, test_user, "9990052")
+        _patch_stripe(monkeypatch, _EndpointStripe(intent_status="processing"))
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+
+        assert res.status_code == 502
+        assert "still being processed" in res.json()["detail"]
+        history = await client.get("/api/v1/users/me/billing/topups", headers=headers)
+        items = history.json()["items"]
+        assert [t["status"] for t in items] == [TopupStatus.pending]
+        assert items[0]["stripe_payment_intent_id"] == "pi_endpoint_test"
+
+    async def test_an_earlier_unconfirmed_topup_is_settled_before_charging_again(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        """The owner comes back after "we could not confirm this payment" and
+        pays again. Stripe did take the first payment, so it is credited now and
+        the card is left alone."""
+        from src.core.billing_constants import TOPUP_IN_FLIGHT_SECONDS
+
+        await self._owner(db, test_user, "9990053")
+        earlier = await _stale_pending_topup(
+            db,
+            test_user.id,
+            age_seconds=TOPUP_IN_FLIGHT_SECONDS + 30,
+            amount_cents=7000,
+            stripe_payment_intent_id="pi_earlier",
+        )
+        fake = _EndpointStripe(
+            stripe_record={
+                "id": "pi_earlier",
+                "status": "succeeded",
+                "amount": 7000,
+                "metadata": {"topup_id": str(earlier.id)},
+                "error": None,
+            }
+        )
+        _patch_stripe(monkeypatch, fake)
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+
+        assert res.status_code == 409
+        assert "earlier top-up has now been confirmed" in res.json()["detail"]
+        assert fake.intents == []  # no second charge
+        balance = await client.get("/api/v1/users/me/billing/balance", headers=headers)
+        assert balance.json()["balance_cents"] == 7000
+
+    async def test_no_new_charge_while_an_earlier_one_cannot_be_checked(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        from src.core.billing_constants import TOPUP_IN_FLIGHT_SECONDS
+
+        await self._owner(db, test_user, "9990054")
+        await _stale_pending_topup(
+            db,
+            test_user.id,
+            age_seconds=TOPUP_IN_FLIGHT_SECONDS + 30,
+            amount_cents=7000,
+            stripe_payment_intent_id="pi_earlier",
+        )
+        fake = _EndpointStripe(lookup_error=stripe.APIConnectionError("timed out"))
+        _patch_stripe(monkeypatch, fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+
+        assert res.status_code == 503
+        assert fake.intents == []
 
     async def test_save_card_sets_default_payment_method(
         self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
@@ -1049,6 +1231,243 @@ class TestFinalizeTopupIdempotency:
 
         result = await billing_service.finalize_topup_succeeded(db, "pi_unknown")
         assert result is None
+
+
+class TestReconcilePendingTopups:
+    """ENG-1122: a top-up whose request ended without an answer is settled
+    from what Stripe recorded — credited if it was charged, failed if not."""
+
+    async def _account(self, db, user, usdot):
+        carrier = await _make_carrier(db, usdot=usdot)
+        await give_carrier_access(db, user, carrier)
+        account = await balance_service.get_or_create_account(db, user)
+        account.stripe_customer_id = "cus_reconcile"
+        await account.save(db)
+        return account
+
+    def _stripe(self, monkeypatch, **kwargs) -> _EndpointStripe:
+        from src.services import billing_service
+
+        fake = _EndpointStripe(**kwargs)
+        monkeypatch.setattr(billing_service, "get_stripe_service", lambda: fake)
+        return fake
+
+    @staticmethod
+    def _record(topup: Topup, status: str, *, amount=None, error=None) -> dict:
+        return {
+            "id": topup.stripe_payment_intent_id or f"pi_found_{topup.id}",
+            "status": status,
+            "amount": topup.amount_cents if amount is None else amount,
+            "metadata": {"topup_id": str(topup.id)},
+            "error": error,
+        }
+
+    async def test_charged_at_stripe_is_credited(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        from src.services import billing_service
+
+        await self._account(db, test_user, "9990060")
+        topup = await _stale_pending_topup(
+            db,
+            test_user.id,
+            age_seconds=600,
+            amount_cents=7000,
+            stripe_payment_intent_id="pi_charged",
+        )
+        fake = self._stripe(monkeypatch, stripe_record=self._record(topup, "succeeded"))
+
+        counts = await billing_service.reconcile_pending_topups(db)
+
+        assert counts == {"settled": 1, "failed": 0, "waiting": 0, "error": 0}
+        assert fake.lookups == [("get", "pi_charged")]
+        await db.refresh(topup)
+        assert topup.status == TopupStatus.succeeded
+        account = await balance_service.get_account(db, test_user.id)
+        assert account.balance_cents == 7000
+
+        # A second sweep finds nothing left to do and credits nothing.
+        again = await billing_service.reconcile_pending_topups(db)
+        assert again["settled"] == 0
+        await db.refresh(account)
+        assert account.balance_cents == 7000
+
+    async def test_charge_is_found_by_its_metadata_when_the_id_was_never_saved(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        from src.services import billing_service
+
+        await self._account(db, test_user, "9990061")
+        topup = await _stale_pending_topup(
+            db, test_user.id, age_seconds=600, amount_cents=7000
+        )
+        fake = self._stripe(monkeypatch, stripe_record=self._record(topup, "succeeded"))
+
+        counts = await billing_service.reconcile_pending_topups(db)
+
+        assert counts["settled"] == 1
+        assert fake.lookups == [("find", "cus_reconcile", topup.id)]
+        await db.refresh(topup)
+        assert topup.status == TopupStatus.succeeded
+        assert topup.stripe_payment_intent_id == f"pi_found_{topup.id}"
+        account = await balance_service.get_account(db, test_user.id)
+        assert account.balance_cents == 7000
+
+    async def test_no_charge_at_stripe_is_given_time_then_failed(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        from src.core.billing_constants import TOPUP_UNCONFIRMED_GIVE_UP_SECONDS
+        from src.services import billing_service
+
+        await self._account(db, test_user, "9990062")
+        recent = await _stale_pending_topup(
+            db, test_user.id, age_seconds=600, amount_cents=7000
+        )
+        old = await _stale_pending_topup(
+            db,
+            test_user.id,
+            age_seconds=TOPUP_UNCONFIRMED_GIVE_UP_SECONDS + 60,
+            amount_cents=8000,
+        )
+        self._stripe(monkeypatch, stripe_record=None)
+
+        counts = await billing_service.reconcile_pending_topups(db)
+
+        assert counts == {"settled": 0, "failed": 1, "waiting": 1, "error": 0}
+        await db.refresh(recent)
+        await db.refresh(old)
+        assert recent.status == TopupStatus.pending
+        assert old.status == TopupStatus.failed
+        assert old.failure_reason == "The payment was not completed."
+        account = await balance_service.get_account(db, test_user.id)
+        assert account.balance_cents == 0
+
+    async def test_declined_auto_topup_shows_stripes_reason_on_the_card(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        from src.services import billing_service
+
+        await self._account(db, test_user, "9990063")
+        topup = await _stale_pending_topup(
+            db,
+            test_user.id,
+            age_seconds=600,
+            amount_cents=7000,
+            stripe_payment_intent_id="pi_declined",
+            is_auto=True,
+        )
+        self._stripe(
+            monkeypatch,
+            stripe_record=self._record(
+                topup, "requires_payment_method", error="Your card was declined."
+            ),
+        )
+
+        counts = await billing_service.reconcile_pending_topups(db)
+
+        assert counts["failed"] == 1
+        await db.refresh(topup)
+        assert topup.status == TopupStatus.failed
+        assert topup.failure_reason == "Your card was declined."
+        account = await balance_service.get_account(db, test_user.id)
+        assert account.auto_topup_last_error == "Your card was declined."
+        assert account.balance_cents == 0
+
+    async def test_a_different_amount_at_stripe_is_not_credited(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        from src.services import billing_service
+
+        await self._account(db, test_user, "9990064")
+        topup = await _stale_pending_topup(
+            db,
+            test_user.id,
+            age_seconds=600,
+            amount_cents=7000,
+            stripe_payment_intent_id="pi_other_amount",
+        )
+        self._stripe(
+            monkeypatch, stripe_record=self._record(topup, "succeeded", amount=70_000)
+        )
+
+        counts = await billing_service.reconcile_pending_topups(db)
+
+        assert counts["settled"] == 0 and counts["waiting"] == 1
+        await db.refresh(topup)
+        assert topup.status == TopupStatus.pending
+
+    async def test_a_topup_still_in_flight_is_left_alone(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        from src.services import billing_service
+
+        await self._account(db, test_user, "9990065")
+        await _stale_pending_topup(
+            db,
+            test_user.id,
+            age_seconds=5,
+            amount_cents=7000,
+            stripe_payment_intent_id="pi_in_flight",
+        )
+        fake = self._stripe(monkeypatch, stripe_record=None)
+
+        counts = await billing_service.reconcile_pending_topups(db)
+
+        assert counts == {"settled": 0, "failed": 0, "waiting": 0, "error": 0}
+        assert fake.lookups == []
+
+    async def test_one_owner_only_when_asked(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        from src.services import billing_service
+
+        await self._account(db, test_user, "9990066")
+        other = await _make_user(db, "other-owner-reconcile@example.com")
+        mine = await _stale_pending_topup(
+            db,
+            test_user.id,
+            age_seconds=600,
+            amount_cents=7000,
+            stripe_payment_intent_id="pi_mine",
+        )
+        theirs = await _stale_pending_topup(
+            db,
+            other.id,
+            age_seconds=600,
+            amount_cents=9000,
+            stripe_payment_intent_id="pi_theirs",
+        )
+        fake = self._stripe(monkeypatch, stripe_record=self._record(mine, "succeeded"))
+
+        counts = await billing_service.reconcile_pending_topups(
+            db, user_id=test_user.id
+        )
+
+        assert counts["settled"] == 1
+        assert fake.lookups == [("get", "pi_mine")]
+        await db.refresh(theirs)
+        assert theirs.status == TopupStatus.pending
+
+    async def test_a_stripe_error_is_counted_and_the_topup_stays_pending(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        from src.services import billing_service
+
+        await self._account(db, test_user, "9990067")
+        topup = await _stale_pending_topup(
+            db,
+            test_user.id,
+            age_seconds=600,
+            amount_cents=7000,
+            stripe_payment_intent_id="pi_unreachable",
+        )
+        self._stripe(monkeypatch, lookup_error=stripe.APIConnectionError("timed out"))
+
+        counts = await billing_service.reconcile_pending_topups(db)
+
+        assert counts == {"settled": 0, "failed": 0, "waiting": 0, "error": 1}
+        await db.refresh(topup)
+        assert topup.status == TopupStatus.pending
 
 
 class TestAutoTopupCardValidation:

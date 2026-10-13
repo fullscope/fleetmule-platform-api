@@ -371,6 +371,30 @@ async def create_topup(
             detail="Could not create a Stripe customer",
         )
 
+    # An earlier top-up whose outcome we never learned (the request died, or
+    # lost its connection to Stripe) is settled from Stripe's record before the
+    # card is charged again. If that payment did go through, the owner already
+    # has the money they are about to pay for a second time.
+    earlier = await billing_service.reconcile_pending_topups(db, user_id=owner.id)
+    if earlier["settled"]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "An earlier top-up has now been confirmed and added to the "
+                "balance. Check the balance before paying again."
+            ),
+        )
+    if earlier["error"]:
+        # We could not find out whether the earlier payment went through, so
+        # charging again now risks taking the money twice.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "We could not check the status of an earlier top-up. "
+                "Please try again in a few minutes."
+            ),
+        )
+
     # One top-up at a time per account.  A second request that arrives while
     # the first is still at Stripe — a double click, or the owner and a billing
     # manager paying at once — would charge the card again, so it is refused.
@@ -436,6 +460,20 @@ async def create_topup(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail=exc.user_message or "Your card was declined",
         ) from exc
+    except billing_service.CHARGE_OUTCOME_UNKNOWN as exc:
+        # The connection failed after the request may have reached Stripe, so
+        # the card may have been charged. The top-up stays pending: it blocks an
+        # immediate second attempt, and reconciliation credits it or marks it
+        # failed from what Stripe recorded.
+        logger.warning("topup_charge_outcome_unknown", topup_id=topup.id, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "We could not confirm this payment. If your card was charged, "
+                "the balance will update within a few minutes. Please check it "
+                "before trying again."
+            ),
+        ) from exc
     except (stripe.StripeError, StripeNotConfigured) as exc:
         await _fail_save(db, topup, str(exc))
         logger.exception("topup_charge_failed", topup_id=topup.id)
@@ -444,6 +482,8 @@ async def create_topup(
             detail="Payment processing failed",
         ) from exc
 
+    # From here the card may have been charged. The id is saved first so that,
+    # whatever happens next, the top-up points at its PaymentIntent.
     topup.stripe_payment_intent_id = intent.id
     await topup.save(db)
 
@@ -451,9 +491,20 @@ async def create_topup(
         if topup_in.save_card:
             account.default_payment_method_id = payment_method_id
             await account.save(db)
-        await billing_service.finalize_topup_succeeded(db, intent.id)
+        await billing_service.finalize_topup(db, topup.id, intent.id)
         await db.refresh(topup)
         return _to_topup_read(topup)
+
+    if intent.status == "processing":
+        # Not a failure: Stripe has the payment and will finish it. Leave the
+        # top-up pending for reconciliation to credit once it succeeds.
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "Your payment is still being processed. The balance will update "
+                "once it is confirmed. Please check it before trying again."
+            ),
+        )
 
     # 3-D Secure (requires_action) needs client-side confirmation we don't do
     # here; treat any non-succeeded status as a failure with a clear message.

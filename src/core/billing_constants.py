@@ -109,3 +109,8 @@ AUTO_TOPUP_COOLDOWN_SECONDS = 6 * 3600  # 6 hours
 # slow one, and it bounds how long a top-up abandoned mid-flight can block the
 # next attempt.
 TOPUP_IN_FLIGHT_SECONDS = 120
+
+# A top-up still ``pending`` after the in-flight window is checked against
+# Stripe by the reconciliation sweep. If Stripe has no record of a charge for it
+# (or the charge never completed) by this age, the top-up is marked failed.
+TOPUP_UNCONFIRMED_GIVE_UP_SECONDS = 30 * 60
