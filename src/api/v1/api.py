@@ -158,6 +158,17 @@ _DRIVER_MERGE_IN_CORE = (
 if _DRIVER_MERGE_IN_CORE:
     from src.api.v1.endpoints import driver_merges  # noqa: E402
 
+#: Same three-merge window, same reasoning, for the live read-only telematics
+#: routes (locations, HOS, DVIRs, fault codes, roster search) Molly reads
+#: through the agent tool manifest. Until the pin carries the service the
+#: router is not mounted, so the committed manifest must not list its tools
+#: either.
+_TELEMATICS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.telematics_service") is not None
+)
+if _TELEMATICS_IN_CORE:
+    from src.api.v1.endpoints import telematics  # noqa: E402
+
 api_router = APIRouter()
 
 # ``agent:*`` tags classify routes for the Telegram bot's per-domain
@@ -697,6 +708,14 @@ api_router.include_router(
     prefix="/carriers/{client_id}/safety-events",
     tags=["safety-events", "agent:safety"],
 )
+# Live telematics reads (Samsara / Motive / roster search) - read-only, tagged
+# for Molly like the stored safety events they complement.
+if _TELEMATICS_IN_CORE:
+    api_router.include_router(
+        telematics.router,
+        prefix="/carriers/{client_id}/telematics",
+        tags=["telematics", "agent:safety", "agent:fleet"],
+    )
 # Driver mappings (per-integration)
 api_router.include_router(
     driver_mappings.router,
