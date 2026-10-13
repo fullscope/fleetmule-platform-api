@@ -82,7 +82,7 @@ def _oauth_redirect(return_to: ReturnTo, query: str) -> RedirectResponse:
     existing behaviour, unchanged for every caller that never opts in.
     """
     base = get_settings().FRONTEND_BASE_URL
-    path = "/welcome" if return_to == "onboarding" else "/settings"
+    path = "/welcome" if return_to == "onboarding" else "/settings/connectors"
     return RedirectResponse(
         url=f"{base}{path}?{query}",
         status_code=status.HTTP_302_FOUND,
