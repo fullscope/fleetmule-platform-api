@@ -4,13 +4,18 @@ The registry is never called: ``src.services.nrcme.verify_examiner`` is
 replaced per test, and S3 is an in-memory fake.
 """
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
 
 import pytest
 from fleetmule_core.integrations import nrcme
+from fleetmule_core.models.carrier import (
+    Alert,
+    AlertSeverity,
+    AlertStatus,
+    UserClientMembership,
+)
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
@@ -22,6 +27,7 @@ from fleetmule_core.models.medical_examiner_verification import (
     ExaminerVerificationSource,
     MedicalExaminerVerificationRecord,
 )
+from fleetmule_core.models.task import Task, TaskStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
 from httpx import AsyncClient
@@ -729,3 +735,227 @@ class TestEnrichmentOnOtherEndpoints:
             db, client_id=carrier.id, documents=[read]
         )
         assert out.examiner_verification is None
+
+
+def _lookup_with(status_id: str, *, checked_at=None):
+    """A fake ``verify_examiner`` whose examiner has the given registry status."""
+
+    async def fake_verify(registry_number, *, exam_date=None):
+        examiner = nrcme.MedicalExaminer.from_api(
+            {
+                **EXAMPLE_ROW,
+                "nationalRegistryNumber": registry_number,
+                "statusId": status_id,
+            }
+        )
+        return nrcme.MedicalExaminerVerification(
+            registry_number=registry_number,
+            found=True,
+            examiner=examiner,
+            certified_on_date=(
+                nrcme.was_certified_on(examiner, exam_date) if exam_date else None
+            ),
+            checked_at=checked_at or datetime.now(UTC),
+        )
+
+    return fake_verify
+
+
+def _verify_kwargs(carrier, card, *, force):
+    return {
+        "client": carrier,
+        "document": card,
+        "source": ExaminerVerificationSource.upload,
+        "user": None,
+        "force_lookup": force,
+    }
+
+
+class TestRescannedCardCopy:
+    async def _rescan(self, db, carrier, driver, s3):
+        return await _document(
+            db,
+            carrier,
+            driver,
+            s3,
+            extracted_data={"registry_number": NR, "exam_date": "2026-03-01"},
+        )
+
+    async def test_rescanned_card_gets_its_own_row_with_one_lookup(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, driver, card = await _setup(db, admin_user, "8470070", s3)
+        first = await service.verify_document_examiner(
+            db, **_verify_kwargs(carrier, card, force=False)
+        )
+        again = await self._rescan(db, carrier, driver, s3)
+
+        copy = await service.verify_document_examiner(
+            db, **_verify_kwargs(carrier, again, force=False)
+        )
+        await db.commit()
+
+        assert copy.id != first.id and copy.document_id == again.id
+        assert copy.checked_at == first.checked_at
+        assert copy.generated_document_id == first.generated_document_id
+        assert len(lookups) == 1
+        assert len(await _registry_docs(db, carrier)) == 1
+        got = await client.get(_url(carrier, again), headers=_auth(admin_token))
+        assert got.status_code == 200
+        assert got.json()["id"] == copy.id
+
+    async def test_a_rejected_card_is_never_the_source(
+        self, db, admin_user, s3, lookups, rescans
+    ):
+        carrier, driver, card = await _setup(db, admin_user, "8470071", s3)
+        await service.verify_document_examiner(
+            db, **_verify_kwargs(carrier, card, force=False)
+        )
+        card.status = DocumentStatus.rejected
+        await card.save(db)
+        again = await self._rescan(db, carrier, driver, s3)
+
+        row = await service.verify_document_examiner(
+            db, **_verify_kwargs(carrier, again, force=False)
+        )
+
+        assert row.document_id == again.id
+        assert len(lookups) == 2
+
+
+class TestFilingGuards:
+    async def test_only_a_registry_document_is_reused(self, db, admin_user, s3):
+        carrier, driver, card = await _setup(db, admin_user, "8470072", s3)
+        kw = {
+            "client_id": carrier.id,
+            "driver_id": driver.id,
+            "entity_type": EntityType.driver,
+        }
+        registry = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type=REGISTRY_TYPE,
+            status=DocumentStatus.valid,
+        )
+        assert service._is_reusable(registry, **kw) is True
+        assert service._is_reusable(card, **kw) is False
+
+    async def test_reuse_clears_a_future_expiry_too(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470073", s3)
+        first = (
+            await client.post(_url(carrier, card), headers=_auth(admin_token))
+        ).json()
+        doc = await EntityDocument.find(db, first["generated_document_id"])
+        doc.expiry_date = datetime.now(UTC) + timedelta(days=200)
+        await doc.save(db)
+
+        await client.post(_url(carrier, card), headers=_auth(admin_token))
+
+        await db.refresh(doc)
+        assert doc.expiry_date is None
+
+    async def test_a_stale_lookup_files_no_pdf(
+        self, db, admin_user, s3, lookups, rescans, monkeypatch
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470074", s3)
+        await service.verify_document_examiner(
+            db, **_verify_kwargs(carrier, card, force=True)
+        )
+        before = dict(s3.objects)
+        monkeypatch.setattr(
+            nrcme_service,
+            "verify_examiner",
+            _lookup_with("2", checked_at=datetime.now(UTC) - timedelta(days=1)),
+        )
+
+        row = await service.verify_document_examiner(
+            db, **_verify_kwargs(carrier, card, force=True)
+        )
+
+        assert row.status != "removed"  # the stale answer was not applied
+        assert s3.objects == before
+        (doc,) = await _registry_docs(db, carrier)
+        assert len(await _files(db, doc.id)) == 1
+
+    async def test_a_rejected_documents_file_is_not_overwritten(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470075", s3)
+        first = (
+            await client.post(_url(carrier, card), headers=_auth(admin_token))
+        ).json()
+        old = await EntityDocument.find(db, first["generated_document_id"])
+        (old_file,) = await _files(db, old.id)
+        original = s3.objects[old_file.s3_key]
+        old.status = DocumentStatus.rejected
+        await old.save(db)
+
+        second = (
+            await client.post(_url(carrier, card), headers=_auth(admin_token))
+        ).json()
+
+        (new_file,) = await _files(db, second["generated_document_id"])
+        assert new_file.s3_key != old_file.s3_key
+        assert s3.objects[old_file.s3_key] is original
+        assert str(first["id"]) in new_file.filename
+
+
+class TestAlertAndTask:
+    async def _alerts(self, db, carrier):
+        r = await db.exec(select(Alert).where(Alert.client_id == carrier.id))
+        return list(r.all())
+
+    async def _tasks(self, db, carrier):
+        r = await db.exec(select(Task).where(Task.client_id == carrier.id))
+        return list(r.all())
+
+    async def test_a_removed_result_raises_alert_and_task_in_the_request(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, rescans, monkeypatch
+    ):
+        monkeypatch.setattr(nrcme_service, "verify_examiner", _lookup_with("2"))
+        carrier, driver, card = await _setup(db, admin_user, "8470076", s3)
+
+        r = await client.post(_url(carrier, card), headers=_auth(admin_token))
+
+        assert r.status_code == 200, r.text
+        assert r.json()["outcome"] == "removed"
+        (alert,) = await self._alerts(db, carrier)
+        assert alert.category == "examiner:Medical Card"
+        assert alert.severity == AlertSeverity.critical
+        assert alert.status == AlertStatus.active
+        (task,) = await self._tasks(db, carrier)
+        assert task.ai_dedup_key == f"alert:{alert.id}"
+        assert task.linked_entity_id == driver.id
+        assert admin_user.id in task.assignee_ids
+        for text in (alert.message, task.title, task.description or ""):
+            assert "suspended" not in text.lower()
+            assert "terminated" not in text.lower()
+
+    async def test_a_later_verified_check_resolves_both(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, rescans, monkeypatch
+    ):
+        monkeypatch.setattr(nrcme_service, "verify_examiner", _lookup_with("2"))
+        carrier, _, card = await _setup(db, admin_user, "8470077", s3)
+        await client.post(_url(carrier, card), headers=_auth(admin_token))
+        monkeypatch.setattr(nrcme_service, "verify_examiner", _lookup_with("1"))
+
+        r = await client.post(_url(carrier, card), headers=_auth(admin_token))
+
+        assert r.json()["outcome"] == "verified"
+        (alert,) = await self._alerts(db, carrier)
+        await db.refresh(alert)
+        assert alert.status == AlertStatus.resolved
+        (task,) = await self._tasks(db, carrier)
+        await db.refresh(task)
+        assert task.status != TaskStatus.todo
+
+    async def test_a_verified_first_check_raises_nothing(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470078", s3)
+        await client.post(_url(carrier, card), headers=_auth(admin_token))
+        assert await self._alerts(db, carrier) == []
+        assert await self._tasks(db, carrier) == []

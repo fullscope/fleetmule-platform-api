@@ -11,22 +11,13 @@ from fnmatch import fnmatch
 from unittest.mock import MagicMock
 
 import pytest
+from celery.exceptions import Retry
+from fleetmule_core.integrations import nrcme
 
-nrcme = pytest.importorskip(
-    "fleetmule_core.integrations.nrcme",
-    reason="fleetmule-core pin predates the NRCME lookup",
-)
-pytest.importorskip(
-    "fleetmule_core.services.medical_examiner_verification_service",
-    reason="fleetmule-core pin predates examiner verification",
-)
-
-from celery.exceptions import Retry  # noqa: E402
-
-from src.services import examiner_verification as service  # noqa: E402
-from src.services import nrcme as nrcme_service  # noqa: E402
-from src.workers.tasks import examiner_verification as task_module  # noqa: E402
-from tests.integration.test_document_examiner_verification import (  # noqa: E402,F401
+from src.services import examiner_verification as service
+from src.services import nrcme as nrcme_service
+from src.workers.tasks import examiner_verification as task_module
+from tests.integration.test_document_examiner_verification import (  # noqa: F401
     NR,
     _document,
     _registry_docs,
@@ -251,7 +242,9 @@ class TestAcrossDocuments:
         assert first["status"] == "verified"
         assert second["status"] == "already_verified"
         assert len(lookups) == 1
-        assert len(await _rows(db, carrier)) == 1
+        # The re-scanned card gets its own row (a copy), and no second PDF.
+        rows = await _rows(db, carrier)
+        assert {r.document_id for r in rows} == {card.id, again.id}
         assert len(await _registry_docs(db, carrier)) == 1
 
 

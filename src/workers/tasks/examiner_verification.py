@@ -84,6 +84,7 @@ async def _verify(document_id: int, client_id: int, source: str) -> dict:
     from src.services.examiner_verification import (
         ExaminerVerificationNotApplicable,
         should_auto_verify,
+        stored_driver_check,
         verify_document_examiner,
     )
 
@@ -104,6 +105,19 @@ async def _verify(document_id: int, client_id: int, source: str) -> dict:
             registry_number=number,
             exam_date=store.extracted_exam_date(document),
         )
+        # A check of the same number and date stored under another of the
+        # driver's cards is copied onto this one: no lookup, nothing new to
+        # tell the carrier, but the copy must be committed.
+        reused = existing is not None or (
+            await stored_driver_check(
+                db,
+                client_id=client_id,
+                driver_id=document.entity_id,
+                registry_number=number,
+                exam_date=store.extracted_exam_date(document),
+            )
+            is not None
+        )
         try:
             row = await verify_document_examiner(
                 db,
@@ -115,11 +129,9 @@ async def _verify(document_id: int, client_id: int, source: str) -> dict:
             )
         except (NrcmeInvalidRegistryNumberError, ExaminerVerificationNotApplicable):
             return {"status": "skipped"}
-        # A row filed under another document of the same driver (a re-scanned
-        # card) is the same check: nothing was looked up or written.
-        if existing is not None or row.document_id != document.id:
-            return {"status": "already_verified"}
         await db.commit()
+        if reused:
+            return {"status": "already_verified"}
         return {"status": "verified", "outcome": str(row.outcome)}
 
 

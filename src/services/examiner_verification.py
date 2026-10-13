@@ -17,11 +17,13 @@ compliance rescan.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from datetime import UTC, date, datetime
 
 import structlog
 from fleetmule_core.constants.required_documents import (
     FMCSA_NATIONAL_REGISTRY_DOC_TYPE,
+    normalize_doc_type,
 )
 from fleetmule_core.models.document import (
     DocumentStatus,
@@ -42,6 +44,7 @@ from fleetmule_core.services.docs.pdf.examiner_verification_pdf import (
 )
 from fleetmule_core.services.screening_report_service import attach_screening_report
 from sqlalchemy import exists, func, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlmodel import col, select
@@ -145,7 +148,15 @@ async def _source_files(document: EntityDocument) -> list[SourceFile]:
 
 
 def _pdf_filename(row: MedicalExaminerVerificationRecord) -> str:
-    return f"fmcsa-national-registry-{row.registry_number}-{row.checked_at:%Y%m%d}.pdf"
+    """Unique per filing: the S3 key is built from the filename, and two
+    checks of one number on one day (one of them on a since-rejected document)
+    must not overwrite each other's object. The row id says which check; the
+    random suffix covers re-checks of the same row.
+    """
+    return (
+        f"fmcsa-national-registry-{row.registry_number}-{row.checked_at:%Y%m%d}"
+        f"-{row.id}-{uuid.uuid4().hex[:8]}.pdf"
+    )
 
 
 def _aware(value: datetime) -> datetime:
@@ -164,6 +175,8 @@ def _is_reusable(
         and document.entity_type == entity_type
         and document.entity_id == driver_id
         and document.status != DocumentStatus.rejected
+        and normalize_doc_type(document.document_type or "")
+        == normalize_doc_type(FMCSA_NATIONAL_REGISTRY_DOC_TYPE)
     )
 
 
@@ -268,15 +281,12 @@ async def _file_pdf(
             f.is_primary = False
         existing.files.append(new_file)
         db.add(new_file)
-        # The slot is satisfied again by this check: undo an expiry and drop a
-        # past expiry date (a registry verification does not expire).
+        # The slot is satisfied again by this check: undo an expiry and drop
+        # any expiry date (a registry verification does not expire).
         existing.status = DocumentStatus.valid
         existing.reviewed_at = checked_at
         existing.reviewed_by_id = uploaded_by
-        if existing.expiry_date is not None and _aware(
-            existing.expiry_date
-        ) < datetime.now(UTC):
-            existing.expiry_date = None
+        existing.expiry_date = None
         db.add(existing)
         row.generated_document_id = existing.id
         db.add(row)
@@ -300,7 +310,40 @@ async def _file_pdf(
 async def _after_persist(
     db: AsyncSession, row: MedicalExaminerVerificationRecord
 ) -> None:
-    """Seam for NRCME-5 (critical alert + task on a bad outcome). No-op."""
+    """Raise or clear the driver's examiner alert and task at once.
+
+    Reads the driver's *latest* persisted check (this row may be a stale one),
+    so a bad result alerts immediately instead of at the nightly scan and a
+    later ``verified`` one resolves it.
+
+    The check is committed first and the sync runs outside a savepoint: core's
+    alert path audits through ``audit_service.record``, which commits, and a
+    commit inside ``begin_nested`` invalidates it. Committing first also means
+    a failure here (logged, then rolled back) never costs the verification
+    that was just stored.
+    """
+    from fleetmule_core.services import compliance_service
+
+    driver_id, client_id = row.driver_id, row.client_id
+    try:
+        await db.commit()
+        driver = await Driver.find(db, driver_id)
+        if driver is None or driver.client_id != client_id:
+            return
+        latest = await store.latest_for_driver_ids(
+            db, client_id=client_id, driver_ids=[driver_id]
+        )
+        await compliance_service.sync_examiner_alert(
+            db, client_id=client_id, driver=driver, record=latest.get(driver_id)
+        )
+    except Exception:
+        logger.warning(
+            "examiner_alert_sync_failed",
+            client_id=client_id,
+            driver_id=driver_id,
+            exc_info=True,
+        )
+        await db.rollback()
 
 
 async def _build_and_file_pdf(
@@ -375,18 +418,20 @@ async def verify_document_examiner(
         existing = await store.find_for_key(
             db, document_id=document.id, registry_number=number, exam_date=when
         )
-        if existing is None:
-            # The same card scanned again files a new document (a new key); the
-            # driver's earlier check of that number and date still stands.
-            existing = await _driver_check(
-                db,
-                client_id=client.id,
-                driver_id=document.entity_id,
-                registry_number=number,
-                exam_date=when,
-            )
         if existing is not None:
             return existing
+        # The same card scanned again files a new document (a new key); the
+        # driver's earlier check of that number and date still stands, so it
+        # is copied onto this document: no lookup, no new PDF.
+        earlier = await stored_driver_check(
+            db,
+            client_id=client.id,
+            driver_id=document.entity_id,
+            registry_number=number,
+            exam_date=when,
+        )
+        if earlier is not None:
+            return await _copy_check(db, earlier, document)
 
     driver = await Driver.find(db, document.entity_id)
     if driver is None or driver.client_id != client.id:
@@ -438,7 +483,46 @@ async def verify_document_examiner(
     return row
 
 
-async def _driver_check(
+async def _copy_check(
+    db: AsyncSession,
+    source_row: MedicalExaminerVerificationRecord,
+    document: EntityDocument,
+) -> MedicalExaminerVerificationRecord:
+    """The earlier check, as this document's own row (flushed, not committed)."""
+    copy = MedicalExaminerVerificationRecord(
+        client_id=source_row.client_id,
+        document_id=document.id,
+        driver_id=source_row.driver_id,
+        registry_number=source_row.registry_number,
+        exam_date=source_row.exam_date,
+        found=source_row.found,
+        status=source_row.status,
+        certified_on_date=source_row.certified_on_date,
+        examiner_snapshot=source_row.examiner_snapshot,
+        checked_at=source_row.checked_at,
+        checked_by_user_id=source_row.checked_by_user_id,
+        source=source_row.source,
+        generated_document_id=source_row.generated_document_id,
+    )
+    document_id = document.id
+    number, when = source_row.registry_number, source_row.exam_date
+    try:
+        async with db.begin_nested():
+            db.add(copy)
+            await db.flush()
+    except IntegrityError:
+        # Lost a race to another writer of the same key: theirs stands.
+        winner = await store.find_for_key(
+            db, document_id=document_id, registry_number=number, exam_date=when
+        )
+        if winner is None:
+            raise
+        return winner
+    await _after_persist(db, copy)
+    return copy
+
+
+async def stored_driver_check(
     db: AsyncSession,
     *,
     client_id: int,
@@ -446,10 +530,19 @@ async def _driver_check(
     registry_number: str,
     exam_date: date | None,
 ) -> MedicalExaminerVerificationRecord | None:
-    """A stored check of this number and exam date from any of the driver's cards."""
+    """A stored check of this number and exam date from any of the driver's cards.
+
+    Checks of rejected cards are never the source.
+    """
     result = await db.exec(
         select(MedicalExaminerVerificationRecord)
+        .join(
+            EntityDocument,
+            col(EntityDocument.id)
+            == col(MedicalExaminerVerificationRecord.document_id),
+        )
         .where(
+            col(EntityDocument.status) != DocumentStatus.rejected,
             MedicalExaminerVerificationRecord.client_id == client_id,
             MedicalExaminerVerificationRecord.driver_id == driver_id,
             MedicalExaminerVerificationRecord.registry_number == registry_number,
@@ -481,7 +574,6 @@ async def attach_examiner_verification(
     document can match; everything else keeps ``examiner_verification = None``.
     Accepts ORM rows or already-built reads (global documents).
     """
-    from fleetmule_core.constants.required_documents import normalize_doc_type
     from fleetmule_core.schemas.document import EntityDocumentRead
 
     reads = [
