@@ -40,6 +40,7 @@ from src.api.v1.endpoints import (
     compliance,
     compliance_disputes,
     credentials,
+    document_examiner_verification,
     document_exports,
     document_templates,
     documents,
@@ -430,6 +431,13 @@ api_router.include_router(
 api_router.include_router(
     document_exports.router,
     prefix="/carriers/{client_id}/documents/exports",
+    tags=["documents"],
+)
+# document examiner verification: untagged (live, paid registry lookup). Mounted
+# before documents.router, whose /{document_id} routes are a sibling prefix.
+api_router.include_router(
+    document_examiner_verification.router,
+    prefix="/carriers/{client_id}/documents/{document_id}/examiner-verification",
     tags=["documents"],
 )
 # documents: docs_esign owns workflow; driver_ops attaches/lists CDLs, MVRs
