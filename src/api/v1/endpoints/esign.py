@@ -64,6 +64,7 @@ from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
+    get_admin_user,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission, require_system_permission
@@ -113,8 +114,10 @@ from src.services.esign_package_turns import (
     waiting_recipients,
 )
 from src.services.esign_storage_keys import (
+    GLOBAL_TEMPLATE_PREFIX,
     TemplateFileCopyError,
     copy_template_file_for_carrier,
+    is_readable_key,
     require_own_key,
     require_own_template_keys,
     safe_attachments,
@@ -145,8 +148,9 @@ logger = structlog.get_logger()
 global_router = APIRouter()
 # Routes kept off the agent:* surface. Designer page insert/delete: overlay
 # page remapping lives in the browser, and a model that called this then saved
-# the new s3_key would silently shift every later placement. Package download:
-# it returns a zip, which the agent REST transport would read as text.
+# the new s3_key would silently shift every later placement. Package download
+# and template preview: they return a zip and a PDF, which the agent REST
+# transport would read as text.
 pages_router = APIRouter()
 
 # "Notify Again" reminder emails are rate-limited to once per this window,
@@ -864,6 +868,9 @@ async def global_ai_detect_overlay_fields(
             user_id=current_user.id,
             client_id=0,
             background_tasks=background_tasks,
+            # The detected fields are read off the file, so the global library's
+            # files only; a carrier's PDF goes through that carrier's route.
+            tenant_prefixes=(GLOBAL_TEMPLATE_PREFIX,),
         )
     except OverlayAiJobError as exc:
         raise _overlay_ai_http_error(exc) from exc
@@ -908,18 +915,48 @@ async def global_get_ai_detect_overlay_job(
 @global_router.post(
     "/preview-pdf",
     operation_id="preview_esign_pdf",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def preview_pdf(
     request: EsignPreviewPdfRequest,
     current_user: CurrentUser,
 ) -> Response:
-    """Generate a preview PDF for the template editor.
+    """Generate a preview PDF for the global template editor (platform admins).
+
+    A base PDF named by ``s3_key`` must be a global template's file; a
+    carrier's template previews through ``preview_carrier_esign_pdf``.
+    """
+    return await _render_preview_pdf(request, client_id=None)
+
+
+@pages_router.post(
+    "/preview-pdf",
+    operation_id="preview_carrier_esign_pdf",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def preview_carrier_pdf(
+    request: EsignPreviewPdfRequest,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Response:
+    """Generate a preview PDF for a carrier's template editor.
+
+    A base PDF named by ``s3_key`` must be the carrier's own file or a global
+    template's file, the rule template downloads apply.
+    """
+    return await _render_preview_pdf(request, client_id=client.id)
+
+
+async def _render_preview_pdf(
+    request: EsignPreviewPdfRequest, *, client_id: int | None
+) -> Response:
+    """Compile the editor's template with sample values and render it as a PDF.
 
     Compiles the provided HTML with sample field values built from
     ``fields_definition``, replaces any remaining ``{{...}}`` placeholders
     with readable labels, and delegates to ``pdf_service.generate_preview_pdf``
-    which builds mock signers internally.
+    which builds mock signers internally. ``client_id`` is the carrier whose
+    files ``s3_key`` may name; ``None`` admits global template files only.
     """
     import asyncio
     import re as _re
@@ -928,6 +965,7 @@ async def preview_pdf(
 
     logger.info(
         "esign_preview_pdf_request",
+        client_id=client_id,
         renderer_type=str(request.renderer_type),
         has_overlay_config=request.overlay_config is not None,
         overlay_config_keys=list(request.overlay_config.keys())
@@ -987,14 +1025,12 @@ async def preview_pdf(
 
         base_pdf_bytes = None
         if request.s3_key:
-            # Platform-staff endpoint (system permission, no carrier): any
-            # esign/ or clients/ key is allowed, traversal is not.
-            _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
-            if ".." in request.s3_key or not request.s3_key.startswith(
-                _ALLOWED_S3_PREFIXES
-            ):
+            # The bytes come back in the response, so the key is held to the
+            # same read rule as a template download: no other carrier's file.
+            if not is_readable_key(request.s3_key, client_id):
                 logger.warning(
                     "esign_preview_pdf_invalid_s3_key",
+                    client_id=client_id,
                     s3_key=request.s3_key,
                 )
                 raise HTTPException(
