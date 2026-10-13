@@ -25,6 +25,7 @@ from fleetmule_core.services import (
     driver_service,
     fleet_service,
     hiring_service,
+    medical_examiner_verification_service,
 )
 from sqlalchemy import func
 from sqlmodel import select
@@ -113,6 +114,9 @@ _DRIVER_SORT_COLUMNS: dict[str, Any] = {
     "date_of_hire": Driver.date_of_hire,
     "archived_at": driver_archive.latest_archive_at(),
 }
+# CDL slots as core names them (``CDL_DOC_TYPES``) plus the bare "CDL" some
+# uploads carry, in the lower(trim()) spelling the query compares against.
+_CDL_DOCUMENT_TYPE_KEYS = ("cdl", "cdl front", "cdl back")
 _DRIVER_DATE_SORTS = frozenset(
     {"license_expiry", "license_issue_date", "date_of_birth", "date_of_hire"}
 )
@@ -163,6 +167,9 @@ async def list_drivers(
     - ``dot_medical_expiration`` — DOT medical card expiry, from the driver's
       uploaded Medical-card document and nowhere else
     - ``medical_card_status`` — ``valid`` / ``expiring_soon`` / ``expired`` / null
+    - ``medical_examiner_status`` — outcome of the latest National Registry
+      examiner check: ``verified`` / ``not_found`` / ``removed`` /
+      ``not_certified_on_exam_date`` / null (never checked)
     - ``drug_test_status`` — pre-employment drug test status
     - ``clearinghouse_status`` — FMCSA Clearinghouse query status
     - ``mvr_status`` — provider-agnostic MVR screening status
@@ -229,6 +236,46 @@ async def list_drivers(
                 # comparison _derive_medical_card_status makes against today.
                 raw = row.max_expiry
                 medical_map[row.entity_id] = raw.date() if hasattr(raw, "date") else raw
+
+        # A driver whose own license_expiry was never filled in (the scan only
+        # writes it when the card is confirmed) can still have a CDL document
+        # carrying the date. Same one-query-per-page shape as the medical card;
+        # the record's own value always wins.
+        cdl_ids = [d["id"] for d in enriched if d.get("license_expiry") is None]
+        cdl_map: dict[int, datetime] = {}
+        if cdl_ids:
+            cdl_stmt = (
+                select(
+                    EntityDocument.entity_id,
+                    func.max(EntityDocument.expiry_date).label("max_expiry"),
+                )
+                .where(
+                    EntityDocument.entity_type == EntityType.driver,
+                    EntityDocument.entity_id.in_(cdl_ids),  # type: ignore[union-attr]
+                    func.lower(func.trim(EntityDocument.document_type)).in_(
+                        _CDL_DOCUMENT_TYPE_KEYS
+                    ),
+                    EntityDocument.status != DocumentStatus.rejected,
+                    EntityDocument.expiry_date.isnot(None),  # type: ignore[union-attr]
+                )
+                .group_by(EntityDocument.entity_id)
+            )
+            for row in (await db.exec(cdl_stmt)).all():
+                cdl_map[row.entity_id] = row.max_expiry
+        for d in enriched:
+            if d.get("license_expiry") is None and d["id"] in cdl_map:
+                d["license_expiry"] = cdl_map[d["id"]]
+
+        # Latest examiner verification per driver: one batched query, none for
+        # an empty page. The service skips checks of rejected cards.
+        examiner_latest = (
+            await medical_examiner_verification_service.latest_for_driver_ids(
+                db, client_id=client.id, driver_ids=driver_ids
+            )
+        )
+        for d in enriched:
+            record = examiner_latest.get(d["id"])
+            d["medical_examiner_status"] = record.outcome if record else None
 
         for d in enriched:
             # Only the Medical-card document decides this. There is a
