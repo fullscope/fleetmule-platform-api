@@ -442,8 +442,12 @@ class TestSamsaraReads:
         end = datetime.now(UTC)
         start = end - timedelta(days=9)
         response = await client.get(
-            BASE.format(cid=carrier.id) + f"/hos/logs?driver_id={driver.id}",
-            params={"start": start.isoformat(), "end": end.isoformat()},
+            BASE.format(cid=carrier.id) + "/hos/logs",
+            params={
+                "driver_id": driver.id,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+            },
             headers={"Authorization": f"Bearer {test_token}"},
         )
         assert response.status_code == 422
