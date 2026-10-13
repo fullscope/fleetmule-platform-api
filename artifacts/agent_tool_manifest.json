@@ -30570,7 +30570,7 @@
                 "type": "null"
               }
             ],
-            "description": "Sender email recorded on the message; defaults to the signed-in user's email.",
+            "description": "Leave it out: the message records the signed-in user's email, and any other address is refused.",
             "title": "Sender Email"
           },
           "sender_name": {
@@ -30582,7 +30582,7 @@
                 "type": "null"
               }
             ],
-            "description": "Name for the signature and the record; defaults to the signed-in user's name.",
+            "description": "Leave it out: the signature and the record use the signed-in user's name, and any other name is refused.",
             "title": "Sender Name"
           },
           "sender_role": {
