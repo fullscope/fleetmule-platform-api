@@ -257,6 +257,19 @@ class TestExposure:
             )
 
 
+ROW_LEVEL_TABLES = ("tasks", "subtasks", "task_attachments")
+
+
+class TestRowLevelVisibility:
+    def test_entities_the_app_hides_per_user_are_excluded(self):
+        catalog = get_catalog()
+        entity_tables = {spec.table.name for spec in catalog.values()}
+        for table in ROW_LEVEL_TABLES:
+            assert EXCLUDED_TABLES[table] == "row-level visibility not modelled"
+            assert table not in entity_tables
+        assert not {"tasks", "subtasks", "task_attachments"} & set(catalog)
+
+
 class TestCoverage:
     def test_excluded_tables_are_absent_from_the_catalog(self):
         entity_tables = {spec.table.name for spec in get_catalog().values()}

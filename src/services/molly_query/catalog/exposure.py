@@ -617,25 +617,6 @@ ENTITY_DEFS: tuple[EntityDef, ...] = (
         relation_name="signers",
     ),
     EntityDef(
-        table="tasks",
-        name="tasks",
-        permission="tasks.view",
-        description="Tasks and to-dos.",
-        tenant=T_CLIENT,
-        schemas=(_CORE + "task:TaskDetailRead",),
-        label="title",
-        select=("id", "title", "status", "priority", "due_date"),
-    ),
-    EntityDef(
-        table="subtasks",
-        name="subtasks",
-        permission="tasks.view",
-        description="Checklist items of a task.",
-        tenant=via("task"),
-        schemas=(_CORE + "task:SubtaskRead",),
-        label="title",
-    ),
-    EntityDef(
         table="scheduled_tasks",
         name="automations",
         permission="automations.view",
@@ -653,14 +634,6 @@ ENTITY_DEFS: tuple[EntityDef, ...] = (
         schemas=(_API + "scheduled_task:ScheduledTaskRunRead",),
         parents={"scheduled_task_id": ("automation", "automations")},
         relation_name="runs",
-    ),
-    EntityDef(
-        table="activities",
-        name="activity_log",
-        permission="activity_log.view",
-        description="The carrier's activity feed (who did what to which record).",
-        tenant=T_CLIENT,
-        schemas=(_API + "activity_log:ActivityLogRead",),
     ),
     EntityDef(
         table="chains_outreach",
@@ -806,14 +779,6 @@ ENTITY_DEFS: tuple[EntityDef, ...] = (
         description="Replies from the insurer to a driver notice.",
         tenant=via("insurance_notification"),
         schemas=(_API + "candidate:InsuranceResponseRead",),
-    ),
-    EntityDef(
-        table="task_attachments",
-        name="task_attachments",
-        permission="tasks.view",
-        description="Files attached to a task.",
-        tenant=T_CLIENT,
-        schemas=(_CORE + "task:TaskAttachmentRead",),
     ),
     EntityDef(
         table="uc_contacts",
@@ -973,6 +938,16 @@ _exclude(
 _exclude(
     "not carrier-owned (shared reference data or keyed by USDOT, no client id)",
     "quest_collection_sites carrierok_sms_snapshots telematics_driver_mappings",
+)
+
+
+_exclude(
+    "row-level visibility not modelled",
+    "tasks subtasks task_attachments",
+)
+_exclude(
+    "no read schema in the app matches this table (the activity feed reads audit_logs)",
+    "activities",
 )
 
 
