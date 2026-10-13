@@ -672,3 +672,63 @@ class TestDriverListMiddleName:
         by_id = {i["id"]: i for i in resp.json()["items"]}
         assert by_id[with_middle.id]["middle_name"] == "Quincy"
         assert by_id[without_middle.id]["middle_name"] is None
+
+
+class TestDriverListLicenseExpiryFromCdlDocument:
+    """license_expiry falls back to the CDL document when the record has none."""
+
+    @pytest.mark.asyncio
+    async def test_cdl_document_fills_missing_expiry_only(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8810091")
+        await _give_access(db, admin_user, carrier)
+
+        today = date.today()
+        doc_expiry = today + timedelta(days=200)
+        own_expiry = today + timedelta(days=50)
+
+        from_doc = await _make_active_driver(db, carrier, suffix="c1")
+        await _attach_medical_card_document(
+            db,
+            carrier,
+            from_doc,
+            doc_expiry - timedelta(days=100),
+            document_type="CDL Back",
+        )
+        await _attach_medical_card_document(
+            db, carrier, from_doc, doc_expiry, document_type=" CDL Front "
+        )
+
+        own = await _make_active_driver(db, carrier, suffix="c2")
+        own.license_expiry = datetime(
+            own_expiry.year, own_expiry.month, own_expiry.day, tzinfo=UTC
+        )
+        await own.save(db)
+        await _attach_medical_card_document(
+            db, carrier, own, doc_expiry, document_type="CDL"
+        )
+
+        rejected = await _make_active_driver(db, carrier, suffix="c3")
+        await _attach_medical_card_document(
+            db,
+            carrier,
+            rejected,
+            doc_expiry,
+            document_type="CDL Front",
+            status=DocumentStatus.rejected,
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        by_id = {i["id"]: i for i in resp.json()["items"]}
+        assert by_id[from_doc.id]["license_expiry"][:10] == doc_expiry.isoformat()
+        assert by_id[own.id]["license_expiry"][:10] == own_expiry.isoformat()
+        assert by_id[rejected.id]["license_expiry"] is None
