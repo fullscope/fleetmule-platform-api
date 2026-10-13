@@ -235,3 +235,190 @@ class TestWebSurfaceHeaders:
             await surface.connector_headers_for_slug(SimpleNamespace(user=None), "x")
             is None
         )
+
+
+class TestDiscoveryHardening:
+    async def test_issuer_mismatch_is_rejected(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "oauth-authorization-server" in str(request.url):
+                return httpx.Response(200, json=as_doc("https://other.example.com"))
+            return httpx.Response(404)
+
+        install_http(monkeypatch, handler)
+        with pytest.raises(DiscoveryError, match="issuer mismatch"):
+            await discovery.discover(MCP)
+
+    async def test_missing_pkce_advertisement_is_rejected(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "oauth-authorization-server" in str(request.url):
+                doc = as_doc("https://mcp.example.com")
+                del doc["code_challenge_methods_supported"]
+                return httpx.Response(200, json=doc)
+            return httpx.Response(404)
+
+        install_http(monkeypatch, handler)
+        with pytest.raises(DiscoveryError, match="S256"):
+            await discovery.discover(MCP)
+
+    async def test_resource_mismatch_is_rejected(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if request.method == "POST":
+                return httpx.Response(200)
+            if "oauth-protected-resource" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "resource": "https://evil.example.com/mcp",
+                        "authorization_servers": ["https://auth.example.com"],
+                    },
+                )
+            return httpx.Response(404)
+
+        install_http(monkeypatch, handler)
+        with pytest.raises(DiscoveryError, match="resource mismatch"):
+            await discovery.discover(MCP)
+
+    async def test_origin_level_resource_covers_a_path(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if request.method == "POST":
+                return httpx.Response(200)
+            if "oauth-protected-resource" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "resource": "https://mcp.example.com",
+                        "authorization_servers": ["https://auth.example.com"],
+                    },
+                )
+            if url.endswith("/oauth-authorization-server"):
+                return httpx.Response(200, json=as_doc())
+            return httpx.Response(404)
+
+        install_http(monkeypatch, handler)
+        result = await discovery.discover(MCP)
+        assert result.auth_server.issuer == "https://auth.example.com"
+
+    async def test_iss_parameter_support_is_recorded(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "oauth-authorization-server" in str(request.url):
+                doc = as_doc("https://mcp.example.com")
+                doc["authorization_response_iss_parameter_supported"] = True
+                return httpx.Response(200, json=doc)
+            return httpx.Response(404)
+
+        install_http(monkeypatch, handler)
+        assert (await discovery.discover(MCP)).auth_server.iss_parameter_supported
+
+
+class TestHttpRedirectAndSizePolicy:
+    async def test_post_never_follows_redirects(self, monkeypatch):
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            return httpx.Response(302, headers={"location": "https://evil.example/x"})
+
+        install_http(monkeypatch, handler)
+        response = await http.request(
+            "POST", "https://a.example.com/token", data={"x": "1"}
+        )
+        assert response.status_code == 302
+        assert seen == ["https://a.example.com/token"]
+
+    async def test_get_follows_same_origin_only(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/start":
+                return httpx.Response(302, headers={"location": "/final"})
+            if request.url.path == "/final":
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(404)
+
+        install_http(monkeypatch, handler)
+        assert await http.get_json("https://a.example.com/start") == {"ok": True}
+
+    async def test_cross_origin_get_redirect_is_refused(self, monkeypatch):
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.url.host)
+            return httpx.Response(302, headers={"location": "https://evil.example/x"})
+
+        install_http(monkeypatch, handler)
+        with pytest.raises(DiscoveryError):
+            await http.get_json("https://a.example.com/start")
+        assert seen == ["a.example.com"]
+
+    async def test_userinfo_in_redirect_is_refused(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                302, headers={"location": "https://u:p@a.example.com/x"}
+            )
+
+        install_http(monkeypatch, handler)
+        with pytest.raises(DiscoveryError):
+            await http.get_json("https://a.example.com/start")
+
+    async def test_oversized_body_is_refused(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"x" * (http.MAX_BODY_BYTES + 1))
+
+        install_http(monkeypatch, handler)
+        with pytest.raises(DiscoveryError, match="too large"):
+            await http.get_json("https://a.example.com/big")
+
+
+class TestTokenCacheHardening:
+    async def test_ttl_is_capped(self, monkeypatch):
+        import time
+
+        token_cache.reset_for_tests()
+        monkeypatch.setattr(token_cache, "_redis", lambda: None)
+        await token_cache.put(1, "notion", "tok", 10_000)
+        deadline, _ = token_cache._local[(1, "notion")]
+        assert deadline - time.monotonic() <= token_cache.MAX_TTL_SECONDS
+
+    async def test_claim_once(self, monkeypatch):
+        token_cache.reset_for_tests()
+        monkeypatch.setattr(token_cache, "_redis", lambda: None)
+        assert await token_cache.claim_once("state:abc", 60) is True
+        assert await token_cache.claim_once("state:abc", 60) is False
+        assert await token_cache.claim_once("state:def", 60) is True
+
+    async def test_refresh_lock_serialises_same_key(self, monkeypatch):
+        import asyncio
+
+        token_cache.reset_for_tests()
+        monkeypatch.setattr(token_cache, "_redis", lambda: None)
+        order = []
+
+        async def worker(name):
+            async with token_cache.refresh_lock(1, "notion"):
+                order.append(f"{name}-in")
+                await asyncio.sleep(0.02)
+                order.append(f"{name}-out")
+
+        await asyncio.gather(worker("a"), worker("b"))
+        assert order in (
+            ["a-in", "a-out", "b-in", "b-out"],
+            ["b-in", "b-out", "a-in", "a-out"],
+        )
+
+
+class TestStateAudienceAndClientBinding:
+    def test_state_carries_client_id(self):
+        token = oauth_flow.create_state(1, "notion", "settings", "v", client_id="c9")
+        assert oauth_flow.decode_state(token).client_id == "c9"
+
+    def test_token_without_audience_is_rejected(self):
+        from src.services import connector_token_service
+        from src.settings import get_settings
+
+        forged = jwt.encode(
+            {"type": oauth_flow.STATE_TOKEN_TYPE, "sub": "1", "slug": "notion"},
+            connector_token_service._jwt_secret(),
+            algorithm=get_settings().ALGORITHM,
+        )
+        with pytest.raises(jwt.InvalidTokenError):
+            oauth_flow.decode_state(forged)

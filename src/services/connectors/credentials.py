@@ -17,7 +17,6 @@ carrier_integration    not applicable (no MCP server) -> ``NotConnected``
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -43,8 +42,6 @@ logger = structlog.get_logger(__name__)
 REFRESH_SKEW_SECONDS = token_cache.EXPIRY_SLACK_SECONDS
 #: Cache ceiling for tokens that report no expiry.
 _NO_EXPIRY_CACHE_SECONDS = 900
-
-_refresh_locks: dict[tuple[int, str], asyncio.Lock] = {}
 
 
 def _user_id(user: Any) -> int:
@@ -84,7 +81,8 @@ async def _mark_dead(
 ) -> ReconnectRequired:
     await user_connection_service.mark_connection_error(db, user_id, slug, reason)
     # Committed here, not left to the caller: the exception we raise next
-    # makes most callers roll back, and the flag is the whole point.
+    # makes most callers roll back, and the flag is the whole point. Side
+    # effect: whatever else the caller session holds commits with it.
     await db.commit()
     await token_cache.drop(user_id, slug)
     return ReconnectRequired(reason)
@@ -98,8 +96,10 @@ async def _oauth_headers(
     if cached:
         return _bearer(cached)
 
-    lock = _refresh_locks.setdefault((user_id, slug), asyncio.Lock())
-    async with lock:
+    # One refresh at a time per (user, connector) across processes: with
+    # rotating refresh tokens a second concurrent refresh would spend a token
+    # the first already replaced.
+    async with token_cache.refresh_lock(user_id, slug):
         cached = await token_cache.get(user_id, slug)
         if cached:
             return _bearer(cached)
@@ -107,6 +107,8 @@ async def _oauth_headers(
         connection = await user_connection_service.get_connection(db, user_id, slug)
         if connection is None:
             raise NotConnected(f"{slug} is not connected")
+        # Re-read: another process may have refreshed while we waited.
+        await db.refresh(connection)
         if connection.status == ConnectionStatus.error:
             raise ReconnectRequired(connection.last_error or "connection is in error")
 
@@ -121,25 +123,36 @@ async def _oauth_headers(
                 db, user_id, slug, "access token expired, no refresh token"
             )
 
-        client = await oauth_flow.resolve_client(db, defn, register=False)
-        stored_client_id = (connection.credential_metadata or {}).get("client_id")
-        if stored_client_id and stored_client_id != client.client_id:
-            raise await _mark_dead(db, user_id, slug, "client registration changed")
-
         try:
-            tokens = await oauth_flow.refresh_access_token(client, refresh_token)
-        except oauth_flow.InvalidGrant:
-            # Another worker may have rotated the refresh token between our
-            # read and our call, leaving us holding a spent one. Look again
-            # before declaring the grant dead.
-            await db.refresh(connection)
-            current = _valid_access_token(connection)
-            if current:
-                await token_cache.put(user_id, slug, current, _cache_ttl(connection))
-                return _bearer(current)
-            raise await _mark_dead(
-                db, user_id, slug, "Provider revoked the connection (invalid_grant)"
-            ) from None
+            client = oauth_flow.client_from_connection(connection, defn)
+        except ReconnectRequired as exc:
+            raise await _mark_dead(db, user_id, slug, str(exc)) from exc
+
+        tokens = None
+        for _attempt in range(2):
+            try:
+                tokens = await oauth_flow.refresh_access_token(client, refresh_token)
+                break
+            except oauth_flow.InvalidGrant:
+                # A concurrent refresh may have rotated the token under us.
+                # Only a refresh token that is unchanged since we read it is
+                # proof the grant is dead.
+                await db.refresh(connection)
+                current = _valid_access_token(connection)
+                if current:
+                    await token_cache.put(
+                        user_id, slug, current, _cache_ttl(connection)
+                    )
+                    return _bearer(current)
+                latest = connection.refresh_token_decrypted
+                if latest and latest != refresh_token:
+                    refresh_token = latest
+                    continue
+                raise await _mark_dead(
+                    db, user_id, slug, "Provider revoked the connection (invalid_grant)"
+                ) from None
+        if tokens is None:  # pragma: no cover - loop always breaks or raises
+            raise await _mark_dead(db, user_id, slug, "refresh failed")
 
         await user_connection_service.update_access_token(
             db,

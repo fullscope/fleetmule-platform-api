@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 
+from src.services.connectors.errors import ConnectorUnavailable
 from src.settings import get_settings
 
 _PREFIX = "APP_"
@@ -49,7 +50,14 @@ def connector_env(names: tuple[str, ...] | None = None) -> Mapping[str, str]:
 
 
 def api_base() -> str:
+    """Public base URL of this API.
+
+    Empty outside dev/test is a misconfiguration that would register a
+    ``localhost`` redirect URI with every vendor, so it fails loudly there.
+    """
     settings = get_settings()
+    if not settings.API_BASE_URL and settings.ENV in ("prod", "staging"):
+        raise ConnectorUnavailable("APP_API_BASE_URL is not set")
     return (settings.API_BASE_URL or f"http://localhost:{settings.API_PORT}").rstrip(
         "/"
     )

@@ -16,6 +16,7 @@ validated with the core SSRF guard.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,6 +28,8 @@ from src.services.connectors import http
 from src.services.connectors.errors import DiscoveryError
 
 logger = structlog.get_logger(__name__)
+
+DISCOVERY_DEADLINE_SECONDS = 30.0
 
 _RESOURCE_METADATA_RE = re.compile(r'resource_metadata\s*=\s*"([^"]+)"', re.IGNORECASE)
 _CHALLENGE_SCOPE_RE = re.compile(r'\bscope\s*=\s*"([^"]+)"', re.IGNORECASE)
@@ -53,6 +56,8 @@ class AuthServerMetadata:
     scopes_supported: tuple[str, ...] = ()
     code_challenge_methods_supported: tuple[str, ...] = ()
     token_endpoint_auth_methods_supported: tuple[str, ...] = ()
+    #: RFC 9207: the server adds ``iss`` to authorization responses.
+    iss_parameter_supported: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -160,16 +165,24 @@ async def fetch_auth_server(issuer: str) -> AuthServerMetadata:
     if not doc:
         raise DiscoveryError(f"no authorization server metadata for {issuer}")
 
+    claimed_issuer = str(doc.get("issuer") or "")
+    if claimed_issuer.rstrip("/") != issuer.strip().rstrip("/"):
+        # RFC 8414 section 3.3: metadata whose issuer differs from the issuer
+        # it was fetched for MUST NOT be used.
+        raise DiscoveryError(
+            f"issuer mismatch: asked for {issuer!r}, document says {claimed_issuer!r}"
+        )
     methods = _tuple_of_str(doc.get("code_challenge_methods_supported"))
-    if methods and "S256" not in methods:
-        raise DiscoveryError("authorization server does not support PKCE S256")
+    if "S256" not in methods:
+        # MCP authorization spec: refuse when PKCE S256 is not advertised.
+        raise DiscoveryError("authorization server does not advertise PKCE S256")
     authorization_endpoint = await _endpoint(
         doc, "authorization_endpoint", required=True
     )
     token_endpoint = await _endpoint(doc, "token_endpoint", required=True)
     assert authorization_endpoint and token_endpoint
     return AuthServerMetadata(
-        issuer=str(doc.get("issuer") or issuer),
+        issuer=claimed_issuer,
         authorization_endpoint=authorization_endpoint,
         token_endpoint=token_endpoint,
         registration_endpoint=await _endpoint(
@@ -181,12 +194,23 @@ async def fetch_auth_server(issuer: str) -> AuthServerMetadata:
         token_endpoint_auth_methods_supported=_tuple_of_str(
             doc.get("token_endpoint_auth_methods_supported")
         ),
+        iss_parameter_supported=bool(
+            doc.get("authorization_response_iss_parameter_supported")
+        ),
         raw=doc,
     )
 
 
 async def discover(mcp_url: str) -> DiscoveryResult:
     """Full discovery for one MCP server url. Raises ``DiscoveryError``."""
+    try:
+        async with asyncio.timeout(DISCOVERY_DEADLINE_SECONDS):
+            return await _discover(mcp_url)
+    except TimeoutError as e:
+        raise DiscoveryError("discovery timed out") from e
+
+
+async def _discover(mcp_url: str) -> DiscoveryResult:
     await http.guard_url(mcp_url)
     resource = canonical_resource(mcp_url)
 
@@ -205,7 +229,16 @@ async def discover(mcp_url: str) -> DiscoveryResult:
     if prm:
         servers = _tuple_of_str(prm.get("authorization_servers"))
         issuer = servers[0] if servers else None
-        resource = str(prm.get("resource") or resource)
+        declared = prm.get("resource")
+        if declared:
+            declared_c = canonical_resource(str(declared))
+            # RFC 9728 section 3.3: must identify this protected resource (an
+            # origin-level declaration covers a path beneath it).
+            if resource != declared_c and not resource.startswith(declared_c + "/"):
+                raise DiscoveryError(
+                    f"resource mismatch: server declares {declared!r} for {mcp_url!r}"
+                )
+            resource = declared_c if resource == declared_c else resource
         resource_scopes = _tuple_of_str(prm.get("scopes_supported"))
     if issuer is None:
         # Legacy behaviour: the MCP server's origin is its own AS.

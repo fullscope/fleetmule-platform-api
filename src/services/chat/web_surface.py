@@ -127,10 +127,15 @@ class WebSurface(BaseChatSurface):
 
         async with AsyncSessionPool() as token_db:
             try:
-                return await credentials.headers_for(token_db, user_id, slug)
+                headers = await credentials.headers_for(token_db, user_id, slug)
+                await token_db.commit()
+                return headers
             except (NotConnected, ConnectorUnavailable):
+                await token_db.rollback()
                 return None
             except ReconnectRequired as exc:
+                # headers_for already committed the error flag.
                 raise ConnectorReconnectRequired(slug) from exc
-            finally:
-                await token_db.commit()
+            except Exception:
+                await token_db.rollback()
+                raise

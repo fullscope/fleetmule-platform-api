@@ -8,6 +8,7 @@ discarded and registered again.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import structlog
@@ -24,7 +25,18 @@ from src.settings import get_settings
 logger = structlog.get_logger(__name__)
 
 CLIENT_NAME = "Fleetmule"
+_SECRET_RESPONSE_FIELDS = frozenset({"client_secret", "registration_access_token"})
 _LOGO_PATH = "/favicon_fleetmule_max.png"
+
+
+def _secret_expired(row: Any) -> bool:
+    """RFC 7591 ``client_secret_expires_at`` (0 = never) in the past?"""
+    meta = getattr(row, "metadata_", None) or {}
+    registration = meta.get("registration") if isinstance(meta, dict) else None
+    expires = registration.get("client_secret_expires_at") if registration else None
+    if isinstance(expires, int | float) and expires > 0:
+        return expires <= time.time()
+    return False
 
 
 def _client_metadata(
@@ -57,10 +69,12 @@ async def ensure_registration(db: AsyncSession, defn: ConnectorDefinition) -> An
 
     existing = await mcp_oauth_client_service.get_by_slug(db, defn.slug)
     if existing is not None:
-        if existing.redirect_uri == redirect_uri:
+        if existing.redirect_uri == redirect_uri and not _secret_expired(existing):
             return existing
-        logger.info("mcp_oauth_client_redirect_changed", slug=defn.slug)
-        await mcp_oauth_client_service.delete(db, defn.slug)
+        # Re-register over it (the save is an upsert). The old client is not
+        # deleted: existing connections carry their own client id/secret in
+        # ``credential_metadata`` and keep refreshing with it.
+        logger.info("mcp_oauth_client_reregister", slug=defn.slug)
 
     result = await discovery.discover(defn.mcp_url)
     server = result.auth_server
@@ -124,8 +138,12 @@ async def ensure_registration(db: AsyncSession, defn: ConnectorDefinition) -> An
             ),
             metadata={
                 "challenge_scope": result.challenge_scope,
+                "iss_parameter_supported": server.iss_parameter_supported,
+                # Never persist credentials the registration response carries.
                 "registration": {
-                    k: v for k, v in registered.items() if k != "client_secret"
+                    k: v
+                    for k, v in registered.items()
+                    if k not in _SECRET_RESPONSE_FIELDS
                 },
             },
         )

@@ -51,6 +51,7 @@ DEFAULT_RETURN_TO: ReturnTo = "settings"
 
 STATE_EXPIRE_SECONDS = 600
 STATE_TOKEN_TYPE = "connector_generic_oauth_state"
+STATE_AUDIENCE = "fm-connector-state"
 
 
 class InvalidGrant(ConnectorError):
@@ -75,6 +76,8 @@ class StatePayload(NamedTuple):
     return_to: ReturnTo
     nonce: str
     code_verifier: str | None
+    #: client id of the registration the flow started with (M3)
+    client_id: str | None = None
 
 
 def create_state(
@@ -82,16 +85,20 @@ def create_state(
     slug: str,
     return_to: ReturnTo,
     code_verifier: str | None,
+    client_id: str | None = None,
 ) -> str:
     settings = get_settings()
     payload: dict[str, Any] = {
         "exp": datetime.now(UTC) + timedelta(seconds=STATE_EXPIRE_SECONDS),
         "type": STATE_TOKEN_TYPE,
+        "aud": STATE_AUDIENCE,
         "sub": str(user_id),
         "slug": slug,
         "return_to": return_to,
         "nonce": secrets.token_urlsafe(16),
     }
+    if client_id:
+        payload["cid"] = client_id
     if code_verifier:
         payload["pv"] = get_encryption_service().encrypt(code_verifier)
     return jwt.encode(
@@ -106,6 +113,7 @@ def decode_state(token: str) -> StatePayload:
         token,
         connector_token_service._jwt_secret(),
         algorithms=[settings.ALGORITHM],
+        audience=STATE_AUDIENCE,
     )
     if payload.get("type") != STATE_TOKEN_TYPE:
         raise jwt.InvalidTokenError("Not a generic connector state token")
@@ -124,6 +132,7 @@ def decode_state(token: str) -> StatePayload:
         return_to=return_to,
         nonce=str(payload.get("nonce", "")),
         code_verifier=verifier,
+        client_id=payload.get("cid"),
     )
 
 
@@ -144,6 +153,8 @@ class OAuthClient:
     extra_authorize_params: tuple[tuple[str, str], ...] = ()
     use_pkce: bool = True
     scopes_supported: tuple[str, ...] = field(default_factory=tuple)
+    #: RFC 9207: the server said it sends ``iss`` on authorization responses.
+    iss_required: bool = False
 
 
 def _secret_of(row: Any) -> str | None:
@@ -153,6 +164,7 @@ def _secret_of(row: Any) -> str | None:
 
 def _client_from_registration(row: Any, defn: ConnectorDefinition) -> OAuthClient:
     scopes = defn.scopes
+    row_meta = getattr(row, "metadata_", None) or {}
     return OAuthClient(
         client_id=row.client_id,
         client_secret=_secret_of(row),
@@ -164,6 +176,7 @@ def _client_from_registration(row: Any, defn: ConnectorDefinition) -> OAuthClien
         resource=row.resource,
         scopes=scopes,
         scopes_supported=tuple(row.scopes_supported or ()),
+        iss_required=bool(row_meta.get("iss_parameter_supported")),
     )
 
 
@@ -185,6 +198,43 @@ def _preregistered_client(defn: ConnectorDefinition) -> OAuthClient:
         scopes=cfg.scopes,
         extra_authorize_params=cfg.extra_authorize_params,
         use_pkce=cfg.use_pkce,
+    )
+
+
+def client_from_connection(connection: Any, defn: ConnectorDefinition) -> OAuthClient:
+    """The client a stored grant was issued to (refresh / revoke).
+
+    ``mcp_oauth`` grants carry their own client id (and encrypted secret) in
+    ``credential_metadata`` so a later re-registration of the connector never
+    strands existing connections. Preregistered vendors use the env app, and a
+    grant issued to a different app id is dead.
+    """
+    if defn.auth_kind == ConnectorAuthKind.OAUTH_PREREGISTERED:
+        client = _preregistered_client(defn)
+        stored = (connection.credential_metadata or {}).get("client_id")
+        if stored and stored != client.client_id:
+            raise ReconnectRequired("vendor app credentials changed")
+        return client
+    meta = connection.credential_metadata or {}
+    client_id = meta.get("client_id")
+    token_url = meta.get("token_endpoint")
+    if not client_id or not token_url:
+        raise ReconnectRequired("connection lacks client details")
+    secret = None
+    if meta.get("client_secret_enc"):
+        try:
+            secret = get_encryption_service().decrypt(meta["client_secret_enc"])
+        except Exception as e:
+            raise ReconnectRequired("stored client secret unreadable") from e
+    return OAuthClient(
+        client_id=client_id,
+        client_secret=secret,
+        auth_method=meta.get("token_endpoint_auth_method") or "none",
+        authorize_url="",
+        token_url=token_url,
+        revoke_url=meta.get("revocation_endpoint"),
+        issuer=meta.get("issuer"),
+        resource=meta.get("resource"),
     )
 
 
@@ -246,7 +296,9 @@ async def build_authorize_url(
     if scope:
         params["scope"] = scope
     params.update(dict(client.extra_authorize_params))
-    params["state"] = create_state(user_id, defn.slug, return_to, verifier)
+    params["state"] = create_state(
+        user_id, defn.slug, return_to, verifier, client_id=client.client_id
+    )
     separator = "&" if "?" in client.authorize_url else "?"
     return f"{client.authorize_url}{separator}{urlencode(params)}"
 
@@ -350,7 +402,7 @@ async def refresh_access_token(client: OAuthClient, refresh_token: str) -> Token
 
 
 def _metadata_for(client: OAuthClient) -> dict[str, Any]:
-    return {
+    meta: dict[str, Any] = {
         "client_id": client.client_id,
         "issuer": client.issuer,
         "token_endpoint": client.token_url,
@@ -358,6 +410,12 @@ def _metadata_for(client: OAuthClient) -> dict[str, Any]:
         "resource": client.resource,
         "token_endpoint_auth_method": client.auth_method,
     }
+    if client.client_secret and client.auth_method != "none":
+        # Dynamic clients only: preregistered secrets stay in env.
+        meta["client_secret_enc"] = get_encryption_service().encrypt(
+            client.client_secret
+        )
+    return meta
 
 
 async def complete_authorization(
@@ -365,23 +423,50 @@ async def complete_authorization(
     defn: ConnectorDefinition,
     state: StatePayload,
     code: str,
+    iss: str | None = None,
 ) -> Any:
-    """Exchange *code* and persist the connection. Caller commits."""
-    client = await resolve_client(db, defn, register=False)
+    """Exchange *code* and persist the connection. Caller commits.
+
+    The caller has already verified that the state belongs to the signed-in
+    user and claimed its nonce.
+    """
+    try:
+        client = await resolve_client(db, defn, register=False)
+    except ReconnectRequired as e:
+        raise OAuthExchangeError(str(e), code="registration_stale") from e
+    if state.client_id and state.client_id != client.client_id:
+        # The registration was replaced mid-flow; the code belongs to the old
+        # client. Fail this attempt and leave the current registration alone.
+        raise OAuthExchangeError(
+            "client registration changed", code="registration_stale"
+        )
+    if defn.auth_kind == ConnectorAuthKind.MCP_OAUTH:
+        if (
+            iss is not None
+            and client.issuer
+            and iss.rstrip("/") != client.issuer.rstrip("/")
+        ):
+            raise OAuthExchangeError("issuer mismatch", code="issuer_mismatch")
+        if iss is None and client.iss_required:
+            raise OAuthExchangeError("issuer missing", code="issuer_mismatch")
     try:
         tokens = await exchange_code(client, defn, code, state.code_verifier)
     except OAuthExchangeError as e:
         if e.code == "invalid_client" and defn.auth_kind == ConnectorAuthKind.MCP_OAUTH:
-            # The server forgot our registration: drop it so the next
-            # attempt registers afresh.
+            # The state client id still matches the current registration, so
+            # the server really forgot it: drop it so the next authorize
+            # registers afresh. Other users grants keep their own client.
             await mcp_oauth_client_service.delete(db, defn.slug)
             await db.commit()
+            raise OAuthExchangeError(str(e), code="registration_stale") from e
         raise
     except InvalidGrant as e:
         raise OAuthExchangeError(str(e)) from e
+    if not tokens.refresh_token:
+        logger.warning("connector_connected_without_refresh_token", slug=defn.slug)
     metadata = _metadata_for(client)
     metadata["scope"] = tokens.scope
-    connection = await user_connection_service.upsert_oauth_connection(
+    return await user_connection_service.upsert_oauth_connection(
         db,
         state.user_id,
         defn.slug,
@@ -395,14 +480,13 @@ async def complete_authorization(
         ),
         credential_metadata=metadata,
     )
-    return connection
 
 
 # ── revoke ───────────────────────────────────────────────────────────────────
 
 
 async def revoke(
-    db: AsyncSession,
+    connection: Any,
     defn: ConnectorDefinition,
     *,
     token: str,
@@ -410,7 +494,7 @@ async def revoke(
 ) -> bool:
     """RFC 7009 revocation, best-effort. ``True`` when the server confirmed."""
     try:
-        client = await resolve_client(db, defn, register=False)
+        client = client_from_connection(connection, defn)
     except ConnectorError:
         return False
     if not client.revoke_url:

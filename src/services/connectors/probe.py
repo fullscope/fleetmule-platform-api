@@ -8,6 +8,7 @@ is unreachable" (502; nothing is stored either way).
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import httpx
@@ -19,7 +20,9 @@ from src.services.connectors import http
 logger = structlog.get_logger(__name__)
 
 PROBE_TIMEOUT_SECONDS = 15.0
-_AUTH_MARKERS = ("401", "403", "unauthorized", "forbidden", "invalid api key")
+_AUTH_MARKER_RE = re.compile(
+    r"(401|403)|unauthorized|forbidden|invalid api key", re.IGNORECASE
+)
 
 
 class ProbeAuthRejected(Exception):
@@ -54,8 +57,7 @@ def is_auth_failure(exc: BaseException) -> bool:
             403,
         ):
             return True
-        text = str(item).lower()
-        if any(marker in text for marker in _AUTH_MARKERS):
+        if _AUTH_MARKER_RE.search(str(item)):
             return True
     return False
 
