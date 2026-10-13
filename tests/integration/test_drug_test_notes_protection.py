@@ -1,9 +1,12 @@
 """A generic driver/candidate update cannot repoint a provider drug-test order.
 
 ``drug_test_notes.medstop_request_id`` is what MedStop cancel posts against and
-what tracking reads the MRO result for. The update routes take the notes as a
-free dict (``drivers.edit``), so these tests aim one driver's notes at another
-driver's order and check the order id survives while an ordinary edit lands.
+what tracking reads the MRO result for. The update routes refuse the notes
+outright (``refuse_integration_fields``): core's ``protect_drug_test_notes``
+keeps only the MedStop keys, so a PATCH carrying notes would still drop a
+Quest, i3screen or AccuSource order's references. These tests aim one driver's
+notes at another driver's order and check the request is refused and the
+stored notes are untouched.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ def _notes(request_id: str, applicant_id: str) -> dict:
 
 
 def _attack(other: Driver) -> dict:
-    """Point the notes at ``other``'s order, and make one legitimate edit."""
+    """Point the notes at ``other``'s order, alongside an ordinary edit."""
     return {
         "drug_test_notes": {
             "provider": "medstop",
@@ -58,11 +61,10 @@ async def test_candidate_update_keeps_its_own_medstop_order(
         json=_attack(other),
     )
 
-    assert response.status_code == 200, response.text
+    assert response.status_code == 422, response.text
+    assert "drug_test_notes" in response.json()["detail"]
     await db.refresh(mine)
-    assert mine.drug_test_notes["medstop_request_id"] == "REQ-A"
-    assert mine.drug_test_notes["medstop_applicant_id"] == "APP-A"
-    assert mine.drug_test_notes["result_notes"] == "edited"
+    assert mine.drug_test_notes == _notes("REQ-A", "APP-A")
 
 
 @pytest.mark.asyncio
@@ -91,8 +93,7 @@ async def test_driver_update_keeps_its_own_medstop_order(
         json=_attack(other),
     )
 
-    assert response.status_code == 200, response.text
+    assert response.status_code == 422, response.text
+    assert "drug_test_notes" in response.json()["detail"]
     await db.refresh(mine)
-    assert mine.drug_test_notes["medstop_request_id"] == "REQ-A"
-    assert mine.drug_test_notes["medstop_applicant_id"] == "APP-A"
-    assert mine.drug_test_notes["result_notes"] == "edited"
+    assert mine.drug_test_notes == _notes("REQ-A", "APP-A")

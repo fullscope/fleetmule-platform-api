@@ -5195,6 +5195,22 @@ async def scan_application_document(
         extracted_data=extracted.model_dump(mode="json", exclude_none=True),
     )
 
+    if doc_kind != "cdl":
+        # A medical card with a National Registry number read off it gets its
+        # examiner checked in the background. Best-effort, never fails the scan.
+        try:
+            from src.services.examiner_verification import (
+                dispatch_examiner_verification,
+            )
+
+            dispatch_examiner_verification(doc, source="upload", off_request=True)
+        except Exception:
+            logger.warning(
+                "examiner_verification_dispatch_failed",
+                document_id=doc.id,
+                exc_info=True,
+            )
+
     if back_bytes is not None:
         await _store_application_document(
             db,
