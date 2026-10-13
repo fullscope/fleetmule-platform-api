@@ -2355,7 +2355,7 @@
       "agent_domains": [
         "fleet"
       ],
-      "brief": "Closes a work order as completed now, with optional resolution notes and final cost. Refused if already completed or cancelled; it cannot be reopened.",
+      "brief": "Closes an in-progress work order as completed, with optional notes and final cost. Refused while open (start it first) or once closed; cannot be reopened.",
       "method": "POST",
       "operation_id": "complete_work_order",
       "parameters_json_schema": {
@@ -2404,7 +2404,7 @@
                 "type": "null"
               }
             ],
-            "description": "What was done. Replaces any existing resolution notes (leaving it out clears them).",
+            "description": "What was done. Replaces any existing resolution notes; left out keeps them.",
             "title": "Resolution Notes"
           },
           "work_order_id": {
@@ -4171,6 +4171,8 @@
           "odometer": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
                 "type": "integer"
               },
               {
@@ -6094,6 +6096,7 @@
           "cost_total": {
             "default": 0.0,
             "description": "Total cost in US dollars, e.g. 245.50. Default 0.",
+            "minimum": 0.0,
             "title": "Cost Total",
             "type": "number"
           },
@@ -6130,6 +6133,8 @@
           "odometer_miles": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
                 "type": "integer"
               },
               {
@@ -6997,6 +7002,8 @@
           "due_soon_threshold_miles": {
             "default": 1000,
             "description": "Miles before next_due_miles at which the schedule counts as due soon. Default 1000.",
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
             "title": "Due Soon Threshold Miles",
             "type": "integer"
           },
@@ -7021,18 +7028,22 @@
           "interval_days": {
             "anyOf": [
               {
+                "exclusiveMinimum": 0.0,
+                "maximum": 36500.0,
                 "type": "integer"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Days between services, whole number. Recorded only: maintenance alerts run on miles, not days, so also set next_due_date yourself.",
+            "description": "Days between services, whole number. Next due date is derived from the last service date (or today) when not given. Alerts run on whichever of miles and days is due first.",
             "title": "Interval Days"
           },
           "interval_miles": {
             "anyOf": [
               {
+                "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
@@ -7064,6 +7075,8 @@
           "last_service_miles": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
                 "type": "integer"
               },
               {
@@ -7089,6 +7102,8 @@
           "next_due_miles": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
                 "type": "integer"
               },
               {
@@ -7100,6 +7115,8 @@
           },
           "service_name": {
             "description": "Name of the recurring service shown on the schedule, e.g. 'Oil change' or 'DOT annual inspection'.",
+            "maxLength": 200,
+            "minLength": 1,
             "title": "Service Name",
             "type": "string"
           },
@@ -7117,7 +7134,7 @@
           },
           "status": {
             "default": "ok",
-            "description": "ok, due_soon or overdue. Stored as given and not recalculated; leave at ok for a new schedule.",
+            "description": "Ignored: the status is computed from next due miles and date on every change.",
             "enum": [
               "ok",
               "due_soon",
@@ -7965,6 +7982,8 @@
           "number_of_axles": {
             "anyOf": [
               {
+                "maximum": 20.0,
+                "minimum": 1.0,
                 "type": "integer"
               },
               {
@@ -7977,6 +7996,8 @@
           "odometer_miles": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
                 "type": "integer"
               },
               {
@@ -8037,12 +8058,15 @@
           "unit_number": {
             "description": "The carrier's own unit number as painted on the truck or trailer, e.g. '104'. Unique per carrier.",
             "maxLength": 50,
+            "minLength": 1,
             "title": "Unit Number",
             "type": "string"
           },
           "unloaded_weight_lbs": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
                 "type": "integer"
               },
               {
@@ -8069,6 +8093,7 @@
           "year": {
             "anyOf": [
               {
+                "minimum": 1900.0,
                 "type": "integer"
               },
               {
@@ -40764,6 +40789,8 @@
           "due_soon_threshold_miles": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
                 "type": "integer"
               },
               {
@@ -40794,18 +40821,22 @@
           "interval_days": {
             "anyOf": [
               {
+                "exclusiveMinimum": 0.0,
+                "maximum": 36500.0,
                 "type": "integer"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Days between services, whole number. Recorded only: maintenance alerts run on miles, not days, so also set next_due_date yourself.",
+            "description": "Days between services, whole number. Next due date is derived from the last service date (or today) when not given. Alerts run on whichever of miles and days is due first.",
             "title": "Interval Days"
           },
           "interval_miles": {
             "anyOf": [
               {
+                "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
@@ -40843,6 +40874,8 @@
           "last_service_miles": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
                 "type": "integer"
               },
               {
@@ -40868,6 +40901,8 @@
           "next_due_miles": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
                 "type": "integer"
               },
               {
@@ -40886,6 +40921,8 @@
           "service_name": {
             "anyOf": [
               {
+                "maxLength": 200,
+                "minLength": 1,
                 "type": "string"
               },
               {
@@ -40910,7 +40947,7 @@
                 "type": "null"
               }
             ],
-            "description": "ok, due_soon or overdue. Stored as given and not recalculated; leave at ok for a new schedule."
+            "description": "Ignored: the status is computed from next due miles and date on every change."
           },
           "vehicle_id": {
             "description": "Id of the vehicle (tractor or trailer); find it with list_vehicles.",
@@ -41771,6 +41808,7 @@
           "number_of_axles": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
@@ -41783,6 +41821,7 @@
           "odometer_miles": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
@@ -41868,6 +41907,7 @@
           "unloaded_weight_lbs": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
@@ -41900,6 +41940,7 @@
           "year": {
             "anyOf": [
               {
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
