@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal
-from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -126,12 +125,12 @@ class CrossCompanyQuery(_Strict):
     """Run one query in several of the user's companies. ``companies`` None =
     every company the user belongs to (capped at CROSS_COMPANY_CAP)."""
 
-    companies: list[UUID] | None = None
+    companies: list[int] | None = None
     query: QueryRequest
 
 
 class CompanyResult(_Strict):
-    client_id: UUID
+    client_id: int
     company_name: str
     status: Literal["ok", "forbidden", "error"]
     response: QueryResponse | None = None

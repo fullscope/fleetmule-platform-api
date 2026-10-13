@@ -54,6 +54,7 @@ from src.api.v1.endpoints import (
     lead_prequal,
     mcp_connectors,
     molly_memories,
+    molly_query,
     motive_oauth,
     notification_automations,
     notification_preferences,
@@ -307,6 +308,20 @@ api_router.include_router(
     carriers.router,
     prefix="/carriers",
     tags=["carriers"],
+)
+
+# Molly Query: one governed read-only query over a company's data (and across
+# the user's companies). ``agent:query`` is hand-written in the agents repo; the
+# Tier-2 tool generator skips it. Gated per entity inside the engine.
+api_router.include_router(
+    molly_query.carrier_router,
+    prefix="/carriers/{client_id}/query",
+    tags=["molly_query", "agent:query"],
+)
+api_router.include_router(
+    molly_query.router,
+    prefix="/query",
+    tags=["molly_query", "agent:query"],
 )
 
 # Nested under Carrier
