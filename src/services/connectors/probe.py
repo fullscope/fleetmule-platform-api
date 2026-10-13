@@ -21,7 +21,7 @@ logger = structlog.get_logger(__name__)
 
 PROBE_TIMEOUT_SECONDS = 15.0
 _AUTH_MARKER_RE = re.compile(
-    r"(401|403)|unauthorized|forbidden|invalid api key", re.IGNORECASE
+    r"\b(401|403)\b|unauthorized|forbidden|invalid api key", re.IGNORECASE
 )
 
 

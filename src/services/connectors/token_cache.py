@@ -42,7 +42,9 @@ _claimed: dict[str, float] = {}
 _local_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
     weakref.WeakValueDictionary()
 )
-_REFRESH_LOCK_TTL_MS = 15_000
+# Above http.REQUEST_DEADLINE_SECONDS (20 s) plus DB time, so the lock cannot
+# expire while the refresh it protects is still running.
+_REFRESH_LOCK_TTL_MS = 30_000
 _REFRESH_LOCK_WAIT_SECONDS = 10.0
 _RELEASE_LUA = (
     "if redis.call('get', KEYS[1]) == ARGV[1] then "

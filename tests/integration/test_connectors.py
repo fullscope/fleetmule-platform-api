@@ -746,6 +746,23 @@ class TestCredentials:
         )
         assert again.status_code == 409
 
+    async def test_invalid_client_on_refresh_means_reconnect(
+        self, client, db, test_user, test_token, monkeypatch
+    ):
+        FakeOAuthWorld(
+            monkeypatch, token_status=401, token_body={"error": "invalid_client"}
+        )
+        await _store_oauth(db, test_user.id, expires_in=0)
+        response = await client.get(
+            self.URL.format(slug="notion"), headers=_bot(test_token)
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "reconnect_required"
+        connection = await user_connection_service.get_connection(
+            db, test_user.id, "notion"
+        )
+        assert connection.status == ConnectionStatus.error
+
     async def test_rotation_race_does_not_kill_the_connection(
         self, db, test_user, monkeypatch
     ):
@@ -811,8 +828,12 @@ class TestCredentials:
         assert response.status_code == 200
         assert response.json()["headers"] == {"X-Goog-Api-Key": "maps-key"}
 
-    async def test_route_is_not_in_the_openapi_schema(self, client):
-        schema = (await client.get("/openapi.json")).json()
+    async def test_route_is_not_in_the_openapi_schema(self):
+        from src.main import app
+
+        schema = app.openapi()
+        assert schema.get("paths"), "OpenAPI schema is empty; the check proves nothing"
+        assert any("/connectors/" in path for path in schema["paths"])
         assert not any(
             path.endswith("/credentials") and "/connectors/" in path
             for path in schema.get("paths", {})
@@ -946,12 +967,15 @@ class TestApiKey:
 
 class TestProbeClassification:
     def test_auth_markers(self):
+        # No keyword words: only the status-code match can fire here.
+        assert probe.is_auth_failure(RuntimeError("status 401"))
+        assert probe.is_auth_failure(RuntimeError("HTTP error 403 from upstream"))
         assert probe.is_auth_failure(RuntimeError("Client error '401 Unauthorized'"))
         assert not probe.is_auth_failure(RuntimeError("connection reset"))
         assert not probe.is_auth_failure(RuntimeError("timeout after 4010 ms"))
 
     def test_exception_groups_are_searched(self):
-        inner = RuntimeError("HTTP 403 Forbidden")
+        inner = RuntimeError("upstream replied 403")
         assert probe.is_auth_failure(ExceptionGroup("tg", [inner]))
 
 

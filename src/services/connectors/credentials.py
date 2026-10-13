@@ -133,6 +133,14 @@ async def _oauth_headers(
             try:
                 tokens = await oauth_flow.refresh_access_token(client, refresh_token)
                 break
+            except oauth_flow.OAuthExchangeError as exc:
+                if exc.code != "invalid_client":
+                    raise
+                # The server forgot the client this grant was issued to: only
+                # reconnecting helps, so say so instead of failing every call.
+                raise await _mark_dead(
+                    db, user_id, slug, "client registration no longer valid"
+                ) from exc
             except oauth_flow.InvalidGrant:
                 # A concurrent refresh may have rotated the token under us.
                 # Only a refresh token that is unchanged since we read it is

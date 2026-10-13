@@ -147,7 +147,11 @@ class TestDiscover:
         def handler(request: httpx.Request) -> httpx.Response:
             if "oauth-authorization-server" in str(request.url):
                 return httpx.Response(
-                    200, json=as_doc(code_challenge_methods_supported=["plain"])
+                    200,
+                    json=as_doc(
+                        "https://mcp.example.com",
+                        code_challenge_methods_supported=["plain"],
+                    ),
                 )
             return httpx.Response(404)
 
@@ -168,13 +172,13 @@ class TestDiscover:
 
         def handler(request: httpx.Request) -> httpx.Response:
             if "oauth-authorization-server" in str(request.url):
-                doc = as_doc()
+                doc = as_doc("https://mcp.example.com")
                 doc["token_endpoint"] = "https://169.254.169.254/token"
                 return httpx.Response(200, json=doc)
             return httpx.Response(404)
 
         install_http(monkeypatch, handler)
-        with pytest.raises(DiscoveryError):
+        with pytest.raises(DiscoveryError, match="unsafe"):
             await discovery.discover(MCP)
 
 
