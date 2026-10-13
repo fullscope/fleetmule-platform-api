@@ -257,7 +257,7 @@ async def _dispatch_examiner_verification(
             dispatch_examiner_verification,
         )
 
-        await db.refresh(document)
+        await db.refresh(document, ["extracted_data", "document_type"])
         dispatch_examiner_verification(document, source=source, off_request=True)
     except Exception:
         logger.warning(
