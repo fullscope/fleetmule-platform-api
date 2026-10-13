@@ -300,3 +300,21 @@ class CarrierAutomationPolicyRead(SQLModel):
 
     carrier_id: int
     system_automations_pausable: bool
+
+
+class PspReopenRequest(SQLModel):
+    """Support request to clear a driver's PSP so it can be ordered again."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    # Credit the charge for the cleared order back to whoever paid it.
+    refund: bool = False
+    # Why — kept on the driver's activity and in the audit log.
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class PspReopenResult(SQLModel):
+    driver_id: int
+    # 0 when no refund was asked for, the order was never charged, or it had
+    # already been refunded.
+    refunded_cents: int = 0

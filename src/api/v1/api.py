@@ -18,6 +18,7 @@ from src.api.v1.endpoints import (
     admin_delinquency,
     admin_mcp_usage,
     admin_permit_health,
+    admin_screening,
     admin_stats,
     admin_subscription_tiers,
     admin_subscriptions,
@@ -249,6 +250,14 @@ api_router.include_router(
 )
 api_router.include_router(
     admin_delinquency.router,
+    prefix="/admin",
+    tags=["admin"],
+)
+# Support actions on a driver's paid screenings (re-open a PSP, with refund).
+# Money-moving and super-admin only — kept off the agent:* surface like the
+# other admin billing routers.
+api_router.include_router(
+    admin_screening.router,
     prefix="/admin",
     tags=["admin"],
 )
