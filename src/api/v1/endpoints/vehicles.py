@@ -442,7 +442,6 @@ async def _attach_equipment_types(
         params={
             "type": "tractor (power unit) or trailer.",
             "status": "active, inactive, maintenance or out_of_service.",
-            "archived_only": "true lists only archived units (the ones restore_vehicle can bring back); default false hides archived units.",
             "size": "Page size, 1 to 100. Default 50.",
         },
     ),
@@ -464,7 +463,10 @@ async def list_vehicles(
     ),
     archived_only: bool = Query(
         False,
-        description="List only archived units, which are otherwise left out.",
+        description=(
+            "true lists only archived units (the ones restore_vehicle can bring "
+            "back); default false hides archived units."
+        ),
     ),
     has_chains: bool | None = Query(
         None, description="Filter by winter-chain tag (true = tagged)."
