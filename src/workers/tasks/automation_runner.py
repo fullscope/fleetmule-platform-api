@@ -1242,6 +1242,22 @@ async def _process_backfill_document(
         )
 
         await link_and_dispatch_screening_review(db, doc)
+
+        # A medical card the backfill just read gets its examiner checked
+        # against the National Registry in the background. Own best-effort
+        # block; already inside a worker, so a plain ``.delay``.
+        try:
+            from src.services.examiner_verification import (
+                dispatch_examiner_verification,
+            )
+
+            dispatch_examiner_verification(doc, source="backfill", off_request=False)
+        except Exception:
+            logger.warning(
+                "examiner_verification_dispatch_failed",
+                document_id=doc.id,
+                exc_info=True,
+            )
         result = {
             "status": "success",
             "expiry_before": expiry_before,

@@ -50,6 +50,67 @@ class ExaminerVerificationNotApplicable(ValueError):
     """The document cannot be verified (not a medical card, or no number)."""
 
 
+def capsolver_configured() -> bool:
+    """Whether a lookup could obtain a registry token at all."""
+    return bool(nrcme_service._capsolver_api_key())
+
+
+def should_auto_verify(document: EntityDocument, *, log: bool = False) -> bool:
+    """A medical card with a readable 10-digit registry number, and a CapSolver key.
+
+    Without a key every lookup would fail with ``NrcmeAuthError``, so the
+    dispatch is skipped (logged once per call when ``log`` is set).
+    """
+    if not store.is_medical_card_document(document):
+        return False
+    if store.extracted_registry_number(document) is None:
+        return False
+    if not capsolver_configured():
+        if log:
+            logger.info(
+                "examiner_auto_verify_skipped_no_capsolver_key",
+                document_id=document.id,
+            )
+        return False
+    return True
+
+
+def dispatch_examiner_verification(
+    document: EntityDocument, *, source: str, off_request: bool
+) -> bool:
+    """Queue ``verify_medical_card_examiner`` for ``document`` if it qualifies.
+
+    From a request handler (``off_request=True``) the enqueue goes through
+    ``dispatch_off_request`` so a slow broker never holds the response; inside
+    a worker it is a plain ``.delay``. A broker failure is logged and never
+    raised. Returns whether a dispatch was attempted.
+    """
+    try:
+        if not should_auto_verify(document, log=True):
+            return False
+        from src.workers.tasks.examiner_verification import (
+            verify_medical_card_examiner,
+        )
+
+        args = (document.id, document.client_id, source)
+        if off_request:
+            from src.utils.broker_dispatch import dispatch_off_request
+
+            dispatch_off_request(
+                "examiner_verification", verify_medical_card_examiner.delay, *args
+            )
+        else:
+            verify_medical_card_examiner.delay(*args)
+        return True
+    except Exception:
+        logger.warning(
+            "examiner_verification_dispatch_failed",
+            document_id=getattr(document, "id", None),
+            exc_info=True,
+        )
+        return False
+
+
 def _person_name(first: str | None, last: str | None) -> str:
     return f"{first or ''} {last or ''}".strip()
 
