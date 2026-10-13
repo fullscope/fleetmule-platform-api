@@ -19,6 +19,7 @@ from fleetmule_core.models.document import (
 )
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.medical_examiner_verification import (
+    ExaminerVerificationSource,
     MedicalExaminerVerificationRecord,
 )
 from fleetmule_core.models.user import User
@@ -483,3 +484,248 @@ class TestGetAndEnrichment:
         )
         assert patched.status_code == 200, patched.text
         assert patched.json()["examiner_verification"]["id"] == posted["id"]
+
+
+class TestRegistryDocumentReuse:
+    async def _registry_doc(self, db, carrier, driver, **fields) -> EntityDocument:
+        doc = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type=REGISTRY_TYPE,
+            **fields,
+        )
+        await doc.save(db)
+        return doc
+
+    async def test_rejected_and_hand_uploaded_documents_are_not_reused(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, driver, card = await _setup(db, admin_user, "8470050", s3)
+        rejected = await self._registry_doc(
+            db, carrier, driver, status=DocumentStatus.rejected
+        )
+        hand = await self._registry_doc(
+            db, carrier, driver, status=DocumentStatus.valid
+        )
+        r = await client.post(_url(carrier, card), headers=_auth(admin_token))
+        assert r.status_code == 200, r.text
+        generated = r.json()["generated_document_id"]
+        assert generated not in (rejected.id, hand.id)
+        assert await _files(db, rejected.id) == []
+        assert await _files(db, hand.id) == []
+        assert len(await _files(db, generated)) == 1
+
+    async def test_rejected_generated_document_is_replaced(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470051", s3)
+        first = (
+            await client.post(_url(carrier, card), headers=_auth(admin_token))
+        ).json()
+        old = await EntityDocument.find(db, first["generated_document_id"])
+        old.status = DocumentStatus.rejected
+        await old.save(db)
+        second = await client.post(_url(carrier, card), headers=_auth(admin_token))
+        assert second.status_code == 200, second.text
+        assert second.json()["generated_document_id"] != old.id
+        assert len(await _files(db, old.id)) == 1
+
+    async def test_reused_document_is_made_valid_and_expiry_cleared(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470052", s3)
+        first = (
+            await client.post(_url(carrier, card), headers=_auth(admin_token))
+        ).json()
+        doc = await EntityDocument.find(db, first["generated_document_id"])
+        doc.status = DocumentStatus.expired
+        doc.expiry_date = datetime(2020, 1, 1, tzinfo=UTC)
+        await doc.save(db)
+        second = await client.post(_url(carrier, card), headers=_auth(admin_token))
+        assert second.json()["generated_document_id"] == doc.id
+        await db.refresh(doc)
+        assert doc.status == DocumentStatus.valid
+        assert doc.expiry_date is None
+        assert doc.reviewed_by_id == str(admin_user.id)
+        assert doc.reviewed_at is not None
+
+
+class TestFilingRobustness:
+    async def test_three_checks_in_one_session_leave_one_primary(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470053", s3)
+        for _ in range(3):
+            r = await client.post(_url(carrier, card), headers=_auth(admin_token))
+            assert r.status_code == 200, r.text
+        (doc,) = await _registry_docs(db, carrier)
+        files = await _files(db, doc.id)
+        assert len(files) == 3
+        assert len({f.s3_key for f in files}) == 3
+        assert [f.is_primary for f in files] == [False, False, True]
+
+    async def test_s3_failure_on_recheck_keeps_row_and_document(
+        self,
+        client: AsyncClient,
+        db,
+        admin_user,
+        admin_token,
+        s3,
+        lookups,
+        rescans,
+        monkeypatch,
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470054", s3)
+        first = (
+            await client.post(_url(carrier, card), headers=_auth(admin_token))
+        ).json()
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("s3 down")
+
+        monkeypatch.setattr(s3, "upload_file", boom)
+        r = await client.post(_url(carrier, card), headers=_auth(admin_token))
+        assert r.status_code == 200, r.text
+        assert r.json()["id"] == first["id"]
+        assert r.json()["generated_document_id"] == first["generated_document_id"]
+        assert len(await _rows(db, carrier)) == 1
+        assert len(await _files(db, first["generated_document_id"])) == 1
+
+    async def test_missing_source_file_still_produces_pdf(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470055", s3)
+        s3.objects.pop(f"docs/{card.id}.pdf")
+        r = await client.post(_url(carrier, card), headers=_auth(admin_token))
+        assert r.status_code == 200, r.text
+        generated = r.json()["generated_document_id"]
+        assert generated is not None
+        (file,) = await _files(db, generated)
+        assert len(PdfReader(BytesIO(s3.objects[file.s3_key])).pages) >= 1
+
+    async def test_stored_result_is_used_when_lookup_not_forced(
+        self, db, admin_user, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470056", s3)
+        kwargs = {
+            "client": carrier,
+            "document": card,
+            "source": ExaminerVerificationSource.upload,
+            "user": None,
+            "force_lookup": False,
+        }
+        first = await service.verify_document_examiner(db, **kwargs)
+        second = await service.verify_document_examiner(db, **kwargs)
+        assert first.id == second.id
+        assert len(lookups) == 1
+
+    async def test_document_of_another_carrier_is_refused(
+        self, db, admin_user, s3, lookups
+    ):
+        _, _, card = await _setup(db, admin_user, "8470057", s3)
+        other, _, _ = await _setup(db, admin_user, "8470058", s3)
+        with pytest.raises(service.ExaminerVerificationNotApplicable):
+            await service.verify_document_examiner(
+                db,
+                client=other,
+                document=card,
+                source=ExaminerVerificationSource.manual,
+                user=None,
+                force_lookup=True,
+            )
+        assert lookups == []
+
+
+class TestMorePermissions:
+    async def _as(self, db, admin_user, test_user, usdot, s3, role):
+        carrier, _, card = await _setup(db, admin_user, usdot, s3)
+        await UserClientMembership(
+            user_id=test_user.id, client_id=carrier.id, access_scope="full"
+        ).save(db)
+        await assign_carrier_role(
+            db, user=test_user, carrier_id=carrier.id, role_name=role, actor=admin_user
+        )
+        return carrier, card
+
+    @pytest.mark.parametrize(
+        ("role", "usdot"),
+        [
+            ("recruiter", "8470060"),
+            ("driver_ops", "8470061"),
+            ("carrier_admin", "8470062"),
+        ],
+    )
+    async def test_uploaders_can_get(
+        self,
+        client: AsyncClient,
+        db,
+        admin_user,
+        test_user,
+        test_token,
+        s3,
+        role,
+        usdot,
+    ):
+        carrier, card = await self._as(db, admin_user, test_user, usdot, s3, role)
+        r = await client.get(_url(carrier, card), headers=_auth(test_token))
+        assert r.status_code == 200
+
+    async def test_fleet_manager_cannot_post(
+        self, client: AsyncClient, db, admin_user, test_user, test_token, s3, lookups
+    ):
+        carrier, card = await self._as(
+            db, admin_user, test_user, "8470063", s3, "fleet_manager"
+        )
+        r = await client.post(_url(carrier, card), headers=_auth(test_token))
+        assert r.status_code == 403
+        assert lookups == []
+
+    async def test_user_without_membership_is_refused(
+        self, client: AsyncClient, db, admin_user, test_token, s3, lookups
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470064", s3)
+        for method in (client.post, client.get):
+            r = await method(_url(carrier, card), headers=_auth(test_token))
+            assert r.status_code in (403, 404)
+        assert lookups == []
+
+
+class TestEnrichmentOnOtherEndpoints:
+    async def test_label_endpoint_carries_examiner_verification(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470070", s3)
+        posted = (
+            await client.post(_url(carrier, card), headers=_auth(admin_token))
+        ).json()
+        r = await client.post(
+            f"/api/v1/carriers/{carrier.id}/documents/{card.id}/labels",
+            json={"name": "reviewed"},
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["examiner_verification"]["id"] == posted["id"]
+
+    async def test_global_document_read_stays_null(
+        self, db, admin_user, s3, lookups, rescans
+    ):
+        from fleetmule_core.schemas.document import EntityDocumentRead
+
+        carrier, _, card = await _setup(db, admin_user, "8470071", s3)
+        await service.verify_document_examiner(
+            db,
+            client=carrier,
+            document=card,
+            source=ExaminerVerificationSource.manual,
+            user=None,
+            force_lookup=True,
+        )
+        read = EntityDocumentRead.model_validate(
+            await EntityDocument.find(db, card.id), from_attributes=True
+        )
+        read.is_global = True
+        (out,) = await service.attach_examiner_verification(
+            db, client_id=carrier.id, documents=[read]
+        )
+        assert out.examiner_verification is None
