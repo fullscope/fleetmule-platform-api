@@ -1186,6 +1186,10 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 4. Add an integration test asserting 403 for unpermissioned roles and 200/201 for the expected roles.
 5. Update `docs/rbac-v2/policy.md` if the new key introduces a new namespace or permission category.
 
+### Audit log
+- The audit log (`audit_logs`, the admin Audit Log page and each carrier's Activity Log) has two writers: `audit_service.record` calls, and `AuditMiddleware`'s fallback, which writes a generic entry for a successful write under `/api/v1/carriers` that recorded none itself. **A write route outside `/api/v1/carriers` is invisible to the middleware** and must call `audit_service.record` itself: `/admin/users*` and the global template library (`/esign/global-templates`, `/document-templates`) recorded nothing at all until ENG-999. `record` commits, so call it in place of the route's own commit and the entry lands with the change or not at all.
+- Prefer an explicit entry where the URL cannot say what happened — who lost access when a carrier is archived, the previous owner on a transfer. Read generically, a path's last segment becomes the action (`archive.created`), so a carrier-nested route whose last segment is not its resource needs an `_SPECIAL_ACTIONS` row or its own `record` call.
+
 ### Logging
 - Use `structlog.get_logger()` throughout — JSON in prod, colored console in dev
 - User context auto-bound via `structlog.contextvars.bind_contextvars()` in auth dependencies

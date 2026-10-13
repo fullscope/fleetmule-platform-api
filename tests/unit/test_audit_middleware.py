@@ -662,3 +662,149 @@ class TestAuditMiddleware:
 
         call_kwargs = mock_write.call_args[1]
         assert call_kwargs["target_label"] is None
+
+
+# ---------------------------------------------------------------------------
+# The carrier itself and member role changes (ENG-999)
+# ---------------------------------------------------------------------------
+
+
+async def _written(path: str, method: str, *, status: int = 200, body: bytes = b""):
+    """Run one request through the middleware; return what it would write."""
+    from src.middleware.audit_middleware import AuditMiddleware
+
+    middleware = AuditMiddleware(_make_fake_app(status, body=body))
+
+    def fake_create_task(coro):
+        coro.close()
+        return MagicMock()
+
+    with (
+        patch(f"{_MODULE}.asyncio.create_task", side_effect=fake_create_task),
+        patch(
+            f"{_MODULE}.structlog.contextvars.get_contextvars",
+            return_value={"user_id": 7, "user_email": "ops@example.com"},
+        ),
+        patch(f"{_MODULE}._write_audit_entry") as mock_write,
+    ):
+        await middleware(
+            _make_http_scope(path=path, method=method),
+            _noop_receive,
+            _CollectingSend(status),
+        )
+    return mock_write.call_args[1] if mock_write.called else None
+
+
+class TestCarrierItselfIsAudited:
+    """``/api/v1/carriers`` and ``/api/v1/carriers/{id}`` had no sub-path, so the
+    route pattern never matched them and creating, editing or deleting a carrier
+    left no entry."""
+
+    async def test_create_takes_the_new_carriers_id_from_the_response(self):
+        written = await _written(
+            "/api/v1/carriers/",
+            "POST",
+            status=201,
+            body=b'{"id": 31, "name": "Forward Trucking"}',
+        )
+        assert written is not None
+        assert (written["action"], written["target_type"]) == (
+            "carrier.created",
+            "carrier",
+        )
+        assert written["target_id"] == "31"
+        assert written["client_id"] == 31
+        assert written["target_label"] == "Forward Trucking"
+
+    async def test_create_without_trailing_slash(self):
+        written = await _written(
+            "/api/v1/carriers", "POST", status=201, body=b'{"id": 4}'
+        )
+        assert written["action"] == "carrier.created"
+        assert written["client_id"] == 4
+
+    async def test_update(self):
+        written = await _written(
+            "/api/v1/carriers/12", "PATCH", body=b'{"id": 12, "name": "X"}'
+        )
+        assert (written["action"], written["target_id"], written["client_id"]) == (
+            "carrier.updated",
+            "12",
+            12,
+        )
+
+    async def test_delete(self):
+        written = await _written(
+            "/api/v1/carriers/12",
+            "DELETE",
+            body=b'{"deactivated_user_ids": [], "caller_deactivated": false}',
+        )
+        assert (written["action"], written["target_id"], written["client_id"]) == (
+            "carrier.deleted",
+            "12",
+            12,
+        )
+
+    async def test_a_refused_write_is_not_recorded(self):
+        assert await _written("/api/v1/carriers/12", "DELETE", status=403) is None
+
+    async def test_reads_and_other_prefixes_are_left_alone(self):
+        assert await _written("/api/v1/carriers/12", "GET") is None
+        assert await _written("/api/v1/carriers-export", "POST") is None
+        assert await _written("/api/v1/admin/carriers/12", "PATCH") is None
+
+    async def test_a_route_that_recorded_its_own_entry_is_not_recorded_twice(self):
+        from src.middleware.audit_middleware import AuditMiddleware
+
+        middleware = AuditMiddleware(_make_fake_app(200))
+        with (
+            patch(f"{_MODULE}.asyncio.create_task") as mock_task,
+            patch(
+                f"{_MODULE}.structlog.contextvars.get_contextvars",
+                return_value={"user_id": 7, "_audit_recorded": True},
+            ),
+        ):
+            await middleware(
+                _make_http_scope(path="/api/v1/carriers/12", method="DELETE"),
+                _noop_receive,
+                _CollectingSend(200),
+            )
+        mock_task.assert_not_called()
+
+    async def test_nested_routes_keep_their_inference(self):
+        written = await _written("/api/v1/carriers/5/drivers/3", "PATCH")
+        assert (written["action"], written["target_id"], written["client_id"]) == (
+            "driver.updated",
+            "3",
+            5,
+        )
+
+
+class TestMemberRoleChangesAreNamed:
+    """Read generically, a role grant was ``role.created`` — the same action as a
+    custom role being created — and a revoke was ``<role_name>.deleted``."""
+
+    def test_assign(self):
+        from src.middleware.audit_middleware import _infer_action
+
+        assert _infer_action("POST", "members/9/roles") == (
+            "member.role_assigned",
+            "user",
+            "9",
+        )
+
+    def test_revoke(self):
+        from src.middleware.audit_middleware import _infer_action
+
+        assert _infer_action("DELETE", "members/9/roles/carrier_admin") == (
+            "member.role_revoked",
+            "user",
+            "9",
+        )
+
+    def test_custom_roles_are_unchanged(self):
+        from src.middleware.audit_middleware import _infer_action
+
+        assert _infer_action("POST", "roles") == ("role.created", "role", None)
+        assert _infer_action("PUT", "roles/4") == ("role.updated", "role", "4")
+        assert _infer_action("DELETE", "roles/4") == ("role.deleted", "role", "4")

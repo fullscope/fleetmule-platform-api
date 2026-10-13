@@ -43,6 +43,8 @@ from fleetmule_core.models.esign import (
     EsignTemplatePackageItem,
     RendererType,
 )
+from fleetmule_core.models.user import User
+from fleetmule_core.services import audit_service
 from fleetmule_core.services.docs.esign import (
     build_sample_values,
     compile_esign_html,
@@ -479,6 +481,31 @@ router = APIRouter()
 # only, as the admin pages are. ``system.audit.view`` is also held by
 # ``manager``, so as a write gate it let a retired staff role rewrite the
 # library.
+#
+# /esign is outside /api/v1/carriers, so AuditMiddleware never sees these
+# writes: each records its own entry, which commits the change with it.
+
+
+async def _audit_global_template(
+    db: AsyncSessionDep,
+    actor: User,
+    template: EsignTemplate,
+    action: str,
+    metadata: dict | None = None,
+) -> None:
+    db.add(template)
+    await db.flush()
+    await audit_service.record(
+        db,
+        actor=actor,
+        action=f"esign_global_template.{action}",
+        target_type="esign_template",
+        target_id=template.id,
+        metadata={"name": template.name, **(metadata or {})},
+    )
+    await db.refresh(template)
+
+
 @global_router.post(
     "/global-templates/upload",
     operation_id="upload_global_esign_template",
@@ -573,7 +600,7 @@ async def create_global_template(
         is_global=True,
         **template_in.model_dump(exclude={"is_global"}),
     )
-    await template.save(db)
+    await _audit_global_template(db, current_user, template, "created")
     return template
 
 
@@ -600,9 +627,17 @@ async def update_global_template(
             status_code=status.HTTP_409_CONFLICT,
             detail="Template is locked and cannot be modified. Copy it first to make changes.",
         )
+    changed = []
     for key, value in template_in.model_dump(exclude_unset=True).items():
+        if getattr(template, key) != value:
+            changed.append(key)
         setattr(template, key, value)
-    await template.save(db)
+    if changed:
+        await _audit_global_template(
+            db, current_user, template, "updated", {"fields": sorted(changed)}
+        )
+    else:
+        await template.save(db)
     return template
 
 
@@ -623,8 +658,9 @@ async def delete_global_template(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Global template not found"
         )
-    template.status = EsignStatus.archived
-    await template.save(db)
+    if template.status != EsignStatus.archived:
+        template.status = EsignStatus.archived
+        await _audit_global_template(db, current_user, template, "archived")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -648,7 +684,7 @@ async def lock_global_template(
     if template.locked_at is None:
         template.locked_at = datetime.now(UTC)
         template.locked_by_id = current_user.id
-        await template.save(db)
+        await _audit_global_template(db, current_user, template, "locked")
     return template
 
 
@@ -687,7 +723,9 @@ async def copy_global_template(
         locked_at=None,
         locked_by_id=None,
     )
-    await new_template.save(db)
+    await _audit_global_template(
+        db, current_user, new_template, "copied", {"source_template_id": template.id}
+    )
     return new_template
 
 

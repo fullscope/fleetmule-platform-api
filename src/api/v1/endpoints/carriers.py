@@ -60,7 +60,7 @@ from fleetmule_core.rbac.errors import (
     RoleInUse,
     RoleNotFound,
 )
-from fleetmule_core.services import carrier_lifecycle_service
+from fleetmule_core.services import audit_service, carrier_lifecycle_service
 from fleetmule_core.services.client_service import list_clients_for_user
 from fleetmule_core.services.compliance_service import (
     system_automations_pausable,
@@ -784,7 +784,16 @@ async def archive_carrier(
     owner_id = carrier.owner_id
     await _disable_scheduled_tasks_on_delete(db, carrier_id=carrier_id)
     deactivated = await carrier_lifecycle_service.archive_carrier(db, carrier)
-    await db.commit()
+    # Commits the close with its entry, which names who lost access by it.
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="carrier.archived",
+        target_type="carrier",
+        target_id=carrier_id,
+        metadata={"deactivated_user_ids": deactivated},
+        client_id=carrier_id,
+    )
     log.info(
         "carrier_archived",
         carrier_id=carrier_id,
@@ -843,7 +852,16 @@ async def delete_carrier(
     owner_id = carrier.owner_id
     await _disable_scheduled_tasks_on_delete(db, carrier_id=carrier_id)
     deactivated = await carrier_lifecycle_service.delete_carrier(db, carrier)
-    await db.commit()
+    # Commits the close with its entry, which names who lost access by it.
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="carrier.deleted",
+        target_type="carrier",
+        target_id=carrier_id,
+        metadata={"deactivated_user_ids": deactivated},
+        client_id=carrier_id,
+    )
     log.info(
         "carrier_deleted",
         carrier_id=carrier_id,
@@ -1667,6 +1685,7 @@ async def transfer_carrier_ownership(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the current carrier owner can transfer ownership.",
         )
+    previous_owner_id = carrier.owner_id
 
     try:
         carrier = await carrier_ownership_service.transfer_carrier_owner(
@@ -1699,7 +1718,18 @@ async def transfer_carrier_ownership(
             detail=str(exc),
         ) from exc
 
-    await db.commit()
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="carrier.ownership_transferred",
+        target_type="carrier",
+        target_id=carrier.id,
+        metadata={
+            "previous_owner_id": previous_owner_id,
+            "new_owner_id": data.new_owner_user_id,
+        },
+        client_id=carrier.id,
+    )
     await db.refresh(carrier)
 
     log.info(

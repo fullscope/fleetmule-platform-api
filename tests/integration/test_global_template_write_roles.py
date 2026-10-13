@@ -9,6 +9,7 @@ Writes are now ``admin``/``super_admin`` only; reads are unchanged.
 from datetime import timedelta
 
 import pytest
+from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.document_template import (
     DocumentTemplate,
     DocumentTemplateCategory,
@@ -17,6 +18,7 @@ from fleetmule_core.models.document_template import (
 from fleetmule_core.models.esign import EsignStatus, EsignTemplate
 from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.core.security import create_access_token, get_password_hash
@@ -198,3 +200,93 @@ class TestAdminsStillWriteTheLibrary:
         assert resp.status_code == 204
         await db.refresh(template)
         assert template.status == DocumentTemplateStatus.archived
+
+
+class TestLibraryWritesAreAudited:
+    """/esign and /document-templates are outside /api/v1/carriers, so the
+    audit middleware never saw these writes and none was recorded."""
+
+    @staticmethod
+    async def _entries(db: AsyncSession, target_type: str, target_id: int) -> list:
+        rows = await db.exec(
+            select(AuditLog)
+            .where(
+                AuditLog.target_type == target_type,
+                AuditLog.target_id == str(target_id),
+            )
+            .order_by(AuditLog.id)
+            .execution_options(populate_existing=True)
+        )
+        return list(rows.all())
+
+    @pytest.mark.asyncio
+    async def test_esign_template_lifecycle_is_recorded(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        created = await client.post(
+            "/api/v1/esign/global-templates",
+            json={"name": "Audited form", "content_html": "<p>x</p>"},
+            headers=_auth(admin_token),
+        )
+        template_id = created.json()["id"]
+        base = f"/api/v1/esign/global-templates/{template_id}"
+        # Re-sending the stored name changes nothing and records nothing.
+        await client.patch(
+            base, json={"name": "Audited form"}, headers=_auth(admin_token)
+        )
+        await client.patch(
+            base, json={"name": "Renamed form"}, headers=_auth(admin_token)
+        )
+        copied = await client.post(f"{base}/copy", headers=_auth(admin_token))
+        await client.post(f"{base}/lock", headers=_auth(admin_token))
+        await client.post(f"{base}/lock", headers=_auth(admin_token))
+        await client.delete(base, headers=_auth(admin_token))
+        await client.delete(base, headers=_auth(admin_token))
+
+        entries = await self._entries(db, "esign_template", template_id)
+        assert [(e.action, e.metadata_) for e in entries] == [
+            ("esign_global_template.created", {"name": "Audited form"}),
+            (
+                "esign_global_template.updated",
+                {"name": "Renamed form", "fields": ["name"]},
+            ),
+            ("esign_global_template.locked", {"name": "Renamed form"}),
+            ("esign_global_template.archived", {"name": "Renamed form"}),
+        ]
+        assert {e.actor_user_id for e in entries} == {admin_user.id}
+
+        copy_id = copied.json()["id"]
+        [copy_entry] = await self._entries(db, "esign_template", copy_id)
+        assert copy_entry.action == "esign_global_template.copied"
+        assert copy_entry.metadata_ == {
+            "name": "Renamed form (Copy)",
+            "source_template_id": template_id,
+        }
+
+    @pytest.mark.asyncio
+    async def test_document_template_edit_and_archive_are_recorded(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        template = await _document_template(db)
+        template_id = template.id
+        path = f"/api/v1/document-templates/{template_id}"
+
+        await client.patch(
+            path, json={"name": "Library lease"}, headers=_auth(super_admin_token)
+        )
+        await client.patch(
+            path, json={"name": "Lease v2"}, headers=_auth(super_admin_token)
+        )
+        await client.delete(path, headers=_auth(super_admin_token))
+        await client.delete(path, headers=_auth(super_admin_token))
+
+        entries = await self._entries(db, "document_template", template_id)
+        assert [(e.action, e.metadata_) for e in entries] == [
+            ("document_template.updated", {"name": "Lease v2", "fields": ["name"]}),
+            ("document_template.archived", {"name": "Lease v2"}),
+        ]
+        assert {e.actor_user_id for e in entries} == {super_admin_user.id}
