@@ -23,6 +23,7 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     DocumentTemplateDep,
+    get_admin_user,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission, require_system_permission
@@ -37,7 +38,9 @@ from src.utils.filenames import sanitize_filename
 
 logger = structlog.get_logger()
 
-# Top-level admin router: /document-templates
+# Top-level admin router: /document-templates. Reads are gated on
+# ``system.audit.view``; writes on ``admin``/``super_admin``, because
+# ``manager`` holds that key too.
 template_router = APIRouter()
 
 # Client-scoped generation router — registered under /carriers/{client_id}/documents
@@ -93,7 +96,7 @@ async def list_templates(
     "/",
     response_model=DocumentTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def upload_template(
     db: AsyncSessionDep,
@@ -164,7 +167,7 @@ async def get_template(
 @template_router.patch(
     "/{template_id}",
     response_model=DocumentTemplateRead,
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def update_template(
     db: AsyncSessionDep,
@@ -184,7 +187,7 @@ async def update_template(
 @template_router.delete(
     "/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def archive_template(
     db: AsyncSessionDep,
