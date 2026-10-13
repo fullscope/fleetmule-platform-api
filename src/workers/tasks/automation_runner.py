@@ -6,7 +6,11 @@ from decimal import Decimal
 
 import structlog
 from celery.exceptions import SoftTimeLimitExceeded
-from fleetmule_core.models.carrier import CDL_CATEGORY, DOC_CATEGORY_PREFIX
+from fleetmule_core.models.carrier import (
+    CDL_CATEGORY,
+    DOC_CATEGORY_PREFIX,
+    MEDICAL_EXAMINER_ALERT_CATEGORY,
+)
 from fleetmule_core.models.scheduled_task import ScheduledTaskType
 
 from src.settings import settings
@@ -401,6 +405,8 @@ def _humanize_category(cat: str) -> str:
         return "CDL"
     if cat.startswith(DOC_CATEGORY_PREFIX):
         return cat[len(DOC_CATEGORY_PREFIX) :]
+    if cat == MEDICAL_EXAMINER_ALERT_CATEGORY:
+        return "Medical examiner"
     return cat
 
 
@@ -1242,6 +1248,34 @@ async def _process_backfill_document(
         )
 
         await link_and_dispatch_screening_review(db, doc)
+
+        # A medical card the backfill just read gets its examiner checked
+        # against the National Registry in the background. Own best-effort
+        # block; already inside a worker, so a plain ``.delay``. An already
+        # expired card (the repair pass re-reads cards up to two years old) is
+        # not worth a paid lookup.
+        try:
+            from src.services.examiner_verification import (
+                dispatch_examiner_verification,
+            )
+
+            expiry = doc.expiry_date
+            if expiry is not None and expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=UTC)
+            # By calendar day: a card expiring today is still valid.
+            if (
+                expiry is None
+                or expiry.astimezone(UTC).date() >= datetime.now(UTC).date()
+            ):
+                dispatch_examiner_verification(
+                    doc, source="backfill", off_request=False
+                )
+        except Exception:
+            logger.warning(
+                "examiner_verification_dispatch_failed",
+                document_id=doc.id,
+                exc_info=True,
+            )
         result = {
             "status": "success",
             "expiry_before": expiry_before,

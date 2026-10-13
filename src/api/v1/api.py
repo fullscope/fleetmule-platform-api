@@ -40,6 +40,7 @@ from src.api.v1.endpoints import (
     compliance,
     compliance_disputes,
     credentials,
+    document_examiner_verification,
     document_exports,
     document_templates,
     documents,
@@ -53,6 +54,7 @@ from src.api.v1.endpoints import (
     integrations_hub,
     lead_prequal,
     mcp_connectors,
+    medical_examiners,
     molly_memories,
     molly_query,
     motive_oauth,
@@ -159,6 +161,28 @@ _DRIVER_MERGE_IN_CORE = (
 if _DRIVER_MERGE_IN_CORE:
     from src.api.v1.endpoints import driver_merges  # noqa: E402
 
+#: Same three-merge window, same reasoning, for the Molly connectors directory
+#: (catalog, generic OAuth engine): it needs ``fleetmule_core.connectors`` and
+#: the ``mcp_oauth_clients`` storage from the core release.
+_CONNECTORS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.connectors") is not None
+    and importlib.util.find_spec("fleetmule_core.services.mcp_oauth_client_service")
+    is not None
+)
+if _CONNECTORS_IN_CORE:
+    from src.api.v1.endpoints import connectors  # noqa: E402
+
+#: Same three-merge window, same reasoning, for the live read-only telematics
+#: routes (locations, HOS, DVIRs, fault codes, roster search) Molly reads
+#: through the agent tool manifest. Until the pin carries the service the
+#: router is not mounted, so the committed manifest must not list its tools
+#: either.
+_TELEMATICS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.telematics_service") is not None
+)
+if _TELEMATICS_IN_CORE:
+    from src.api.v1.endpoints import telematics  # noqa: E402
+
 api_router = APIRouter()
 
 # ``agent:*`` tags classify routes for the Telegram bot's per-domain
@@ -207,6 +231,20 @@ api_router.include_router(
     prefix="/connections",
     tags=["user_connections"],
 )
+# Molly connectors directory — user-scoped, no agent:* tags (Molly must never
+# list, connect, sever or read credentials of connectors via the MCP surface).
+# The callback is unauthenticated: identity comes from the signed state token.
+if _CONNECTORS_IN_CORE:
+    api_router.include_router(
+        connectors.router,
+        prefix="/users/me/connectors",
+        tags=["connectors"],
+    )
+    api_router.include_router(
+        connectors.public_router,
+        prefix="/connectors",
+        tags=["connectors"],
+    )
 # Per-user custom MCP servers — same policy as connections: no agent:* tags
 # on ANY of these routes, so Molly can never manage the servers it is later
 # handed tools from.
@@ -353,6 +391,13 @@ if _DRIVER_MERGE_IN_CORE:
         prefix="/carriers/{client_id}/candidates",
         tags=["candidates"],
     )
+# FMCSA National Registry medical-examiner lookup: deliberately NO ``agent:*``
+# tag (unofficial API behind a paid captcha solve; see the endpoint module).
+api_router.include_router(
+    medical_examiners.router,
+    prefix="/carriers/{client_id}/medical-examiners",
+    tags=["medical-examiners"],
+)
 # candidates: pre-driver, owned by hiring
 api_router.include_router(
     candidates.router,
@@ -429,6 +474,13 @@ api_router.include_router(
 api_router.include_router(
     document_exports.router,
     prefix="/carriers/{client_id}/documents/exports",
+    tags=["documents"],
+)
+# document examiner verification: untagged (live, paid registry lookup). Mounted
+# before documents.router, whose /{document_id} routes are a sibling prefix.
+api_router.include_router(
+    document_examiner_verification.router,
+    prefix="/carriers/{client_id}/documents/{document_id}/examiner-verification",
     tags=["documents"],
 )
 # documents: docs_esign owns workflow; driver_ops attaches/lists CDLs, MVRs
@@ -712,6 +764,14 @@ api_router.include_router(
     prefix="/carriers/{client_id}/safety-events",
     tags=["safety-events", "agent:safety"],
 )
+# Live telematics reads (Samsara / Motive / roster search) - read-only, tagged
+# for Molly like the stored safety events they complement.
+if _TELEMATICS_IN_CORE:
+    api_router.include_router(
+        telematics.router,
+        prefix="/carriers/{client_id}/telematics",
+        tags=["telematics", "agent:safety", "agent:fleet"],
+    )
 # Driver mappings (per-integration)
 api_router.include_router(
     driver_mappings.router,

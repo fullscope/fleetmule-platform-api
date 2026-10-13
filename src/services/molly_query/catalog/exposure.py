@@ -874,6 +874,15 @@ def _exclude(reason: str, tables: str) -> None:
 
 
 _exclude(
+    "connector OAuth client registrations (credentials), not carrier data",
+    "mcp_oauth_clients",
+)
+_exclude(
+    "examiner verification records arrived with core 1.1.0 and are not "
+    "reviewed for Molly Query yet; the document reads still show them",
+    "medical_examiner_verifications",
+)
+_exclude(
     "user accounts, roles and auth state",
     "users user_carrier_roles user_client_memberships carrier_roles "
     "carrier_permissions carrier_role_permissions system_roles system_permissions "
