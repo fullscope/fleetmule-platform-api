@@ -887,7 +887,7 @@ _exclude(
     "users user_carrier_roles user_client_memberships carrier_roles "
     "carrier_permissions carrier_role_permissions system_roles system_permissions "
     "system_role_permissions driver_accounts driver_consents driver_record_claims "
-    "user_connections user_mcp_connectors",
+    "user_connections user_mcp_connectors carrier_invites",
 )
 _exclude(
     "per-user preferences and private state, not carrier data",
