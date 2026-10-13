@@ -155,7 +155,9 @@ async def _endpoint(doc: dict[str, Any], key: str, *, required: bool) -> str | N
     return value
 
 
-async def fetch_auth_server(issuer: str) -> AuthServerMetadata:
+async def fetch_auth_server(
+    issuer: str, *, pkce_assumed: bool = False
+) -> AuthServerMetadata:
     """RFC 8414 / OIDC metadata for *issuer*, every endpoint SSRF-validated."""
     doc: dict[str, Any] | None = None
     for candidate in auth_server_candidates(issuer):
@@ -174,8 +176,13 @@ async def fetch_auth_server(issuer: str) -> AuthServerMetadata:
         )
     methods = _tuple_of_str(doc.get("code_challenge_methods_supported"))
     if "S256" not in methods:
-        # MCP authorization spec: refuse when PKCE S256 is not advertised.
-        raise DiscoveryError("authorization server does not advertise PKCE S256")
+        # MCP authorization spec: refuse when PKCE S256 is not advertised,
+        # unless the catalog says this server is known to accept it without
+        # advertising (``pkce_assumed``). A server that lists methods and omits
+        # S256 is refused either way.
+        if methods or not pkce_assumed:
+            raise DiscoveryError("authorization server does not advertise PKCE S256")
+        logger.info("connector_pkce_assumed", issuer=issuer)
     authorization_endpoint = await _endpoint(
         doc, "authorization_endpoint", required=True
     )
@@ -201,16 +208,16 @@ async def fetch_auth_server(issuer: str) -> AuthServerMetadata:
     )
 
 
-async def discover(mcp_url: str) -> DiscoveryResult:
+async def discover(mcp_url: str, *, pkce_assumed: bool = False) -> DiscoveryResult:
     """Full discovery for one MCP server url. Raises ``DiscoveryError``."""
     try:
         async with asyncio.timeout(DISCOVERY_DEADLINE_SECONDS):
-            return await _discover(mcp_url)
+            return await _discover(mcp_url, pkce_assumed=pkce_assumed)
     except TimeoutError as e:
         raise DiscoveryError("discovery timed out") from e
 
 
-async def _discover(mcp_url: str) -> DiscoveryResult:
+async def _discover(mcp_url: str, *, pkce_assumed: bool) -> DiscoveryResult:
     await http.guard_url(mcp_url)
     resource = canonical_resource(mcp_url)
 
@@ -245,7 +252,7 @@ async def _discover(mcp_url: str) -> DiscoveryResult:
         parts = urlsplit(mcp_url)
         issuer = f"{parts.scheme}://{parts.netloc}"
 
-    auth_server = await fetch_auth_server(issuer)
+    auth_server = await fetch_auth_server(issuer, pkce_assumed=pkce_assumed)
     return DiscoveryResult(
         resource=resource,
         auth_server=auth_server,

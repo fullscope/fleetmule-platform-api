@@ -422,3 +422,44 @@ class TestStateAudienceAndClientBinding:
         )
         with pytest.raises(jwt.InvalidTokenError):
             oauth_flow.decode_state(forged)
+
+
+class TestPkceAssumed:
+    @staticmethod
+    def _unadvertised(monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "oauth-authorization-server" in str(request.url):
+                doc = as_doc("https://mcp.example.com")
+                del doc["code_challenge_methods_supported"]
+                return httpx.Response(200, json=doc)
+            return httpx.Response(404)
+
+        install_http(monkeypatch, handler)
+
+    async def test_unadvertised_pkce_is_refused_by_default(self, monkeypatch):
+        self._unadvertised(monkeypatch)
+        with pytest.raises(DiscoveryError, match="S256"):
+            await discovery.discover(MCP)
+
+    async def test_unadvertised_pkce_proceeds_when_assumed(self, monkeypatch):
+        self._unadvertised(monkeypatch)
+        result = await discovery.discover(MCP, pkce_assumed=True)
+        assert result.auth_server.code_challenge_methods_supported == ()
+
+    async def test_advertised_without_s256_is_refused_even_when_assumed(
+        self, monkeypatch
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "oauth-authorization-server" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json=as_doc(
+                        "https://mcp.example.com",
+                        code_challenge_methods_supported=["plain"],
+                    ),
+                )
+            return httpx.Response(404)
+
+        install_http(monkeypatch, handler)
+        with pytest.raises(DiscoveryError, match="S256"):
+            await discovery.discover(MCP, pkce_assumed=True)

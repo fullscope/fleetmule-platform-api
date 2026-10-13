@@ -76,7 +76,9 @@ async def ensure_registration(db: AsyncSession, defn: ConnectorDefinition) -> An
         # ``credential_metadata`` and keep refreshing with it.
         logger.info("mcp_oauth_client_reregister", slug=defn.slug)
 
-    result = await discovery.discover(defn.mcp_url)
+    result = await discovery.discover(
+        defn.mcp_url, pkce_assumed=bool(getattr(defn, "pkce_assumed", False))
+    )
     server = result.auth_server
     if not server.registration_endpoint:
         raise RegistrationError(
