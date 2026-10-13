@@ -465,10 +465,14 @@ class _FakeStripe:
 
     configured = True
 
+    def __init__(self):
+        self.intents: list[dict] = []
+
     def get_payment_method(self, pm_id):  # noqa: D401
         return {"brand": "visa", "last4": "4242"}
 
     def create_payment_intent(self, **kwargs):
+        self.intents.append(kwargs)
         return _FakeIntent("pi_auto_test")
 
 
@@ -516,6 +520,35 @@ class TestAutoTopupTrigger:
         refreshed = await balance_service.get_account(db, test_user.id)
         assert refreshed.balance_cents == 5000
         assert refreshed.auto_topup_last_error is None
+
+    async def test_trigger_charge_is_idempotent_and_not_repeated(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        """The off-session charge carries the top-up's key, and a second
+        screening right behind the first finds the attempt already stamped."""
+        from src.services import billing_service
+
+        carrier = await _make_carrier(db, usdot="9990035")
+        await give_carrier_access(db, test_user, carrier)
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.stripe_customer_id = "cus_test"
+        account.auto_topup_enabled = True
+        account.auto_topup_threshold_cents = 50_000
+        account.auto_topup_amount_cents = 10_000
+        account.auto_topup_payment_method_id = "pm_saved"
+        await account.save(db)
+        fake = _FakeStripe()
+        monkeypatch.setattr(billing_service, "get_stripe_service", lambda: fake)
+
+        first = await billing_service.maybe_trigger_auto_topup(db, test_user.id)
+        # Still under the threshold, so only the stamp stops a second charge.
+        second = await billing_service.maybe_trigger_auto_topup(db, test_user.id)
+
+        assert first is not None and second is None
+        assert len(fake.intents) == 1
+        assert fake.intents[0][
+            "idempotency_key"
+        ] == billing_service.topup_idempotency_key(first)
 
     async def test_trigger_skips_when_above_threshold(
         self, db: AsyncSession, test_user, monkeypatch
@@ -652,6 +685,7 @@ class _EndpointStripe:
         self._charge_error = charge_error
         self._methods = methods if methods is not None else []
         self.detached: list[str] = []
+        self.intents: list[dict] = []
 
     def ensure_customer(self, **kwargs):
         return "cus_endpoint"
@@ -663,6 +697,7 @@ class _EndpointStripe:
         return self._methods
 
     def create_payment_intent(self, **kwargs):
+        self.intents.append(kwargs)
         if self._charge_error is not None:
             raise self._charge_error
         return _FakeIntent("pi_endpoint_test", self._intent_status)
@@ -719,6 +754,107 @@ class TestTopupCharge:
 
         history = await client.get("/api/v1/users/me/billing/topups", headers=headers)
         assert history.json()["total"] == 1
+
+    async def test_second_topup_while_one_is_at_stripe_is_refused(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        """A double click, or two people paying at once, must not charge twice:
+        the first request's pending row is what the second one finds (ENG-1121)."""
+        await self._owner(db, test_user, "9990046")
+        fake = _EndpointStripe(intent_status="succeeded")
+        _patch_stripe(monkeypatch, fake)
+        await Topup(
+            user_id=test_user.id,
+            amount_cents=5000,
+            status=TopupStatus.pending,
+            created_by=test_user.id,
+        ).save(db)
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+
+        assert res.status_code == 409
+        assert "already being processed" in res.json()["detail"]
+        assert fake.intents == []  # the card was not charged
+        balance = await client.get("/api/v1/users/me/billing/balance", headers=headers)
+        assert balance.json()["balance_cents"] == 0
+
+    async def test_abandoned_pending_topup_stops_blocking(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        """A top-up left pending by a request that died does not lock the
+        account out for good — only for the in-flight window."""
+        from datetime import timedelta
+
+        from src.core.billing_constants import TOPUP_IN_FLIGHT_SECONDS
+
+        await self._owner(db, test_user, "9990047")
+        _patch_stripe(monkeypatch, _EndpointStripe(intent_status="succeeded"))
+        stale = Topup(
+            user_id=test_user.id,
+            amount_cents=5000,
+            status=TopupStatus.pending,
+            created_by=test_user.id,
+        )
+        await stale.save(db)
+        stale.created_at = datetime.now(UTC) - timedelta(
+            seconds=TOPUP_IN_FLIGHT_SECONDS + 5
+        )
+        await stale.save(db)
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+
+        assert res.status_code == 201
+
+    async def test_an_auto_topup_in_flight_does_not_block_a_manual_one(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        await self._owner(db, test_user, "9990048")
+        _patch_stripe(monkeypatch, _EndpointStripe(intent_status="succeeded"))
+        await Topup(
+            user_id=test_user.id,
+            amount_cents=5000,
+            status=TopupStatus.pending,
+            is_auto=True,
+        ).save(db)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+
+        assert res.status_code == 201
+
+    async def test_charge_carries_the_topups_idempotency_key(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        from src.services import billing_service
+
+        await self._owner(db, test_user, "9990049")
+        fake = _EndpointStripe(intent_status="succeeded")
+        _patch_stripe(monkeypatch, fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+
+        assert res.status_code == 201
+        topup = await Topup.find(db, res.json()["id"])
+        key = fake.intents[0]["idempotency_key"]
+        assert key == billing_service.topup_idempotency_key(topup)
+        assert key.startswith(f"topup-{topup.id}-")
 
     async def test_save_card_sets_default_payment_method(
         self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
@@ -1436,3 +1572,177 @@ class TestReceiptEmailContent:
         assert call_kwargs["unsubscribable"] is False
         # The attachment path is untouched by the wrapper migration.
         assert call_kwargs["attachments"][0]["filename"] == "FM-RCPT-0001.pdf"
+
+
+class _SlowStripe:
+    """A Stripe stand-in whose charge takes a moment, like a real confirm does.
+
+    The pause is where a second request gets in: ``create_payment_intent`` runs
+    in a worker thread, so the event loop is free while it sleeps.
+    """
+
+    configured = True
+
+    def __init__(self):
+        self.charged: list[int] = []
+
+    def get_payment_method(self, pm_id):
+        return {"brand": "visa", "last4": "4242"}
+
+    def create_payment_intent(self, *, amount_cents, metadata, **kwargs):
+        import time
+
+        time.sleep(0.4)
+        self.charged.append(amount_cents)
+        return _FakeIntent(f"pi_slow_{metadata['topup_id']}")
+
+
+class TestTopUpsAtTheSameMoment:
+    """ENG-1121: requests that overlap at Stripe, each on its own session.
+
+    The shared ``db`` fixture is one session, which cannot show this bug: it
+    takes a request that still holds the account it read before the charge while
+    another session commits.  These tests call the endpoint function directly,
+    on a small file database with one session per request.
+    """
+
+    @pytest.fixture()
+    async def sessions(self, tmp_path, monkeypatch):
+        from fleetmule_core.models.billing import LedgerEntry, UserBillingAccount
+        from fleetmule_core.models.delinquency import DelinquencyStep
+        from fleetmule_core.models.subscription import ClientDiscount
+        from fleetmule_core.services.billing import delinquency_service
+        from sqlalchemy.ext.asyncio import create_async_engine
+        from sqlmodel import SQLModel
+
+        from src.workers.tasks import topup_receipt
+
+        # The whole schema takes most of a minute to write to a file; these are
+        # the tables a top-up and a screening debit touch.
+        tables = [
+            User.__table__,
+            Client.__table__,
+            UserBillingAccount.__table__,
+            LedgerEntry.__table__,
+            Topup.__table__,
+            DelinquencyStep.__table__,
+            ClientDiscount.__table__,
+        ]
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'billing.db'}")
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync_conn: SQLModel.metadata.create_all(sync_conn, tables=tables)
+            )
+        monkeypatch.setattr(
+            topup_receipt.send_topup_receipt, "delay", lambda *a, **k: None
+        )
+
+        def make() -> AsyncSession:
+            return AsyncSession(engine, expire_on_commit=False)
+
+        async with make() as setup:
+            setup.add(User(id=1, email="owner@example.com", first_name="Owner"))
+            setup.add(User(id=2, email="manager@example.com", first_name="Manager"))
+            await setup.commit()
+            setup.add(
+                UserBillingAccount(
+                    user_id=1, balance_cents=0, stripe_customer_id="cus_owner"
+                )
+            )
+            await setup.commit()
+            # Production has the delinquency flow seeded long before any top-up.
+            await delinquency_service.get_or_seed_flow(setup)
+
+        yield make
+        await engine.dispose()
+
+    async def _topup(self, make, *, amount: int, actor_id: int, delay: float = 0.0):
+        import asyncio
+
+        from fastapi import HTTPException
+
+        from src.api.v1.endpoints import billing as billing_ep
+        from src.schemas.billing import TopupCreate
+
+        await asyncio.sleep(delay)
+        async with make() as db:
+            owner = await User.find(db, 1)
+            actor = await User.find(db, actor_id)
+            try:
+                read = await billing_ep.create_topup(
+                    TopupCreate(amount_cents=amount, payment_method_id="pm_card"),
+                    owner,
+                    actor,
+                    db,
+                )
+            except HTTPException as exc:
+                return exc.status_code
+            return read.status
+
+    async def _balance_and_ledger(self, make):
+        from fleetmule_core.models.billing import LedgerEntry, UserBillingAccount
+
+        async with make() as db:
+            balance = (
+                await db.exec(
+                    select(UserBillingAccount.balance_cents).where(
+                        UserBillingAccount.user_id == 1
+                    )
+                )
+            ).one()
+            amounts = (
+                await db.exec(
+                    select(LedgerEntry.amount_cents)
+                    .where(LedgerEntry.user_id == 1)
+                    .order_by(LedgerEntry.id)
+                )
+            ).all()
+        return balance, list(amounts)
+
+    async def test_second_top_up_is_refused_and_the_card_is_charged_once(
+        self, sessions, monkeypatch
+    ):
+        import asyncio
+
+        fake = _SlowStripe()
+        _patch_stripe(monkeypatch, fake)
+
+        results = await asyncio.gather(
+            self._topup(sessions, amount=50_000, actor_id=1),
+            # The billing manager submits while the owner's charge is at Stripe.
+            self._topup(sessions, amount=30_000, actor_id=2, delay=0.15),
+        )
+
+        assert results == [TopupStatus.succeeded, 409]
+        assert fake.charged == [50_000]
+        balance, amounts = await self._balance_and_ledger(sessions)
+        assert amounts == [50_000]
+        assert balance == 50_000
+
+    async def test_a_debit_during_the_charge_is_not_written_over(
+        self, sessions, monkeypatch
+    ):
+        import asyncio
+
+        fake = _SlowStripe()
+        _patch_stripe(monkeypatch, fake)
+
+        async def screening_debit():
+            await asyncio.sleep(0.15)
+            async with sessions() as db:
+                await balance_service.debit(
+                    db,
+                    1,
+                    1995,
+                    entry_type=LedgerEntryType.mvr,
+                    description="MVR screening (TX)",
+                    reference="order-1",
+                )
+
+        await asyncio.gather(
+            self._topup(sessions, amount=50_000, actor_id=1), screening_debit()
+        )
+
+        balance, amounts = await self._balance_and_ledger(sessions)
+        assert amounts == [-1995, 50_000]
+        assert balance == sum(amounts) == 48_005

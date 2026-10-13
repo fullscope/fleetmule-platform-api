@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Any, Literal, NamedTuple
 
 import stripe
@@ -31,7 +31,7 @@ from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.core.billing_constants import MIN_TOPUP_CENTS
+from src.core.billing_constants import MIN_TOPUP_CENTS, TOPUP_IN_FLIGHT_SECONDS
 from src.deps.rbac import list_billing_accounts, require_billing_manager
 from src.schemas.billing import (
     AutoTopupRead,
@@ -371,7 +371,37 @@ async def create_topup(
             detail="Could not create a Stripe customer",
         )
 
+    # One top-up at a time per account.  A second request that arrives while
+    # the first is still at Stripe — a double click, or the owner and a billing
+    # manager paying at once — would charge the card again, so it is refused.
+    # The check and the insert of this request's own ``pending`` row happen
+    # under the account lock: the request behind us waits here, then finds our
+    # row.  (``save`` commits, which releases the lock.)
     payment_method_id = topup_in.payment_method_id
+    account = await balance_service.lock_account(db, owner.id) or account
+    in_flight = (
+        await db.exec(
+            select(Topup.id)
+            .where(
+                Topup.user_id == owner.id,
+                Topup.status == TopupStatus.pending,
+                Topup.is_auto.is_(False),
+                Topup.created_at
+                >= datetime.now(UTC) - timedelta(seconds=TOPUP_IN_FLIGHT_SECONDS),
+            )
+            .limit(1)
+        )
+    ).first()
+    if in_flight is not None:
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "A top-up for this account is already being processed. "
+                "Check the balance before trying again."
+            ),
+        )
+
     topup = Topup(
         user_id=owner.id,
         amount_cents=topup_in.amount_cents,
@@ -397,6 +427,7 @@ async def create_topup(
                 metadata=metadata,
                 off_session=False,
                 setup_future_usage="off_session" if topup_in.save_card else None,
+                idempotency_key=billing_service.topup_idempotency_key(topup),
             )
         )
     except stripe.CardError as exc:

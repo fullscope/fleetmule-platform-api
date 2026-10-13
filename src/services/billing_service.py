@@ -40,6 +40,19 @@ from src.core.billing_constants import AUTO_TOPUP_COOLDOWN_SECONDS
 logger = structlog.get_logger()
 
 
+def topup_idempotency_key(topup: Topup) -> str:
+    """The Stripe idempotency key for *topup*'s one charge.
+
+    Stable for the row, so the same top-up sent twice is charged once.  The
+    creation time is part of it because row ids start again on a fresh database
+    while Stripe remembers a key for a day: a bare ``topup-1`` from a reset
+    test environment would be refused as a reused key with different amounts.
+    """
+    created = topup.created_at
+    stamp = int(created.timestamp()) if created is not None else 0
+    return f"topup-{topup.id}-{stamp}"
+
+
 async def _find_topup_by_intent(
     db: AsyncSession, payment_intent_id: str
 ) -> Topup | None:
@@ -286,6 +299,35 @@ async def _fail_auto_topup(
     await account.save(db)
 
 
+def _auto_topup_due(account: UserBillingAccount, now: datetime) -> bool:
+    """Whether auto top-up should charge *account* at *now*.
+
+    True only when the rule is on and complete, the balance is at or below the
+    threshold, and the last attempt is outside the cooldown.
+    """
+    if not account.auto_topup_enabled:
+        return False
+    threshold = account.auto_topup_threshold_cents
+    amount = account.auto_topup_amount_cents
+    if (
+        threshold is None
+        or amount is None
+        or amount <= 0
+        or not account.auto_topup_payment_method_id
+        or not account.stripe_customer_id
+    ):
+        return False
+    if account.balance_cents > threshold:
+        return False  # still funded — nothing to do
+    last = account.auto_topup_last_attempt_at
+    if last is not None:
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=UTC)
+        if (now - last).total_seconds() < AUTO_TOPUP_COOLDOWN_SECONDS:
+            return False
+    return True
+
+
 async def maybe_trigger_auto_topup(
     db: AsyncSession, owner_id: int, *, actor_id: int | None = None
 ) -> Topup | None:
@@ -304,38 +346,24 @@ async def maybe_trigger_auto_topup(
     triggered it.
     """
     account = await balance_service.get_account(db, owner_id)
-    if account is None or not account.auto_topup_enabled:
+    if account is None or not _auto_topup_due(account, datetime.now(UTC)):
         return None
-
-    threshold = account.auto_topup_threshold_cents
-    amount = account.auto_topup_amount_cents
-    payment_method_id = account.auto_topup_payment_method_id
-    if (
-        threshold is None
-        or amount is None
-        or amount <= 0
-        or not payment_method_id
-        or not account.stripe_customer_id
-    ):
-        return None
-    if account.balance_cents > threshold:
-        return None  # still funded — nothing to do
-
-    # Throttle: skip if the last attempt was within the cooldown window.
-    now = datetime.now(UTC)
-    last = account.auto_topup_last_attempt_at
-    if last is not None:
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=UTC)
-        if (now - last).total_seconds() < AUTO_TOPUP_COOLDOWN_SECONDS:
-            return None
 
     svc = get_stripe_service()
     if not svc.configured:
         return None
 
-    # Stamp the attempt up front (and commit) so a concurrent screening in the
-    # same cooldown window can't fire a second charge.
+    # Decide again under the account lock, then stamp the attempt (``save``
+    # commits and releases the lock).  Two screenings that finish together both
+    # get past the check above; the one that arrives second waits here and then
+    # reads the first one's stamp, so the saved card is charged once.
+    account = await balance_service.lock_account(db, owner_id)
+    now = datetime.now(UTC)
+    if account is None or not _auto_topup_due(account, now):
+        await db.commit()
+        return None
+    amount = account.auto_topup_amount_cents
+    payment_method_id = account.auto_topup_payment_method_id
     account.auto_topup_last_attempt_at = now
     await account.save(db)
 
@@ -360,6 +388,7 @@ async def maybe_trigger_auto_topup(
                 payment_method_id=payment_method_id,
                 metadata=metadata,
                 off_session=True,
+                idempotency_key=topup_idempotency_key(topup),
             )
         )
     except stripe.CardError as exc:
