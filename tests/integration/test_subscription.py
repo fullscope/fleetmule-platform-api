@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from fleetmule_core.integrations.stripe import SubscriptionNotOnCustomer
 from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.billing import UserBillingAccount
 from fleetmule_core.models.carrier import Carrier as Client
@@ -94,6 +95,8 @@ class _FakeStripe:
         self.list_error: Exception | None = None
         self.cancel_calls: list[tuple[str, bool]] = []
         self.expired_for: list[str] = []
+        # Subscription ids that live on some other Stripe customer.
+        self.on_another_customer: set[str] = set()
 
     def list_customer_subscriptions(self, customer_id):
         if self.list_error is not None:
@@ -127,6 +130,8 @@ class _FakeStripe:
         return {"id": "cs_fake", "url": "https://checkout.stripe.test/cs_fake"}
 
     def modify_subscription_price(self, **kwargs):
+        if kwargs.get("subscription_id") in self.on_another_customer:
+            raise SubscriptionNotOnCustomer(kwargs["subscription_id"])
         self.modify_calls.append(kwargs)
         return {"id": kwargs.get("subscription_id")}
 
@@ -513,6 +518,124 @@ class TestCheckoutFromOnboarding:
 
         assert res.status_code == 403
         assert fake.checkout_calls == []
+
+
+class TestInheritedSubscription:
+    """ENG-1139: a plan inherited through an ownership transfer is still a
+    Stripe subscription on the previous owner's customer and card."""
+
+    async def _inherited(self, db, user, usdot):
+        carrier = await _make_carrier(db, usdot=usdot)
+        await give_carrier_access(db, user, carrier)
+        await _seed_account(db, user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        sub = CarrierSubscription(
+            user_id=user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_previous_owner",
+            cancel_at_period_end=True,
+            started_at=datetime.now(UTC) - timedelta(days=40),
+        )
+        await sub.save(db)
+        return tiers, sub
+
+    async def test_a_plan_change_does_not_touch_the_previous_owners_subscription(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        tiers, sub = await self._inherited(db, test_user, "8880120")
+        fake = _FakeStripe()
+        fake.on_another_customer = {"sub_previous_owner"}
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[1].id, "terms_accepted": True},
+        )
+
+        assert res.status_code == 200
+        # Not changed in place: the new owner is sent to Checkout, which opens
+        # on their own customer.
+        assert fake.modify_calls == []
+        assert res.json()["url"].startswith("https://checkout.stripe.test/")
+        call = fake.checkout_calls[0]
+        assert call["customer_id"] == "cus_test"
+        # The period the previous owner paid for is not billed again as
+        # "use before subscribing".
+        assert not call.get("one_time_amount_cents")
+        # The inherited plan stays as it is until that Checkout is paid.
+        await db.refresh(sub)
+        assert sub.stripe_subscription_id == "sub_previous_owner"
+        assert sub.tier_id == tiers[0].id
+
+    async def test_the_change_is_asked_to_check_whose_subscription_it_is(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880121")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        await CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_own",
+        ).save(db)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[1].id, "terms_accepted": True},
+        )
+
+        assert res.status_code == 200
+        assert res.json()["updated"] is True
+        assert fake.modify_calls[0]["expected_customer_id"] == "cus_test"
+
+    async def test_paying_for_their_own_plan_leaves_the_inherited_one_to_end(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        """The inherited subscription was set to end at the transfer. When the
+        new owner's Checkout completes there is nothing more to stop."""
+        tiers, sub = await self._inherited(db, test_user, "8880122")
+
+        class _Ending(_FakeSupersedeStripe):
+            def get_subscription(self, subscription_id):
+                return {
+                    "id": subscription_id,
+                    "status": "active",
+                    "cancel_at_period_end": subscription_id == "sub_previous_owner",
+                }
+
+        fake = _Ending({})
+        monkeypatch.setattr(subscription_webhook, "get_stripe_service", lambda: fake)
+
+        await subscription_webhook.process_stripe_event(
+            db,
+            {
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "mode": "subscription",
+                        "subscription": "sub_new_owner",
+                        "metadata": {
+                            "user_id": str(test_user.id),
+                            "tier_id": str(tiers[1].id),
+                            "billing_interval": "month",
+                        },
+                    }
+                },
+            },
+        )
+
+        assert fake.cancel_calls == []
+        await db.refresh(sub)
+        assert sub.stripe_subscription_id == "sub_new_owner"
+        assert sub.tier_id == tiers[1].id
+        assert sub.cancel_at_period_end is False
 
 
 class TestOneSubscriptionPerCustomer:

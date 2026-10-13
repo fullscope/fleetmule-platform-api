@@ -335,6 +335,11 @@ async def _retire_superseded_subscription(
         )
         if old.get("status") not in ("active", "trialing", "past_due", "paused"):
             return
+        if old.get("cancel_at_period_end"):
+            # Already ending: a subscription inherited through an ownership
+            # transfer, which the new owner has now replaced with their own.
+            # That is the expected way out, not a duplicate to chase.
+            return
         await asyncio.to_thread(
             lambda: svc.cancel_subscription(old_subscription_id, at_period_end=True)
         )

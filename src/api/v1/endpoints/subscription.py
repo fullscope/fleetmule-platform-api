@@ -20,7 +20,10 @@ from typing import Annotated, Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.integrations.s3 import get_s3_service
-from fleetmule_core.integrations.stripe import get_stripe_service
+from fleetmule_core.integrations.stripe import (
+    SubscriptionNotOnCustomer,
+    get_stripe_service,
+)
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.subscription import (
     CarrierSubscription,
@@ -527,6 +530,13 @@ async def create_checkout(
         existing = await _adopt_stripe_subscription(
             db, svc, owner.id, account.stripe_customer_id, existing
         )
+    # A subscription inherited through an ownership transfer is still on the
+    # previous owner's Stripe customer (Stripe cannot move one). Changing it in
+    # place would bill the previous owner's card for the new owner's choice, so
+    # the change is made only on a subscription that is this owner's own; an
+    # inherited one is left to end and the new owner checks out below, on their
+    # own customer.
+    inherited = False
     if _is_live(existing):
         try:
             await asyncio.to_thread(
@@ -538,7 +548,15 @@ async def create_checkout(
                     coupon_id=coupon_id,
                     clear_discounts=coupon_id is None,
                     cancel_at_period_end=False,
+                    expected_customer_id=account.stripe_customer_id,
                 )
+            )
+        except SubscriptionNotOnCustomer:
+            inherited = True
+            logger.info(
+                "subscription_change_on_inherited_subscription",
+                user_id=owner.id,
+                stripe_subscription_id=existing.stripe_subscription_id,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("subscription_change_failed", user_id=owner.id)
@@ -547,6 +565,25 @@ async def create_checkout(
                 detail="Could not change your plan",
             ) from exc
 
+    if inherited:
+        # Make sure the Checkout about to open is this customer's only
+        # subscription (cancels leftovers; raises 502 if Stripe can't be asked).
+        inherited_id = existing.stripe_subscription_id
+        existing = await _adopt_stripe_subscription(
+            db, svc, owner.id, account.stripe_customer_id, existing
+        )
+        if existing is not None and existing.stripe_subscription_id != inherited_id:
+            # They already have a subscription of their own at Stripe, and the
+            # row now points at it. Asking again changes that one in place.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Your own subscription was found and linked to this "
+                    "account. Choose the plan again to change it."
+                ),
+            )
+
+    if _is_live(existing) and not inherited:
         # Reflect the new plan locally right away (the webhook's
         # customer.subscription.updated reconciles too).  A manual change
         # supersedes any pending truck-count auto-upgrade and reactivates a sub
