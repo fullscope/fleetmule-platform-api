@@ -1,0 +1,113 @@
+"""Fleet rules the 2026-10-13 production run found broken (A7 matrix).
+
+Each class drives one route end to end:
+  - typed PM schedules are created, another carrier's service type is refused
+  - date-based PM schedules alert on their date, never as "N miles overdue"
+  - a work order cannot be completed straight from open; deleting one frees
+    its DVIR defect
+  - archived drivers cannot be seated (plain assign and replace_current), and
+    archiving a vehicle ends its seats
+  - driver auto-match commits what it reports
+"""
+
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fleetmule_core.models.driver import (
+    AssignmentRole,
+    AssignmentStatus,
+    DriverStatus,
+    VehicleAssignment,
+)
+from fleetmule_core.models.fleet_maintenance import (
+    DVIRDefect,
+    DVIRDefectCategory,
+    DVIRDefectSeverity,
+    DVIRDefectStatus,
+    DVIRReport,
+    MaintenanceServiceType,
+    WorkOrder,
+)
+from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from tests.conftest import requires_a7_core
+from tests.integration.test_fleet_maintenance import (
+    _add_membership,
+    _make_client,
+    _make_driver,
+    _make_vehicle,
+)
+from tests.integration.test_integrations import _make_carrier, _make_integration
+
+
+def _auth(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _carrier_with_unit(db: AsyncSession, user: User, usdot: str):
+    tc = await _make_client(db, usdot, f"Fleet rules {usdot}")
+    await _add_membership(db, user, tc)
+    vehicle = await _make_vehicle(db, tc.id, f"FR-{usdot[-3:]}")
+    return tc, vehicle
+
+
+class TestTypedPMSchedule:
+    @pytest.mark.asyncio
+    async def test_create_pm_schedule_with_own_service_type_returns_200(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle = await _carrier_with_unit(db, admin_user, "FR100001")
+        types = (
+            await client.get(
+                f"/api/v1/carriers/{tc.id}/maintenance/service-types",
+                headers=_auth(admin_token),
+            )
+        ).json()
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers=_auth(admin_token),
+            json={
+                "service_type_id": types[0]["id"],
+                "service_name": "Oil",
+                "interval_miles": 25000,
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["service_type_id"] == types[0]["id"]
+
+    @requires_a7_core
+    @pytest.mark.asyncio
+    async def test_create_pm_schedule_with_another_carriers_type_returns_400(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle = await _carrier_with_unit(db, admin_user, "FR100002")
+        other = await _make_client(db, "FR100003", "Other carrier")
+        foreign = MaintenanceServiceType(client_id=other.id, name="Secret type")
+        await foreign.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers=_auth(admin_token),
+            json={"service_type_id": foreign.id, "service_name": "x"},
+        )
+
+        assert response.status_code == 400
+        assert "not found" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_create_pm_schedule_with_blank_name_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        tc, vehicle = await _carrier_with_unit(db, admin_user, "FR100004")
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers=_auth(admin_token),
+            json={"service_name": "  ", "interval_days": 0},
+        )
+        assert response.status_code == 422

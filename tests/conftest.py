@@ -92,6 +92,22 @@ requires_agent_policy_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the agent autonomy policy",
 )
 
+#: Whether the pinned ``fleetmule-core`` carries the A7 fleet fixes: the
+#: maintenance-alert sync, the driver-status seat rule, and the work-order and
+#: service-type checks that come with them. Keyed on the sync, which ships in
+#: the same release as the rest. Delete it in the commit that moves the pin past
+#: that release, with ``MAINTENANCE_ALERT_SYNC_IN_CORE``
+#: (``endpoints/fleet_maintenance.py``) and ``SEAT_RULE_IN_CORE``
+#: (``services/driver_move.py``).
+A7_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.fleet_service"),
+    "sync_maintenance_alerts",
+)
+requires_a7_core = pytest.mark.skipif(
+    not A7_IN_CORE,
+    reason="fleetmule-core pin predates the A7 fleet fixes",
+)
+
 #: Whether the pinned ``fleetmule-core`` carries ENG-677's release: the date
 #: filters on the people lists, ``drivers.license_issue_date``, and a
 #: ``RetryingModel`` that moves on after a timed-out attempt instead of retrying

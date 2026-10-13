@@ -19,7 +19,7 @@ from fleetmule_core.models.fleet_maintenance import (
     WorkOrderStatus,
 )
 from pydantic import ConfigDict, field_validator
-from sqlmodel import SQLModel
+from sqlmodel import Field, SQLModel
 
 # ──────────────────────────────────────────────
 # Odometer Event
@@ -70,33 +70,53 @@ class ServiceTypeRead(SQLModel):
 # ──────────────────────────────────────────────
 
 
+#: Postgres INTEGER, the width of every mileage and interval column.
+_PG_INT_MAX = 2_147_483_647
+
+
+def _strip(v: object) -> object:
+    return v.strip() if isinstance(v, str) else v
+
+
+# ``service_name`` is VARCHAR(200). ``status`` is still accepted so existing
+# callers keep validating, but it is derived: core recomputes it on every write.
 class PMScheduleCreate(SQLModel):
     service_type_id: int | None = None
-    service_name: str
-    interval_miles: int | None = None
-    interval_days: int | None = None
-    due_soon_threshold_miles: int = 1000
-    last_service_miles: int | None = None
+    service_name: str = Field(min_length=1, max_length=200)
+    interval_miles: int | None = Field(default=None, gt=0, le=_PG_INT_MAX)
+    interval_days: int | None = Field(default=None, gt=0, le=36500)
+    due_soon_threshold_miles: int = Field(default=1000, ge=0, le=_PG_INT_MAX)
+    last_service_miles: int | None = Field(default=None, ge=0, le=_PG_INT_MAX)
     last_service_date: date | None = None
-    next_due_miles: int | None = None
+    next_due_miles: int | None = Field(default=None, ge=0, le=_PG_INT_MAX)
     next_due_date: date | None = None
     status: PMScheduleStatus = PMScheduleStatus.ok
     is_enabled: bool = True
+
+    @field_validator("service_name", mode="before")
+    @classmethod
+    def _strip_service_name(cls, v: object) -> object:
+        return _strip(v)
 
 
 class PMScheduleUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    service_name: str | None = None
-    interval_miles: int | None = None
-    interval_days: int | None = None
-    due_soon_threshold_miles: int | None = None
-    last_service_miles: int | None = None
+    service_name: str | None = Field(default=None, min_length=1, max_length=200)
+    interval_miles: int | None = Field(default=None, gt=0, le=_PG_INT_MAX)
+    interval_days: int | None = Field(default=None, gt=0, le=36500)
+    due_soon_threshold_miles: int | None = Field(default=None, ge=0, le=_PG_INT_MAX)
+    last_service_miles: int | None = Field(default=None, ge=0, le=_PG_INT_MAX)
     last_service_date: date | None = None
-    next_due_miles: int | None = None
+    next_due_miles: int | None = Field(default=None, ge=0, le=_PG_INT_MAX)
     next_due_date: date | None = None
     status: PMScheduleStatus | None = None
     is_enabled: bool | None = None
+
+    @field_validator("service_name", mode="before")
+    @classmethod
+    def _strip_service_name(cls, v: object) -> object:
+        return _strip(v)
 
 
 class PMScheduleRead(SQLModel):
@@ -131,9 +151,9 @@ class MaintenanceRecordCreate(SQLModel):
     service_type_id: int | None = None
     work_order_id: int | None = None
     performed_at: datetime
-    odometer_miles: int | None = None
+    odometer_miles: int | None = Field(default=None, ge=0, le=_PG_INT_MAX)
     description: str | None = None
-    cost_total: float = 0.0
+    cost_total: float = Field(default=0.0, ge=0)
 
 
 class MaintenanceRecordRead(SQLModel):
@@ -327,7 +347,7 @@ class DVIRDefectUpdate(SQLModel):
 class DVIRReportCreate(SQLModel):
     driver_id: int | None = None
     inspection_type: DVIRInspectionType = DVIRInspectionType.pre_trip
-    odometer: int | None = None
+    odometer: int | None = Field(default=None, ge=0, le=_PG_INT_MAX)
     location: str | None = None
     notes: str | None = None
     driver_signature: str | None = None

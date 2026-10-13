@@ -290,13 +290,13 @@ async def list_pm_schedules(
             "service_type_id": "Optional id from list_service_types. A maintenance record with the same service type then advances this schedule.",
             "service_name": "Name of the recurring service shown on the schedule, e.g. 'Oil change' or 'DOT annual inspection'.",
             "interval_miles": "Miles between services, whole number, e.g. 15000. When set on a new schedule and next_due_miles is omitted, next due = current odometer + this.",
-            "interval_days": "Days between services, whole number. Recorded only: maintenance alerts run on miles, not days, so also set next_due_date yourself.",
+            "interval_days": "Days between services, whole number. Next due date is derived from the last service date (or today) when not given. Alerts run on whichever of miles and days is due first.",
             "due_soon_threshold_miles": "Miles before next_due_miles at which the schedule counts as due soon. Default 1000.",
             "last_service_miles": "Odometer reading in miles at the last service.",
             "last_service_date": "Date of the last service, ISO YYYY-MM-DD.",
             "next_due_miles": "Odometer reading in miles at which the service is next due (an absolute reading, not miles remaining).",
             "next_due_date": "Date the service is next due, ISO YYYY-MM-DD.",
-            "status": "ok, due_soon or overdue. Stored as given and not recalculated; leave at ok for a new schedule.",
+            "status": "Ignored: the status is computed from next due miles and date on every change.",
             "is_enabled": "false pauses the schedule without deleting it. Default true.",
         },
     ),
@@ -309,6 +309,11 @@ async def create_pm_schedule(
     db: AsyncSessionDep,
     data: PMScheduleCreate,
 ):
+    # Read before the try: once a flush fails the session is rolled back and
+    # every loaded instance expires, so touching ``vehicle.id`` in the except
+    # branch raised again — out of the handler, as a bare "Internal Server
+    # Error" with the real cause lost (seen on production 2026-10-13).
+    vehicle_id = vehicle.id
     try:
         schedule = await fleet_service.create_pm_schedule(
             db,
@@ -319,14 +324,16 @@ async def create_pm_schedule(
         )
         await db.commit()
         await db.refresh(schedule)
-        return schedule
+        return PMScheduleRead.model_validate(schedule)
     except HTTPException:
         raise
     except DomainValidationError as exc:
+        await db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
+        await db.rollback()
         logger.exception(
-            "create_pm_schedule_failed", vehicle_id=vehicle.id, error=str(exc)
+            "create_pm_schedule_failed", vehicle_id=vehicle_id, error=str(exc)
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -346,13 +353,13 @@ async def create_pm_schedule(
             "pm_schedule_id": "Id of the PM schedule; find it with list_pm_schedules.",
             "service_name": "Name of the recurring service shown on the schedule, e.g. 'Oil change' or 'DOT annual inspection'.",
             "interval_miles": "Miles between services, whole number, e.g. 15000. When set on a new schedule and next_due_miles is omitted, next due = current odometer + this.",
-            "interval_days": "Days between services, whole number. Recorded only: maintenance alerts run on miles, not days, so also set next_due_date yourself.",
+            "interval_days": "Days between services, whole number. Next due date is derived from the last service date (or today) when not given. Alerts run on whichever of miles and days is due first.",
             "due_soon_threshold_miles": "Miles before next_due_miles at which the schedule counts as due soon. Default 1000.",
             "last_service_miles": "Odometer reading in miles at the last service.",
             "last_service_date": "Date of the last service, ISO YYYY-MM-DD.",
             "next_due_miles": "Odometer reading in miles at which the service is next due (an absolute reading, not miles remaining).",
             "next_due_date": "Date the service is next due, ISO YYYY-MM-DD.",
-            "status": "ok, due_soon or overdue. Stored as given and not recalculated; leave at ok for a new schedule.",
+            "status": "Ignored: the status is computed from next due miles and date on every change.",
             "is_enabled": "false pauses the schedule without deleting it. Default true.",
         },
     ),
@@ -364,6 +371,7 @@ async def update_pm_schedule(
     db: AsyncSessionDep,
     data: PMScheduleUpdate,
 ):
+    schedule_id = schedule.id
     try:
         updated = await fleet_service.update_pm_schedule(
             db,
@@ -373,14 +381,16 @@ async def update_pm_schedule(
         )
         await db.commit()
         await db.refresh(updated)
-        return updated
+        return PMScheduleRead.model_validate(updated)
     except HTTPException:
         raise
     except DomainValidationError as exc:
+        await db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
+        await db.rollback()
         logger.exception(
-            "update_pm_schedule_failed", schedule_id=schedule.id, error=str(exc)
+            "update_pm_schedule_failed", schedule_id=schedule_id, error=str(exc)
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -471,6 +481,7 @@ async def create_maintenance_record(
     db: AsyncSessionDep,
     data: MaintenanceRecordCreate,
 ):
+    vehicle_id = vehicle.id
     try:
         record = await fleet_service.create_maintenance_record(
             db,
@@ -480,14 +491,16 @@ async def create_maintenance_record(
         )
         await db.commit()
         await db.refresh(record)
-        return record
+        return MaintenanceRecordRead.model_validate(record)
     except HTTPException:
         raise
     except DomainValidationError as exc:
+        await db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
+        await db.rollback()
         logger.exception(
-            "create_maintenance_record_failed", vehicle_id=vehicle.id, error=str(exc)
+            "create_maintenance_record_failed", vehicle_id=vehicle_id, error=str(exc)
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
