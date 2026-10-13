@@ -6,7 +6,11 @@ from decimal import Decimal
 
 import structlog
 from celery.exceptions import SoftTimeLimitExceeded
-from fleetmule_core.models.carrier import CDL_CATEGORY, DOC_CATEGORY_PREFIX
+from fleetmule_core.models.carrier import (
+    CDL_CATEGORY,
+    DOC_CATEGORY_PREFIX,
+    MEDICAL_EXAMINER_ALERT_CATEGORY,
+)
 from fleetmule_core.models.scheduled_task import ScheduledTaskType
 
 from src.settings import settings
@@ -401,6 +405,8 @@ def _humanize_category(cat: str) -> str:
         return "CDL"
     if cat.startswith(DOC_CATEGORY_PREFIX):
         return cat[len(DOC_CATEGORY_PREFIX) :]
+    if cat == MEDICAL_EXAMINER_ALERT_CATEGORY:
+        return "Medical examiner"
     return cat
 
 
@@ -1256,7 +1262,8 @@ async def _process_backfill_document(
             expiry = doc.expiry_date
             if expiry is not None and expiry.tzinfo is None:
                 expiry = expiry.replace(tzinfo=UTC)
-            if expiry is None or expiry >= datetime.now(UTC):
+            # By calendar day: a card expiring today is still valid.
+            if expiry is None or expiry.date() >= datetime.now(UTC).date():
                 dispatch_examiner_verification(
                     doc, source="backfill", off_request=False
                 )

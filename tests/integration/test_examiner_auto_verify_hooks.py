@@ -12,31 +12,21 @@ from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-pytest.importorskip(
-    "fleetmule_core.integrations.nrcme",
-    reason="fleetmule-core pin predates the NRCME lookup",
-)
-pytest.importorskip(
-    "fleetmule_core.services.medical_examiner_verification_service",
-    reason="fleetmule-core pin predates examiner verification",
-)
-
-from fleetmule_core.models.carrier import Carrier as Client  # noqa: E402
-from fleetmule_core.models.document import (  # noqa: E402
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.document import (
     EntityDocument,
     EntityType,
 )
-from fleetmule_core.models.driver import Driver, DriverStatus  # noqa: E402
-from fleetmule_core.services.docs.documents import (  # noqa: E402
+from fleetmule_core.models.driver import Driver, DriverStatus
+from fleetmule_core.services.docs.documents import (
     DocumentValidation,
     ExtractedMedicalCardData,
 )
 
-from src.services import examiner_verification as service  # noqa: E402
-from src.workers.tasks import examiner_verification as task_module  # noqa: E402
-from tests.conftest import give_carrier_access  # noqa: E402
-from tests.integration.test_document_examiner_verification import (  # noqa: E402,F401
+from src.services import examiner_verification as service
+from src.workers.tasks import examiner_verification as task_module
+from tests.conftest import give_carrier_access
+from tests.integration.test_document_examiner_verification import (  # noqa: F401
     NR,
     _document,
     s3,
@@ -273,6 +263,15 @@ class TestBackfillHook:
 
         assert result["status"] == "success"
         delay.assert_not_called()
+
+    async def test_card_expiring_today_is_still_queued(self, db, admin_user, s3, delay):
+        carrier, candidate = await _carrier_and_candidate(db, admin_user, "9540205")
+        today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        doc = await _document(db, carrier, candidate, s3, expiry_date=today)
+
+        await self._run(db, carrier, doc, {"registry_number": NR})
+
+        delay.assert_called_once_with(doc.id, carrier.id, "backfill")
 
     async def test_cdl_and_numberless_cards_are_not_queued(
         self, db, admin_user, s3, delay
