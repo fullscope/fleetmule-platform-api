@@ -49,6 +49,7 @@ from src.api.v1.person_date_params import (
     LICENSE_ISSUE_DATE_COLUMN,
     PersonDateRangeParams,
 )
+from src.api.v1.resource_tag_params import TagFilterParams, attach_tags
 from src.deps.rbac import require_carrier_permission
 from src.schemas.driver import (
     CDLScanResult,
@@ -154,6 +155,7 @@ async def list_drivers(
     archived_only: bool = False,
     driver_type: str | None = None,
     recruiter_user_id: int | None = None,
+    tag_filter: TagFilterParams = Depends(),
 ) -> Any:
     """List drivers for this client with pagination and sorting.
 
@@ -189,6 +191,9 @@ async def list_drivers(
         recruiter_user_id=recruiter_user_id,
         **date_filters,
     )
+    tag_clause = tag_filter.clause("driver")
+    if tag_clause is not None:
+        stmt = stmt.where(tag_clause)
     stmt = apply_sorting(
         stmt,
         sort,
@@ -284,7 +289,9 @@ async def list_drivers(
             d["dot_medical_expiration"] = expiry
             d["medical_card_status"] = _derive_medical_card_status(expiry)
         await fill_archive_fields(db, enriched)
-        return [DriverListItemExtended.model_validate(d) for d in enriched]
+        rows = [DriverListItemExtended.model_validate(d) for d in enriched]
+        await attach_tags(db, client_id=client.id, target="driver", items=rows)
+        return rows
 
     try:
         return await paginate(db, stmt, transformer=transform)
@@ -401,6 +408,7 @@ async def get_driver(
     detail.question_answers = await attribution_read.load_question_answers(db, driver)
     detail.referral = await attribution_read.build_referral_read(db, driver)
     detail.ssn_on_file = await driver_service.ssn_on_file(db, driver.id)
+    await attach_tags(db, client_id=driver.client_id, target="driver", items=[detail])
     # The hiring activity log carries application diffs and rejection reasons;
     # it stays behind the same ``hiring.view`` gate as the candidate routes.
     if await has_carrier_permission(db, current_user, driver.client_id, "hiring.view"):

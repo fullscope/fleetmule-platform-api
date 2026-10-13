@@ -519,6 +519,23 @@ up. Every id a handler takes — the body's `vehicle_id`, a move's target, the
 path's `equipment_id` — is checked against the carrier, and the create and move
 targets against the unit being archived.
 
+Tags (ENG-818) are a carrier's own AWS-style key/value labels on drivers,
+candidates and units, stored by fleetmule-core's `resource_tag_service`.
+`endpoints/resource_tags.py` adds (`POST …/{id}/tags`, value replaced for a key
+already carried) and removes (`DELETE …/{id}/tags?key=…`) under each record's
+own prefix and behind its own edit permission — `drivers.edit`,
+`hiring.manage`, `fleet.manage` — so a person reached as a driver and as a
+candidate has one set of tags and two doors to it. `…/tags/{drivers,vehicles}`
+lists the keys and values in use. None of those routes carries an `agent:*`
+tag. `list_drivers`, `list_candidates` and `list_vehicles` take a repeatable
+`tag` (`key`, `key=value`, or `key=` for no value; all must match) and every
+row and single read carries `tags`, null where a route did not look them up.
+At a core pin without the service, `resource_tag_params.TAGS_IN_CORE` leaves
+the routes unmounted, the lists without `tag` and `tags` null, and Molly
+Query's catalog does not name `resource_tags`; the module's docstring lists
+what the pin bump deletes, and that bump regenerates
+`docs/molly-query/COLUMN-REVIEW.md` and the agent tool manifest.
+
 The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
 ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
 `license_expiry` (`src/api/v1/person_date_params.py`, fm-core's

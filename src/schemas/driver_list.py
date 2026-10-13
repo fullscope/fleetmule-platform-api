@@ -42,6 +42,8 @@ from fleetmule_core.schemas.medical_examiner_verification import (
 )
 from sqlmodel import SQLModel
 
+from src.schemas.resource_tag import TagRead
+
 MedicalCardStatus = Literal["valid", "expiring_soon", "expired"]
 
 EXPIRING_SOON_DAYS = 30
@@ -120,3 +122,7 @@ class DriverListItemExtended(SQLModel):
     drug_test_status: DrugTestStatus | None = None
     clearinghouse_status: ClearinghouseStatus | None = None
     mvr_status: str | None = None  # normalized: "pending"|"clear"|"consider"|"error"
+
+    #: The driver's tags, alphabetical by key. Null where the route did not
+    #: look them up, so it never reads as "no tags".
+    tags: list[TagRead] | None = None

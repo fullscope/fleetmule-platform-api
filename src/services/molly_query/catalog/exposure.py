@@ -26,6 +26,7 @@ Permission keys are carrier-tier keys from ``fleetmule_core.rbac.seed``.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -882,6 +883,16 @@ _exclude(
     "reviewed for Molly Query yet; the document reads still show them",
     "medical_examiner_verifications",
 )
+# Named only where the installed core has the table: the builder refuses an
+# exclusion the metadata lacks as firmly as a table nobody reviewed, and Molly
+# Query builds its catalog at run time, so either way round the pin bump would
+# break it. The condition goes with that bump (ENG-818).
+if importlib.util.find_spec("fleetmule_core.services.resource_tag_service"):
+    _exclude(
+        "carrier-defined tags (ENG-818) are not reviewed for Molly Query yet; "
+        "the driver, candidate and unit lists and reads carry them",
+        "resource_tags",
+    )
 _exclude(
     "user accounts, roles and auth state",
     "users user_carrier_roles user_client_memberships carrier_roles "
