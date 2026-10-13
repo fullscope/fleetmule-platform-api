@@ -89,6 +89,7 @@ from src.schemas.document import (
 from src.schemas.document_request import DocumentRequestCreate, DocumentRequestRead
 from src.services.compliance_rescan import dispatch_compliance_rescan
 from src.services.document_names import entity_names
+from src.services.examiner_verification import attach_examiner_verification
 from src.settings import get_settings
 from src.utils.filenames import (
     is_inline_unsafe,
@@ -210,6 +211,16 @@ async def _fetch_global_documents_for_entity(
     return matches
 
 
+async def _with_examiner_verification(
+    db: AsyncSession, document: EntityDocument
+) -> EntityDocumentRead:
+    """One document as a read, carrying its latest National Registry result."""
+    reads = await attach_examiner_verification(
+        db, client_id=document.client_id, documents=[document]
+    )
+    return reads[0]
+
+
 def _dispatch_cdl_extraction(document_id: int, client_id: int) -> None:
     """Queue the read of a CDL just filed (``tasks/cdl_extraction``).
 
@@ -229,6 +240,29 @@ def _dispatch_cdl_extraction(document_id: int, client_id: int) -> None:
             "cdl_extraction_dispatch_failed",
             document_id=document_id,
             client_id=client_id,
+            exc_info=True,
+        )
+
+
+async def _dispatch_examiner_verification(
+    db: AsyncSession, document: EntityDocument, *, source: str
+) -> None:
+    """Queue the National Registry check of a medical card just read.
+
+    Best-effort: never fails the request. The document is refreshed first
+    because extraction writes ``extracted_data`` through its own load of the row.
+    """
+    try:
+        from src.services.examiner_verification import (
+            dispatch_examiner_verification,
+        )
+
+        await db.refresh(document, ["extracted_data", "document_type"])
+        dispatch_examiner_verification(document, source=source, off_request=True)
+    except Exception:
+        logger.warning(
+            "examiner_verification_dispatch_failed",
+            document_id=getattr(document, "id", None),
             exc_info=True,
         )
 
@@ -415,6 +449,9 @@ async def list_documents(
                 page.items = [*new_globals, *page.items]
                 page.total = (page.total or 0) + len(new_globals)
 
+    page.items = await attach_examiner_verification(
+        db, client_id=client.id, documents=list(page.items)
+    )
     return page
 
 
@@ -711,7 +748,7 @@ async def create_document(
             .where(EntityDocument.id == document.id)
             .options(selectinload(EntityDocument.files))
         )
-        return result.one()
+        return await _with_examiner_verification(db, result.one())
     except HTTPException:
         raise
     except DomainValidationError as exc:
@@ -913,6 +950,8 @@ async def upload_document(
             structlog.get_logger(__name__).warning(
                 "auto_extraction_failed", document_id=document.id, error=str(exc)
             )
+        else:
+            await _dispatch_examiner_verification(db, document, source="upload")
     elif is_cdl_slot(document_type):
         # An MVR or PSP order is checked against the number read off the CDL
         # on file, so a CDL is read now rather than whenever the backfill
@@ -948,7 +987,7 @@ async def upload_document(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.post(
@@ -1023,7 +1062,11 @@ async def extract_document_data_endpoint(
         .where(EntityDocument.id == document_id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    reloaded = result.one()
+    # A medical card that now carries a registry number is verified in the
+    # background (best-effort; the Celery task is idempotent per triple).
+    await _dispatch_examiner_verification(db, reloaded, source="upload")
+    return await _with_examiner_verification(db, reloaded)
 
 
 @router.post(
@@ -1080,7 +1123,7 @@ async def add_document_label(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.patch(
@@ -1133,7 +1176,7 @@ async def update_document_label(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.delete(
@@ -1180,7 +1223,7 @@ async def delete_document_label(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.post(
@@ -1376,7 +1419,7 @@ async def get_document(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.patch(
@@ -1426,7 +1469,7 @@ async def update_document(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 # Not an agent tool: on ``cdl_correction_router``, which ``api.py`` mounts
@@ -1522,7 +1565,7 @@ async def correct_cdl_license_number(
         .options(selectinload(EntityDocument.files))
         .execution_options(populate_existing=True)
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 @router.post(
@@ -1834,7 +1877,7 @@ async def link_document(
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.one()
+    return await _with_examiner_verification(db, result.one())
 
 
 def _validate_telegram_config(
