@@ -892,6 +892,70 @@ class TestAdminTiers:
         # The edited annual price round-trips back through the write + read.
         assert updated[0]["annual_price_cents"] == 500000
 
+    async def test_an_edit_keeps_subscribers_on_their_tier(
+        self, client: AsyncClient, db: AsyncSession, test_user, super_admin_token: str
+    ):
+        """ENG-1126: the page sends the catalog back with ids; a rename and a
+        price change edit the same row, so the subscription stays attached."""
+        headers = {"Authorization": f"Bearer {super_admin_token}"}
+        catalog = (
+            await client.get("/api/v1/admin/subscription/tiers", headers=headers)
+        ).json()
+        tier2 = catalog[1]
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier2["id"],
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_on_tier_2",
+        )
+        await sub.save(db)
+
+        catalog[1] = {**tier2, "name": "Growth", "price_cents": 110_000}
+        res = await client.put(
+            "/api/v1/admin/subscription/tiers", headers=headers, json={"tiers": catalog}
+        )
+
+        assert res.status_code == 200
+        saved = res.json()
+        assert [t["id"] for t in saved] == [t["id"] for t in catalog]
+        assert saved[1]["name"] == "Growth"
+        assert saved[1]["price_cents"] == 110_000
+        await db.refresh(sub)
+        assert sub.tier_id == tier2["id"]
+
+    async def test_a_removed_tier_with_subscribers_comes_back_switched_off(
+        self, client: AsyncClient, db: AsyncSession, test_user, super_admin_token: str
+    ):
+        headers = {"Authorization": f"Bearer {super_admin_token}"}
+        catalog = (
+            await client.get("/api/v1/admin/subscription/tiers", headers=headers)
+        ).json()
+        tier3 = catalog[2]
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier3["id"],
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_on_tier_3",
+        )
+        await sub.save(db)
+
+        res = await client.put(
+            "/api/v1/admin/subscription/tiers",
+            headers=headers,
+            json={"tiers": [t for t in catalog if t["id"] != tier3["id"]]},
+        )
+
+        assert res.status_code == 200
+        saved = res.json()
+        assert len(saved) == 5
+        assert saved[-1]["id"] == tier3["id"]
+        assert saved[-1]["is_active"] is False
+        await db.refresh(sub)
+        assert sub.tier_id == tier3["id"]
+        # Owners are no longer offered it.
+        offered = await subscription_service.list_active_tiers(db)
+        assert tier3["id"] not in [t.id for t in offered]
+
 
 class TestAdminDiscount:
     async def test_non_super_admin_403(
