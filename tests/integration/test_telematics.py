@@ -31,6 +31,7 @@ telematics_service = pytest.importorskip(
     reason="fleetmule-core pin predates the live telematics service",
 )
 from fleetmule_core.integrations.telematics_errors import (  # noqa: E402
+    TelematicsProviderError,
     TelematicsScopeError,
 )
 
@@ -813,3 +814,59 @@ class TestVehicleMatchingSafety:
         )
         assert response.status_code == 422
         assert "future" in response.text
+
+
+class TestHealthyEmptyAndRateLimit:
+    """R5 N1/N2: an honest empty answer is not a warning; a 429 is named."""
+
+    async def _setup(self, db, admin_user, test_user, usdot):
+        carrier = await _carrier(db, usdot)
+        await give_carrier_access(db, admin_user, carrier)
+        await _join_as(db, test_user, carrier, role="fleet_manager", actor=admin_user)
+        await _integration(db, carrier, IntegrationProvider.samsara)
+        truck = Vehicle(
+            client_id=carrier.id, unit_number="42", type=VehicleType.tractor
+        )
+        await truck.save(db)
+        return carrier, truck
+
+    async def test_truck_with_no_fault_codes_gets_a_note_not_a_warning(
+        self, client, db, admin_user, test_user, test_token, fake_samsara
+    ):
+        carrier, truck = await self._setup(db, admin_user, test_user, "8360060")
+
+        async def no_faults(token, region, vehicle_ids=None):
+            return [], False
+
+        fake_samsara.fetch_fault_codes = no_faults
+
+        response = await client.get(
+            BASE.format(cid=carrier.id) + f"/fault-codes?vehicle_id={truck.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["data"] == []
+        assert body["warnings"] == []
+        assert "No fault codes for unit 42" in body["hint"]
+
+    async def test_rate_limited_provider_is_a_rate_limited_warning(
+        self, client, db, admin_user, test_user, test_token, fake_samsara
+    ):
+        carrier, truck = await self._setup(db, admin_user, test_user, "8360061")
+
+        async def limited(token, region, vehicle_ids=None):
+            raise TelematicsProviderError("samsara", "slow down", status_code=429)
+
+        fake_samsara.fetch_fault_codes = limited
+
+        response = await client.get(
+            BASE.format(cid=carrier.id) + f"/fault-codes?vehicle_id={truck.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert "rate_limited" in [w["code"] for w in body["warnings"]]
+        assert "slow down" in body["hint"]
