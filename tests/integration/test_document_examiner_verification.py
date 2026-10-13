@@ -1,0 +1,494 @@
+"""POST/GET /carriers/{id}/documents/{doc_id}/examiner-verification.
+
+The registry is never called: ``src.services.nrcme.verify_examiner`` is
+replaced per test, and S3 is an in-memory fake.
+"""
+
+from datetime import UTC, date, datetime
+from io import BytesIO
+
+import pytest
+
+nrcme = pytest.importorskip(
+    "fleetmule_core.integrations.nrcme",
+    reason="fleetmule-core pin predates the NRCME lookup",
+)
+pytest.importorskip(
+    "fleetmule_core.services.medical_examiner_verification_service",
+    reason="fleetmule-core pin predates examiner verification",
+)
+
+from fleetmule_core.models.carrier import Carrier as Client  # noqa: E402
+from fleetmule_core.models.carrier import UserClientMembership  # noqa: E402
+from fleetmule_core.models.document import (  # noqa: E402
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
+from fleetmule_core.models.driver import Driver  # noqa: E402
+from fleetmule_core.models.medical_examiner_verification import (  # noqa: E402
+    MedicalExaminerVerificationRecord,
+)
+from fleetmule_core.models.user import User  # noqa: E402
+from fleetmule_core.rbac.carrier_role_service import assign_carrier_role  # noqa: E402
+from httpx import AsyncClient  # noqa: E402
+from pypdf import PdfReader, PdfWriter  # noqa: E402
+from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
+from sqlmodel import select  # noqa: E402
+
+from src.services import examiner_verification as service  # noqa: E402
+from src.services import nrcme as nrcme_service  # noqa: E402
+from tests.conftest import give_carrier_access  # noqa: E402
+
+NR = "1623249899"
+OTHER_NR = "1111111111"
+REGISTRY_TYPE = "FMCSA National Registry"
+
+EXAMPLE_ROW = {
+    "nationalRegistryNumber": NR,
+    "firstName": "Jane",
+    "lastName": "Doe",
+    "medicalProfession": "Doctor of Medicine",
+    "stateName": "Texas",
+    "stateAbbr": "TX",
+    "statusId": "1",
+    "certificationDate": "2015-11-27",
+    "removalDate": None,
+    "allRemovalDates": "",
+    "reinstatedDates": "",
+    "displayContact": False,
+}
+
+
+def _pdf(pages: int) -> bytes:
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=612, height=792)
+    out = BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+class FakeS3:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def upload_file(self, content: bytes, key: str, content_type: str = "") -> bool:
+        self.objects[key] = content
+        return True
+
+    def download_file(self, key: str) -> bytes | None:
+        return self.objects.get(key)
+
+
+@pytest.fixture
+def s3(monkeypatch) -> FakeS3:
+    fake = FakeS3()
+    monkeypatch.setattr("fleetmule_core.integrations.s3.get_s3_service", lambda: fake)
+    return fake
+
+
+@pytest.fixture
+def lookups(monkeypatch) -> list[tuple[str, date | None]]:
+    seen: list[tuple[str, date | None]] = []
+
+    async def fake_verify(registry_number, *, exam_date=None):
+        seen.append((registry_number, exam_date))
+        examiner = nrcme.MedicalExaminer.from_api(
+            {**EXAMPLE_ROW, "nationalRegistryNumber": registry_number}
+        )
+        return nrcme.MedicalExaminerVerification(
+            registry_number=registry_number,
+            found=True,
+            examiner=examiner,
+            certified_on_date=(
+                nrcme.was_certified_on(examiner, exam_date) if exam_date else None
+            ),
+            checked_at=datetime.now(UTC),
+        )
+
+    monkeypatch.setattr(nrcme_service, "verify_examiner", fake_verify)
+    return seen
+
+
+@pytest.fixture
+def rescans(monkeypatch) -> list[int]:
+    seen: list[int] = []
+    monkeypatch.setattr(
+        "src.api.v1.endpoints.document_examiner_verification."
+        "dispatch_compliance_rescan",
+        seen.append,
+    )
+    return seen
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _document(
+    db, carrier, driver, s3, *, document_type="Medical Card", pages=2, **fields
+) -> EntityDocument:
+    doc = EntityDocument(
+        client_id=carrier.id,
+        entity_type=EntityType.driver,
+        entity_id=driver.id,
+        document_type=document_type,
+        status=DocumentStatus.valid,
+        **fields,
+    )
+    await doc.save(db)
+    key = f"docs/{doc.id}.pdf"
+    s3.objects[key] = _pdf(pages)
+    await EntityDocumentFile(
+        document_id=doc.id,
+        s3_key=key,
+        filename="card.pdf",
+        mime_type="application/pdf",
+        size_bytes=10,
+        is_primary=True,
+    ).save(db)
+    return doc
+
+
+async def _setup(db: AsyncSession, user: User, usdot: str, s3: FakeS3):
+    carrier = Client(name="NRCME Co", usdot_number=usdot)
+    await carrier.save(db)
+    await give_carrier_access(db, user, carrier)
+    driver = Driver(client_id=carrier.id, first_name="Rosa", last_name="Test")
+    await driver.save(db)
+    card = await _document(
+        db,
+        carrier,
+        driver,
+        s3,
+        extracted_data={"registry_number": NR, "exam_date": "2026-03-01"},
+    )
+    return carrier, driver, card
+
+
+def _url(carrier: Client, doc: EntityDocument) -> str:
+    return f"/api/v1/carriers/{carrier.id}/documents/{doc.id}/examiner-verification"
+
+
+async def _registry_docs(db: AsyncSession, carrier: Client) -> list[EntityDocument]:
+    result = await db.exec(
+        select(EntityDocument).where(
+            EntityDocument.client_id == carrier.id,
+            EntityDocument.document_type == REGISTRY_TYPE,
+        )
+    )
+    return list(result.all())
+
+
+async def _rows(db: AsyncSession, carrier: Client):
+    result = await db.exec(
+        select(MedicalExaminerVerificationRecord).where(
+            MedicalExaminerVerificationRecord.client_id == carrier.id
+        )
+    )
+    return list(result.all())
+
+
+async def _files(db: AsyncSession, document_id: int) -> list[EntityDocumentFile]:
+    result = await db.exec(
+        select(EntityDocumentFile)
+        .where(EntityDocumentFile.document_id == document_id)
+        .order_by(EntityDocumentFile.id)
+    )
+    return list(result.all())
+
+
+class TestVerifyDocumentExaminer:
+    async def test_verify_files_pdf_and_persists_row(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, driver, card = await _setup(db, admin_user, "8470001", s3)
+        r = await client.post(_url(carrier, card), headers=_auth(admin_token))
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert lookups == [(NR, date(2026, 3, 1))]
+        assert body["document_id"] == card.id
+        assert body["driver_id"] == driver.id
+        assert body["registry_number"] == NR
+        assert body["exam_date"] == "2026-03-01"
+        assert body["outcome"] == "verified"
+        assert body["source"] == "manual"
+        assert body["checked_by_user_id"] == admin_user.id
+        assert body["examiner"]["full_name"] == "Jane Doe"
+        assert rescans == [carrier.id]
+
+        docs = await _registry_docs(db, carrier)
+        assert [d.id for d in docs] == [body["generated_document_id"]]
+        assert docs[0].entity_id == driver.id
+        (file,) = await _files(db, docs[0].id)
+        # verification page + the two card pages
+        assert len(PdfReader(BytesIO(s3.objects[file.s3_key])).pages) == 3
+        assert "Rosa" not in file.s3_key
+        assert "Rosa" not in file.filename
+        assert file.filename.startswith(f"fmcsa-national-registry-{NR}-")
+
+    async def test_recheck_updates_row_and_adds_file_to_same_document(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470002", s3)
+        first = (
+            await client.post(_url(carrier, card), headers=_auth(admin_token))
+        ).json()
+        second = await client.post(_url(carrier, card), headers=_auth(admin_token))
+        assert second.status_code == 200, second.text
+        assert second.json()["id"] == first["id"]
+        assert second.json()["generated_document_id"] == first["generated_document_id"]
+        assert len(lookups) == 2
+        assert len(await _rows(db, carrier)) == 1
+        docs = await _registry_docs(db, carrier)
+        assert len(docs) == 1
+        files = await _files(db, docs[0].id)
+        assert len(files) == 2
+        assert len({f.s3_key for f in files}) == 2
+        assert [f.is_primary for f in files] == [False, True]
+
+    async def test_body_overrides_get_their_own_row(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470003", s3)
+        await client.post(_url(carrier, card), headers=_auth(admin_token))
+        r = await client.post(
+            _url(carrier, card),
+            json={"registry_number": OTHER_NR, "exam_date": "2025-01-02"},
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["registry_number"] == OTHER_NR
+        assert r.json()["exam_date"] == "2025-01-02"
+        assert lookups[-1] == (OTHER_NR, date(2025, 1, 2))
+        assert len(await _rows(db, carrier)) == 2
+        assert len(await _registry_docs(db, carrier)) == 1
+
+    async def test_card_without_extracted_number_uses_body(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, driver, _ = await _setup(db, admin_user, "8470004", s3)
+        bare = await _document(db, carrier, driver, s3)
+        missing = await client.post(_url(carrier, bare), headers=_auth(admin_token))
+        assert missing.status_code == 422
+        ok = await client.post(
+            _url(carrier, bare),
+            json={"registry_number": NR},
+            headers=_auth(admin_token),
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["exam_date"] is None
+
+    @pytest.mark.parametrize(
+        "error", [nrcme.NrcmeAuthError, nrcme.NrcmeUnavailableError]
+    )
+    async def test_registry_failure_is_502_and_persists_nothing(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, monkeypatch, error
+    ):
+        async def failing(registry_number, *, exam_date=None):
+            raise error(detail="CapSolver ERROR_KEY_DENIED_ACCESS")
+
+        monkeypatch.setattr(nrcme_service, "verify_examiner", failing)
+        carrier, _, card = await _setup(db, admin_user, "8470005", s3)
+        r = await client.post(_url(carrier, card), headers=_auth(admin_token))
+        assert r.status_code == 502
+        assert "CapSolver" not in r.json()["detail"]
+        assert await _rows(db, carrier) == []
+        assert await _registry_docs(db, carrier) == []
+
+    async def test_pdf_failure_still_returns_200_with_row(
+        self,
+        client: AsyncClient,
+        db,
+        admin_user,
+        admin_token,
+        s3,
+        lookups,
+        rescans,
+        monkeypatch,
+    ):
+        async def boom(**_kwargs):
+            raise RuntimeError("render failed")
+
+        monkeypatch.setattr(service, "render_examiner_verification_pdf", boom)
+        carrier, _, card = await _setup(db, admin_user, "8470006", s3)
+        r = await client.post(_url(carrier, card), headers=_auth(admin_token))
+        assert r.status_code == 200, r.text
+        assert r.json()["generated_document_id"] is None
+        assert len(await _rows(db, carrier)) == 1
+        assert await _registry_docs(db, carrier) == []
+
+    async def test_non_medical_document_is_422(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups
+    ):
+        carrier, driver, _ = await _setup(db, admin_user, "8470007", s3)
+        other = await _document(
+            db,
+            carrier,
+            driver,
+            s3,
+            document_type="CDL Front",
+            extracted_data={"registry_number": NR},
+        )
+        r = await client.post(_url(carrier, other), headers=_auth(admin_token))
+        assert r.status_code == 422
+        assert lookups == []
+
+    async def test_vehicle_document_is_422(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups
+    ):
+        carrier, _, _ = await _setup(db, admin_user, "8470008", s3)
+        doc = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.vehicle,
+            entity_id=1,
+            document_type="Medical Card",
+            status=DocumentStatus.valid,
+            extracted_data={"registry_number": NR},
+        )
+        await doc.save(db)
+        r = await client.post(_url(carrier, doc), headers=_auth(admin_token))
+        assert r.status_code == 422
+        assert lookups == []
+
+    @pytest.mark.parametrize("bad", ["12345", "16232498ab", "12345678901"])
+    async def test_bad_override_number_is_422(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, bad
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470009", s3)
+        r = await client.post(
+            _url(carrier, card),
+            json={"registry_number": bad},
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 422
+        assert "detail" in r.json()
+        assert lookups == []
+
+    async def test_other_carriers_document_is_404(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups
+    ):
+        carrier, _, _ = await _setup(db, admin_user, "8470010", s3)
+        _, _, foreign = await _setup(db, admin_user, "8470011", s3)
+        for method in (client.post, client.get):
+            r = await method(_url(carrier, foreign), headers=_auth(admin_token))
+            assert r.status_code == 404
+        assert lookups == []
+
+
+class TestPermissions:
+    async def _as(self, db, admin_user, test_user, usdot, s3, role):
+        carrier, _, card = await _setup(db, admin_user, usdot, s3)
+        await UserClientMembership(
+            user_id=test_user.id, client_id=carrier.id, access_scope="full"
+        ).save(db)
+        await assign_carrier_role(
+            db, user=test_user, carrier_id=carrier.id, role_name=role, actor=admin_user
+        )
+        return carrier, card
+
+    async def test_viewer_cannot_post_but_can_get(
+        self, client: AsyncClient, db, admin_user, test_user, test_token, s3, lookups
+    ):
+        carrier, card = await self._as(
+            db, admin_user, test_user, "8470020", s3, "viewer"
+        )
+        post = await client.post(_url(carrier, card), headers=_auth(test_token))
+        assert post.status_code == 403
+        assert lookups == []
+        get = await client.get(_url(carrier, card), headers=_auth(test_token))
+        assert get.status_code == 200
+        assert get.json() is None
+
+    async def test_role_without_documents_view_cannot_get(
+        self, client: AsyncClient, db, admin_user, test_user, test_token, s3
+    ):
+        carrier, card = await self._as(
+            db, admin_user, test_user, "8470021", s3, "fleet_manager"
+        )
+        r = await client.get(_url(carrier, card), headers=_auth(test_token))
+        assert r.status_code == 403
+
+    @pytest.mark.parametrize("role", ["recruiter", "driver_ops", "carrier_admin"])
+    async def test_uploaders_can_post(
+        self,
+        client: AsyncClient,
+        db,
+        admin_user,
+        test_user,
+        test_token,
+        s3,
+        lookups,
+        rescans,
+        role,
+    ):
+        carrier, card = await self._as(
+            db, admin_user, test_user, f"84700{len(role):02d}", s3, role
+        )
+        r = await client.post(_url(carrier, card), headers=_auth(test_token))
+        assert r.status_code == 200, r.text
+        assert r.json()["checked_by_user_id"] == test_user.id
+
+    async def test_unauthenticated_is_401(self, client: AsyncClient):
+        r = await client.post("/api/v1/carriers/1/documents/1/examiner-verification")
+        assert r.status_code == 401
+
+
+class TestGetAndEnrichment:
+    async def test_get_returns_latest_for_card_and_generated_document(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470030", s3)
+        posted = (
+            await client.post(_url(carrier, card), headers=_auth(admin_token))
+        ).json()
+        lookups.clear()
+        generated = posted["generated_document_id"]
+        for doc_id in (card.id, generated):
+            url = (
+                f"/api/v1/carriers/{carrier.id}/documents/{doc_id}"
+                "/examiner-verification"
+            )
+            r = await client.get(url, headers=_auth(admin_token))
+            assert r.status_code == 200
+            assert r.json()["id"] == posted["id"]
+        assert lookups == []
+
+    async def test_get_without_verification_is_null(
+        self, client: AsyncClient, db, admin_user, admin_token, s3
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8470031", s3)
+        r = await client.get(_url(carrier, card), headers=_auth(admin_token))
+        assert r.status_code == 200
+        assert r.json() is None
+
+    async def test_documents_carry_examiner_verification(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, driver, card = await _setup(db, admin_user, "8470032", s3)
+        other = await _document(db, carrier, driver, s3, document_type="CDL Front")
+        posted = (
+            await client.post(_url(carrier, card), headers=_auth(admin_token))
+        ).json()
+        base = f"/api/v1/carriers/{carrier.id}/documents"
+
+        listing = await client.get(f"{base}/", headers=_auth(admin_token))
+        assert listing.status_code == 200, listing.text
+        by_id = {d["id"]: d for d in listing.json()["items"]}
+        assert by_id[card.id]["examiner_verification"]["id"] == posted["id"]
+        generated = by_id[posted["generated_document_id"]]
+        assert generated["examiner_verification"]["id"] == posted["id"]
+        assert by_id[other.id]["examiner_verification"] is None
+
+        one = await client.get(f"{base}/{card.id}", headers=_auth(admin_token))
+        assert one.json()["examiner_verification"]["outcome"] == "verified"
+        none = await client.get(f"{base}/{other.id}", headers=_auth(admin_token))
+        assert none.json()["examiner_verification"] is None
+
+        patched = await client.patch(
+            f"{base}/{card.id}", json={"notes": "checked"}, headers=_auth(admin_token)
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["examiner_verification"]["id"] == posted["id"]
