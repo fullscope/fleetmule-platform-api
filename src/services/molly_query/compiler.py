@@ -40,6 +40,7 @@ from src.services.molly_query.dates import (
 )
 from src.services.molly_query.errors import EntityPermissionDenied, QueryError
 from src.services.molly_query.schemas import (
+    EXPORT_ROW_CAP,
     Aggregate,
     AnyOf,
     Bucket,
@@ -582,8 +583,12 @@ def compile_query(
     client_id: int,
     permissions: Collection[str],
     dialect: str,
+    row_cap: int | None = None,
 ) -> CompiledQuery:
     """Build the row and count statements for ``request``.
+
+    ``export`` ignores ``limit`` and ``offset``: the rows are the first
+    ``row_cap`` (default ``EXPORT_ROW_CAP``) in the usual stable order.
 
     ``client_id`` is the carrier the route resolved; it is the only tenant value
     that ever reaches SQL. Raises :class:`QueryError` for a request the engine
@@ -601,7 +606,9 @@ def compile_query(
     if spec.permission not in permissions:
         raise EntityPermissionDenied(spec.name)
     if request.export:
-        raise _bad_value(spec.name, None, "export is not available yet.")
+        limit, offset = min(row_cap or EXPORT_ROW_CAP, EXPORT_ROW_CAP), 0
+    else:
+        limit, offset = request.limit, request.offset
 
     c = _Compiler(catalog, client_id, permissions, dialect)
     alias = spec.table.alias()
@@ -615,8 +622,8 @@ def compile_query(
         raise _bad_value(spec.name, None, f"At most {MAX_AGGREGATES} aggregates.")
 
     if request.group_by or request.aggregates:
-        return _aggregated(c, spec, alias, cond, request)
-    return _plain(c, spec, alias, cond, request)
+        return _aggregated(c, spec, alias, cond, request, limit, offset)
+    return _plain(c, spec, alias, cond, request, limit, offset)
 
 
 def _plain(
@@ -625,6 +632,8 @@ def _plain(
     alias: FromClause,
     cond: ColumnElement,
     request: QueryRequest,
+    limit: int,
+    offset: int,
 ) -> CompiledQuery:
     names = list(dict.fromkeys(request.select or spec.default_select))
     if not names:
@@ -653,8 +662,8 @@ def _plain(
         .select_from(alias)
         .where(cond)
         .order_by(*order)
-        .limit(request.limit)
-        .offset(request.offset)
+        .limit(limit)
+        .offset(offset)
     )
     count = sa.select(sa.func.count()).select_from(alias).where(cond)
     return CompiledQuery(rows, count, columns, grouped=False)
@@ -666,6 +675,8 @@ def _aggregated(
     alias: FromClause,
     cond: ColumnElement,
     request: QueryRequest,
+    limit: int,
+    offset: int,
 ) -> CompiledQuery:
     keys: dict[str, ColumnElement] = {}
     key_exprs: list[ColumnElement] = []
@@ -741,7 +752,7 @@ def _aggregated(
         .subquery()
     )
     return CompiledQuery(
-        stmt.order_by(*order).limit(request.limit).offset(request.offset),
+        stmt.order_by(*order).limit(limit).offset(offset),
         sa.select(sa.func.count()).select_from(sub),
         columns,
         grouped=True,

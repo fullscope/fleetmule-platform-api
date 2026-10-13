@@ -239,15 +239,6 @@ class TestSingleCompanyQuery:
         assert r.status_code == 422
         assert r.json()["detail"]["error"] == "bad_op"
 
-    async def test_export_is_not_available_yet(self, client, world, test_token):
-        r = await client.post(
-            _url(world["a"]),
-            json={"entity": "drivers", "export": True},
-            headers=_auth(test_token),
-        )
-        assert r.status_code == 422
-        assert r.json()["detail"]["error"] == "bad_value"
-
     async def test_body_cannot_redirect_to_another_company(
         self, client, world, test_token
     ):
@@ -325,6 +316,155 @@ class TestSingleCompanyQuery:
         )
         assert r.status_code == 422
         assert r.json()["detail"]["error"] == "not_allowed"
+
+
+class TestExport:
+    async def _many_drivers(self, db, carrier, n):
+        for i in range(n):
+            await _driver(db, carrier, f"Exporter{i:03d}")
+
+    async def test_export_returns_every_row_past_the_inline_page(
+        self, client, db, world, test_token
+    ):
+        await self._many_drivers(db, world["a"], 60)
+        r = await client.post(
+            _url(world["a"]),
+            json={"entity": "drivers", "select": ["first_name"], "export": True},
+            headers=_auth(test_token),
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert len(body["rows"]) == 62 and body["total"] == 62
+        assert body["truncated"] is False and body["next_offset"] is None
+        assert body["export"]["status"] == "ready"
+        assert body["export"]["file_name"].startswith("drivers-")
+        assert body["export"]["file_name"].endswith(".xlsx")
+
+    async def test_limit_and_offset_are_ignored(self, client, db, world, test_token):
+        await self._many_drivers(db, world["a"], 5)
+        r = await client.post(
+            _url(world["a"]),
+            json={"entity": "drivers", "limit": 1, "offset": 3, "export": True},
+            headers=_auth(test_token),
+        )
+        assert len(r.json()["rows"]) == 7
+
+    async def test_a_plain_query_has_no_export_block(self, client, world, test_token):
+        r = await client.post(
+            _url(world["a"]), json={"entity": "drivers"}, headers=_auth(test_token)
+        )
+        assert r.json()["export"] is None
+
+    async def test_export_stays_inside_the_tenant_and_leaves_archived_out(
+        self, client, world, test_token
+    ):
+        r = await client.post(
+            _url(world["a"]),
+            json={"entity": "drivers", "select": ["first_name"], "export": True},
+            headers=_auth(test_token),
+        )
+        names = {row["first_name"] for row in r.json()["rows"]}
+        assert names == {MARKER, "Alaric"}
+
+    async def test_export_without_the_entity_permission_is_403(
+        self, client, world, test_token
+    ):
+        r = await client.post(
+            _url(world["b"]),
+            json={"entity": "drivers", "export": True},
+            headers=_auth(test_token),
+        )
+        assert r.status_code == 403
+
+    async def test_export_refuses_never_columns(self, client, world, test_token):
+        r = await client.post(
+            _url(world["a"]),
+            json={"entity": "drivers", "select": ["email"], "export": True},
+            headers=_auth(test_token),
+        )
+        assert r.status_code == 422
+        assert r.json()["detail"]["error"] == "not_allowed"
+        assert "example.invalid" not in r.text
+
+    async def test_cap_truncates_and_says_so(
+        self, client, db, world, test_token, monkeypatch
+    ):
+        monkeypatch.setattr("src.services.molly_query.compiler.EXPORT_ROW_CAP", 3)
+        await self._many_drivers(db, world["a"], 6)
+        r = await client.post(
+            _url(world["a"]),
+            json={"entity": "drivers", "select": ["first_name"], "export": True},
+            headers=_auth(test_token),
+        )
+        body = r.json()
+        assert len(body["rows"]) == 3 and body["total"] == 8
+        assert body["truncated"] is True and body["next_offset"] is None
+        assert body["export"]["status"] == "ready"
+
+    async def test_grouped_export(self, client, world, test_token):
+        r = await client.post(
+            _url(world["a"]),
+            json={
+                "entity": "drivers",
+                "group_by": ["status"],
+                "aggregates": [{"fn": "count"}],
+                "export": True,
+            },
+            headers=_auth(test_token),
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["export"]["status"] == "ready"
+        assert r.json()["rows"]
+
+    async def test_export_is_audited_with_counts_only(
+        self, client, db, world, test_token
+    ):
+        await client.post(
+            _url(world["a"]),
+            json={"entity": "drivers", "select": ["first_name"], "export": True},
+            headers=_auth(test_token),
+        )
+        rows = (
+            (
+                await db.execute(
+                    select(AuditLog).where(AuditLog.action == "molly_query.run")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(rows) == 1
+        meta = rows[0].metadata_
+        assert meta["row_count"] == 2 and meta["query"]["export"] is True
+        assert MARKER not in str(meta)
+
+    async def test_cross_company_export_shares_one_cap(
+        self, client, db, world, test_user, test_token, monkeypatch
+    ):
+        monkeypatch.setattr("src.services.molly_query.compiler.EXPORT_ROW_CAP", 3)
+        monkeypatch.setattr("src.services.molly_query.engine.EXPORT_ROW_CAP", 3)
+        d = await _carrier(db, "9100004", "Delta Carriers")
+        await give_carrier_access(db, test_user, d)
+        for i in range(4):
+            await _driver(db, d, f"Delta{i}")
+        r = await client.post(
+            "/api/v1/query",
+            json={
+                "companies": [world["a"].id, d.id],
+                "query": {
+                    "entity": "drivers",
+                    "select": ["first_name"],
+                    "export": True,
+                },
+            },
+            headers=_auth(test_token),
+        )
+        assert r.status_code == 200, r.text
+        by_id = {x["client_id"]: x["response"] for x in r.json()["results"]}
+        assert len(by_id[world["a"].id]["rows"]) == 2
+        assert len(by_id[d.id]["rows"]) == 1
+        assert by_id[d.id]["truncated"] is True
+        assert by_id[d.id]["export"]["status"] == "ready"
 
 
 class TestAuditTrail:

@@ -95,7 +95,9 @@ class QueryRequest(_Strict):
     order_by: list[OrderBy] = Field(default_factory=list)
     limit: int = Field(default=INLINE_ROW_CAP, ge=1, le=INLINE_ROW_CAP)
     offset: int = Field(default=0, ge=0)
-    export: bool = False  # build an XLSX of up to EXPORT_ROW_CAP rows (MQ-06)
+    export: bool = (
+        False  # up to EXPORT_ROW_CAP rows for a spreadsheet; limit/offset ignored
+    )
 
 
 class ColumnOut(_Strict):

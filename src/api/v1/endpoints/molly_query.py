@@ -57,7 +57,7 @@ def _unprocessable(exc: QueryError) -> HTTPException:
             "order_by": "List of {field, dir}. When grouping, only group fields and aggregate aliases.",
             "limit": "Rows per page, 1-50 (default 50). Page on with offset or next_offset.",
             "offset": "Rows to skip, for the next page: use next_offset from the previous response.",
-            "export": "Not available yet; send false.",
+            "export": "true to get up to 10000 rows for a spreadsheet instead of a page (limit and offset are ignored). Hand the rows to the surface's file export; do not read them out.",
         },
     ),
 )
