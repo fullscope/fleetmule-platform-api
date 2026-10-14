@@ -60,6 +60,9 @@ _ANNOUNCEMENT_IMAGE_CONTENT_TYPES: dict[str, str] = {
     "image/webp": "webp",
 }
 _MAX_ANNOUNCEMENT_IMAGE_SIZE = 10 * 1024 * 1024  # 10 MB
+# Boundaries and part headers around the file in the request body; a few
+# hundred bytes in practice.
+_MULTIPART_ALLOWANCE = 64 * 1024
 _ANNOUNCEMENT_IMAGE_S3_PREFIX = "announcements/images"
 # Strict UUID4-shaped filename — prevents path traversal / access to
 # arbitrary S3 keys via the public serve endpoint below.
@@ -400,12 +403,12 @@ async def upload_announcement_image(
             ),
         )
 
-    # Reject oversized uploads early via the declared Content-Length before
-    # reading the whole body into memory (defense-in-depth; the post-read
-    # check below remains authoritative).
+    # Content-Length measures the whole multipart body, so the early refusal
+    # allows for the envelope around a file at the cap; the file bytes are
+    # the authoritative check, read no further than one byte past the cap.
     declared_size = request.headers.get("content-length")
     if declared_size and declared_size.isdigit():
-        if int(declared_size) > _MAX_ANNOUNCEMENT_IMAGE_SIZE:
+        if int(declared_size) > _MAX_ANNOUNCEMENT_IMAGE_SIZE + _MULTIPART_ALLOWANCE:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
@@ -414,7 +417,7 @@ async def upload_announcement_image(
                 ),
             )
 
-    file_content = await file.read()
+    file_content = await file.read(_MAX_ANNOUNCEMENT_IMAGE_SIZE + 1)
     if len(file_content) > _MAX_ANNOUNCEMENT_IMAGE_SIZE:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

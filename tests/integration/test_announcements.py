@@ -1139,6 +1139,32 @@ class TestAnnouncementImageUploadEndpoint:
         mock_s3.upload_file.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_upload_accepts_file_exactly_at_limit(
+        self,
+        client: AsyncClient,
+        admin_token: str,
+    ):
+        """A 10MB file is allowed although the multipart body around it is
+        larger than 10MB; the whole file reaches S3."""
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        content = b"x" * (10 * 1024 * 1024)
+
+        with patch(
+            "src.api.v1.endpoints.announcements.get_s3_service",
+            return_value=mock_s3,
+        ):
+            response = await client.post(
+                "/api/v1/announcements/image",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("big.png", content, "image/png")},
+            )
+
+        assert response.status_code == 201
+        assert mock_s3.upload_file.call_args.kwargs["file_content"] == content
+
+    @pytest.mark.asyncio
     async def test_upload_returns_500_when_s3_upload_fails(
         self,
         client: AsyncClient,
