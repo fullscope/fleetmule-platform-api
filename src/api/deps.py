@@ -753,8 +753,8 @@ async def _carrier_vehicle(
 ) -> Vehicle:
     """The vehicle ``vehicle_id`` names, if it belongs to ``client``; else 404.
 
-    ``VehicleDep`` without its archived refusal, for a route that must still
-    reach an archived vehicle's records.
+    Shared by ``VehicleDep``, which then refuses an archived vehicle, and
+    ``CarrierVehicleDep``, which does not.
     """
     vehicle = await Vehicle.find(db, vehicle_id)
     if vehicle is None or vehicle.client_id != client.id:
