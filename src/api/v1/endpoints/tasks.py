@@ -18,9 +18,14 @@ from fleetmule_core.models.task import (
     TaskStatus,
 )
 from fleetmule_core.models.task_attachment import TaskAttachment
+from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services import audit_service, notification_service
-from fleetmule_core.services.task_autoclose_service import overdue_open_predicate
+from fleetmule_core.services.task_autoclose_service import (
+    OPEN_STATUSES,
+    overdue_open_predicate,
+)
 from sqlalchemy import case, func, or_
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
@@ -39,6 +44,7 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.document import _ALLOWED_CONTENT_TYPES
 from src.schemas.task import (
     AuditLogRead,
+    FormerAssigneeRead,
     SubtaskCreate,
     SubtaskRead,
     SubtaskReorderRequest,
@@ -608,6 +614,63 @@ async def create_task(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to create task",
         ) from exc
+
+
+# Declared before ``/{task_id}``, which would otherwise take the path and 422.
+@router.get(
+    "/former-assignees",
+    response_model=list[FormerAssigneeRead],
+    dependencies=[Depends(require_carrier_permission("tasks.view"))],
+    operation_id="list_task_former_assignees",
+    openapi_extra=agent_brief(
+        "Lists people still assigned open tasks here who are no longer active members, so their work can be found (list_tasks assignee_id) and reassigned.",
+    ),
+)
+async def list_task_former_assignees(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Users still assigned open tasks here who are no longer active members.
+
+    Removing a member leaves their id in ``assignee_ids``, and the member list
+    the board's assignee filter is built from no longer names them, so their
+    work could not be found to reassign. Scoped to the tasks the caller sees.
+    """
+    stmt = select(Task.assignee_ids).where(
+        Task.client_id == client.id, Task.status.in_(OPEN_STATUSES)
+    )
+    if not await has_carrier_permission(db, current_user, client.id, "tasks.delete"):
+        stmt = stmt.where(_visible_to(current_user.id, db.get_bind().dialect.name))
+    assigned = {uid for ids in (await db.exec(stmt)).all() for uid in ids or []}
+    if not assigned:
+        return []
+    members = await db.exec(
+        select(UserCarrierRole.user_id)
+        .join(User, User.id == UserCarrierRole.user_id)
+        .where(
+            UserCarrierRole.carrier_id == client.id,
+            UserCarrierRole.user_id.in_(assigned),
+            User.is_active == True,  # noqa: E712
+        )
+    )
+    former = assigned - set(members.all())
+    if not former:
+        return []
+    users = await db.exec(select(User).where(User.id.in_(former)))
+    found = {u.id: u for u in users.all()}
+    return [
+        FormerAssigneeRead(
+            id=uid,
+            name=(
+                f"{found[uid].first_name} {found[uid].last_name or ''}".strip()
+                or found[uid].email
+            )
+            if uid in found
+            else None,
+        )
+        for uid in sorted(former)
+    ]
 
 
 @router.get(

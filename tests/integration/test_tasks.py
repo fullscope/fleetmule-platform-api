@@ -1625,6 +1625,102 @@ class TestTasksReassignOwnership:
         assert task.due_date is None
 
 
+class TestFormerAssignees:
+    @pytest.mark.asyncio
+    async def test_lists_open_task_assignees_who_left_the_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Removed and deactivated members still holding open work are named, so
+        the board can filter to it; current members and closed work are not."""
+        carrier = await _make_carrier(db, "9998101")
+        await _add_membership(db, admin_user, carrier)
+        member, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "former_member@example.com"
+        )
+        deactivated, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "former_deactivated@example.com"
+        )
+        deactivated.is_active = False
+        await deactivated.save(db)
+        removed = User(
+            email="former_removed@example.com",
+            first_name="Rita",
+            last_name="Removed",
+            hashed_password="x",
+            role=SystemRoleEnum.user,
+            is_active=True,
+        )
+        await removed.save(db)
+        closed_only = User(
+            email="former_closed@example.com",
+            first_name="Cal",
+            hashed_password="x",
+            role=SystemRoleEnum.user,
+            is_active=True,
+        )
+        await closed_only.save(db)
+        await _make_task(
+            db,
+            carrier.id,
+            title="Open",
+            assignee_ids=[member.id, deactivated.id, removed.id, 987654],
+        )
+        await _make_task(
+            db,
+            carrier.id,
+            title="Closed",
+            status=TaskStatus.done,
+            assignee_ids=[closed_only.id],
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/former-assignees",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == sorted(
+            [
+                {"id": deactivated.id, "name": "Regular User"},
+                {"id": removed.id, "name": "Rita Removed"},
+                {"id": 987654, "name": None},
+            ],
+            key=lambda r: r["id"],
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_member_sees_only_former_assignees_of_tasks_they_see(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        carrier = await _make_carrier(db, "9998102")
+        await _add_membership(db, admin_user, carrier)
+        member, member_token = await _make_non_admin_member(
+            db, carrier, admin_user, "former_viewer@example.com"
+        )
+        await _make_task(db, carrier.id, title="Not theirs", assignee_ids=[987001])
+        await _make_task(
+            db,
+            carrier.id,
+            title="Theirs",
+            created_by=member.id,
+            assignee_ids=[987002],
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/former-assignees",
+            headers={"Authorization": f"Bearer {member_token}"},
+        )
+
+        assert response.json() == [{"id": 987002, "name": None}]
+
+
 # ---------------------------------------------------------------------------
 # Notifications on assignment
 # ---------------------------------------------------------------------------

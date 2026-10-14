@@ -25,7 +25,7 @@ from fleetmule_core.schemas.task import (  # noqa: F401
 from fleetmule_core.schemas.task import SubtaskCreate as _CoreSubtaskCreate
 from fleetmule_core.schemas.task import SubtaskUpdate as _CoreSubtaskUpdate
 from fleetmule_core.schemas.task import TaskUpdate as _CoreTaskUpdate
-from pydantic import StringConstraints, create_model, field_validator
+from pydantic import BaseModel, StringConstraints, create_model, field_validator
 
 #: A task or subtask title as its column holds it — ``VARCHAR(500) NOT NULL`` —
 #: stripped first, so blank is empty. Core's schemas leave titles unbounded and
@@ -107,3 +107,13 @@ TaskCreateRequest = create_model(
         if name not in TASK_PROVENANCE_FIELDS
     },
 )
+
+
+class FormerAssigneeRead(BaseModel):
+    """Someone still assigned open tasks who is no longer an active member.
+
+    ``name`` is ``None`` when the user row itself is gone.
+    """
+
+    id: int
+    name: str | None
