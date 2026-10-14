@@ -933,7 +933,14 @@ async def set_client_config(
             # session in a failed transaction — roll it back or the audit write
             # below 500s on a re-evaluation this endpoint treats as optional.
             # (The pricing writes above are already committed by their setters.)
+            # The rollback expires every instance in the session, and reading an
+            # expired attribute is IO the async session refuses, so reload what
+            # the rest of the save reads.
             await db.rollback()
+            for loaded in (current_user, user, sub):
+                if loaded is not None:
+                    await db.refresh(loaded)
+            row = await subscription_service.get_discount(db, user_id)
             log.warning(
                 "config_min_balance_reevaluate_failed",
                 target_user_id=user_id,

@@ -7,10 +7,15 @@ client kept being billed the old amount while the console showed the new one.
 """
 
 import pytest
+import pytest_asyncio
+from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.subscription import CarrierSubscription, SubscriptionStatus
+from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.services.billing import subscription_service
 from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.v1.endpoints import admin_subscriptions as admin_sub_ep
@@ -209,3 +214,86 @@ async def test_the_owner_is_told_once_the_new_price_is_stored_and_memoized(
         subscription_service.custom_stripe_price_id_for_interval(row, "month")
         == "price_95000_month"
     )
+
+
+class TestACreditLimitRecheckThatFails:
+    """The config save re-evaluates delinquency best-effort; a failure rolls the
+    session back and the save still answers 200 with its audit entry.
+
+    conftest's ``db`` runs each test inside one outer transaction, which a
+    route's ``rollback()`` ends, taking the test's own users and carriers with
+    it. Production rows are committed by then, so these tests use a
+    file-backed database whose writes commit.
+    """
+
+    @pytest_asyncio.fixture()
+    async def db(self, tmp_path):
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'committed.db'}",
+            connect_args={"check_same_thread": False},
+        )
+        async with engine.begin() as conn:
+            await conn.run_sync(SQLModel.metadata.create_all)
+        async with AsyncSession(engine, expire_on_commit=False) as seed:
+            await seed_rbac_v2(seed)
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            yield session
+        await engine.dispose()
+
+    @pytest.fixture(autouse=True)
+    def _failing_recheck(self, monkeypatch):
+        async def evaluate_for_owner(*args, **kwargs):
+            raise RuntimeError("delinquency scan failed")
+
+        monkeypatch.setattr(
+            admin_sub_ep.delinquency_service, "evaluate_for_owner", evaluate_for_owner
+        )
+
+    async def _audits(self, db: AsyncSession, action: str) -> int:
+        rows = (await db.exec(select(AuditLog).where(AuditLog.action == action))).all()
+        return len(rows)
+
+    async def test_the_save_still_answers_and_is_audited(
+        self, client: AsyncClient, db: AsyncSession, test_user, super_admin_token
+    ):
+        response = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={**_config_body(0), "min_balance_cents": -100_000},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["min_balance_cents"] == -100_000
+        assert await self._audits(db, "subscription.config.updated") == 1
+
+    async def test_a_reprice_in_the_same_save_is_still_recorded(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        await _custom_client(db, test_user, "7800301", cents=90_000)
+        _use(monkeypatch, _Stripe())
+        notices: list[int] = []
+
+        async def notify(**kwargs):
+            notices.append(kwargs["amount_cents"])
+
+        monkeypatch.setattr(
+            admin_sub_ep.notification_service,
+            "notify_subscription_price_changed",
+            notify,
+        )
+
+        response = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={**_config_body(95_000), "min_balance_cents": -100_000},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["repriced_subscription"] is True
+        assert notices == [95_000]
+        assert await self._audits(db, "subscription.custom_price.updated") == 1
