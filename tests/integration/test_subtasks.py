@@ -872,6 +872,42 @@ class TestSubtaskCascadeAndValidation:
         )
         assert resp.status_code == 404
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method, body",
+        [
+            ("post", {"title": "   "}),
+            ("put", {"title": None}),
+            ("put", {"title": ""}),
+            ("put", {"title": "x" * 501}),
+            ("put", {"is_completed": None}),
+        ],
+    )
+    async def test_subtask_refuses_what_the_columns_cannot_hold(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        method: str,
+        body: dict,
+    ):
+        """A blank or oversized title, or ``null`` for a NOT NULL column."""
+        carrier = await _make_carrier(db, "7773004")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Parent")
+        sub = await _create_subtask(
+            client, carrier.id, task.id, admin_token, title="Keep me"
+        )
+        base = f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/subtasks"
+        url = base if method == "post" else f"{base}/{sub['id']}"
+
+        resp = await getattr(client, method)(
+            url, json=body, headers={"Authorization": f"Bearer {admin_token}"}
+        )
+
+        assert resp.status_code == 422
+
 
 # ---------------------------------------------------------------------------
 # TestSubtaskPermissions

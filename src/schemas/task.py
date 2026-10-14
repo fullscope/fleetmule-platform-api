@@ -1,18 +1,18 @@
-"""Task schemas — re-exported from fleetmule-core, with one request shape of its own.
+"""Task schemas — re-exported from fleetmule-core, with the request shapes bounded here.
 
 The dispute-stamp fields moved to core's ``TaskRead`` in v0.52.3 (core#272,
 option (b) of the one-home decision on the api#522 review), so the local
 subclass this module used to carry is gone. Everything else here is a pure
 re-export; add api-only shapes only where they genuinely diverge from core, as
-:data:`TaskCreateRequest` does.
+:data:`TaskCreateRequest` and the bounded update and subtask shapes do.
 """
+
+from typing import Annotated
 
 from fleetmule_core.schemas.task import (  # noqa: F401
     AuditLogRead,
-    SubtaskCreate,
     SubtaskRead,
     SubtaskReorderRequest,
-    SubtaskUpdate,
     TaskAttachmentPresignRequest,
     TaskAttachmentRead,
     TaskAttachmentRecordRequest,
@@ -21,9 +21,55 @@ from fleetmule_core.schemas.task import (  # noqa: F401
     TaskCreate,
     TaskDetailRead,
     TaskRead,
-    TaskUpdate,
 )
-from pydantic import create_model
+from fleetmule_core.schemas.task import SubtaskCreate as _CoreSubtaskCreate
+from fleetmule_core.schemas.task import SubtaskUpdate as _CoreSubtaskUpdate
+from fleetmule_core.schemas.task import TaskUpdate as _CoreTaskUpdate
+from pydantic import StringConstraints, create_model, field_validator
+
+#: A task or subtask title as its column holds it — ``VARCHAR(500) NOT NULL`` —
+#: stripped first, so blank is empty. Core's schemas leave titles unbounded and
+#: this repo runs core at a pinned release, so the bound lives here: an empty
+#: title was stored, and one over 500 characters was a 500 on PostgreSQL.
+TaskTitle = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)
+]
+#: ``tasks.module`` is ``VARCHAR(50) NOT NULL``.
+TaskModule = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)
+]
+
+
+def _refuse_null(value: object) -> object:
+    """Refuse an explicit ``null`` for a field whose column is NOT NULL.
+
+    A field validator runs only on a value the request sent, so leaving the
+    field out still means "unchanged"; sending ``null`` was an IntegrityError
+    and a 500.
+    """
+    if value is None:
+        raise ValueError("may not be null")
+    return value
+
+
+class TaskUpdate(_CoreTaskUpdate):
+    title: TaskTitle | None = None
+    module: TaskModule | None = None
+
+    _not_null = field_validator(
+        "title", "priority", "status", "assignee_ids", "module"
+    )(_refuse_null)
+
+
+class SubtaskCreate(_CoreSubtaskCreate):
+    title: TaskTitle
+
+
+class SubtaskUpdate(_CoreSubtaskUpdate):
+    title: TaskTitle | None = None
+
+    _not_null = field_validator("title", "is_completed")(_refuse_null)
+
 
 #: Where a task came from. The code that creates a task records it — the
 #: conversation task service, the agent sweeps — and a request never may: taken
@@ -49,10 +95,14 @@ TASK_PROVENANCE_FIELDS = frozenset(
 #: So the assumption is pinned rather than enforced —
 #: ``test_the_request_schema_offers_everything_but_provenance`` fails if core's
 #: ``TaskCreate`` ever grows any of it, which is the signal to come back here.
+#:
+#: ``title`` and ``module`` take this module's bounded types in place of
+#: core's plain ``str``.
+_REQUEST_TYPES = {"title": TaskTitle, "module": TaskModule}
 TaskCreateRequest = create_model(
     "TaskCreateRequest",
     **{
-        name: (field.annotation, field)
+        name: (_REQUEST_TYPES.get(name, field.annotation), field)
         for name, field in TaskCreate.model_fields.items()
         if name not in TASK_PROVENANCE_FIELDS
     },

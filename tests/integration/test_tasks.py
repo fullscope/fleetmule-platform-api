@@ -511,6 +511,55 @@ class TestTasksCreateEndpoint:
         assert response.status_code == 422
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"title": ""},
+            {"title": "   "},
+            {"title": "x" * 501},
+            {"title": "Fine", "module": "m" * 51},
+        ],
+    )
+    async def test_create_task_refuses_a_title_the_column_cannot_hold(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        body: dict,
+    ):
+        carrier = await _make_carrier(db, "9991006")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json=body,
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_task_strips_the_title(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, "9991007")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "  Call Dan  ", "module": "hiring"},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["title"] == "Call Dan"
+
+    @pytest.mark.asyncio
     async def test_create_task_unauthorized(
         self,
         client: AsyncClient,
@@ -832,6 +881,62 @@ class TestTasksUpdateEndpoint:
         assert data["status"] == "todo"
         assert data["completed_at"] is None
         assert data["completed_by"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"title": None},
+            {"title": " "},
+            {"title": "x" * 501},
+            {"status": None},
+            {"priority": None},
+            {"assignee_ids": None},
+            {"module": None},
+        ],
+    )
+    async def test_update_task_refuses_what_the_columns_cannot_hold(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        body: dict,
+    ):
+        """``null`` for a NOT NULL column was an IntegrityError and a 500."""
+        carrier = await _make_carrier(db, "9993006")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Keep me")
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json=body,
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"] == ["body", *body]
+
+    @pytest.mark.asyncio
+    async def test_update_task_still_clears_a_nullable_field(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, "9993007")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Due", due_date=date(2026, 1, 2))
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"due_date": None, "notes": None},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["due_date"] is None
 
     @pytest.mark.asyncio
     async def test_update_task_not_found(
