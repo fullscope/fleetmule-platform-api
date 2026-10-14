@@ -117,7 +117,7 @@ from src.services.esign_storage_keys import (
 )
 from src.settings import get_settings
 from src.utils.address import build_client_full_address
-from src.utils.filenames import sanitize_filename
+from src.utils.filenames import content_disposition_filename, sanitize_filename
 
 if TYPE_CHECKING:
     from fleetmule_core.services.docs.documents import (
@@ -3007,7 +3007,9 @@ async def get_esign_document(
         download_url = s3_service.get_presigned_download_url(
             object_name=template_key,
             expiration=3600,
-            filename=f"{template.name}.pdf",
+            filename=content_disposition_filename(
+                f"{template.name}.pdf", fallback=f"template-{template.id}.pdf"
+            ),
         )
         # Inline preview URL (no Content-Disposition: attachment)
         preview_url = s3_service.get_presigned_download_url(

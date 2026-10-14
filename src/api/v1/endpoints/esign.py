@@ -122,6 +122,7 @@ from src.services.esign_storage_keys import (
 )
 from src.settings import settings
 from src.utils.filenames import (
+    content_disposition_filename,
     detect_content_type,
     sanitize_filename,
     sanitize_s3_segment,
@@ -434,7 +435,9 @@ def _mutate_template_pdf_sync(
         url = s3_service.get_presigned_download_url(
             object_name=new_s3_key,
             expiration=3600,
-            filename=original_name,
+            filename=content_disposition_filename(
+                original_name, fallback="template.pdf"
+            ),
             disposition="inline",
             content_type="application/pdf",
         )
@@ -721,7 +724,9 @@ async def download_global_template(
     url = s3_service.get_presigned_download_url(
         object_name=template.s3_key,
         expiration=3600,
-        filename=f"{template.name}.pdf",
+        filename=content_disposition_filename(
+            f"{template.name}.pdf", fallback=f"template-{template.id}.pdf"
+        ),
     )
 
     if not url:
@@ -1632,7 +1637,9 @@ async def download_template(
     url = s3_service.get_presigned_download_url(
         object_name=safe_key,
         expiration=3600,
-        filename=f"{template.name}.pdf",
+        filename=content_disposition_filename(
+            f"{template.name}.pdf", fallback=f"template-{template.id}.pdf"
+        ),
     )
 
     if not url:
@@ -3308,7 +3315,11 @@ async def download_agreement(
     url = s3_service.get_presigned_download_url(
         object_name=artifact.s3_key,
         expiration=3600,
-        filename=artifact.filename or f"agreement-{agreement.uuid}.pdf",
+        # Sanitized here, not where the artifact is written, so agreements
+        # completed before this fix download too.
+        filename=content_disposition_filename(
+            artifact.filename or "", fallback=f"agreement-{agreement.uuid}.pdf"
+        ),
     )
 
     if not url:

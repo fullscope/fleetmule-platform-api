@@ -56,6 +56,7 @@ from src.schemas.pev import (
     PevTimelineEventRead,
     PevUpdateRequest,
 )
+from src.utils.filenames import content_disposition_filename
 
 logger = structlog.get_logger(__name__)
 
@@ -1119,7 +1120,9 @@ async def download_pev_pdf(
     url = s3_service.get_presigned_download_url(
         object_name=artifact.s3_key,
         expiration=3600,
-        filename=artifact.filename or f"pev-{pev_req.id}.pdf",
+        filename=content_disposition_filename(
+            artifact.filename or "", fallback=f"pev-{pev_req.id}.pdf"
+        ),
     )
 
     if not url:
