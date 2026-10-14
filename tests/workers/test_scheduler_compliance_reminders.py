@@ -145,7 +145,8 @@ class TestTheSchedulerRunsComplianceReminders:
 
         await _poll(db)
 
-        await db.refresh(task)
+        # The poll detaches the rows it read, so read the row again.
+        task = await db.get(ScheduledTask, task.id)
         assert task.status == ScheduledTaskStatus.active, (
             "the reminder was retired after one send"
         )

@@ -36,7 +36,10 @@ def _make_db_ctx(db):
 
     Mirrors the pattern used in test_notification_dispatch.py so that
     ``get_async_db`` can be replaced with a test-controlled session.
+    ``expunge()`` is synchronous on the real session, so it is made a plain
+    mock here rather than left to return an un-awaited coroutine.
     """
+    db.expunge = MagicMock()
 
     @asynccontextmanager
     async def _ctx():
@@ -504,9 +507,10 @@ class TestPollDueTasksAsync:
     async def test_dispatch_error_on_one_task_does_not_stop_loop(self):
         """An exception dispatching task_1 must not prevent task_2 from being dispatched.
 
-        Strategy: make db.refresh raise on the first call so the first task's
+        Strategy: make the first task's next-run computation raise so its
         processing fails inside the try/except block, then verify that task_2
-        is still dispatched.
+        is still dispatched. ``test_scheduler_real_session.py`` covers the same
+        on a real session, where the rollback that follows expires instances.
         """
         from src.workers.tasks.scheduler import _poll_due_tasks_async
 
@@ -524,15 +528,10 @@ class TestPollDueTasksAsync:
         mock_db.exec = AsyncMock(return_value=mock_result)
         _make_savepoint(mock_db)
 
-        refresh_call_count = 0
-
-        async def _refresh(obj):
-            nonlocal refresh_call_count
-            refresh_call_count += 1
-            if refresh_call_count == 1:
-                raise RuntimeError("DB refresh failed for task 1")
-
-        mock_db.refresh = AsyncMock(side_effect=_refresh)
+        def _next_run(task):
+            if task is task1:
+                raise RuntimeError("next run failed for task 1")
+            return datetime.now(UTC) + timedelta(hours=1)
 
         # ScheduledTaskRun constructor: first call returns run1, second returns run2
         run_cls = MagicMock(side_effect=[run1, run2])
@@ -561,7 +560,7 @@ class TestPollDueTasksAsync:
             ),
             patch(
                 "src.workers.tasks.scheduler._calculate_next_run",
-                return_value=datetime.now(UTC) + timedelta(hours=1),
+                side_effect=_next_run,
             ),
         ):
             # Must NOT raise even though task1 processing fails

@@ -149,8 +149,9 @@ class TestARunThatCouldNotBeQueued:
 
         await _poll_refusing(db, {recurring.id, one_time.id})
 
-        await db.refresh(recurring)
-        await db.refresh(one_time)
+        # The poll detaches the rows it read, so read them again.
+        recurring = await db.get(ScheduledTask, recurring.id)
+        one_time = await db.get(ScheduledTask, one_time.id)
         assert _utc(recurring.next_run_at) > before
         assert one_time.status == ScheduledTaskStatus.completed
         for task in (recurring, one_time):

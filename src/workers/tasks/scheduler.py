@@ -152,11 +152,21 @@ async def _poll_due_tasks_async():
             held=len(due_tasks) - len(runnable),
         )
 
+        # Detached, so the rollback that follows a failed task cannot expire
+        # them. ``rollback()`` expires every instance in the session, and
+        # reading an expired attribute in async code raises ``MissingGreenlet``
+        # — from inside the ``except`` below, out of the loop, and every task
+        # after the failed one went undispatched. ``db.add(task)`` attaches
+        # each again only for its own commit.
+        for task in due_tasks:
+            db.expunge(task)
+
         for task in runnable:
+            task_id = task.id
             try:
                 # Create run record
                 run = ScheduledTaskRun(
-                    scheduled_task_id=task.id,
+                    scheduled_task_id=task_id,
                     client_id=task.client_id,
                     status=RunStatus.pending,
                     triggered_by=TriggeredBy.scheduler,
@@ -166,8 +176,9 @@ async def _poll_due_tasks_async():
                 # Update next_run_at atomically with the run record so that a
                 # crash between the two writes cannot leave next_run_at in the
                 # past and trigger a duplicate run on the next poll.
-                task.next_run_at = _calculate_next_run(task)
-                if task.next_run_at is None:
+                next_run_at = _calculate_next_run(task)
+                task.next_run_at = next_run_at
+                if next_run_at is None:
                     # Schedule is spent — a one-time automation that has now
                     # fired. Retire it so the poller stops reconsidering it
                     # (a NULL next_run_at already falls out of the WHERE
@@ -176,7 +187,8 @@ async def _poll_due_tasks_async():
                 db.add(task)
 
                 await db.commit()
-                await db.refresh(run)
+                run_id = run.id
+                db.expunge(task)
             except Exception:
                 # Roll back before carrying on, or this task's failure becomes
                 # every later task's. A failed ``commit()`` leaves the session
@@ -188,7 +200,7 @@ async def _poll_due_tasks_async():
                 await db.rollback()
                 logger.error(
                     "scheduler_dispatch_error",
-                    task_id=task.id,
+                    task_id=task_id,
                     exc_info=True,
                 )
                 continue
@@ -198,11 +210,11 @@ async def _poll_due_tasks_async():
                 if task.task_type == ScheduledTaskType.cron_agent:
                     from src.workers.tasks.agent_runner import execute_cron_agent
 
-                    execute_cron_agent.delay(task.id, run.id)
+                    execute_cron_agent.delay(task_id, run_id)
                 else:
                     from src.workers.tasks.automation_runner import execute_automation
 
-                    execute_automation.delay(task.id, run.id)
+                    execute_automation.delay(task_id, run_id)
             except Exception:
                 # The run is committed and its schedule moved on, and nothing
                 # executes a run whose message never reached the broker —
@@ -213,26 +225,27 @@ async def _poll_due_tasks_async():
                 # automation stays completed, and a person can trigger it again.
                 logger.error(
                     "scheduler_dispatch_error",
-                    task_id=task.id,
-                    run_id=run.id,
+                    task_id=task_id,
+                    run_id=run_id,
                     exc_info=True,
                 )
                 try:
                     await close_unqueued_run(db, run)
                 except Exception:
+                    await db.rollback()
                     logger.error(
                         "scheduler_unqueued_run_not_closed",
-                        task_id=task.id,
-                        run_id=run.id,
+                        task_id=task_id,
+                        run_id=run_id,
                         exc_info=True,
                     )
                 continue
 
             logger.info(
                 "scheduler_dispatched_task",
-                task_id=task.id,
-                run_id=run.id,
+                task_id=task_id,
+                run_id=run_id,
                 task_type=str(task.task_type),
                 schedule_type=str(task.schedule_type),
-                next_run_at=task.next_run_at,
+                next_run_at=next_run_at,
             )
