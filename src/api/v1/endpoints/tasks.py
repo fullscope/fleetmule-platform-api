@@ -1,5 +1,6 @@
 import re
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -239,9 +240,27 @@ async def _enrich_task_read(db: AsyncSessionDep, task: Task) -> None:
     await _inject_linked_entity_labels(db, task.client_id, [task])
 
 
+@dataclass(frozen=True)
+class _ReplyApply:
+    """An email-reply follow-up task's completion, still to be applied to what it
+    verifies. Plain values, read while the task was loaded, so applying it never
+    reads an ORM instance a rollback may have expired."""
+
+    task_id: int
+    linked_entity_type: str | None
+    linked_entity_id: int
+
+
+@dataclass(frozen=True)
+class _Completed:
+    """What completing a task leaves its caller to do once it has committed."""
+
+    reply: _ReplyApply | None
+
+
 async def _apply_reply_task_completion(
-    db: AsyncSessionDep, task: Task, actor_id: int | None
-) -> None:
+    db: AsyncSessionDep, reply: _ReplyApply | None, actor_id: int | None
+) -> bool:
     """Apply an inbound-email follow-up task's completion to what it verifies.
 
     Both PEV employer replies and insurance-agent replies spawn a task linked
@@ -253,56 +272,66 @@ async def _apply_reply_task_completion(
     * ``insurance_notification`` — the reply's verdict is recorded as the
       candidate's insurance response (a no-op when Molly's read was unclear).
 
-    Best-effort — never aborts the task mutation.
+    Run only after the completion is committed: the core helpers commit, so
+    run earlier they would commit the caller's transaction partway through, and
+    a failure would roll the completion back with them.
+
+    Best-effort. A failure is logged and the session rolled back so it stays
+    usable; returns True then, because the rollback expired every loaded
+    instance and the caller must reload what it reads next.
     """
-    if not task.linked_entity_id:
-        return
+    if reply is None:
+        return False
     try:
-        if task.linked_entity_type == "pev_request":
+        if reply.linked_entity_type == "pev_request":
             from fleetmule_core.services.pev_service import pev_service
 
             await pev_service.complete_via_email_reply(
-                db, pev_request_id=task.linked_entity_id, actor_id=actor_id
+                db, pev_request_id=reply.linked_entity_id, actor_id=actor_id
             )
-        elif task.linked_entity_type == "insurance_notification":
+        elif reply.linked_entity_type == "insurance_notification":
             from fleetmule_core.services import insurance_notification_service
 
             await insurance_notification_service.record_response_from_reply(
                 db,
-                insurance_notification_id=task.linked_entity_id,
+                insurance_notification_id=reply.linked_entity_id,
                 actor_id=actor_id,
             )
     except Exception:
         logger.exception(
             "reply_task_completion_apply_failed",
-            task_id=task.id,
-            linked_entity_type=task.linked_entity_type,
-            linked_entity_id=task.linked_entity_id,
+            task_id=reply.task_id,
+            linked_entity_type=reply.linked_entity_type,
+            linked_entity_id=reply.linked_entity_id,
         )
+        await db.rollback()
+        return True
+    return False
 
 
 async def _complete_task(
     db: AsyncSessionDep,
     task: Task,
     current_user: CurrentUser,
-) -> bool:
+) -> _Completed | None:
     """Move *task* to done with everything completing a task does.
 
     The one way a task becomes done — PUT ``status=done``, ``/complete``, the
     bulk status action and the last subtask being ticked all come here — so
     their side effects cannot drift apart: completion stamp, open subtasks
-    ticked, an email-reply task applied to what it verifies, the team told.
+    ticked, the team told, and an email-reply task applied to what it verifies.
 
-    Returns False and changes nothing when the task is already done, read
+    Returns None and changes nothing when the task is already done, read
     under a row lock so two requests racing to complete it (a double click)
     cannot both pass. A repeat must not move ``completed_at`` or notify the
-    team a second time. The caller writes its own audit entry and commits.
+    team a second time. The caller writes its own audit entry and commits,
+    then passes the result's ``reply`` to ``_apply_reply_task_completion``.
     """
     locked = await db.exec(
         select(Task.status).where(Task.id == task.id).with_for_update()
     )
     if locked.one() == TaskStatus.done:
-        return False
+        return None
 
     now = datetime.now(UTC)
     task.status = TaskStatus.done
@@ -324,8 +353,6 @@ async def _complete_task(
     db.add(task)
     await db.flush()
 
-    await _apply_reply_task_completion(db, task, current_user.id)
-
     # Wrapped: notification is a side effect and must not abort the completion.
     try:
         completer_name = (
@@ -341,7 +368,12 @@ async def _complete_task(
         )
     except Exception:
         logger.exception("task_completed_notification_failed", task_id=task.id)
-    return True
+    reply = (
+        _ReplyApply(task.id, task.linked_entity_type, task.linked_entity_id)
+        if task.linked_entity_id
+        else None
+    )
+    return _Completed(reply=reply)
 
 
 def _visible_to(user_id: int, dialect_name: str) -> Any:
@@ -805,8 +837,10 @@ async def update_task(
         task.completed_at = None
         task.completed_by = None
 
-    if completing:
-        await _complete_task(db, task, current_user)
+    completed = await _complete_task(db, task, current_user) if completing else None
+    if completing and completed is None:
+        # Another request completed it first; this one made no transition.
+        changes.pop("status", None)
 
     await task.save(db)
 
@@ -847,6 +881,11 @@ async def update_task(
 
     if changes:
         await db.commit()
+
+    if completed and await _apply_reply_task_completion(
+        db, completed.reply, current_user.id
+    ):
+        await db.refresh(task)
 
     await _enrich_task_read(db, task)
     return task
@@ -942,7 +981,8 @@ async def complete_task(
     with no new completion stamp, audit entry or notification.
     """
     try:
-        if await _complete_task(db, task, current_user):
+        completed = await _complete_task(db, task, current_user)
+        if completed:
             await task.save(db)
             await audit_service.record(
                 db,
@@ -953,6 +993,8 @@ async def complete_task(
                 client_id=task.client_id,
             )
             await db.commit()
+            if await _apply_reply_task_completion(db, completed.reply, current_user.id):
+                await db.refresh(task)
 
         await _enrich_task_read(db, task)
         return task
@@ -1016,6 +1058,7 @@ async def bulk_update_task_status(
 
     updated_ids: list[int] = []
     skipped_ids: list[int] = []
+    replies: list[_ReplyApply] = []
 
     for task_id in task_ids:
         task = tasks_by_id.get(task_id)
@@ -1029,10 +1072,13 @@ async def bulk_update_task_status(
 
         old_status = task.status
         if body.status == TaskStatus.done:
-            if not await _complete_task(db, task, current_user):
+            completed = await _complete_task(db, task, current_user)
+            if completed is None:
                 # Completed by someone else since it was read.
                 updated_ids.append(task_id)
                 continue
+            if completed.reply is not None:
+                replies.append(completed.reply)
         else:
             task.status = body.status
             task.completed_at = None
@@ -1058,7 +1104,12 @@ async def bulk_update_task_status(
         )
         updated_ids.append(task_id)
 
+    # One commit for the batch, then the email replies behind any reply tasks
+    # it completed: those helpers commit, so run inside the loop they would
+    # split the batch and release its row locks.
     await db.commit()
+    for reply in replies:
+        await _apply_reply_task_completion(db, reply, current_user.id)
 
     return TaskBulkStatusResponse(updated_ids=updated_ids, skipped_ids=skipped_ids)
 
@@ -1430,21 +1481,23 @@ async def _check_auto_close_parent(
     if not subtasks:
         return
     all_done = all(s.is_completed for s in subtasks)
-    if (
-        all_done
-        and task.status != TaskStatus.done
-        and await _complete_task(db, task, current_user)
-    ):
-        await task.save(db)
-        await audit_service.record(
-            db,
-            actor=current_user,
-            action="task.auto_completed",
-            target_type="task",
-            target_id=task.id,
-            client_id=task.client_id,
-            metadata={"reason": "all_subtasks_completed"},
-        )
+    if not all_done or task.status == TaskStatus.done:
+        return
+    completed = await _complete_task(db, task, current_user)
+    if completed is None:
+        return
+    await task.save(db)
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="task.auto_completed",
+        target_type="task",
+        target_id=task.id,
+        client_id=task.client_id,
+        metadata={"reason": "all_subtasks_completed"},
+    )
+    if await _apply_reply_task_completion(db, completed.reply, current_user.id):
+        await db.refresh(task)
 
 
 async def _notify_subtask_assignee(
