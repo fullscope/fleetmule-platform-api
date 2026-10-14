@@ -106,9 +106,10 @@ _AGENT_PROMPT_DESCRIPTION = (
 
 _CONFIG_DESCRIPTION = (
     "Per-task-type configuration object. Only consumed by "
-    "inactive_candidate_followup ({'inactive_hours': int, "
-    "'archive_after_hours': int}, defaults 24/72) and weekly_kpi_report "
-    "({'days': int}, default 7). Unused for cron_agent (use agent_prompt "
+    "inactive_candidate_followup ({'inactive_hours': int 1-8760, "
+    "'archive_after_hours': int 24-8760}, defaults 24/72) and "
+    "weekly_kpi_report ({'days': int 1-365}, default 7); a value outside its "
+    "range is refused with a 422. Unused for cron_agent (use agent_prompt "
     "instead) and for compliance_scan, fmcsa_auto_sync, "
     "document_ai_backfill. Call list_task_types for the authoritative "
     "config_schema per type."

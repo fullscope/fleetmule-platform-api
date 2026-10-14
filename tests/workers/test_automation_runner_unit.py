@@ -1917,6 +1917,50 @@ class TestInactiveCandidateFollowup:
         assert len(archive_activities) == 1
         assert archive_activities[0].metadata_["reason"].startswith("Auto-archived")
 
+    async def test_a_stored_zero_archive_threshold_runs_with_the_default(self):
+        """A row written before the routes checked config: archive_after_hours
+        0 archived every candidate past the inactive threshold. It now runs at
+        the default, so one 30 hours quiet is flagged, not archived."""
+        mock_task = _make_task(
+            client_id=10, config={"inactive_hours": 24, "archive_after_hours": 0}
+        )
+        mock_db = AsyncMock()
+        now = datetime.now(UTC)
+        candidate = _make_early_candidate(
+            3,
+            first_name="Quiet",
+            last_name="Lead",
+            created_at=now - timedelta(hours=30),
+        )
+        mock_db.exec = AsyncMock(side_effect=_followup_exec_results([candidate]))
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        from src.workers.tasks.automation_runner import (
+            _handle_inactive_candidate_followup,
+        )
+
+        result = await _handle_inactive_candidate_followup(mock_db, mock_task, None)
+
+        assert result["output_data"]["archived"] == []
+        assert [c["driver_id"] for c in result["output_data"]["inactive"]] == [3]
+        assert "Auto-archive threshold: 72h" in result["output_text"]
+
+    async def test_a_stored_text_threshold_does_not_fail_the_run(self):
+        mock_task = _make_task(client_id=10, config={"inactive_hours": "24"})
+        mock_db = AsyncMock()
+        empty_result = MagicMock()
+        empty_result.all.return_value = []
+        mock_db.exec = AsyncMock(return_value=empty_result)
+
+        from src.workers.tasks.automation_runner import (
+            _handle_inactive_candidate_followup,
+        )
+
+        result = await _handle_inactive_candidate_followup(mock_db, mock_task, None)
+
+        assert "No early-pipeline candidates" in result["output_text"]
+
     async def test_recent_candidate_activity_prevents_archive(self):
         """ENG-620 regression: a lead who just completed their application has a
         fresh CandidateActivity row but no carrier-feed Activity row (advance_stage

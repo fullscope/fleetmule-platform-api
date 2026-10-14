@@ -35,6 +35,11 @@ from src.services.schedule_service import (
     compute_next_run,
     validate_schedule,
 )
+from src.services.scheduled_task_config import (
+    ConfigValidationError,
+    config_schema,
+    validate_config,
+)
 from src.workers.run_failure import close_unqueued_run
 
 router = APIRouter()
@@ -140,16 +145,13 @@ TASK_TYPES = [
         "type": "inactive_candidate_followup",
         "name": "Inactive Candidate Follow-up",
         "description": "Track and follow up on candidates with no recent activity",
-        "config_schema": {
-            "inactive_hours": {"type": "integer", "default": 24},
-            "archive_after_hours": {"type": "integer", "default": 72},
-        },
+        "config_schema": config_schema("inactive_candidate_followup"),
     },
     {
         "type": "weekly_kpi_report",
         "name": "Weekly KPI Report",
         "description": "Generate hiring and operations KPI summary",
-        "config_schema": {"days": {"type": "integer", "default": 7}},
+        "config_schema": config_schema("weekly_kpi_report"),
     },
     {
         "type": "cron_agent",
@@ -218,6 +220,17 @@ def _validate_schedule_or_422(task: ScheduledTask) -> None:
                 "instead."
             ),
         )
+
+
+def _validate_config_or_422(task_type, config) -> None:
+    """Refuse a ``config`` the task type's handler cannot run, as a 422."""
+    try:
+        validate_config(task_type, config)
+    except ConfigValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 
 
 @router.get(
@@ -433,6 +446,8 @@ async def create_scheduled_task(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Maximum of 3 cron_agent tasks allowed per client",
             )
+
+    _validate_config_or_422(data.get("task_type"), data.get("config"))
 
     task = ScheduledTask(
         client_id=client.id,
@@ -654,6 +669,10 @@ async def update_scheduled_task(
             )
 
     update_data = task_in.model_dump(exclude_unset=True)
+    # Only when sent: a stored config predating the check must not block an
+    # edit that leaves it alone.
+    if "config" in update_data:
+        _validate_config_or_422(task.task_type, update_data["config"])
     for field, value in update_data.items():
         setattr(task, field, value)
 

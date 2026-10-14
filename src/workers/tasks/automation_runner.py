@@ -746,6 +746,9 @@ async def _compliance_scan_report(db, task, run):
     }
 
 
+_INACTIVE_FOLLOWUP = "inactive_candidate_followup"
+
+
 async def _handle_inactive_candidate_followup(db, task, _run):
     """Find candidates with no recent activity and optionally auto-archive stale ones.
 
@@ -768,9 +771,10 @@ async def _handle_inactive_candidate_followup(db, task, _run):
     from fleetmule_core.services import driver_archive
     from sqlmodel import func, select
 
-    config = task.config or {}
-    inactive_hours = config.get("inactive_hours", 24)
-    archive_after_hours = config.get("archive_after_hours", 72)
+    from src.services.scheduled_task_config import config_int
+
+    inactive_hours = config_int(task, _INACTIVE_FOLLOWUP, "inactive_hours")
+    archive_after_hours = config_int(task, _INACTIVE_FOLLOWUP, "archive_after_hours")
 
     now = datetime.now(UTC)
     inactive_cutoff = now - timedelta(hours=inactive_hours)
@@ -946,8 +950,9 @@ async def _handle_weekly_kpi_report(db, task, _run):
     from fleetmule_core.models.driver_application import DriverApplication
     from sqlmodel import func, select
 
-    config = task.config or {}
-    days = config.get("days", 7)
+    from src.services.scheduled_task_config import config_int
+
+    days = config_int(task, "weekly_kpi_report", "days")
 
     now = datetime.now(UTC)
     period_start = now - timedelta(days=days)

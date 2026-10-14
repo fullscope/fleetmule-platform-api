@@ -202,3 +202,143 @@ class TestDeliveryChannels:
         assert rename.status_code == 200, rename.text
         assert fix.status_code == 200, fix.text
         assert fix.json()["delivery_channels"] == ["in_app"]
+
+
+_FOLLOWUP = {
+    "name": "Follow-ups",
+    "task_type": "inactive_candidate_followup",
+    "interval_minutes": 1440,
+}
+
+
+class TestConfig:
+    """The numeric config keys a handler turns into time windows."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "key"),
+        [
+            # At zero the first run archived the whole early pipeline.
+            (
+                {**_FOLLOWUP, "config": {"archive_after_hours": 0}},
+                "archive_after_hours",
+            ),
+            ({**_FOLLOWUP, "config": {"inactive_hours": -1}}, "inactive_hours"),
+            ({**_FOLLOWUP, "config": {"inactive_hours": "24"}}, "inactive_hours"),
+            ({**_FOLLOWUP, "config": {"inactive_hours": None}}, "inactive_hours"),
+            ({**_FOLLOWUP, "config": {"inactive_hours": True}}, "inactive_hours"),
+            ({**_FOLLOWUP, "config": {"inactive_hours": 1.5}}, "inactive_hours"),
+            ({**_CREATE, "config": {"days": 0}}, "days"),
+            ({**_CREATE, "config": {"days": 10**9}}, "days"),
+        ],
+    )
+    async def test_create_refuses_a_value_the_handler_cannot_run(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        body: dict,
+        key: str,
+    ):
+        carrier = await _carrier(db, admin_user)
+
+        response = await client.post(
+            _url(carrier), headers=_auth(admin_token), json=body
+        )
+
+        assert response.status_code == 422
+        assert f"config.{key}" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_create_accepts_values_in_range_and_keys_nobody_reads(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+        config = {"inactive_hours": 1, "archive_after_hours": 24, "note": "x"}
+
+        response = await client.post(
+            _url(carrier),
+            headers=_auth(admin_token),
+            json={**_FOLLOWUP, "config": config},
+        )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["config"] == config
+
+    @pytest.mark.asyncio
+    async def test_a_type_with_no_numeric_config_is_left_alone(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+
+        response = await client.post(
+            _url(carrier),
+            headers=_auth(admin_token),
+            json={
+                "name": "Scan",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+                "config": {"days": 0},
+            },
+        )
+
+        assert response.status_code == 201, response.text
+
+    @pytest.mark.asyncio
+    async def test_update_refuses_an_out_of_range_value(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+        task = await _stored(
+            db, carrier, task_type=ScheduledTaskType.inactive_candidate_followup
+        )
+
+        response = await client.patch(
+            _url(carrier, task.id),
+            headers=_auth(admin_token),
+            json={"config": {"archive_after_hours": 0}},
+        )
+
+        assert response.status_code == 422
+        assert "config.archive_after_hours" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_a_stored_bad_config_does_not_block_other_edits(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+        task = await _stored(
+            db,
+            carrier,
+            task_type=ScheduledTaskType.inactive_candidate_followup,
+            config={"archive_after_hours": 0},
+        )
+
+        response = await client.patch(
+            _url(carrier, task.id),
+            headers=_auth(admin_token),
+            json={"name": "Renamed"},
+        )
+
+        assert response.status_code == 200, response.text
+
+    @pytest.mark.asyncio
+    async def test_task_types_publishes_the_ranges_the_routes_enforce(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/task-types",
+            headers=_auth(admin_token),
+        )
+
+        schemas = {t["type"]: t["config_schema"] for t in response.json()}
+        assert schemas["inactive_candidate_followup"]["archive_after_hours"] == {
+            "type": "integer",
+            "default": 72,
+            "minimum": 24,
+            "maximum": 8760,
+        }
+        assert schemas["weekly_kpi_report"]["days"]["minimum"] == 1
