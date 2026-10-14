@@ -589,6 +589,25 @@ async def _compliance_scan_system(db, task):
         await db.rollback()
         logger.exception("compliance_scan_sweeps_failed", client_id=task.client_id)
 
+    # Tasks falling due tomorrow: the same kind of question, so the same ride.
+    # Its own guard and commit, so a failure in it or in the sweeps above
+    # leaves the other's work standing. Resolved by getattr because
+    # fleetmule-core releases it after the pin this ships against; until then
+    # it is skipped.
+    tasks_due_soon = 0
+    try:
+        from fleetmule_core.services import readiness_sweeps
+
+        sweep = getattr(readiness_sweeps, "notify_tasks_due_soon", None)
+        if sweep is not None:
+            tasks_due_soon = await sweep(db, task.client_id)
+            await db.commit()
+    except Exception:
+        await db.rollback()
+        logger.exception(
+            "compliance_scan_tasks_due_soon_failed", client_id=task.client_id
+        )
+
     return {
         "output_text": (
             f"Compliance scan complete. "
@@ -601,6 +620,7 @@ async def _compliance_scan_system(db, task):
             **scan_result,
             "stalled_candidates": stalled,
             "expiring_documents": expiring,
+            "tasks_due_soon": tasks_due_soon,
         },
     }
 

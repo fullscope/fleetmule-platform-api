@@ -1323,6 +1323,20 @@ class TestHandlerDispatch:
 # ---------------------------------------------------------------------------
 
 
+_SCAN = {"generated": 1, "updated": 0, "auto_resolved": 0, "total_active": 1}
+
+
+def _savepoint_db() -> AsyncMock:
+    """An AsyncMock session whose ``begin_nested()`` is an async context
+    manager, as the compliance scan runs each sweep in a savepoint."""
+    db = AsyncMock()
+    savepoint = MagicMock()
+    savepoint.__aenter__ = AsyncMock(return_value=None)
+    savepoint.__aexit__ = AsyncMock(return_value=False)
+    db.begin_nested = MagicMock(return_value=savepoint)
+    return db
+
+
 class TestComplianceScanHandler:
     async def test_system_task_calls_generate_client_alerts(self):
         """For is_system=True, _compliance_scan_system is called."""
@@ -1355,7 +1369,60 @@ class TestComplianceScanHandler:
             **scan_result,
             "stalled_candidates": 0,
             "expiring_documents": 0,
+            "tasks_due_soon": 0,
         }
+
+    async def test_system_task_runs_the_task_due_soon_sweep(self):
+        """task_due_soon has no producer but this sweep, so the scan must run it."""
+        mock_task = _make_task(is_system=True, client_id=7)
+        mock_db = _savepoint_db()
+        sweep = AsyncMock(return_value=2)
+
+        with (
+            patch(
+                "fleetmule_core.services.compliance_service.generate_client_alerts",
+                new_callable=AsyncMock,
+                return_value=_SCAN,
+            ),
+            # ``create``: the pinned fleetmule-core may predate the sweep.
+            patch(
+                "fleetmule_core.services.readiness_sweeps.notify_tasks_due_soon",
+                sweep,
+                create=True,
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _handle_compliance_scan
+
+            result = await _handle_compliance_scan(mock_db, mock_task, None)
+
+        sweep.assert_awaited_once_with(mock_db, 7)
+        assert result["output_data"]["tasks_due_soon"] == 2
+
+    async def test_a_failing_task_due_soon_sweep_does_not_fail_the_scan(self):
+        mock_task = _make_task(is_system=True, client_id=7)
+        mock_db = _savepoint_db()
+
+        with (
+            patch(
+                "fleetmule_core.services.compliance_service.generate_client_alerts",
+                new_callable=AsyncMock,
+                return_value=_SCAN,
+            ),
+            patch(
+                "fleetmule_core.services.readiness_sweeps.notify_tasks_due_soon",
+                AsyncMock(side_effect=RuntimeError("boom")),
+                create=True,
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _handle_compliance_scan
+
+            result = await _handle_compliance_scan(mock_db, mock_task, None)
+
+        assert result["output_data"]["generated"] == 1
+        assert result["output_data"]["tasks_due_soon"] == 0
+        # The scan's alerts were committed before any sweep ran; the failure
+        # unwinds only its own savepoint.
+        mock_db.commit.assert_awaited()
 
     async def test_custom_task_calls_compliance_scan_report(self):
         """For is_system=False, _compliance_scan_report is called (reads existing alerts)."""
