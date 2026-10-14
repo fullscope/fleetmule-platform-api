@@ -1,10 +1,8 @@
 """Integration tests for the FMCSA research endpoints.
 
-Covers all 5 routes under /api/v1/research/:
-- GET /carrier        (lookup by DOT or MC)
+Covers all 3 routes under /api/v1/research/:
+- GET /carrier        (lookup by DOT or MC; 404 when the registry has no match)
 - GET /carriers/name/{name}  (search by name)
-- GET /carrier/{dot}/inspections  (stub — returns [])
-- GET /carrier/{dot}/crashes      (stub — returns [])
 - GET /carrier/{dot}/basics       (BASIC scores)
 
 Auth and permission rules:
@@ -227,6 +225,77 @@ class TestResearchCarrierLookup:
         assert response.status_code == 200
         assert response.json()["dot_number"] == "1234567"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("params", "method"),
+        [
+            ({"dot": "99999999"}, "get_carrier_by_dot"),
+            ({"mc": "999999"}, "get_carrier_by_mc"),
+        ],
+    )
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
+    async def test_lookup_of_unknown_number_returns_404(
+        self, mock_fmcsa_factory, client: AsyncClient, admin_token: str, params, method
+    ):
+        """An unknown number is a 404, not an empty carrier.
+
+        QCMobile answers it with 200 and no content; the dossier below is what
+        core builds from that.
+        """
+        from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
+
+        empty = get_fmcsa_service()._parse_dossier(
+            None, dot_number=params.get("dot"), mc_number=params.get("mc")
+        )
+        mock_instance = MagicMock()
+        mock_instance.web_key = "configured"
+        setattr(mock_instance, method, AsyncMock(return_value=empty))
+        mock_fmcsa_factory.return_value = mock_instance
+
+        response = await client.get(
+            "/api/v1/research/carrier",
+            params=params,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == (
+            "No carrier with that number in the FMCSA registry"
+        )
+        getattr(mock_instance, method).assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
+    async def test_lookup_without_a_web_key_returns_503(
+        self, mock_fmcsa_factory, client: AsyncClient, admin_token: str
+    ):
+        """Unconfigured, every lookup is empty; say so rather than "not found"."""
+        mock_instance = MagicMock()
+        mock_instance.web_key = ""
+        mock_instance.get_carrier_by_dot = AsyncMock(return_value=_CARRIER_DOSSIER)
+        mock_fmcsa_factory.return_value = mock_instance
+
+        response = await client.get(
+            "/api/v1/research/carrier",
+            params={"dot": "1234567"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 503
+        mock_instance.get_carrier_by_dot.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_stub_inspection_and_crash_routes_are_gone(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """They answered [] for every carrier, which read as a clean record."""
+        for path in ("inspections", "crashes"):
+            response = await client.get(
+                f"/api/v1/research/carrier/1234567/{path}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert response.status_code == 404, path
+
 
 # ---------------------------------------------------------------------------
 # TestResearchCarriersByName
@@ -314,94 +383,6 @@ class TestResearchCarriersByName:
 
         assert response.status_code == 200
         assert isinstance(response.json(), list)
-
-
-# ---------------------------------------------------------------------------
-# TestResearchInspections
-# ---------------------------------------------------------------------------
-
-
-class TestResearchInspections:
-    """Tests for GET /api/v1/research/carrier/{dot}/inspections."""
-
-    @pytest.mark.asyncio
-    async def test_inspections_returns_empty_list(
-        self, client: AsyncClient, admin_token: str
-    ):
-        """Inspections endpoint returns an empty list (stub)."""
-        response = await client.get(
-            "/api/v1/research/carrier/1234567/inspections",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-
-        assert response.status_code == 200
-        assert response.json() == []
-
-    @pytest.mark.asyncio
-    async def test_inspections_unauthenticated_returns_401(self, client: AsyncClient):
-        """Request without auth token returns 401."""
-        response = await client.get(
-            "/api/v1/research/carrier/1234567/inspections",
-        )
-
-        assert response.status_code == 401
-
-    @pytest.mark.asyncio
-    async def test_inspections_unpermissioned_returns_200(
-        self, client: AsyncClient, unpermissioned_token: str
-    ):
-        """Any authenticated user (no system.audit.view needed) gets 200."""
-        response = await client.get(
-            "/api/v1/research/carrier/1234567/inspections",
-            headers={"Authorization": f"Bearer {unpermissioned_token}"},
-        )
-
-        assert response.status_code == 200
-        assert response.json() == []
-
-
-# ---------------------------------------------------------------------------
-# TestResearchCrashes
-# ---------------------------------------------------------------------------
-
-
-class TestResearchCrashes:
-    """Tests for GET /api/v1/research/carrier/{dot}/crashes."""
-
-    @pytest.mark.asyncio
-    async def test_crashes_returns_empty_list(
-        self, client: AsyncClient, admin_token: str
-    ):
-        """Crashes endpoint returns an empty list (stub)."""
-        response = await client.get(
-            "/api/v1/research/carrier/1234567/crashes",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-
-        assert response.status_code == 200
-        assert response.json() == []
-
-    @pytest.mark.asyncio
-    async def test_crashes_unauthenticated_returns_401(self, client: AsyncClient):
-        """Request without auth token returns 401."""
-        response = await client.get(
-            "/api/v1/research/carrier/1234567/crashes",
-        )
-
-        assert response.status_code == 401
-
-    @pytest.mark.asyncio
-    async def test_crashes_unpermissioned_returns_200(
-        self, client: AsyncClient, unpermissioned_token: str
-    ):
-        """Any authenticated user (no system.audit.view needed) gets 200."""
-        response = await client.get(
-            "/api/v1/research/carrier/1234567/crashes",
-            headers={"Authorization": f"Bearer {unpermissioned_token}"},
-        )
-
-        assert response.status_code == 200
-        assert response.json() == []
 
 
 # ---------------------------------------------------------------------------
