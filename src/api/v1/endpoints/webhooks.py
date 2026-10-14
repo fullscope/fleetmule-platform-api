@@ -640,6 +640,38 @@ def _drug_profile_status_implies_scheduled(raw: str) -> bool:
     return any(hint in text for hint in _DRUG_SCHEDULED_STATUS_HINTS)
 
 
+# Lifecycle-text keys seen across AccuSource profile/order payloads (same
+# family ``AccuSourceClient.normalize_mvr_status`` reads).
+_ACCUSOURCE_STATUS_TEXT_KEYS = (
+    "status",
+    "profile_status",
+    "profileStatus",
+    "order_status",
+    "orderStatus",
+)
+
+
+def _accusource_status_text(payload: dict) -> str:
+    """Return the lifecycle status text of a profile/order status webhook.
+
+    Only plain, non-numeric strings count: statusId is sometimes the
+    lifecycle string itself ("in progress"), sometimes a numeric id. A
+    generic ``status`` of ok/success/error is an envelope value, not a
+    lifecycle one (same rule as ``normalize_mvr_status``).
+    """
+    for key in (*_ACCUSOURCE_STATUS_TEXT_KEYS, "statusId", "status_id"):
+        val = payload.get(key)
+        if not isinstance(val, str):
+            continue
+        text = val.strip()
+        if not text or text.isdigit():
+            continue
+        if key == "status" and text.lower() in ("ok", "success", "error"):
+            continue
+        return text
+    return ""
+
+
 async def _resolve_service_channel(payload: dict, client=None) -> str | None:
     """Map AccuSource service_id/service_name → 'mvr' | 'drug' | None.
 
@@ -925,8 +957,10 @@ async def _process_accusource_webhook(
       - final_report_ready → report_ready + PDF URL + attach + AI
       - drug_report_ready → drug_test_status=results_ready + PDF
         (NOT passed — API has no pass/fail boolean; verdict is in the PDF)
-      - profile_status_change (drug) stores AccuSource status; may advance to
-        ``scheduled`` when the status text implies collection is underway
+      - order_status_change / profile_status_change (drug) stores AccuSource
+        status; may advance to ``scheduled`` when the status text implies
+        collection is underway. Ignored once a drug test has results or an
+        MVR is report_ready.
       - Adjudication (AI / manual) sets clear|consider / passed|failed
 
     AccuSource OAuth is per-carrier. PDF fetches use that carrier's vault
@@ -982,19 +1016,43 @@ async def _process_accusource_webhook(
 
         service_channel = await _resolve_service_channel(payload, client=channel_client)
 
-        if event_type == "profile_status_change":
-            raw = str(payload.get("status") or payload.get("profile_status") or "")
+        if event_type in ("profile_status_change", "order_status_change"):
+            # order_status_change is what AccuSource actually sends for
+            # order/profile progress; profile_status_change is kept for
+            # accounts configured to send it.
+            raw = _accusource_status_text(payload)
+            logger.info(
+                "accusource_webhook_status",
+                event_type=event_type,
+                profile_id=pid,
+                accusource_status=raw,
+                status_id=payload.get("status_id") or payload.get("statusId"),
+                payload_keys=sorted(payload.keys()),
+            )
+            if not raw:
+                return
             for driver, channel in matches:
                 notes = dict(driver.drug_test_notes or {})
                 if channel == "mvr":
                     mapped = _ACCUSOURCE_MVR_STATUS_MAP.get(
                         raw.strip().lower(), "pending"
                     )
-                    if driver.mvr_status not in _MVR_TERMINAL_ADJUDICATED:
+                    # Once the report is ready, final_report_ready and
+                    # adjudication own the status — a progress event must
+                    # not move it back or lock it as cancelled/error.
+                    if driver.mvr_status not in _MVR_TERMINAL_ADJUDICATED | {
+                        "report_ready"
+                    }:
                         driver.mvr_status = mapped
                 elif channel == "drug":
+                    if driver.drug_test_status not in _DRUG_PRE_RESULT:
+                        # Results are in; a late progress event must not
+                        # overwrite the status text shown for them.
+                        continue
                     notes["accusource_status"] = raw
-                    notes["accusource_status_id"] = payload.get("status_id")
+                    notes["accusource_status_id"] = payload.get(
+                        "status_id"
+                    ) or payload.get("statusId")
                     driver.drug_test_notes = notes
                     if (
                         driver.drug_test_status == "pending"
