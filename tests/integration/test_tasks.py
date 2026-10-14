@@ -993,6 +993,36 @@ class TestTasksCompleteEndpoint:
         assert len(audits.all()) == 1
 
     @pytest.mark.asyncio
+    async def test_put_done_on_a_done_task_notifies_no_one(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, "9995006")
+        await _add_membership(db, admin_user, carrier)
+        done_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+        task = await _make_task(
+            db,
+            carrier.id,
+            title="Already done",
+            status=TaskStatus.done,
+            completed_at=done_at,
+            completed_by=admin_user.id,
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "done", "notes": "edited"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["completed_at"].startswith("2026-01-02T03:04:05")
+        assert await _completed_notifications(db, task.id) == []
+
+    @pytest.mark.asyncio
     async def test_complete_task_not_found(
         self,
         client: AsyncClient,
@@ -1922,6 +1952,8 @@ class TestOverdueFilterAndBulkStatus:
             assert refreshed.status == TaskStatus.done
             assert refreshed.completed_by == admin_user.id
             assert refreshed.completed_at is not None
+            # The team hears about a bulk close as it does a single one.
+            assert await _completed_notifications(db, tid) != []
 
     @pytest.mark.asyncio
     async def test_bulk_status_to_todo_clears_completion(

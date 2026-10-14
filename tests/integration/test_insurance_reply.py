@@ -17,6 +17,7 @@ from fleetmule_core.models.insurance_notification import (
     InsuranceNotification,
     InsuranceResponse,
 )
+from fleetmule_core.models.notification import NotificationType, UserNotification
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -540,6 +541,84 @@ class TestReplyTaskRecordsResponse:
         assert driver.insurance_notification_status == "confirmed"
         assert driver.insurance_notification_responded_at is not None
         assert "approved" in (driver.insurance_notification_response or "").lower()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["bulk", "last_subtask"])
+    async def test_every_completion_path_records_the_response(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+        path: str,
+    ):
+        """Bulk done and the last subtask ticked complete it as /complete does."""
+        from fleetmule_core.models.subtask import Subtask
+        from fleetmule_core.services import insurance_reply_analysis
+        from fleetmule_core.services.insurance_reply_analysis import (
+            InsuranceReplyVerdict,
+        )
+
+        async def fake_analyze(**kwargs):
+            return InsuranceReplyVerdict(
+                verdict="confirmed",
+                recommend_record=True,
+                summary="InsureCo approved the driver.",
+            )
+
+        monkeypatch.setattr(
+            insurance_reply_analysis, "analyze_insurance_reply", fake_analyze
+        )
+
+        carrier = await _make_carrier(db, admin_user)
+        driver = await _make_driver(db, carrier.id)
+        driver.insurance_notification_status = "sent"
+        await driver.save(db)
+        await _make_notification(db, driver.id, carrier.id)
+        reply = await insurance_notification_service.handle_inbound_reply(
+            db,
+            thread_id="ins-thread-abc",
+            from_email="agent@insureco.example.com",
+            body_text="Driver approved and added to the policy.",
+            message_id=f"ins-msg-reply-{path}-1",
+        )
+        assert reply is not None and reply.task_id is not None
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        base = f"/api/v1/carriers/{carrier.id}/tasks"
+
+        if path == "bulk":
+            resp = await client.post(
+                f"{base}/bulk-status",
+                headers=headers,
+                json={"task_ids": [reply.task_id], "status": "done"},
+            )
+        else:
+            subtask = Subtask(
+                task_id=reply.task_id,
+                client_id=carrier.id,
+                title="Read the reply",
+                sort_order=1,
+            )
+            await subtask.save(db)
+            resp = await client.patch(
+                f"{base}/{reply.task_id}/subtasks/{subtask.id}/toggle",
+                headers=headers,
+            )
+        assert resp.status_code == 200
+
+        task = await db.get(Task, reply.task_id)
+        await db.refresh(task)
+        assert task.status == TaskStatus.done
+        await db.refresh(driver)
+        assert driver.insurance_notification_status == "confirmed"
+        completed = await db.exec(
+            select(UserNotification).where(
+                UserNotification.type == NotificationType.task_completed,
+                UserNotification.entity_id == reply.task_id,
+            )
+        )
+        assert completed.all() != []
 
     @pytest.mark.asyncio
     async def test_unclear_reply_does_not_record_a_response(
