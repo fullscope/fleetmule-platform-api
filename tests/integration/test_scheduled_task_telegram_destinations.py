@@ -205,3 +205,48 @@ class TestDelivery:
                 assert stored.telegram_chat_ids == [MINE, THEIRS]
         finally:
             await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_the_cron_agent_runner_delivers_only_to_connected_chats(self):
+        """The second runner that delivers output: ``agent_runner._deliver``
+        drops an unconnected chat too, and leaves the stored row alone."""
+        engine = create_async_engine(
+            "sqlite+aiosqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        async with engine.begin() as conn:
+            await conn.run_sync(SQLModel.metadata.create_all)
+
+        seen: list[list[str] | None] = []
+
+        async def _capture(_db, delivered_task, _run, **_kwargs):
+            seen.append(delivered_task.telegram_chat_ids)
+
+        try:
+            async with AsyncSession(engine, expire_on_commit=False) as db:
+                carrier = await _make_carrier(db, "1239111")
+                await _connect(db, carrier, MINE)
+                task = await _stored_task(db, carrier, [MINE, THEIRS])
+                run = ScheduledTaskRun(
+                    scheduled_task_id=task.id,
+                    client_id=carrier.id,
+                    status=RunStatus.success,
+                )
+                await run.save(db)
+                task_id = task.id
+
+                with patch(
+                    "fleetmule_core.services.tasks_service.deliver_output",
+                    new=AsyncMock(side_effect=_capture),
+                ):
+                    from src.workers.tasks.agent_runner import _deliver
+
+                    await _deliver(db, task, run)
+
+            assert seen == [[MINE]]
+            async with AsyncSession(engine) as check:
+                stored = await check.get(ScheduledTask, task_id)
+                assert stored.telegram_chat_ids == [MINE, THEIRS]
+        finally:
+            await engine.dispose()
