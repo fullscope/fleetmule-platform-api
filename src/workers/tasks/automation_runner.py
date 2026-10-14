@@ -549,9 +549,9 @@ async def _handle_compliance_scan(db, task, run):
 async def _compliance_scan_system(db, task):
     """System task: run the compliance scan engine, and the time-based sweeps.
 
-    The two sweeps ride along here rather than getting a beat entry of their
-    own because they answer the same kind of question this scan already asks —
-    what is true today that nobody has been told about — and because both are
+    The sweeps ride along here rather than getting a beat entry of their own
+    because they answer the same kind of question this scan already asks —
+    what is true today that nobody has been told about — and because each is
     idempotent per period, so sharing the scan's cadence costs nothing.
 
     They are the producers for the events nothing else emits: everything else
@@ -559,16 +559,24 @@ async def _compliance_scan_system(db, task):
     "this document expires next month" are both facts about time passing that
     no state change announces.
 
-    Each is guarded separately. A sweep that fails must not take the alert scan
+    The scan's alerts are committed before any sweep starts, and each sweep
+    runs in its own savepoint. A sweep that fails must not take the alert scan
     down with it — the alerts are what this task exists for, and the sweeps are
-    what it grew.
+    what it grew — nor the sweeps after it. A new sweep is one more entry in
+    ``sweeps`` below.
     """
     from fleetmule_core.services.compliance_service import generate_client_alerts
 
-    scan_result = await generate_client_alerts(task.client_id, db)
+    # Read once: a failed sweep's savepoint rollback expires what it touched,
+    # and reading an expired attribute in async code is IO.
+    client_id = task.client_id
 
-    stalled = 0
-    expiring = 0
+    scan_result = await generate_client_alerts(client_id, db)
+    # The scan only flushes. Committed here, so nothing a sweep does below can
+    # roll the alerts back.
+    await db.commit()
+
+    sweeps = []
     try:
         # Imported inside the guard, not above it. ``readiness_sweeps`` arrives
         # in a ``fleetmule-core`` release later than the pin this ships
@@ -579,34 +587,23 @@ async def _compliance_scan_system(db, task):
         # ``_record_readiness_transitions`` imports inside its guard too.
         from fleetmule_core.services import readiness_sweeps
 
-        stalled = await readiness_sweeps.emit_stalled_candidates(db, task.client_id)
-        expiring = await readiness_sweeps.notify_expiring_documents(db, task.client_id)
-        await db.commit()
-    except Exception:
-        # Logged and swallowed, deliberately: the alert scan above has already
-        # committed its work, and reporting the whole run failed would hide
-        # that from the automations page.
-        await db.rollback()
-        logger.exception("compliance_scan_sweeps_failed", client_id=task.client_id)
+        sweeps += [
+            ("stalled_candidates", readiness_sweeps.emit_stalled_candidates),
+            ("expiring_documents", readiness_sweeps.notify_expiring_documents),
+        ]
+        # Tasks falling due tomorrow. Resolved by getattr because
+        # fleetmule-core releases it after the pin this ships against; until
+        # then it is skipped.
+        due_soon = getattr(readiness_sweeps, "notify_tasks_due_soon", None)
+        if due_soon is not None:
+            sweeps.append(("tasks_due_soon", due_soon))
+    except ImportError:
+        logger.exception("compliance_scan_sweeps_failed", client_id=client_id)
 
-    # Tasks falling due tomorrow: the same kind of question, so the same ride.
-    # Its own guard and commit, so a failure in it or in the sweeps above
-    # leaves the other's work standing. Resolved by getattr because
-    # fleetmule-core releases it after the pin this ships against; until then
-    # it is skipped.
-    tasks_due_soon = 0
-    try:
-        from fleetmule_core.services import readiness_sweeps
-
-        sweep = getattr(readiness_sweeps, "notify_tasks_due_soon", None)
-        if sweep is not None:
-            tasks_due_soon = await sweep(db, task.client_id)
-            await db.commit()
-    except Exception:
-        await db.rollback()
-        logger.exception(
-            "compliance_scan_tasks_due_soon_failed", client_id=task.client_id
-        )
+    counts = {"stalled_candidates": 0, "expiring_documents": 0, "tasks_due_soon": 0}
+    for name, sweep in sweeps:
+        counts[name] = await _run_scan_sweep(db, client_id, name, sweep)
+    await db.commit()
 
     return {
         "output_text": (
@@ -616,13 +613,27 @@ async def _compliance_scan_system(db, task):
             f"Resolved: {scan_result['auto_resolved']}, "
             f"Active: {scan_result['total_active']}."
         ),
-        "output_data": {
-            **scan_result,
-            "stalled_candidates": stalled,
-            "expiring_documents": expiring,
-            "tasks_due_soon": tasks_due_soon,
-        },
+        "output_data": {**scan_result, **counts},
     }
+
+
+async def _run_scan_sweep(db, client_id: int, name: str, sweep) -> int:
+    """Run one of the compliance scan's sweeps in a savepoint of its own.
+
+    Logged and swallowed, deliberately: reporting the whole run failed would
+    hide the alerts the scan has already committed from the automations page.
+    The savepoint is what keeps a sweep that fails at the database — which on
+    PostgreSQL aborts the transaction — from taking the sweeps after it down
+    too, and it undoes only this sweep's own writes.
+    """
+    try:
+        async with db.begin_nested():
+            return await sweep(db, client_id)
+    except Exception:
+        logger.exception(
+            "compliance_scan_sweeps_failed", client_id=client_id, sweep=name
+        )
+        return 0
 
 
 async def _compliance_scan_report(db, task, run):
