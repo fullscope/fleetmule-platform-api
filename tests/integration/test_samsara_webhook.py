@@ -192,17 +192,19 @@ class TestSamsaraWebhookSignature:
     @pytest.mark.parametrize(
         ("offset", "scale", "code"),
         [
-            (-600, 1, 401),  # ten minutes old: a captured delivery replayed
-            (600, 1, 401),  # ten minutes ahead
+            (-3600, 1, 200),  # an hour old: a retry Samsara may not re-sign
+            (600, 1, 401),  # ten minutes ahead: cannot be a retry
             (-60, 1, 200),  # inside the window
             (-60, 1000, 200),  # the same, in milliseconds
         ],
-        ids=["stale", "future", "fresh", "fresh-ms"],
+        ids=["late", "future", "fresh", "fresh-ms"],
     )
-    async def test_a_correctly_signed_stale_delivery_is_refused(
+    async def test_only_a_timestamp_from_the_future_is_refused(
         self, client: AsyncClient, db: AsyncSession, offset, scale, code
     ):
-        carrier = await _make_carrier(db, usdot=f"29001{offset % 97:02d}{scale % 7}")
+        carrier = await _make_carrier(
+            db, usdot=f"29{abs(offset) % 10000:04d}{scale % 7}"
+        )
         await _make_samsara_integration(
             db, carrier, webhook_token=f"tok-fresh-{offset}-{scale}"
         )
@@ -230,6 +232,37 @@ class TestSamsaraWebhookSignature:
                 )
 
         assert resp.status_code == code, resp.text
+
+    @pytest.mark.asyncio
+    async def test_a_late_replay_of_a_stored_event_is_not_processed_again(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        carrier = await _make_carrier(db, usdot="2907001")
+        await _make_samsara_integration(db, carrier, webhook_token="tok-replay")
+        body = json.dumps(_harsh_event_style_payload(event_id="evt-replay")).encode()
+
+        async def deliver(timestamp: str):
+            return await client.post(
+                f"{_URL_PREFIX}/tok-replay",
+                content=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Samsara-Timestamp": timestamp,
+                    "X-Samsara-Signature": _sign(body, timestamp, _SAMSARA_SECRET_B64),
+                },
+            )
+
+        with patch("src.api.v1.endpoints.webhooks.get_settings") as mock_get_settings:
+            mock_get_settings.return_value.WEBHOOK_RATE_LIMIT = "1000/minute"
+            mock_get_settings.return_value.ENV = "dev"
+            with patch(
+                "src.workers.tasks.safety_event_webhook.handle_samsara_webhook_event.delay"
+            ) as mock_delay:
+                first = await deliver(str(int(time.time())))
+                replay = await deliver(str(int(time.time()) - 86_400))
+
+        assert (first.status_code, replay.status_code) == (200, 200)
+        mock_delay.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_invalid_signature_returns_401(

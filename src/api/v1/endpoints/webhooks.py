@@ -1542,8 +1542,9 @@ async def quest_webhook(
 SAMSARA_TIMESTAMP_TOLERANCE_SECONDS = 5 * 60
 
 
-def _samsara_timestamp_is_fresh(timestamp: str) -> bool:
-    """Whether ``X-Samsara-Timestamp`` is within the tolerance of now.
+def _samsara_timestamp_age(timestamp: str) -> float | None:
+    """Seconds since ``X-Samsara-Timestamp``, negative when it is ahead of now;
+    ``None`` when it is not a number.
 
     Samsara documents Unix seconds; a value too large to be seconds is read as
     milliseconds rather than refused, so a unit mismatch costs nothing.
@@ -1553,10 +1554,10 @@ def _samsara_timestamp_is_fresh(timestamp: str) -> bool:
     try:
         ts = int(timestamp)
     except (TypeError, ValueError):
-        return False
+        return None
     if ts > 10**11:
         ts //= 1000
-    return abs(time.time() - ts) <= SAMSARA_TIMESTAMP_TOLERANCE_SECONDS
+    return time.time() - ts
 
 
 def _verify_samsara_signature(
@@ -1694,14 +1695,24 @@ async def samsara_webhook(
                 "samsara_webhook_invalid_signature", integration_id=integration.id
             )
             raise HTTPException(status_code=401, detail="Invalid webhook signature")
-        # The timestamp is signed but was never checked, so a captured
-        # delivery stayed valid for good; only the event-id dedupe below
-        # stood in the way of replaying it.
-        if not _samsara_timestamp_is_fresh(timestamp):
+        # A late timestamp is logged, not refused. Samsara retries a failed
+        # delivery up to five times without saying whether each attempt is
+        # re-signed, and every 401 counts toward it disabling the webhook. A
+        # replayed delivery is harmless already: the event-id store below is
+        # never pruned, so an event seen once is not processed again. A
+        # timestamp from the future cannot be a retry and is still refused.
+        age = _samsara_timestamp_age(timestamp)
+        if age is None or age < -SAMSARA_TIMESTAMP_TOLERANCE_SECONDS:
             logger.warning(
-                "samsara_webhook_stale_timestamp", integration_id=integration.id
+                "samsara_webhook_bad_timestamp", integration_id=integration.id
             )
-            raise HTTPException(status_code=401, detail="Stale webhook timestamp")
+            raise HTTPException(status_code=401, detail="Invalid webhook timestamp")
+        if age > SAMSARA_TIMESTAMP_TOLERANCE_SECONDS:
+            logger.info(
+                "samsara_webhook_late_delivery",
+                integration_id=integration.id,
+                age_seconds=int(age),
+            )
 
         logger.info("samsara_webhook_signature_verified", integration_id=integration.id)
     else:

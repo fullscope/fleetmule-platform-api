@@ -1095,8 +1095,10 @@ path is one forgotten check away from the same:
 - **Every webhook router carries `webhook_body_limit`** in `api.py`: 1 MiB, or
   25 MiB for the two inbound-email routes. `test_every_webhook_router_is_capped`
   fails on a new `/webhooks/` POST route without it.
-- **Samsara's signed timestamp must be within five minutes of now**; it was
-  folded into the HMAC and never compared, so a captured delivery stayed valid.
+- **Samsara's signed timestamp is compared, but only a future one is refused.**
+  A late one is logged and processed: Samsara retries without saying it
+  re-signs, a 401 counts toward disabling the webhook, and the never-pruned
+  event-id store already makes a replay a no-op.
 
 ### MCP Server (src/mcp/)
 
