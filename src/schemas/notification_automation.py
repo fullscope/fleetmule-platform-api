@@ -32,6 +32,18 @@ _TELEGRAM_CHAT_IDS_DESCRIPTION = (
 )
 
 
+#: Events a rule may not listen to, each with the reason a refusal gives. A
+#: Molly digest holds only what its reader may open, so a rule forwarding it to
+#: its addresses would hand that to people who may not; fleetmule-core's digest
+#: sender never fires rules for the same reason. The events endpoint leaves
+#: these out of the picker, and create/update refuse adding one.
+NOT_AUTOMATABLE_EVENTS: dict[str, str] = {
+    NotificationEventType.molly_digest.value: (
+        "each person's digest holds only what they may open"
+    ),
+}
+
+
 def _validate_and_dedupe_event_names(v: list[str]) -> list[str]:
     """Validate against ``NotificationEventType`` and canonicalize.
 

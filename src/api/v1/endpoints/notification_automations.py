@@ -17,6 +17,7 @@ from src.api.deps import (
 from src.deps.rbac import require_carrier_permission
 from src.schemas.notification import NotificationEventCatalogItem
 from src.schemas.notification_automation import (
+    NOT_AUTOMATABLE_EVENTS,
     NotificationAutomationCreate,
     NotificationAutomationRead,
     NotificationAutomationUpdate,
@@ -75,6 +76,32 @@ async def _refuse_unconnected_chat_ids(
     )
 
 
+def _refuse_not_automatable(
+    event_names: list[str], stored: list[str] | None = None
+) -> None:
+    """422 on an event a rule may not listen to (``NOT_AUTOMATABLE_EVENTS``).
+
+    Only an event this write would *add* is refused, as with chat ids below: a
+    rule saved before the refusal existed still carries it, the settings form
+    resends the stored list on every save and no longer offers the event to
+    untick, so refusing what is already stored would lock that rule's edits.
+    A stored one never fires.
+    """
+    refused = [
+        name
+        for name in event_names
+        if name in NOT_AUTOMATABLE_EVENTS and name not in (stored or [])
+    ]
+    if refused:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="; ".join(
+                f"{name!r} cannot trigger an automation: {NOT_AUTOMATABLE_EVENTS[name]}"
+                for name in refused
+            ),
+        )
+
+
 @router.get(
     "/events",
     response_model=list[NotificationEventCatalogItem],
@@ -92,9 +119,14 @@ async def list_notification_automation_events(
 
     Carrier-scoped proxy over the global (static) event catalog — kept
     under this resource so the automations settings UI can source its
-    event dropdown from the same base path as the rest of the CRUD.
+    event dropdown from the same base path as the rest of the CRUD. Leaves
+    out the events a rule may not listen to (``NOT_AUTOMATABLE_EVENTS``).
     """
-    return get_event_catalog()
+    return [
+        event
+        for event in get_event_catalog()
+        if event["event_type"] not in NOT_AUTOMATABLE_EVENTS
+    ]
 
 
 @router.get(
@@ -153,6 +185,7 @@ async def create_notification_automation(
             detail="At least one of emails or telegram_chat_ids is required",
         )
 
+    _refuse_not_automatable(automation_in.event_names)
     await _refuse_unconnected_chat_ids(db, client.id, automation_in.telegram_chat_ids)
 
     rule = UcAutomationRule(
@@ -221,6 +254,7 @@ async def update_notification_automation(
 
     event_names = update_data.pop("event_names", None)
     if event_names is not None:
+        _refuse_not_automatable(event_names, rule.event_names or [rule.event_name])
         update_data["event_names"] = event_names
         update_data["event_name"] = event_names[0]
 

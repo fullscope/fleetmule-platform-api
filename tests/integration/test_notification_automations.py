@@ -1331,6 +1331,78 @@ class TestNotificationAutomationsEvents:
         )
 
     @pytest.mark.asyncio
+    async def test_a_molly_digest_is_neither_offered_nor_accepted(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A digest holds only what its reader may open, so no rule may forward it."""
+        carrier = await _make_carrier(db, "9994003")
+        await give_carrier_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        offered = await client.get(f"{_base_url(carrier.id)}/events", headers=headers)
+        assert offered.status_code == 200
+        offered_types = {e["event_type"] for e in offered.json()}
+        assert "task_assigned" in offered_types
+        assert "molly_digest" not in offered_types
+
+        created = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers=headers,
+            json={
+                "name": "Forward digests",
+                "event_names": ["task_assigned", "MOLLY_DIGEST"],
+                "emails": ["ops@example.com"],
+            },
+        )
+        assert created.status_code == 422
+        assert "molly_digest" in created.text
+
+    @pytest.mark.asyncio
+    async def test_a_rule_stored_with_a_molly_digest_stays_editable(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The form resends the stored events and no longer offers this one to
+        untick, so refusing what is stored would lock the rule's edits."""
+        carrier = await _make_carrier(db, "9994004")
+        await give_carrier_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        legacy = UcAutomationRule(
+            carrier_id=carrier.id,
+            name="Old digest rule",
+            event_name="molly_digest",
+            event_names=["molly_digest"],
+            conditions={},
+            actions={"type": "notify_channels", "emails": ["a@example.com"]},
+            active=True,
+        )
+        await legacy.save(db)
+        plain = UcAutomationRule(
+            carrier_id=carrier.id,
+            name="Task rule",
+            event_name="task_assigned",
+            event_names=["task_assigned"],
+            conditions={},
+            actions={"type": "notify_channels", "emails": ["a@example.com"]},
+            active=True,
+        )
+        await plain.save(db)
+
+        renamed = await client.patch(
+            f"{_base_url(carrier.id)}/{legacy.id}",
+            headers=headers,
+            json={"name": "Renamed", "event_names": ["molly_digest", "task_assigned"]},
+        )
+        assert renamed.status_code == 200
+
+        added = await client.patch(
+            f"{_base_url(carrier.id)}/{plain.id}",
+            headers=headers,
+            json={"event_names": ["task_assigned", "molly_digest"]},
+        )
+        assert added.status_code == 422
+        assert "molly_digest" in added.text
+
+    @pytest.mark.asyncio
     async def test_list_events_without_carrier_role_returns_403(
         self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
     ):
