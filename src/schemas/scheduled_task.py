@@ -117,10 +117,13 @@ class ScheduledTaskCreate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
     name: str = Field(
-        description="Display name for the scheduled task (max 255 chars)."
+        max_length=255,
+        description="Display name for the scheduled task (max 255 chars).",
     )
     description: str | None = Field(
-        default=None, description="Optional human-readable notes about this task."
+        default=None,
+        max_length=1000,
+        description="Optional human-readable notes about this task (max 1000 chars).",
     )
     task_type: ScheduledTaskType = Field(description=_TASK_TYPE_DESCRIPTION)
     schedule_type: ScheduleType = Field(
@@ -156,10 +159,14 @@ class ScheduledTaskUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
     name: str | None = Field(
-        default=None, description="Display name for the scheduled task (max 255 chars)."
+        default=None,
+        max_length=255,
+        description="Display name for the scheduled task (max 255 chars).",
     )
     description: str | None = Field(
-        default=None, description="Optional human-readable notes about this task."
+        default=None,
+        max_length=1000,
+        description="Optional human-readable notes about this task (max 1000 chars).",
     )
     schedule_type: ScheduleType | None = Field(
         default=None,
