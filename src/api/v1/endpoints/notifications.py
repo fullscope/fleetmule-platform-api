@@ -1,6 +1,7 @@
 import calendar
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -253,7 +254,8 @@ async def get_unread_count(
     response_model=list[NotificationCalendarDay],
     operation_id="get_notification_calendar",
     openapi_extra=agent_brief(
-        "Returns, for one month, which days had notifications for the signed-in user: count, any unread, and per-category counts. Not the items: list_notifications."
+        "Returns, for one month, which days had notifications for the signed-in user: count, any unread, and per-category counts. Not the items: list_notifications.",
+        params={"tz": "IANA timezone the days are counted in; default UTC."},
     ),
 )
 async def get_notification_calendar(
@@ -265,23 +267,42 @@ async def get_notification_calendar(
         description="Month to aggregate in YYYY-MM format, e.g. 2026-06",
         pattern=r"^\d{4}-\d{2}$",
     ),
+    tz: str = Query(
+        default="UTC",
+        max_length=64,
+        description="IANA timezone the month and its days are taken in, e.g. America/Chicago",
+    ),
 ) -> Any:
     """Aggregate notifications by day for a given month.
 
     Returns one entry per day that has at least one notification, with a count
     and whether any are unread. Scoped to accessible notifications only (see
     ``_visible_notifications_filter``).
+
+    Days are the caller's local days in ``tz``: the web draws them on a local
+    grid, so a 23:30 notification in Chicago on Oct 31 belongs to Oct 31, not
+    to the UTC Nov 1 it was stored on.
     """
+    try:
+        zone = ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="tz must be an IANA timezone name, e.g. America/Chicago or UTC",
+        ) from exc
+
     # The pattern admits 2026-13 and 0000-01, which only fail once a datetime is
     # built from them, so everything that builds one sits inside this try.
     try:
         year, month_num = int(month[:4]), int(month[5:7])
         _, days_in_month = calendar.monthrange(year, month_num)
-        # Build range boundaries in UTC
-        range_start = datetime(year, month_num, 1, tzinfo=UTC)
-        range_end = datetime(
-            year, month_num, days_in_month, 23, 59, 59, 999999, tzinfo=UTC
-        )
+        # [local midnight on the 1st, local midnight after the last day), in UTC.
+        # Each end converts with the offset in force at that midnight, so a
+        # month with a DST change keeps whole local days at both ends.
+        range_start = datetime(year, month_num, 1, tzinfo=zone).astimezone(UTC)
+        range_end = (
+            datetime(year, month_num, days_in_month, tzinfo=zone) + timedelta(days=1)
+        ).astimezone(UTC)
     except (ValueError, IndexError, OverflowError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -296,7 +317,7 @@ async def get_notification_calendar(
         ).where(
             UserNotification.user_id == current_user.id,
             UserNotification.created_at >= range_start,
-            UserNotification.created_at <= range_end,
+            UserNotification.created_at < range_end,
             _visible_notifications_filter(carrier_ids),
         )
     )
@@ -317,7 +338,7 @@ async def get_notification_calendar(
         ts = created_at
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=UTC)
-        day_str = ts.date().isoformat()
+        day_str = ts.astimezone(zone).date().isoformat()
         if day_str not in day_map:
             day_map[day_str] = {"count": 0, "has_unread": False, "categories": {}}
         day_map[day_str]["count"] += 1

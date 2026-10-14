@@ -434,6 +434,100 @@ class TestNotificationCalendar:
         assert items[0]["count"] == 1  # only own notification counted
 
 
+class TestNotificationCalendarTimezone:
+    """Days and the month window are taken in the caller's ``tz``."""
+
+    async def _calendar(self, client: AsyncClient, token: str, query: str) -> dict:
+        response = await client.get(
+            f"/api/v1/notifications/calendar?{query}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200, response.text
+        return {d["date"]: d["count"] for d in response.json()}
+
+    @pytest.mark.asyncio
+    async def test_late_evening_in_chicago_stays_on_its_local_day(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """23:30 CDT on Oct 31 is 04:30Z on Nov 1: October in Chicago, November in UTC."""
+        await _create_notification(
+            db, test_user.id, created_at=datetime(2026, 11, 1, 4, 30, tzinfo=UTC)
+        )
+
+        chicago = "tz=America/Chicago"
+        assert await self._calendar(client, test_token, f"month=2026-10&{chicago}") == {
+            "2026-10-31": 1
+        }
+        assert (
+            await self._calendar(client, test_token, f"month=2026-11&{chicago}") == {}
+        )
+        assert await self._calendar(client, test_token, "month=2026-11") == {
+            "2026-11-01": 1
+        }
+
+    @pytest.mark.asyncio
+    async def test_chicago_month_with_the_dst_change_on_its_first_day(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """DST ends 02:00 CDT on 2026-11-01; both window ends use their own offset."""
+        stamps = [
+            datetime(2026, 11, 1, 4, 59, tzinfo=UTC),  # Oct 31 23:59 CDT
+            datetime(2026, 11, 1, 5, 30, tzinfo=UTC),  # Nov 1 00:30 CDT
+            datetime(2026, 11, 2, 5, 30, tzinfo=UTC),  # Nov 1 23:30 CST
+            datetime(2026, 12, 1, 5, 30, tzinfo=UTC),  # Nov 30 23:30 CST
+            datetime(2026, 12, 1, 6, 0, tzinfo=UTC),  # Dec 1 00:00 CST
+        ]
+        for stamp in stamps:
+            await _create_notification(db, test_user.id, created_at=stamp)
+
+        days = await self._calendar(
+            client, test_token, "month=2026-11&tz=America/Chicago"
+        )
+
+        assert days == {"2026-11-01": 2, "2026-11-30": 1}
+
+    @pytest.mark.asyncio
+    async def test_kolkata_half_hour_offset(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """19:00Z on Oct 31 is 00:30 IST on Nov 1."""
+        await _create_notification(
+            db, test_user.id, created_at=datetime(2026, 10, 31, 19, 0, tzinfo=UTC)
+        )
+
+        assert await self._calendar(
+            client, test_token, "month=2026-11&tz=Asia/Kolkata"
+        ) == {"2026-11-01": 1}
+        assert await self._calendar(client, test_token, "month=2026-10") == {
+            "2026-10-31": 1
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tz", ["Mars/Olympus", "../../etc/passwd", ""])
+    async def test_unknown_timezone_returns_422(
+        self, client: AsyncClient, test_token: str, tz: str
+    ):
+        response = await client.get(
+            "/api/v1/notifications/calendar",
+            params={"month": "2026-10", "tz": tz},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 422
+
+
 # ---------------------------------------------------------------------------
 # TestNotificationCategoryCounts
 # ---------------------------------------------------------------------------
