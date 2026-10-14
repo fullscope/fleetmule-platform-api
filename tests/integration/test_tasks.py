@@ -1322,6 +1322,74 @@ class TestTasksReassignOwnership:
         assert response.status_code == 200
         assert response.json()["title"] == "Updated by B"
 
+    @pytest.mark.asyncio
+    async def test_assignee_resending_unchanged_assignees_can_save(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """The edit form resends the stored list; an unchanged set is not a reassign."""
+        carrier = await _make_carrier(db, "9998005")
+        await _add_membership(db, admin_user, carrier)
+        creator, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea5a@example.com"
+        )
+        assignee, assignee_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea5b@example.com"
+        )
+        task = await _make_task(
+            db,
+            carrier.id,
+            title="Follow up",
+            created_by=creator.id,
+            assignee_ids=[creator.id, assignee.id],
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {assignee_token}"},
+            # Same set, different order.
+            json={"assignee_ids": [assignee.id, creator.id], "due_date": "2026-11-02"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["due_date"] == "2026-11-02"
+
+    @pytest.mark.asyncio
+    async def test_assignee_changing_the_assignee_set_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        carrier = await _make_carrier(db, "9998006")
+        await _add_membership(db, admin_user, carrier)
+        creator, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea6a@example.com"
+        )
+        assignee, assignee_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea6b@example.com"
+        )
+        task = await _make_task(
+            db,
+            carrier.id,
+            title="Follow up",
+            created_by=creator.id,
+            assignee_ids=[assignee.id],
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {assignee_token}"},
+            json={"assignee_ids": [assignee.id, creator.id], "due_date": "2026-11-02"},
+        )
+
+        assert response.status_code == 403
+        await db.refresh(task)
+        assert task.assignee_ids == [assignee.id]
+        assert task.due_date is None
+
 
 # ---------------------------------------------------------------------------
 # Notifications on assignment

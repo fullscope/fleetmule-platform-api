@@ -602,7 +602,14 @@ async def update_task(
     is_task_admin = await has_carrier_permission(
         db, current_user, client.id, "tasks.delete"
     )
-    if not is_creator and not is_task_admin and "assignee_ids" in update_data:
+    # Refuse a change to the assignee set, not the field's presence: an edit
+    # form resends the stored list with every save, and order is not meaning.
+    if (
+        not is_creator
+        and not is_task_admin
+        and "assignee_ids" in update_data
+        and set(update_data["assignee_ids"] or []) != set(task.assignee_ids or [])
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the task creator can reassign this task",
