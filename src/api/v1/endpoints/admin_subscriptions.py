@@ -522,6 +522,18 @@ def _incoming_custom_price(
     return getattr(body, _CUSTOM_PRICE_FIELD[interval])
 
 
+def _custom_cents_after_save(
+    sub: CarrierSubscription | None, body: ClientConfigUpdate | ClientCustomPriceUpdate
+) -> int | None:
+    """The amount this save stores for the interval *sub* is billed on.
+
+    Read off the body the way ``set_custom_price`` stores it (a value <= 0 is
+    no offer), so Stripe can be moved before anything is written.
+    """
+    value = _incoming_custom_price(sub, body)
+    return value if value and value > 0 else None
+
+
 def _clears_active_custom_interval(
     sub: CarrierSubscription | None, body: ClientConfigUpdate | ClientCustomPriceUpdate
 ) -> bool:
@@ -817,6 +829,36 @@ async def set_client_config(
         )
         canceled_subscription = True
 
+    # A non-zero custom price is pushed to the live Stripe subscription right
+    # away rather than only being offered at the next checkout — either as a
+    # re-price of an existing custom subscription, or as a switch off a standard
+    # tier (which also drops a pending truck-count auto-upgrade).  Gated on *this
+    # save changing the stored amount*, never on the client's current plan: a
+    # tier client whose row already carries an old custom offer must not be
+    # migrated onto it by an unrelated edit (this is a full-replace body, so the
+    # drawer echoes the offer back on every save).
+    # (A clear→cancel already ran above and is mutually exclusive.)
+    # Before the setters, which commit: if Stripe refuses, nothing is stored,
+    # so a retry still sees the change and tries Stripe again.
+    new_custom_cents = _custom_cents_after_save(sub, body) if sub_is_live else None
+    if (
+        sub_is_live
+        and not canceled_subscription
+        and new_custom_cents
+        and new_custom_cents != old_custom_cents
+    ):
+        await _apply_custom_price_to_sub(
+            db,
+            actor=current_user,
+            user_id=user_id,
+            sub=sub,
+            new_cents=new_custom_cents,
+            was_custom=was_custom,
+            from_tier_name=from_tier_name,
+        )
+        repriced_subscription = True
+        switched_to_custom = not was_custom
+
     await subscription_service.set_discount(
         db,
         user_id,
@@ -865,34 +907,6 @@ async def set_client_config(
                 target_user_id=user_id,
                 exc_info=True,
             )
-
-    # A non-zero custom price is pushed to the live Stripe subscription right
-    # away rather than only being offered at the next checkout — either as a
-    # re-price of an existing custom subscription, or as a switch off a standard
-    # tier (which also drops a pending truck-count auto-upgrade).  Gated on *this
-    # save changing the stored amount*, never on the client's current plan: a
-    # tier client whose row already carries an old custom offer must not be
-    # migrated onto it by an unrelated edit (this is a full-replace body, so the
-    # drawer echoes the offer back on every save).
-    # (A clear→cancel already ran above and is mutually exclusive.)
-    new_custom_cents = _custom_price_for_sub(row, sub) if sub_is_live else None
-    if (
-        sub_is_live
-        and not canceled_subscription
-        and new_custom_cents
-        and new_custom_cents != old_custom_cents
-    ):
-        await _apply_custom_price_to_sub(
-            db,
-            actor=current_user,
-            user_id=user_id,
-            sub=sub,
-            new_cents=new_custom_cents,
-            was_custom=was_custom,
-            from_tier_name=from_tier_name,
-        )
-        repriced_subscription = True
-        switched_to_custom = not was_custom
 
     await audit_service.record(
         db,
@@ -1027,18 +1041,11 @@ async def set_client_custom_price(
         )
         canceled_subscription = True
 
-    row = await subscription_service.set_custom_price(
-        db,
-        user_id,
-        monthly_cents=body.custom_price_cents,
-        quarterly_cents=body.custom_quarterly_price_cents,
-        annual_cents=body.custom_annual_price_cents,
-        updated_by=current_user.id,
-    )
-
     # Same gate as the config PUT: only a change to the stored amount is pushed,
-    # so a client on a standard tier is never migrated onto a stale offer.
-    new_custom_cents = _custom_price_for_sub(row, sub) if sub_is_live else None
+    # so a client on a standard tier is never migrated onto a stale offer. Also
+    # the same order: Stripe before the setter commits, so a refusal stores
+    # nothing and a retry tries Stripe again.
+    new_custom_cents = _custom_cents_after_save(sub, body) if sub_is_live else None
     if (
         sub_is_live
         and not canceled_subscription
@@ -1056,6 +1063,15 @@ async def set_client_custom_price(
         )
         repriced_subscription = True
         switched_to_custom = not was_custom
+
+    row = await subscription_service.set_custom_price(
+        db,
+        user_id,
+        monthly_cents=body.custom_price_cents,
+        quarterly_cents=body.custom_quarterly_price_cents,
+        annual_cents=body.custom_annual_price_cents,
+        updated_by=current_user.id,
+    )
 
     await audit_service.record(
         db,

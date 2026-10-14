@@ -193,7 +193,8 @@ async def apply_custom_price(
 
     Mints (or reuses) a per-client Stripe Price for ``unit_amount_cents`` on the
     subscription's billing interval, memoizes it on the client's
-    ``client_discounts`` row, then modifies the live Stripe subscription with
+    ``client_discounts`` row when that row already holds the amount, then
+    modifies the live Stripe subscription with
     ``proration_behavior="none"`` — the period the client has already paid for is
     left completely untouched (no credit, no charge, no adjustment line) and the
     new amount is simply what the next invoice bills.
@@ -218,7 +219,18 @@ async def apply_custom_price(
 
     svc = get_stripe_service()
     row = await subscription_service.get_custom_price(db, sub.user_id)
-    price_id = subscription_service.custom_stripe_price_id_for_interval(row, interval)
+    # The admin routes call this before the new amount is stored, so the row
+    # may still hold the old one. Its memoized Price is for that old amount:
+    # reuse it, or memoize a fresh one, only when the stored amount matches.
+    stored_matches = (
+        subscription_service.custom_price_for_interval(row, interval)
+        == unit_amount_cents
+    )
+    price_id = (
+        subscription_service.custom_stripe_price_id_for_interval(row, interval)
+        if stored_matches
+        else None
+    )
     if not price_id:
         price_id = await asyncio.to_thread(
             svc.ensure_price,
@@ -226,8 +238,9 @@ async def apply_custom_price(
             unit_amount_cents=unit_amount_cents,
             interval=interval_str,
         )
-        subscription_service.set_custom_stripe_price_id(row, interval, price_id)
-        await row.save(db)
+        if stored_matches:
+            subscription_service.set_custom_stripe_price_id(row, interval, price_id)
+            await row.save(db)
 
     await asyncio.to_thread(
         lambda: svc.modify_subscription_price(
