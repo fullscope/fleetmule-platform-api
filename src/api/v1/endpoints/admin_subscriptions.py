@@ -48,6 +48,7 @@ from fleetmule_core.services.billing import (
     subscription_service,
 )
 from sqlalchemy import distinct, func, or_
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, SuperAdminUser
@@ -644,7 +645,7 @@ class _Repriced:
 
 
 async def _apply_custom_price_to_sub(
-    db: AsyncSessionDep, *, user_id: int, sub: CarrierSubscription, new_cents: int
+    db: AsyncSession, *, user_id: int, sub: CarrierSubscription, new_cents: int
 ) -> _Repriced:
     """Put the client's live subscription on *new_cents* at Stripe, from their
     next billing.
@@ -679,7 +680,7 @@ async def _apply_custom_price_to_sub(
 
 
 async def _record_custom_reprice(
-    db: AsyncSessionDep,
+    db: AsyncSession,
     repriced: _Repriced,
     *,
     actor: User,
