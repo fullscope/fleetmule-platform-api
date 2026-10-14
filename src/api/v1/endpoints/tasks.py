@@ -818,8 +818,16 @@ async def complete_task(
     current_user: CurrentUser,
     task: TaskDep,
 ) -> Any:
-    """Mark a task as complete."""
+    """Mark a task as complete.
+
+    Idempotent: completing a task that is already done returns it unchanged,
+    with no new completion stamp, audit entry or notification.
+    """
     try:
+        if task.status == TaskStatus.done:
+            await _enrich_task_read(db, task)
+            return task
+
         task.status = TaskStatus.done
         task.completed_at = datetime.now(UTC)
         task.completed_by = current_user.id

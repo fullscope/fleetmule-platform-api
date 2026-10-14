@@ -3,10 +3,11 @@
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
+from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
-from fleetmule_core.models.notification import UserNotification
+from fleetmule_core.models.notification import NotificationType, UserNotification
 from fleetmule_core.models.task import (
     Task,
     TaskCreatedSource,
@@ -115,6 +116,18 @@ async def _make_non_admin_member(
 
     token = create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
     return user, token
+
+
+async def _completed_notifications(
+    db: AsyncSession, task_id: int
+) -> list[UserNotification]:
+    result = await db.exec(
+        select(UserNotification).where(
+            UserNotification.type == NotificationType.task_completed,
+            UserNotification.entity_id == task_id,
+        )
+    )
+    return list(result.all())
 
 
 # ---------------------------------------------------------------------------
@@ -944,6 +957,40 @@ class TestTasksCompleteEndpoint:
         data = response.json()
         assert data["status"] == "done"
         assert data["completed_by"] == admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_completing_twice_keeps_the_first_completion(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A repeat /complete restamps nothing, audits nothing, notifies no one."""
+        carrier = await _make_carrier(db, "9995005")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Double clicked")
+        url = f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/complete"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        first = await client.post(url, headers=headers)
+        assert first.status_code == 200
+        notifications = await _completed_notifications(db, task.id)
+        assert len(notifications) >= 1
+
+        second = await client.post(url, headers=headers)
+
+        assert second.status_code == 200
+        assert second.json()["completed_at"] == first.json()["completed_at"]
+        assert len(await _completed_notifications(db, task.id)) == len(notifications)
+        audits = await db.exec(
+            select(AuditLog).where(
+                AuditLog.target_type == "task",
+                AuditLog.target_id == str(task.id),
+                AuditLog.action == "task.completed",
+            )
+        )
+        assert len(audits.all()) == 1
 
     @pytest.mark.asyncio
     async def test_complete_task_not_found(
