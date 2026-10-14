@@ -638,16 +638,14 @@ def _build_email_body(
 
     ``render_branded_email`` also returns a plain-text alternative, but it
     is **not** forwarded to the recipient: this sender is dispatched via
-    UnifiedChat's ``SendEmailService``/mailbox-provider transport
-    (``compliance_channel``-style ``send_text`` -> ``_dispatch_send`` ->
-    each provider's ``send_unifiedchat_email``), and that whole chain's
-    signature carries only ``body_html`` — no provider in
-    ``services/unifiedchat_service/providers/`` accepts a text/plain part.
-    ``text_body`` below is used solely as the UnifiedChat message's
-    ``content`` (the conversation list-view preview), not as a MIME
-    text/plain alternative. Wiring a real text/plain part through that
-    transport touches ``SendEmailService`` and every mailbox provider and is
-    out of scope for this content-only migration.
+    UnifiedChat's ``SendEmailService`` (``compliance_channel``-style
+    ``send_text`` -> ``_dispatch_send`` -> each provider's
+    ``send_unifiedchat_email``), which takes only ``body_html``. Sent from
+    the platform address (Resend/AgentMail), the text part is derived from
+    that HTML (``SendEmailService._brand_platform_body``); the carrier's own
+    mailbox transports send no real text part. ``text_body`` below is used
+    solely as the UnifiedChat message's ``content`` (the conversation
+    list-view preview).
     """
     import html as _html
 

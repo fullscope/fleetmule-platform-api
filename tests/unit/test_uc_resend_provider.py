@@ -98,6 +98,40 @@ class TestSendUnifiedchatEmail:
         assert params["headers"]["References"] == "<orig@mail.com>"
 
     @pytest.mark.asyncio
+    async def test_send_with_display_name_and_text_part(self):
+        """ENG-1050: the platform address carries the carrier's name and a
+        plain-text part, not a bare address over HTML only."""
+        svc = _build_service()
+        with patch(f"{_MODULE}.resend") as mock_resend:
+            mock_resend.Emails.send.return_value = {"id": "re_004"}
+            await svc.send_unifiedchat_email(
+                "molly@fleetmule.com",
+                "to@test.com",
+                "Hello",
+                "<p>World</p>",
+                from_name='Forward "FT" Trucking via Fleetmule',
+                body_text="World",
+            )
+
+        params = mock_resend.Emails.send.call_args.args[0]
+        # formataddr quotes the name, escaping its own quotes.
+        assert params["from"] == (
+            '"Forward \\"FT\\" Trucking via Fleetmule" <molly@fleetmule.com>'
+        )
+        assert params["text"] == "World"
+
+    @pytest.mark.asyncio
+    async def test_send_without_text_part_omits_it(self):
+        svc = _build_service()
+        with patch(f"{_MODULE}.resend") as mock_resend:
+            mock_resend.Emails.send.return_value = {"id": "re_005"}
+            await svc.send_unifiedchat_email(
+                "from@test.com", "to@test.com", "Hello", "<p>World</p>"
+            )
+
+        assert "text" not in mock_resend.Emails.send.call_args.args[0]
+
+    @pytest.mark.asyncio
     async def test_send_decodes_base64_attachment_to_bytes_list(self):
         svc = _build_service()
         raw = b"PDF content"

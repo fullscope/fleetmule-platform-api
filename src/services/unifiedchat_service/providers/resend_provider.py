@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 from datetime import UTC, datetime, timedelta
+from email.utils import formataddr
 
 import resend
 import structlog
@@ -84,12 +85,16 @@ class ResendEmailService:
         body_html: str,
         attachments: list[dict] | None = None,
         in_reply_to: str | None = None,
+        from_name: str | None = None,
+        body_text: str | None = None,
     ) -> tuple[ResendSendResult, list[dict] | None]:
         """Send a UnifiedChat email via Resend.
 
         Sends from ``from_email`` (must be on a Resend-verified domain) and
-        supports RFC-2822 threading via ``in_reply_to``. Resend does not
-        return per-attachment IDs on send, so the second tuple element is
+        supports RFC-2822 threading via ``in_reply_to``. ``from_name``, when
+        given, is the display name put in front of that address, and
+        ``body_text`` the plain-text part sent alongside the HTML. Resend does
+        not return per-attachment IDs on send, so the second tuple element is
         always ``None`` — :class:`SendEmailService` falls back to building
         attachment metadata from the input payload.
         """
@@ -98,11 +103,13 @@ class ResendEmailService:
         )
 
         params: dict = {
-            "from": from_email,
+            "from": formataddr((from_name, from_email)) if from_name else from_email,
             "to": to,
             "subject": subject,
             "html": body_html,
         }
+        if body_text:
+            params["text"] = body_text
         if in_reply_to:
             params["headers"] = {
                 "In-Reply-To": in_reply_to,
@@ -129,6 +136,7 @@ class ResendEmailService:
         logger.info(
             "resend_sent",
             from_email=from_email,
+            from_name=from_name,
             to=to,
             message_id=message_id,
         )

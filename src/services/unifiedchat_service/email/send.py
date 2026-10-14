@@ -6,6 +6,7 @@ from typing import Any
 import structlog
 from fastapi import HTTPException, UploadFile, status
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
@@ -16,6 +17,13 @@ from fleetmule_core.models.uc_message import (
     MessageType,
     UcMessage,
 )
+from fleetmule_core.services.email_templates import (
+    BRANDED_FOOTER_MARKER,
+    html_to_text,
+    render_branded_email,
+)
+from fleetmule_core.settings import get_settings as get_core_settings
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
@@ -26,6 +34,7 @@ from src.services.unifiedchat_service.inbox_channels import (
     MAILBOX_TRANSPORT_IMAP_SMTP,
     get_mailbox_transport,
 )
+from src.services.unifiedchat_service.plain_text import to_plain_text
 from src.services.unifiedchat_service.providers import (
     get_agentmail_email_service,
     get_mailbox_email_service,
@@ -47,6 +56,18 @@ _TRANSPORT_LABELS = {
     MAILBOX_TRANSPORT_GMAIL_API: "gmail",
     MAILBOX_TRANSPORT_GRAPH_API: "graph",
 }
+
+# What an empty subject used to be sent (and stored) as. A thread's earlier
+# messages can still carry it, so it is never reused as the thread's subject.
+_LEGACY_EMPTY_SUBJECT = "(no subject)"
+
+# How many of a thread's latest email messages are searched for its subject.
+_THREAD_SUBJECT_LOOKBACK = 20
+
+
+def _platform_brand() -> str:
+    """Return the brand name core's branded layout puts in its header."""
+    return get_core_settings().email_from_name or "Fleetmule"
 
 
 def _resolve_content_type(mime_type: str) -> str:
@@ -168,11 +189,7 @@ class SendEmailService:
 
         request_attrs = content_attributes or {}
         conv_attrs = self.conversation.additional_attributes or {}
-        subject = (
-            request_attrs.get("subject")
-            or conv_attrs.get("last_subject")
-            or "(no subject)"
-        )
+        subject = await self._resolve_subject(request_attrs.get("subject"))
         # ``body_html`` is the body that gets persisted and displayed (rich HTML
         # when the composer sends it, otherwise the plain ``content``).
         # ``outbound_html`` appends the sender's signature (when "include me" is
@@ -276,6 +293,7 @@ class SendEmailService:
         sender_id: int,
         sender_name: str | None = None,
         sender_email: str | None = None,
+        subject: str | None = None,
     ) -> UcMessage:
         """Send one or more files as attachments in a single email."""
         to_email = await self._resolve_to_email()
@@ -306,8 +324,13 @@ class SendEmailService:
             content_type = ContentType.file
 
         conv_attrs = self.conversation.additional_attributes or {}
-        subject = (
-            caption or conv_attrs.get("last_subject") or file_infos[0]["file_name"]
+        # The caption is composer markup; only its first line of text makes a
+        # subject, and only when the sender and the thread gave none.
+        caption_lines = to_plain_text(caption).strip().splitlines()
+        subject = await self._resolve_subject(
+            subject,
+            fallback=(caption_lines[0].strip() if caption_lines else "")
+            or file_infos[0]["file_name"],
         )
 
         last_msg_attrs = conv_attrs.get("last_message_attributes") or {}
@@ -490,13 +513,19 @@ class SendEmailService:
                 },
             )
 
+        # Everything below sends from the platform's own address on the
+        # carrier's behalf, so it is branded and named for that carrier.
+        body_html, body_text = await self._brand_platform_body(body_html)
+
         if get_settings().unifiedchat.email_provider == "resend":
             from_email = self._require_from_email()
             result, sent = await get_resend_email_service().send_unifiedchat_email(
                 from_email=from_email,
+                from_name=await self._platform_from_name(),
                 to=to,
                 subject=subject,
                 body_html=body_html,
+                body_text=body_text,
                 attachments=attachments,
                 in_reply_to=in_reply_to,
             )
@@ -516,11 +545,14 @@ class SendEmailService:
             )
 
         mailbox_id = self._require_mailbox_id()
+        # No display name here: AgentMail takes it from the mailbox, set when
+        # the mailbox was created, not per message.
         result, sent = await get_agentmail_email_service().send_unifiedchat_email(
             mailbox_id=mailbox_id,
             to=to,
             subject=subject,
             body_html=body_html,
+            body_text=body_text,
             attachments=attachments,
             in_reply_to=in_reply_to,
         )
@@ -535,6 +567,95 @@ class SendEmailService:
                 "agentmail_message_id": str(source_id) if source_id else "",
             },
         )
+
+    async def _resolve_subject(
+        self, subject: str | None, fallback: str | None = None
+    ) -> str:
+        """Return the subject an outbound email goes out with, never empty.
+
+        A new email started from the inbox composer often has no subject, and
+        it used to go out as "(no subject)", one of the strongest spam signals
+        (ENG-1050). The sender's own subject comes first, then the thread's:
+        ``last_subject`` (set by compliance sends), then the latest subject on
+        the thread's email messages as a reply, which also keeps the thread
+        together in the recipient's mail client. After that comes the caller's
+        ``fallback``, and last a subject naming who the message is from.
+        """
+        conv_attrs = self.conversation.additional_attributes or {}
+        resolved = (
+            (subject or "").strip()
+            or conv_attrs.get("last_subject")
+            or await self._thread_reply_subject()
+            or fallback
+        )
+        return resolved or f"Message from {await self._sender_label()}"
+
+    async def _thread_reply_subject(self) -> str | None:
+        """Return "Re: <subject>" for the thread's latest email with a subject."""
+        result = await self.db.exec(
+            select(UcMessage.content_attributes)
+            .where(
+                UcMessage.conversation_id == self.conversation.id,
+                UcMessage.channel_type == ChannelType.email,
+            )
+            .order_by(UcMessage.id.desc())
+            .limit(_THREAD_SUBJECT_LOOKBACK)
+        )
+        for attrs in result.all():
+            subject = str((attrs or {}).get("subject") or "").strip()
+            if subject and subject != _LEGACY_EMPTY_SUBJECT:
+                return (
+                    subject if subject.lower().startswith("re:") else f"Re: {subject}"
+                )
+        return None
+
+    async def _carrier_name(self) -> str | None:
+        """Return the conversation's carrier name, or None on a platform thread."""
+        if self.conversation.carrier_id is None:
+            return None
+        carrier = await Carrier.find(self.db, self.conversation.carrier_id)
+        # Whitespace collapsed: the name goes into a From header and a subject.
+        name = " ".join((carrier.name or "").split()) if carrier else ""
+        return name or None
+
+    async def _sender_label(self) -> str:
+        """Return who a message is from: the carrier, else the platform brand."""
+        return await self._carrier_name() or _platform_brand()
+
+    async def _platform_from_name(self) -> str:
+        """Return the display name for mail the platform sends for a carrier.
+
+        "{Carrier} via Fleetmule" names the carrier the body speaks for next
+        to the platform address it comes from; a bare address under a body
+        saying "this is X from <carrier>" reads as impersonation (ENG-1050).
+        Platform threads, which have no carrier, are just "Fleetmule".
+        """
+        carrier_name = await self._carrier_name()
+        brand = _platform_brand()
+        return f"{carrier_name} via {brand}" if carrier_name else brand
+
+    async def _brand_platform_body(self, body_html: str) -> tuple[str, str]:
+        """Wrap a body the platform sends for a carrier; return ``(html, text)``.
+
+        Used only off the carrier's own mailbox: mail from a connected Gmail,
+        Outlook or SMTP account is the carrier writing as itself and goes out
+        as written. Mail from the platform address used to be the admin's bare
+        markup, HTML only, with no footer, address or context (ENG-1050). It
+        now gets the branded layout the platform's system mail uses, titled
+        with who it is from, with core's reply-inviting footer (replies still
+        thread back into the inbox) and a plain-text part. The admin's own
+        text sits in the body unchanged. A body that is already branded
+        (compliance notices, dispute notifications) is sent as it is, with a
+        text part derived from it.
+        """
+        if BRANDED_FOOTER_MARKER in body_html:
+            return body_html, html_to_text(body_html)
+        rendered = render_branded_email(
+            title=f"Message from {await self._sender_label()}",
+            body_html=body_html,
+            reply_ok=True,
+        )
+        return rendered.html, rendered.text
 
     def _require_mailbox_id(self) -> str:
         """Return the configured AgentMail mailbox ID or raise 503."""

@@ -392,12 +392,14 @@ async def create_file_message(
     file: list[UploadFile] = File(...),
     caption: str = Form(""),
     channel_type: str | None = Form(None),
+    subject: str = Form(""),
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
     """Send file(s) to a conversation.
 
-    For email: all files are bundled as attachments in a single email message.
+    For email: all files are bundled as attachments in a single email message,
+    sent with ``subject`` when one is given (other channels ignore it).
     For Telegram: multiple files are sent as a single grouped message via sendMediaGroup.
     """
     if len(file) > MAX_FILES:
@@ -426,7 +428,7 @@ async def create_file_message(
         caption = to_plain_text(caption)
     if channel_type == ChannelType.email:
         return await _create_email_file_message(
-            conversation, inbox, current_user, file, caption, db, dispatcher
+            conversation, inbox, current_user, file, caption, db, dispatcher, subject
         )
     if channel_type == ChannelType.telegram:
         return await _create_telegram_file_message(
@@ -579,6 +581,7 @@ async def _create_email_file_message(
     caption: str,
     db: AsyncSession,
     dispatcher,
+    subject: str = "",
 ) -> MessageRead:
     """Send one or more files as email attachments in a single email."""
     transport_inbox = await resolve_transport_inbox(db, inbox, "email")
@@ -596,6 +599,7 @@ async def _create_email_file_message(
         sender_id=current_user.id,
         sender_name=sender_name,
         sender_email=sender_email,
+        subject=subject.strip() or None,
     )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)

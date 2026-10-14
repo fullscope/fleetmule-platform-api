@@ -44,13 +44,15 @@ class AgentMailEmailService:
         body_html: str,
         attachments: list[dict] | None = None,
         in_reply_to: str | None = None,
+        body_text: str | None = None,
     ):
         """Send a UnifiedChat email via AgentMail.
 
         Addresses an AgentMail inbox by its ``mailbox_id`` directly, supports
         RFC-2822 threading via ``in_reply_to``, and re-fetches the sent message
         so outgoing attachments carry their AgentMail-assigned ``attachment_id``
-        (required for the proxy download endpoint).
+        (required for the proxy download endpoint). ``body_text``, when given,
+        is the plain-text part sent alongside the HTML.
         """
         client = self._client
         assert client is not None, (
@@ -80,6 +82,7 @@ class AgentMailEmailService:
             to=to,
             subject=subject,
             html=body_html,
+            text=body_text or None,
             attachments=am_attachments,
             headers=headers or None,
         )

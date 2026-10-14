@@ -98,11 +98,23 @@ class TestSendUnifiedchatEmail:
             to="to@test.com",
             subject="Hello",
             html="<p>World</p>",
+            text=None,
             attachments=None,
             headers=None,
         )
         assert result.message_id == "msg-001"
         assert sent_attachments is None
+
+    @pytest.mark.asyncio
+    async def test_send_with_text_part(self):
+        svc = _build_service()
+        svc._client.inboxes.messages.send.return_value = MagicMock(message_id="m")
+
+        await svc.send_unifiedchat_email(
+            "mbox1", "to@test.com", "Hello", "<p>World</p>", body_text="World"
+        )
+
+        assert svc._client.inboxes.messages.send.call_args.kwargs["text"] == "World"
 
     @pytest.mark.asyncio
     async def test_send_with_in_reply_to(self):
