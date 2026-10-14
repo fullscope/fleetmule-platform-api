@@ -162,3 +162,50 @@ async def test_switching_a_tier_client_with_no_price_row_onto_a_custom_price(
     assert response.json()["switched_to_custom"] is True
     assert fake.modify_calls[0]["price_id"] == "price_80000_month"
     assert await _stored_monthly(db, test_user.id) == 80_000
+
+
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [("config", _config_body), ("custom-price", _custom_price_body)],
+)
+async def test_the_owner_is_told_once_the_new_price_is_stored_and_memoized(
+    client: AsyncClient,
+    db: AsyncSession,
+    test_user,
+    super_admin_token,
+    monkeypatch,
+    route,
+    body,
+):
+    await _custom_client(db, test_user, f"78{len(route):05d}", cents=90_000)
+    fake = _Stripe()
+    _use(monkeypatch, fake)
+    seen_at_notice: list[tuple[int | None, str | None]] = []
+
+    async def notify(**kwargs):
+        row = await subscription_service.get_discount(kwargs["db"], test_user.id)
+        seen_at_notice.append(
+            (
+                row.custom_price_cents,
+                subscription_service.custom_stripe_price_id_for_interval(row, "month"),
+            )
+        )
+
+    monkeypatch.setattr(
+        admin_sub_ep.notification_service, "notify_subscription_price_changed", notify
+    )
+
+    response = await client.put(
+        f"/api/v1/admin/subscription/clients/{test_user.id}/{route}",
+        headers={"Authorization": f"Bearer {super_admin_token}"},
+        json=body(95_000),
+    )
+
+    assert response.status_code == 200, response.text
+    assert seen_at_notice == [(95_000, "price_95000_month")]
+    row = await subscription_service.get_discount(db, test_user.id)
+    await db.refresh(row)
+    assert (
+        subscription_service.custom_stripe_price_id_for_interval(row, "month")
+        == "price_95000_month"
+    )

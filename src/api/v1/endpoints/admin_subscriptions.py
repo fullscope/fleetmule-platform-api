@@ -21,6 +21,7 @@ Mounted at:
 Requires the ``super_admin`` system role; hidden from the MCP surface.
 """
 
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from math import ceil
 from typing import Any, Literal
@@ -633,17 +634,20 @@ async def _cancel_for_cleared_custom_price(
     return refunded_cents
 
 
+@dataclass(frozen=True)
+class _Repriced:
+    """What a Stripe re-price leaves for :func:`_record_custom_reprice`."""
+
+    price_id: str | None
+    interval: SubscriptionInterval
+    next_billing_at: datetime | None
+
+
 async def _apply_custom_price_to_sub(
-    db: AsyncSessionDep,
-    *,
-    actor: User,
-    user_id: int,
-    sub: CarrierSubscription,
-    new_cents: int,
-    was_custom: bool,
-    from_tier_name: str | None,
-) -> None:
-    """Put the client's live subscription on *new_cents* from their next billing.
+    db: AsyncSessionDep, *, user_id: int, sub: CarrierSubscription, new_cents: int
+) -> _Repriced:
+    """Put the client's live subscription on *new_cents* at Stripe, from their
+    next billing.
 
     Handles both a straight re-price of an existing custom subscription and the
     switch of a standard-tier subscription onto the negotiated price (which also
@@ -651,24 +655,18 @@ async def _apply_custom_price_to_sub(
     proration, so the period they already paid for is untouched and the new
     amount first bills on the next invoice.  Raises on Stripe failure.
 
-    ``was_custom`` — whether they were already billed on a custom price before
-    this save — is what separates the two cases, both in the audit reason and in
-    the ``switched_to_custom`` flag the callers return, so the log and the
-    response can never disagree.  ``from_tier_name`` only *names* the tier in the
-    client's notice, and may be ``None`` on a switch whose tier row is missing.
+    Runs before the pricing setters store the amount, so a refusal stores
+    nothing; :func:`_record_custom_reprice` runs after them.
     """
     if not get_stripe_service().configured:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Stripe is not configured",
         )
-    # The audit metadata wants the plain string; the client notice takes the enum
-    # so an unrecognised cadence can't render as the wrong wording.
-    billing_interval = SubscriptionInterval(sub.billing_interval)
-    interval = str(billing_interval)
+    interval = SubscriptionInterval(sub.billing_interval)
     next_billing_at = sub.current_period_end
     try:
-        await subscription_billing.apply_custom_price(
+        price_id = await subscription_billing.apply_custom_price(
             db, sub, unit_amount_cents=new_cents
         )
     except Exception as exc:  # noqa: BLE001
@@ -677,6 +675,43 @@ async def _apply_custom_price_to_sub(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Could not update the custom subscription price",
         ) from exc
+    return _Repriced(price_id, interval, next_billing_at)
+
+
+async def _record_custom_reprice(
+    db: AsyncSessionDep,
+    repriced: _Repriced,
+    *,
+    actor: User,
+    user_id: int,
+    sub: CarrierSubscription,
+    new_cents: int,
+    was_custom: bool,
+    from_tier_name: str | None,
+) -> None:
+    """Memoize the re-price's Stripe Price, audit it and tell the owner.
+
+    Called once the setters have stored *new_cents*: memoizing earlier is undone
+    by ``set_custom_price``, which clears the memo when the amount changes, and
+    the owner is told only about an amount that is stored.
+
+    ``was_custom`` — whether they were already billed on a custom price before
+    this save — is what separates the two cases, both in the audit reason and in
+    the ``switched_to_custom`` flag the callers return, so the log and the
+    response can never disagree.  ``from_tier_name`` only *names* the tier in the
+    client's notice, and may be ``None`` on a switch whose tier row is missing.
+    """
+    row = await subscription_service.get_discount(db, user_id)
+    if (
+        repriced.price_id
+        and row is not None
+        and subscription_service.custom_price_for_interval(row, repriced.interval)
+        == new_cents
+    ):
+        subscription_service.set_custom_stripe_price_id(
+            row, repriced.interval, repriced.price_id
+        )
+        await row.save(db)
 
     await audit_service.record(
         db,
@@ -688,7 +723,9 @@ async def _apply_custom_price_to_sub(
             "user_id": user_id,
             "reason": "repriced_active" if was_custom else "switched_to_custom",
             "unit_amount_cents": new_cents,
-            "billing_interval": interval,
+            # The audit metadata wants the plain string; the client notice takes
+            # the enum so an unrecognised cadence can't render as the wrong wording.
+            "billing_interval": str(repriced.interval),
             "from_tier": from_tier_name,
         },
     )
@@ -698,8 +735,8 @@ async def _apply_custom_price_to_sub(
             await notification_service.notify_subscription_price_changed(
                 client_id=carrier_ids[0],
                 amount_cents=new_cents,
-                interval=billing_interval,
-                effective_at=next_billing_at,
+                interval=repriced.interval,
+                effective_at=repriced.next_billing_at,
                 switched_from_tier=from_tier_name,
                 db=db,
             )
@@ -821,6 +858,7 @@ async def set_client_config(
 
     canceled_subscription = False
     refunded_cents = 0
+    repriced: _Repriced | None = None
     repriced_subscription = False
     switched_to_custom = False
     if _clears_active_custom_interval(sub, body):
@@ -847,14 +885,8 @@ async def set_client_config(
         and new_custom_cents
         and new_custom_cents != old_custom_cents
     ):
-        await _apply_custom_price_to_sub(
-            db,
-            actor=current_user,
-            user_id=user_id,
-            sub=sub,
-            new_cents=new_custom_cents,
-            was_custom=was_custom,
-            from_tier_name=from_tier_name,
+        repriced = await _apply_custom_price_to_sub(
+            db, user_id=user_id, sub=sub, new_cents=new_custom_cents
         )
         repriced_subscription = True
         switched_to_custom = not was_custom
@@ -907,6 +939,18 @@ async def set_client_config(
                 target_user_id=user_id,
                 exc_info=True,
             )
+
+    if repriced is not None:
+        await _record_custom_reprice(
+            db,
+            repriced,
+            actor=current_user,
+            user_id=user_id,
+            sub=sub,
+            new_cents=new_custom_cents,
+            was_custom=was_custom,
+            from_tier_name=from_tier_name,
+        )
 
     await audit_service.record(
         db,
@@ -1033,6 +1077,7 @@ async def set_client_custom_price(
 
     canceled_subscription = False
     refunded_cents = 0
+    repriced: _Repriced | None = None
     repriced_subscription = False
     switched_to_custom = False
     if _clears_active_custom_interval(sub, body):
@@ -1052,14 +1097,8 @@ async def set_client_custom_price(
         and new_custom_cents
         and new_custom_cents != old_custom_cents
     ):
-        await _apply_custom_price_to_sub(
-            db,
-            actor=current_user,
-            user_id=user_id,
-            sub=sub,
-            new_cents=new_custom_cents,
-            was_custom=was_custom,
-            from_tier_name=from_tier_name,
+        repriced = await _apply_custom_price_to_sub(
+            db, user_id=user_id, sub=sub, new_cents=new_custom_cents
         )
         repriced_subscription = True
         switched_to_custom = not was_custom
@@ -1072,6 +1111,18 @@ async def set_client_custom_price(
         annual_cents=body.custom_annual_price_cents,
         updated_by=current_user.id,
     )
+
+    if repriced is not None:
+        await _record_custom_reprice(
+            db,
+            repriced,
+            actor=current_user,
+            user_id=user_id,
+            sub=sub,
+            new_cents=new_custom_cents,
+            was_custom=was_custom,
+            from_tier_name=from_tier_name,
+        )
 
     await audit_service.record(
         db,
