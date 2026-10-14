@@ -1042,6 +1042,24 @@ class TestAnnouncementsValidationErrors:
         )
         assert response.status_code == 422
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["title", "content", "is_published"])
+    async def test_update_explicit_null_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_token: str,
+        field: str,
+    ):
+        """An explicit null on a NOT NULL field is refused, not a 500."""
+        announcement = await _create_announcement(db)
+        response = await client.patch(
+            f"/api/v1/announcements/{announcement.id}",
+            json={field: None},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
 
 # ---------------------------------------------------------------------------
 # TestAnnouncementImageUploadEndpoint
