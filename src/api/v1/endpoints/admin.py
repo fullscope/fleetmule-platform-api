@@ -11,7 +11,7 @@ from fleetmule_core.models.carrier import (
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
-from fleetmule_core.services.billing import subscription_service
+from fleetmule_core.services.billing import balance_service, subscription_service
 from sqlalchemy import case
 from sqlmodel import col, delete, select
 
@@ -296,6 +296,30 @@ async def create_user(
     return UserAdminRead(**u_dict)
 
 
+async def _refuse_carrier_owner(db: AsyncSessionDep, user_id: int) -> None:
+    """Refuse to deactivate or delete the owner on record of a live carrier.
+
+    Ownership leaves a carrier only through a transfer. Deactivating or
+    deleting the owner here would leave the carrier with nobody who can sign
+    in as its owner, pay for it or hand it on.
+    """
+    owned = await balance_service.list_owned_carrier_ids(db, user_id)
+    if not owned:
+        return
+    names = (
+        await db.exec(
+            select(Client.name).where(col(Client.id).in_(owned)).order_by(Client.id)
+        )
+    ).all()
+    raise HTTPException(
+        status_code=409,
+        detail=(
+            f"This user owns {', '.join(names)}. Transfer ownership before "
+            "deactivating or deleting them."
+        ),
+    )
+
+
 @router.patch("/users/{user_id}", response_model=UserAdminRead)
 async def update_user(
     *,
@@ -358,6 +382,9 @@ async def update_user(
     if target_user_is_super_admin and user_in.is_active is False:
         raise HTTPException(status_code=403, detail="Cannot deactivate super_admin")
 
+    if user_in.is_active is False and user.is_active:
+        await _refuse_carrier_owner(db, user.id)
+
     if user_in.role is not None:
         user.role = user_in.role
 
@@ -408,6 +435,8 @@ async def delete_user(
             detail="Admins cannot deactivate admin-level users",
         )
 
+    await _refuse_carrier_owner(db, user.id)
+
     user.is_active = False
     db.add(user)
     await db.commit()
@@ -433,6 +462,8 @@ async def hard_delete_user(
         raise HTTPException(status_code=403, detail="Cannot delete yourself")
     if user.role == SystemRoleEnum.super_admin:
         raise HTTPException(status_code=403, detail="Cannot delete super_admin users")
+
+    await _refuse_carrier_owner(db, user_id)
 
     # Delete client memberships manually (FK has no ondelete clause)
     await db.execute(
