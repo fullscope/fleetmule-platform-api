@@ -47,7 +47,7 @@ logger = structlog.get_logger()
     response_model=InvitePreviewRead,
     operation_id="get_carrier_invite",
 )
-@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_BINDER)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_INVITE)
 async def get_carrier_invite(
     request: Request,  # noqa: ARG001 — required by the rate limiter's key func
     db: AsyncSessionDep,

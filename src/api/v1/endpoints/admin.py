@@ -277,6 +277,9 @@ async def create_user(
             updated_by=current_user.id,
         )
 
+    # Sent when the admin chose a password too: the link is how the person
+    # learns the account exists, and it lets them replace a password the admin
+    # knows with one only they do.
     url = account_links.set_password_url(user)
     email, first_name, user_id = user.email, user.first_name, user.id
 

@@ -142,6 +142,14 @@ class SecuritySettings(BaseSettings):
     #   APP_PUBLIC_RATE_LIMIT_BINDER=60/minute
     PUBLIC_RATE_LIMIT_BINDER: str = "60/minute"
 
+    # Per-IP limit for the public invitation preview (``/public/invites/{token}``),
+    # which the invite page loads once and a person may reload a few times.
+    # Its own setting so tuning the binder's leaves it alone.
+    #
+    # Override via env var:
+    #   APP_PUBLIC_RATE_LIMIT_INVITE=60/minute
+    PUBLIC_RATE_LIMIT_INVITE: str = "60/minute"
+
     # Per-IP limit for the single-use upload links MCP clients PUT file bytes
     # to (``/public/uploads/{token}``). A client filing a folder sends one PUT
     # per file in quick succession, so this is sized like the binder's. Each

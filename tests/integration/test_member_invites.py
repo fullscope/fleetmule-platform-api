@@ -409,3 +409,31 @@ def test_the_frontend_link_shape_is_the_web_apps_route():
     assert _accept_url("tok") == (
         f"{get_settings().FRONTEND_BASE_URL.rstrip('/')}/invite/tok"
     )
+
+
+class TestInvitePreviewRateLimit:
+    """The preview has its own limit, not the binder's."""
+
+    @pytest.fixture(autouse=True)
+    def reset_limiter(self):
+        from src.api.v1.endpoints.auth import limiter
+
+        limiter.reset()
+        yield
+        limiter.reset()
+
+    async def test_the_preview_follows_its_own_setting(
+        self, client: AsyncClient, monkeypatch
+    ):
+        from src.settings import get_settings
+
+        settings = get_settings()
+        monkeypatch.setattr(settings, "PUBLIC_RATE_LIMIT_INVITE", "2/minute")
+        monkeypatch.setattr(settings, "PUBLIC_RATE_LIMIT_BINDER", "100/minute")
+
+        codes = [
+            (await client.get("/api/v1/public/invites/not-a-real-token")).status_code
+            for _ in range(3)
+        ]
+
+        assert codes == [404, 404, 429]
