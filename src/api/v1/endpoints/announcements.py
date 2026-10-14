@@ -6,6 +6,7 @@ per-user view-tracking so the frontend can display an unread badge.
 
 import re
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -27,7 +28,8 @@ from fleetmule_core.models.announcement_view import AnnouncementView
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.services import audit_service
 from sqlalchemy import func, literal, or_
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
@@ -106,6 +108,40 @@ def _is_viewed_expr(user: User) -> Any:
         .exists()
     )
     return or_(has_view_row, _published_before_account(user))
+
+
+async def _record_views(
+    db: AsyncSessionDep,
+    user_id: int,
+    announcement_ids: Sequence[int],
+) -> None:
+    """Record a view of each announcement, skipping any the user already has.
+
+    ``ON CONFLICT DO NOTHING`` on ``uq_announcement_views_announcement_user``
+    turns a view recorded concurrently (another tab, a single view racing
+    "view all") into a skipped row rather than a failure of the whole batch.
+    """
+    if not announcement_ids:
+        return
+    now = datetime.now(UTC)
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    stmt = (
+        insert(AnnouncementView)
+        .values(
+            [
+                {
+                    "announcement_id": announcement_id,
+                    "user_id": user_id,
+                    "viewed_at": now,
+                    "created_at": now,
+                }
+                for announcement_id in announcement_ids
+            ]
+        )
+        .on_conflict_do_nothing(index_elements=["announcement_id", "user_id"])
+    )
+    await db.execute(stmt)
+    await db.commit()
 
 
 async def _get_announcement_or_404(
@@ -520,29 +556,7 @@ async def mark_as_viewed(
     Draft *content* remains protected by the get/list endpoints.
     """
     await _get_announcement_or_404(db, announcement_id)
-
-    # Check-then-insert to handle the unique constraint idempotently.
-    # The try/except on IntegrityError guards against a TOCTOU race where two
-    # concurrent requests both pass the existence check and then both attempt
-    # the INSERT — the second one will hit the unique constraint.
-    existing = await db.execute(
-        select(AnnouncementView.id).where(
-            AnnouncementView.announcement_id == announcement_id,
-            AnnouncementView.user_id == current_user.id,
-        )
-    )
-    if existing.scalar_one_or_none() is None:
-        try:
-            db.add(
-                AnnouncementView(
-                    announcement_id=announcement_id,
-                    user_id=current_user.id,
-                    viewed_at=datetime.now(UTC),
-                )
-            )
-            await db.commit()
-        except IntegrityError:
-            await db.rollback()
+    await _record_views(db, current_user.id, [announcement_id])
 
 
 @router.post("/view-all", status_code=status.HTTP_204_NO_CONTENT)
@@ -561,18 +575,4 @@ async def mark_all_as_viewed(
             Announcement.id.not_in(already_viewed_ids),
         )
     )
-    unviewed_ids = result.scalars().all()
-
-    now = datetime.now(UTC)
-    for ann_id in unviewed_ids:
-        view = AnnouncementView(
-            announcement_id=ann_id,
-            user_id=current_user.id,
-            viewed_at=now,
-        )
-        db.add(view)
-
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
+    await _record_views(db, current_user.id, result.scalars().all())

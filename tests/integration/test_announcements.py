@@ -23,6 +23,7 @@ from fleetmule_core.models.announcement import Announcement
 from fleetmule_core.models.announcement_view import AnnouncementView
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 # ---------------------------------------------------------------------------
@@ -866,6 +867,50 @@ class TestAnnouncementsViewAllEndpoint:
             headers={"Authorization": f"Bearer {test_token}"},
         )
         assert count_response.json()["count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_view_all_survives_a_concurrent_single_view(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A view recorded between view-all's read and its insert costs only
+        that row: every announcement still ends up viewed."""
+        a1 = await _create_announcement(db, title="A1")
+        a2 = await _create_announcement(db, title="A2")
+        a3 = await _create_announcement(db, title="A3")
+        # Plain ints: a failed commit expires every ORM instance in the session.
+        ids, user_id = sorted([a1.id, a2.id, a3.id]), test_user.id
+
+        original_execute = db.execute
+        raced = []
+
+        async def racing_execute(statement, *args, **kwargs):
+            result = await original_execute(statement, *args, **kwargs)
+            sql = str(statement)
+            if not raced and "FROM announcements" in sql and "INSERT" not in sql:
+                raced.append(True)
+                await _mark_viewed(db, ids[1], user_id)
+            return result
+
+        monkeypatch.setattr(db, "execute", racing_execute)
+        response = await client.post(
+            "/api/v1/announcements/view-all",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        monkeypatch.undo()
+
+        assert raced, "the competing view was never inserted"
+        assert response.status_code == 204
+        rows = await db.execute(
+            select(AnnouncementView.announcement_id).where(
+                AnnouncementView.user_id == user_id
+            )
+        )
+        assert sorted(rows.scalars().all()) == ids
 
     @pytest.mark.asyncio
     async def test_view_all_does_not_mark_drafts(
