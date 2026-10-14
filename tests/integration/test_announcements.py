@@ -542,6 +542,45 @@ class TestAnnouncementsUpdateEndpoint:
         assert data["published_at"] is not None
 
     @pytest.mark.asyncio
+    async def test_republish_keeps_first_published_at(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_token: str,
+        test_token: str,
+    ):
+        """Unpublish then republish keeps the first ``published_at``: news that
+        predates an account stays viewed for it, and the list order holds."""
+        old = await _create_announcement(
+            db, title="Old News", published_at=datetime.now(UTC) - timedelta(days=30)
+        )
+        await _create_announcement(
+            db, title="Newer News", published_at=datetime.now(UTC) - timedelta(days=1)
+        )
+        admin = {"Authorization": f"Bearer {admin_token}"}
+        before = (
+            await client.get(f"/api/v1/announcements/{old.id}", headers=admin)
+        ).json()["published_at"]
+
+        for is_published in (False, True):
+            response = await client.patch(
+                f"/api/v1/announcements/{old.id}",
+                json={"is_published": is_published},
+                headers=admin,
+            )
+            assert response.status_code == 200
+        assert response.json()["published_at"] == before
+
+        user = {"Authorization": f"Bearer {test_token}"}
+        count = await client.get("/api/v1/announcements/unread-count", headers=user)
+        assert count.json()["count"] == 0
+        items = (await client.get("/api/v1/announcements/", headers=user)).json()[
+            "items"
+        ]
+        assert [item["title"] for item in items] == ["Newer News", "Old News"]
+        assert items[1]["is_viewed"] is True
+
+    @pytest.mark.asyncio
     async def test_update_forbidden_for_regular_user(
         self,
         client: AsyncClient,

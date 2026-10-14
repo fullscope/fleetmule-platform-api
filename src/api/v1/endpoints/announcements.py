@@ -314,8 +314,10 @@ async def update_announcement(
 
     updates = body.model_dump(exclude_unset=True)
 
-    # Auto-set published_at when transitioning from unpublished to published
-    if updates.get("is_published") is True and not announcement.is_published:
+    # published_at is the first publish, never moved by an unpublish and
+    # republish: the new-account cutoff and the list order key on it, so
+    # resetting it would re-surface old news as unread and float it to the top.
+    if updates.get("is_published") is True and announcement.published_at is None:
         updates["published_at"] = datetime.now(UTC)
 
     for field, value in updates.items():
