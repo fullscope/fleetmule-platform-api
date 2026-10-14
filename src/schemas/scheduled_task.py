@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from fleetmule_core.models.scheduled_task import (
+    DeliveryChannel,
     ScheduledTaskStatus,
     ScheduledTaskType,
     ScheduleType,
@@ -79,7 +80,8 @@ _DELIVERY_CHANNELS_DESCRIPTION = (
     "(default; posts an in-app notification), 'telegram' (requires "
     "telegram_chat_ids to be set, otherwise delivery is silently skipped), "
     "'email' (requires email_recipients to be set, otherwise delivery is "
-    "silently skipped). Multiple channels may be combined."
+    "silently skipped). Multiple channels may be combined; any other value is "
+    "refused with a 422."
 )
 
 _TELEGRAM_CHAT_IDS_DESCRIPTION = (
@@ -140,8 +142,8 @@ class ScheduledTaskCreate(SQLModel):
     run_once_at: datetime | None = Field(
         default=None, description=_RUN_ONCE_AT_DESCRIPTION
     )
-    delivery_channels: list[str] = Field(
-        default=["in_app"], description=_DELIVERY_CHANNELS_DESCRIPTION
+    delivery_channels: list[DeliveryChannel] = Field(
+        default=[DeliveryChannel.in_app], description=_DELIVERY_CHANNELS_DESCRIPTION
     )
     telegram_chat_ids: list[str] | None = Field(
         default=None, description=_TELEGRAM_CHAT_IDS_DESCRIPTION
@@ -216,7 +218,7 @@ class ScheduledTaskUpdate(SQLModel):
             raise ValueError("status cannot be null")
         return v
 
-    delivery_channels: list[str] | None = Field(
+    delivery_channels: list[DeliveryChannel] | None = Field(
         default=None, description=_DELIVERY_CHANNELS_DESCRIPTION
     )
     telegram_chat_ids: list[str] | None = Field(

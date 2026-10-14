@@ -124,3 +124,81 @@ class TestTextLengths:
 
         assert response.status_code == 422
         assert field in response.text
+
+
+class TestDeliveryChannels:
+    """``deliver_output`` handles in_app, telegram and email and passes over
+    anything else, so a misspelt channel was stored and never delivered."""
+
+    @pytest.mark.asyncio
+    async def test_create_refuses_a_channel_nothing_delivers_to(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+
+        response = await client.post(
+            _url(carrier),
+            headers=_auth(admin_token),
+            json={**_CREATE, "delivery_channels": ["in_app", "sms"]},
+        )
+
+        assert response.status_code == 422
+        assert "delivery_channels" in response.text
+
+    @pytest.mark.asyncio
+    async def test_update_refuses_a_channel_nothing_delivers_to(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+        task = await _stored(db, carrier)
+
+        response = await client.patch(
+            _url(carrier, task.id),
+            headers=_auth(admin_token),
+            json={"delivery_channels": ["slack"]},
+        )
+
+        assert response.status_code == 422
+        assert "delivery_channels" in response.text
+
+    @pytest.mark.asyncio
+    async def test_every_delivered_channel_is_accepted_and_stored_as_text(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+
+        response = await client.post(
+            _url(carrier),
+            headers=_auth(admin_token),
+            json={**_CREATE, "delivery_channels": ["in_app", "Telegram", "email"]},
+        )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["delivery_channels"] == ["in_app", "telegram", "email"]
+        stored = await db.get(ScheduledTask, response.json()["id"])
+        await db.refresh(stored)
+        assert stored.delivery_channels == ["in_app", "telegram", "email"]
+
+    @pytest.mark.asyncio
+    async def test_a_stored_unknown_channel_does_not_block_other_edits(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Rows written before the check keep saving when the edit leaves the
+        channels alone, and the edit that removes the bad one is accepted."""
+        carrier = await _carrier(db, admin_user)
+        task = await _stored(db, carrier, delivery_channels=["in_app", "sms"])
+
+        rename = await client.patch(
+            _url(carrier, task.id),
+            headers=_auth(admin_token),
+            json={"name": "Renamed"},
+        )
+        fix = await client.patch(
+            _url(carrier, task.id),
+            headers=_auth(admin_token),
+            json={"delivery_channels": ["in_app"]},
+        )
+
+        assert rename.status_code == 200, rename.text
+        assert fix.status_code == 200, fix.text
+        assert fix.json()["delivery_channels"] == ["in_app"]
