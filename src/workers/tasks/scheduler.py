@@ -1,5 +1,6 @@
 """Celery Beat periodic task — polls DB for due scheduled tasks and dispatches them."""
 
+import uuid
 from datetime import UTC, datetime
 
 import structlog
@@ -13,6 +14,14 @@ logger = structlog.get_logger()
 
 LOCK_KEY = "poll_due_tasks:lock"
 LOCK_TTL_SECONDS = 50  # shorter than the 60s Beat interval
+
+# Delete the lock only while it still holds this pass's token. A pass that
+# outlives the TTL would otherwise delete the lock a later pass has taken since,
+# and let a third start alongside it.
+_RELEASE_LUA = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('del', KEYS[1]) else return 0 end"
+)
 
 
 def _calculate_next_run(task) -> datetime | None:
@@ -41,7 +50,11 @@ def _calculate_next_run(task) -> datetime | None:
 def poll_due_tasks():
     """Runs every 60s via Celery Beat. Finds due ScheduledTasks and dispatches them.
 
-    Uses a Redis distributed lock to prevent double-fire on rolling deploys.
+    The Redis lock keeps two passes from working the same list at once; it is
+    not what stops a task running twice. A pass can outlive the lock's TTL, so
+    each due row is claimed with a conditional update (see
+    ``_poll_due_tasks_async``) and a row two passes both read is dispatched by
+    one of them.
     """
     import redis
 
@@ -53,7 +66,8 @@ def poll_due_tasks():
         return
 
     r = redis.from_url(settings.REDIS_URL)
-    if not r.set(LOCK_KEY, "1", nx=True, ex=LOCK_TTL_SECONDS):
+    token = uuid.uuid4().hex
+    if not r.set(LOCK_KEY, token, nx=True, ex=LOCK_TTL_SECONDS):
         logger.info("poll_due_tasks_skipped_locked")
         return
 
@@ -61,7 +75,7 @@ def poll_due_tasks():
         run_async(_poll_due_tasks_async())
     finally:
         try:
-            r.delete(LOCK_KEY)
+            r.eval(_RELEASE_LUA, 1, LOCK_KEY, token)
         except Exception:
             logger.debug("redis_lock_delete_failed", lock_key=LOCK_KEY, exc_info=True)
 
@@ -102,7 +116,7 @@ async def _poll_due_tasks_async():
         ScheduledTaskType,
         TriggeredBy,
     )
-    from sqlmodel import select
+    from sqlmodel import select, update
 
     now = datetime.now(UTC)
     async with get_async_db() as db:
@@ -156,15 +170,43 @@ async def _poll_due_tasks_async():
         # them. ``rollback()`` expires every instance in the session, and
         # reading an expired attribute in async code raises ``MissingGreenlet``
         # — from inside the ``except`` below, out of the loop, and every task
-        # after the failed one went undispatched. ``db.add(task)`` attaches
-        # each again only for its own commit.
+        # after the failed one went undispatched. Nothing here writes through
+        # these instances: the claim is a statement of its own.
         for task in due_tasks:
             db.expunge(task)
 
         for task in runnable:
             task_id = task.id
+            due_at = task.next_run_at
             try:
-                # Create run record
+                next_run_at = _calculate_next_run(task)
+                # Claim the occurrence: move ``next_run_at`` on only if it still
+                # holds the value this pass read, so a row two overlapping
+                # passes both selected is dispatched by one. A spent schedule
+                # (a one-time automation that has now fired) is retired here
+                # too — a NULL next_run_at already falls out of the WHERE
+                # clause; the status makes the reason legible in the UI.
+                values: dict = {"next_run_at": next_run_at}
+                if next_run_at is None:
+                    values["status"] = ScheduledTaskStatus.completed
+                claimed = await db.execute(
+                    update(ScheduledTask)
+                    .where(
+                        ScheduledTask.id == task_id,
+                        ScheduledTask.status == ScheduledTaskStatus.active,
+                        ScheduledTask.next_run_at == due_at,
+                    )
+                    .values(**values)
+                    .execution_options(synchronize_session=False)
+                )
+                if claimed.rowcount != 1:
+                    await db.rollback()
+                    logger.info("scheduler_task_already_claimed", task_id=task_id)
+                    continue
+
+                # The run commits with the claim, so a crash between the two
+                # cannot leave a claimed occurrence with no run, or a run whose
+                # occurrence the next pass dispatches again.
                 run = ScheduledTaskRun(
                     scheduled_task_id=task_id,
                     client_id=task.client_id,
@@ -172,23 +214,8 @@ async def _poll_due_tasks_async():
                     triggered_by=TriggeredBy.scheduler,
                 )
                 db.add(run)
-
-                # Update next_run_at atomically with the run record so that a
-                # crash between the two writes cannot leave next_run_at in the
-                # past and trigger a duplicate run on the next poll.
-                next_run_at = _calculate_next_run(task)
-                task.next_run_at = next_run_at
-                if next_run_at is None:
-                    # Schedule is spent — a one-time automation that has now
-                    # fired. Retire it so the poller stops reconsidering it
-                    # (a NULL next_run_at already falls out of the WHERE
-                    # clause; the status makes the reason legible in the UI).
-                    task.status = ScheduledTaskStatus.completed
-                db.add(task)
-
                 await db.commit()
                 run_id = run.id
-                db.expunge(task)
             except Exception:
                 # Roll back before carrying on, or this task's failure becomes
                 # every later task's. A failed ``commit()`` leaves the session

@@ -9,7 +9,8 @@ Covers:
 6. _poll_due_tasks_async dispatches execute_cron_agent.delay for cron_agent tasks
 7. _poll_due_tasks_async dispatches execute_automation.delay for non-cron_agent tasks
 8. _poll_due_tasks_async handles per-task errors without stopping the loop
-9. _calculate_next_run across every schedule_type, and one-time task retirement
+9. _calculate_next_run across every schedule_type (one-time task retirement
+   is in test_scheduler_real_session.py, against the row the claim writes)
 10. _poll_due_tasks_async holds Molly's runs while she is paused for their carrier
 
 All tests use unittest.mock — no real DB or Redis is touched.
@@ -37,9 +38,12 @@ def _make_db_ctx(db):
     Mirrors the pattern used in test_notification_dispatch.py so that
     ``get_async_db`` can be replaced with a test-controlled session.
     ``expunge()`` is synchronous on the real session, so it is made a plain
-    mock here rather than left to return an un-awaited coroutine.
+    mock here rather than left to return an un-awaited coroutine, and every
+    claim succeeds: the conditional update reports the one row it moved on.
+    Two passes contending for a row are ``test_scheduler_real_session.py``'s.
     """
     db.expunge = MagicMock()
+    db.execute = AsyncMock(return_value=MagicMock(rowcount=1))
 
     @asynccontextmanager
     async def _ctx():
@@ -134,6 +138,40 @@ def _make_core_module_mock(
         RunStatus=MagicMock(pending="pending"),
         TriggeredBy=MagicMock(scheduler="scheduler"),
     )
+
+
+class _FakeRedis:
+    """The three calls the poller's lock makes, against a dict."""
+
+    def __init__(self):
+        self.store: dict[str, str] = {}
+
+    def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.store:
+            return None
+        self.store[key] = value
+        return True
+
+    def delete(self, key):
+        return 1 if self.store.pop(key, None) is not None else 0
+
+    def eval(self, script, numkeys, key, token):
+        # Only the compare-and-delete script is ever sent.
+        assert "redis.call('get', KEYS[1]) == ARGV[1]" in script
+        if self.store.get(key) == token:
+            del self.store[key]
+            return 1
+        return 0
+
+
+def _assert_released_with_own_token(redis_conn: MagicMock) -> None:
+    """The lock was released by compare-and-delete with the token it was set
+    with, never by a bare ``DEL``."""
+    [lock_call] = redis_conn.set.call_args_list
+    token = lock_call.args[1]
+    redis_conn.delete.assert_not_called()
+    [release] = redis_conn.eval.call_args_list
+    assert release.args[1:] == (1, "poll_due_tasks:lock", token)
 
 
 # ---------------------------------------------------------------------------
@@ -286,7 +324,7 @@ class TestPollDueTasksRedisLock:
             poll_due_tasks()
 
         mock_run_async.assert_called_once()
-        mock_redis_conn.delete.assert_called_once_with("poll_due_tasks:lock")
+        _assert_released_with_own_token(mock_redis_conn)
 
     def test_lock_set_called_with_nx_and_ttl(self):
         """redis.set must be called with nx=True and ex=LOCK_TTL_SECONDS."""
@@ -313,9 +351,9 @@ class TestPollDueTasksRedisLock:
 
             poll_due_tasks()
 
-        mock_redis_conn.set.assert_called_once_with(
-            LOCK_KEY, "1", nx=True, ex=LOCK_TTL_SECONDS
-        )
+        [lock_call] = mock_redis_conn.set.call_args_list
+        assert lock_call.args[0] == LOCK_KEY
+        assert lock_call.kwargs == {"nx": True, "ex": LOCK_TTL_SECONDS}
 
     def test_lock_released_even_when_run_async_raises(self):
         """The finally block must release the lock even if run_async raises."""
@@ -345,7 +383,55 @@ class TestPollDueTasksRedisLock:
             with pytest.raises(RuntimeError, match="worker exploded"):
                 poll_due_tasks()
 
-        mock_redis_conn.delete.assert_called_once_with("poll_due_tasks:lock")
+        _assert_released_with_own_token(mock_redis_conn)
+
+    def test_a_lock_another_pass_holds_is_not_released(self):
+        """A pass that outlives the TTL finds the lock taken by a later pass;
+        releasing it would let a third pass start alongside the second."""
+        from src.workers.tasks.scheduler import LOCK_KEY
+
+        redis_conn = _FakeRedis()
+        mock_settings = MagicMock()
+        mock_settings.REDIS_URL = "redis://localhost:6379/0"
+
+        def _expire_and_retake(coro):
+            coro.close()
+            redis_conn.store[LOCK_KEY] = "later-pass"
+
+        with (
+            patch("redis.from_url", return_value=redis_conn),
+            patch("src.settings.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.workers.tasks.scheduler.run_async",
+                side_effect=_expire_and_retake,
+            ),
+        ):
+            from src.workers.tasks.scheduler import poll_due_tasks
+
+            poll_due_tasks()
+
+        assert redis_conn.store == {LOCK_KEY: "later-pass"}
+
+    def test_its_own_lock_is_released(self):
+        from src.workers.tasks.scheduler import LOCK_KEY
+
+        redis_conn = _FakeRedis()
+        mock_settings = MagicMock()
+        mock_settings.REDIS_URL = "redis://localhost:6379/0"
+
+        with (
+            patch("redis.from_url", return_value=redis_conn),
+            patch("src.settings.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.workers.tasks.scheduler.run_async",
+                side_effect=lambda coro: coro.close(),
+            ),
+        ):
+            from src.workers.tasks.scheduler import poll_due_tasks
+
+            poll_due_tasks()
+
+        assert LOCK_KEY not in redis_conn.store
 
 
 # ---------------------------------------------------------------------------
@@ -517,7 +603,6 @@ class TestPollDueTasksAsync:
         task1 = _make_mock_task(task_id=1, client_id=10, task_type_value="cron_agent")
         task2 = _make_mock_task(task_id=2, client_id=10, task_type_value="cron_agent")
 
-        run1 = _make_mock_run(run_id=101, scheduled_task_id=1)
         run2 = _make_mock_run(run_id=102, scheduled_task_id=2)
 
         mock_result = MagicMock()
@@ -533,8 +618,8 @@ class TestPollDueTasksAsync:
                 raise RuntimeError("next run failed for task 1")
             return datetime.now(UTC) + timedelta(hours=1)
 
-        # ScheduledTaskRun constructor: first call returns run1, second returns run2
-        run_cls = MagicMock(side_effect=[run1, run2])
+        # Task 1 fails before its run is built, so the only run is task 2's.
+        run_cls = MagicMock(side_effect=[run2])
         mock_cron_agent_task = MagicMock()
         mock_automation_task = MagicMock()
 
@@ -831,110 +916,6 @@ class TestCalculateNextRunScheduleTypes:
         )
 
         assert _calculate_next_run(task) is None
-
-
-class TestOneTimeTaskRetirement:
-    """A schedule with no next occurrence is retired after it is dispatched."""
-
-    async def test_task_is_marked_completed_when_next_run_is_none(self):
-        from src.workers.tasks.scheduler import _poll_due_tasks_async
-
-        task = _make_mock_task(
-            task_id=9, client_id=13, task_type_value="compliance_scan"
-        )
-        run = _make_mock_run(run_id=99, scheduled_task_id=9)
-
-        mock_result = MagicMock()
-        mock_result.all.return_value = [task]
-
-        mock_db = AsyncMock()
-        mock_db.add = MagicMock()
-        mock_db.exec = AsyncMock(return_value=mock_result)
-        mock_db.refresh = AsyncMock(side_effect=lambda obj: None)
-
-        mock_automation_task = MagicMock()
-        run_cls = MagicMock(return_value=run)
-        core_module = _make_core_module_mock(run_cls=run_cls)
-
-        with (
-            patch(
-                "src.workers.tasks.scheduler.get_async_db",
-                return_value=_make_db_ctx(mock_db),
-            ),
-            patch.dict(
-                "sys.modules",
-                {
-                    "fleetmule_core.models.scheduled_task": core_module,
-                    "sqlmodel": MagicMock(select=MagicMock(return_value=MagicMock())),
-                    "src.workers.tasks.agent_runner": MagicMock(
-                        execute_cron_agent=MagicMock()
-                    ),
-                    "src.workers.tasks.automation_runner": MagicMock(
-                        execute_automation=mock_automation_task
-                    ),
-                },
-            ),
-            patch(
-                "src.workers.tasks.scheduler._calculate_next_run",
-                return_value=None,
-            ),
-        ):
-            await _poll_due_tasks_async()
-
-        # The run still happens — retirement is about what comes *after* it.
-        mock_automation_task.delay.assert_called_once_with(task.id, run.id)
-        assert task.next_run_at is None
-        assert task.status == "completed"
-
-    async def test_recurring_task_status_is_left_alone(self):
-        """A schedule that still has a next occurrence stays active."""
-        from src.workers.tasks.scheduler import _poll_due_tasks_async
-
-        task = _make_mock_task(
-            task_id=10, client_id=13, task_type_value="compliance_scan"
-        )
-        task.status = "active"
-        run = _make_mock_run(run_id=100, scheduled_task_id=10)
-
-        mock_result = MagicMock()
-        mock_result.all.return_value = [task]
-
-        mock_db = AsyncMock()
-        mock_db.add = MagicMock()
-        mock_db.exec = AsyncMock(return_value=mock_result)
-        mock_db.refresh = AsyncMock(side_effect=lambda obj: None)
-
-        next_run = datetime.now(UTC) + timedelta(hours=1)
-        run_cls = MagicMock(return_value=run)
-        core_module = _make_core_module_mock(run_cls=run_cls)
-
-        with (
-            patch(
-                "src.workers.tasks.scheduler.get_async_db",
-                return_value=_make_db_ctx(mock_db),
-            ),
-            patch.dict(
-                "sys.modules",
-                {
-                    "fleetmule_core.models.scheduled_task": core_module,
-                    "sqlmodel": MagicMock(select=MagicMock(return_value=MagicMock())),
-                    "src.workers.tasks.agent_runner": MagicMock(
-                        execute_cron_agent=MagicMock()
-                    ),
-                    "src.workers.tasks.automation_runner": MagicMock(
-                        execute_automation=MagicMock()
-                    ),
-                },
-            ),
-            patch(
-                "src.workers.tasks.scheduler._calculate_next_run",
-                return_value=next_run,
-            ),
-        ):
-            await _poll_due_tasks_async()
-
-        assert task.next_run_at == next_run
-        assert task.status == "active"
 
 
 # ---------------------------------------------------------------------------

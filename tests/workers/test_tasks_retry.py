@@ -222,7 +222,15 @@ class TestPollDueTasksLock:
 
         assert len(run_async_calls) == 1, "run_async must be called exactly once"
         # Lock should be released after the run
-        mock_redis_conn.delete.assert_called_once_with("poll_due_tasks:lock")
+        # Released by compare-and-delete on the token it was set with, so a
+        # lock a later pass took after this one's expired is left alone.
+        token = mock_redis_conn.set.call_args.args[1]
+        mock_redis_conn.delete.assert_not_called()
+        assert mock_redis_conn.eval.call_args.args[1:] == (
+            1,
+            "poll_due_tasks:lock",
+            token,
+        )
 
     def test_poll_due_tasks_lock_ttl_is_50s(self):
         """The lock TTL must be 50 seconds (< 60s Beat interval)."""
@@ -293,4 +301,12 @@ class TestPollDueTasksLock:
                 poll_due_tasks()
 
         # Lock must still be released
-        mock_redis_conn.delete.assert_called_once_with("poll_due_tasks:lock")
+        # Released by compare-and-delete on the token it was set with, so a
+        # lock a later pass took after this one's expired is left alone.
+        token = mock_redis_conn.set.call_args.args[1]
+        mock_redis_conn.delete.assert_not_called()
+        assert mock_redis_conn.eval.call_args.args[1:] == (
+            1,
+            "poll_due_tasks:lock",
+            token,
+        )

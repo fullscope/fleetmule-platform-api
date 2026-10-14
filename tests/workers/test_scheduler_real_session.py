@@ -25,8 +25,9 @@ from fleetmule_core.models.scheduled_task import (
     ScheduledTaskType,
     ScheduleType,
 )
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -36,12 +37,22 @@ _usdot = itertools.count(88_400_001)
 
 
 @pytest_asyncio.fixture
-async def engine():
+async def engine(tmp_path):
+    # A file, and a connection per session, so two overlapping passes are two
+    # sessions on two connections, as two workers' would be.
     engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+        f"sqlite+aiosqlite:///{tmp_path / 'scheduler.db'}",
+        poolclass=NullPool,
     )
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _fast(dbapi_connection, _record):
+        # Durability is not under test, and an fsync per table makes setup slow.
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA synchronous=OFF")
+        cursor.execute("PRAGMA journal_mode=MEMORY")
+        cursor.close()
+
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
     yield engine
@@ -147,3 +158,95 @@ class TestOneTaskFailingDoesNotStopThePass:
             last,
         ]
         assert await _run_task_ids(engine) == [first, last]
+
+
+class TestOverlappingPassesClaimEachTaskOnce:
+    async def test_two_passes_over_the_same_due_task_make_one_run(self, engine):
+        """A pass that outlives the lock's TTL overlaps the next one, and both
+        read the same due row. Only the pass whose claim moves ``next_run_at``
+        on from the value it read may dispatch it."""
+        [task_id] = await _due_tasks(engine, 1)
+        automation = MagicMock()
+        real_hold_check = scheduler._carriers_holding_molly
+        overlapped = False
+
+        async def _hold_check(db, carrier_ids):
+            # Called after the first pass has read its due rows and before it
+            # writes: the second pass runs start to finish in that gap.
+            nonlocal overlapped
+            if not overlapped:
+                overlapped = True
+                await _poll(engine, automation)
+            return await real_hold_check(db, carrier_ids)
+
+        with patch.object(scheduler, "_carriers_holding_molly", _hold_check):
+            await _poll(engine, automation)
+
+        assert overlapped
+        assert [c.args[0] for c in automation.delay.call_args_list] == [task_id]
+        assert await _run_task_ids(engine) == [task_id]
+
+    async def test_a_task_paused_after_the_read_is_not_dispatched(self, engine):
+        """The claim asks the row's current status too, so a pause that lands
+        between the pass's read and its write holds."""
+        [task_id] = await _due_tasks(engine, 1)
+        automation = MagicMock()
+        real_hold_check = scheduler._carriers_holding_molly
+
+        async def _hold_check(db, carrier_ids):
+            async with _session(engine) as other:
+                task = await other.get(ScheduledTask, task_id)
+                task.status = ScheduledTaskStatus.paused
+                await other.commit()
+            return await real_hold_check(db, carrier_ids)
+
+        with patch.object(scheduler, "_carriers_holding_molly", _hold_check):
+            await _poll(engine, automation)
+
+        automation.delay.assert_not_called()
+        assert await _run_task_ids(engine) == []
+
+
+class TestASpentScheduleIsRetired:
+    async def test_a_one_time_task_is_completed_once_dispatched(self, engine):
+        async with _session(engine) as db:
+            carrier = Client(
+                name="One Time Co",
+                usdot_number=str(next(_usdot)),
+                driver_count=0,
+                vehicle_count=0,
+            )
+            await carrier.save(db)
+            task = ScheduledTask(
+                client_id=carrier.id,
+                name="Once",
+                task_type=ScheduledTaskType.compliance_scan,
+                status=ScheduledTaskStatus.active,
+                schedule_type=ScheduleType.once,
+                run_once_at=datetime.now(UTC) - timedelta(minutes=1),
+                delivery_channels=[],
+                next_run_at=datetime.now(UTC) - timedelta(minutes=1),
+            )
+            await task.save(db)
+            task_id = task.id
+
+        automation = MagicMock()
+        await _poll(engine, automation)
+
+        # The run still happens — retirement is about what comes *after* it.
+        assert [c.args[0] for c in automation.delay.call_args_list] == [task_id]
+        async with _session(engine) as db:
+            task = await db.get(ScheduledTask, task_id)
+        assert task.next_run_at is None
+        assert task.status == ScheduledTaskStatus.completed
+
+    async def test_a_recurring_task_stays_active_and_moves_on(self, engine):
+        [task_id] = await _due_tasks(engine, 1)
+        before = datetime.now(UTC)
+
+        await _poll(engine, MagicMock())
+
+        async with _session(engine) as db:
+            task = await db.get(ScheduledTask, task_id)
+        assert task.status == ScheduledTaskStatus.active
+        assert task.next_run_at.replace(tzinfo=UTC) > before
