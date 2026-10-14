@@ -92,8 +92,9 @@ async def _visibility(
     """What of the feed *user* may see: nothing their own routes would hide.
 
     The task routes need ``tasks.view``, and show a member without
-    ``tasks.delete`` only the tasks they created or are assigned to; the triage
-    log needs ``autopilot.view``, and the automation routes ``automations.view``.
+    ``tasks.delete`` only the tasks they created, are assigned to or hold a
+    subtask of; the triage log needs ``autopilot.view``, and the automation
+    routes ``automations.view``.
     """
 
     async def may(key: str) -> bool:

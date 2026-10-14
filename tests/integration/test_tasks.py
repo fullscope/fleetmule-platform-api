@@ -8,6 +8,7 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
 from fleetmule_core.models.notification import NotificationType, UserNotification
+from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import (
     Task,
     TaskCreatedSource,
@@ -659,6 +660,57 @@ class TestTasksGetEndpoint:
 
         assert response.status_code == 200
         assert response.json()["title"] == "Assigned"
+
+    @pytest.mark.asyncio
+    async def test_subtask_assignee_can_open_and_list_the_task(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """Notified "assigned you a task" for a subtask, they can open the task."""
+        carrier = await _make_carrier(db, "9992008")
+        await _add_membership(db, admin_user, carrier)
+        holder, holder_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_get4@example.com"
+        )
+        other, other_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_get5@example.com"
+        )
+        task = await _make_task(
+            db, carrier.id, title="Parent", created_by=admin_user.id
+        )
+        await Subtask(
+            task_id=task.id,
+            client_id=carrier.id,
+            title="Call the employer",
+            assignee_id=holder.id,
+        ).save(db)
+        base = f"/api/v1/carriers/{carrier.id}/tasks"
+
+        detail = await client.get(
+            f"{base}/{task.id}", headers={"Authorization": f"Bearer {holder_token}"}
+        )
+        listed = await client.get(
+            f"{base}/", headers={"Authorization": f"Bearer {holder_token}"}
+        )
+        bulk = await client.post(
+            f"{base}/bulk-status",
+            headers={"Authorization": f"Bearer {holder_token}"},
+            json={"task_ids": [task.id], "status": "in_progress"},
+        )
+        outsider = await client.get(
+            f"{base}/{task.id}", headers={"Authorization": f"Bearer {other_token}"}
+        )
+        outsider_list = await client.get(
+            f"{base}/", headers={"Authorization": f"Bearer {other_token}"}
+        )
+
+        assert detail.status_code == 200
+        assert [t["id"] for t in listed.json()["items"]] == [task.id]
+        assert bulk.json()["updated_ids"] == [task.id]
+        assert outsider.status_code == 404
+        assert outsider_list.json()["items"] == []
 
     @pytest.mark.asyncio
     async def test_get_task_visible_to_creator(

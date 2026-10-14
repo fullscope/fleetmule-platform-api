@@ -338,21 +338,45 @@ async def _complete_task(
     return True
 
 
+def _visible_to(user_id: int, dialect_name: str) -> Any:
+    """Which tasks a member without ``tasks.delete`` may see.
+
+    Ones they created, are assigned to, or hold a subtask of — a subtask's
+    assignee is told "assigned you a task" and must be able to open it. The
+    one rule for the list, single-task routes and bulk status alike.
+    """
+    return or_(
+        Task.created_by == user_id,
+        Task.assignee_match(user_id, dialect_name),
+        select(Subtask.id)
+        .where(
+            Subtask.task_id == Task.id,
+            Subtask.client_id == Task.client_id,
+            Subtask.assignee_id == user_id,
+        )
+        .exists(),
+    )
+
+
 async def _ensure_task_visible(
     db: AsyncSessionDep,
     task: Task,
     current_user: CurrentUser,
     client_id: int,
 ) -> None:
-    """Raise 404 if non-admin user is neither creator nor an assignee of the task."""
+    """Raise 404 unless the caller is a task admin or the task is visible to them."""
     is_task_admin = await has_carrier_permission(
         db, current_user, client_id, "tasks.delete"
     )
-    if (
-        not is_task_admin
-        and task.created_by != current_user.id
-        and current_user.id not in (task.assignee_ids or [])
-    ):
+    if is_task_admin:
+        return
+    visible = await db.exec(
+        select(Task.id).where(
+            Task.id == task.id,
+            _visible_to(current_user.id, db.get_bind().dialect.name),
+        )
+    )
+    if visible.first() is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
         )
@@ -364,7 +388,7 @@ async def _ensure_task_visible(
     dependencies=[Depends(require_carrier_permission("tasks.view"))],
     operation_id="list_tasks",
     openapi_extra=agent_brief(
-        "Lists the carrier's tasks, newest first, with subtask counts. Non-admins see only tasks they created or are assigned to. One task in full: get_task.",
+        "Lists the carrier's tasks, newest first, with subtask counts. Non-admins see only tasks they created, are assigned to or hold a subtask of. One task: get_task.",
         params={
             "status_filter": "Only tasks in this status: todo, in_progress, done or removed.",
             "priority": "Only tasks of this priority: low, normal, high or urgent.",
@@ -400,17 +424,12 @@ async def list_tasks(
     stmt = select(Task).where(Task.client_id == client.id)
 
     # Admin users (carrier_owner/carrier_admin) see all tasks;
-    # regular users only see tasks they created or are assigned to.
+    # regular users only the ones _visible_to them.
     is_task_admin = await has_carrier_permission(
         db, current_user, client.id, "tasks.delete"
     )
     if not is_task_admin:
-        stmt = stmt.where(
-            or_(
-                Task.created_by == current_user.id,
-                Task.assignee_match(current_user.id, dialect_name),
-            )
-        )
+        stmt = stmt.where(_visible_to(current_user.id, dialect_name))
 
     if status_filter is not None:
         stmt = stmt.where(Task.status == status_filter)
@@ -595,7 +614,7 @@ async def get_task(
     task: TaskDep,
 ) -> Any:
     """Get task detail with attachments."""
-    # Enforce ownership visibility: non-admins can only see tasks they created or are assigned to.
+    # Non-admins see only the tasks _visible_to them.
     await _ensure_task_visible(db, task, current_user, client.id)
 
     stmt = (
@@ -904,8 +923,8 @@ async def bulk_update_task_status(
 
     Primary use: recover the derived "Overdue" group (open tasks whose due date
     passed) back to ``todo`` or close them as ``done`` from the board's bulk
-    action bar. Tasks the caller cannot see (not creator/assignee, and not a task
-    admin) or that don't exist are skipped rather than failing the batch.
+    action bar. Tasks the caller cannot see (see ``_visible_to``) or that don't
+    exist are skipped rather than failing the batch.
     """
     is_task_admin = await has_carrier_permission(
         db, current_user, client.id, "tasks.delete"
@@ -914,6 +933,8 @@ async def bulk_update_task_status(
     task_ids = list(dict.fromkeys(body.task_ids))
 
     stmt = select(Task).where(Task.id.in_(task_ids), Task.client_id == client.id)
+    if not is_task_admin:
+        stmt = stmt.where(_visible_to(current_user.id, db.get_bind().dialect.name))
     result = await db.exec(stmt)
     tasks_by_id = {t.id: t for t in result.all()}
 
@@ -922,15 +943,7 @@ async def bulk_update_task_status(
 
     for task_id in task_ids:
         task = tasks_by_id.get(task_id)
-        if task is None:
-            skipped_ids.append(task_id)
-            continue
-        # Visibility: non-admins may only act on tasks they created or are assigned to.
-        if (
-            not is_task_admin
-            and task.created_by != current_user.id
-            and current_user.id not in (task.assignee_ids or [])
-        ):
+        if task is None:  # unknown, another carrier's, or not visible
             skipped_ids.append(task_id)
             continue
         if task.status == body.status:

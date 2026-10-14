@@ -853,7 +853,7 @@ the same `action_affordances` the agent-action routes use, which offers no
 decision on a proposal past its deadline before anything records the lapse —
 approving it would answer 410. Nor does the feed show anyone what their own
 routes hide: no tasks without `tasks.view`, and without `tasks.delete` only the
-Molly tasks they created or are assigned to; no inbox triage without
+Molly tasks the task routes would show them; no inbox triage without
 `autopilot.view`; no runs without `automations.view` — core's
 `reader_visibility`, which the digest reads too, or on a core without it the
 router's copy of that rule, which `test_agent_activity_adapter.py` holds equal
