@@ -21,6 +21,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.schemas.research import CarrierDossier
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -99,7 +100,9 @@ class TestResearchCarrierLookup:
     ):
         """Admin can look up a carrier by DOT number and gets carrier data."""
         mock_instance = MagicMock()
-        mock_instance.get_carrier_by_dot = AsyncMock(return_value=_CARRIER_DOSSIER)
+        mock_instance.get_carrier_by_dot = AsyncMock(
+            return_value=CarrierDossier(**_CARRIER_DOSSIER)
+        )
         mock_fmcsa_factory.return_value = mock_instance
 
         response = await client.get(
@@ -120,7 +123,7 @@ class TestResearchCarrierLookup:
         self, mock_fmcsa_factory, client: AsyncClient, admin_token: str
     ):
         """Admin can look up a carrier by MC number and gets carrier data."""
-        mc_dossier = {**_CARRIER_DOSSIER, "mc_number": "MC-999888"}
+        mc_dossier = CarrierDossier(**{**_CARRIER_DOSSIER, "mc_number": "MC-999888"})
         mock_instance = MagicMock()
         mock_instance.get_carrier_by_mc = AsyncMock(return_value=mc_dossier)
         mock_fmcsa_factory.return_value = mock_instance
@@ -213,7 +216,9 @@ class TestResearchCarrierLookup:
     ):
         """Any authenticated user (no system.audit.view needed) can look up a carrier."""
         mock_instance = MagicMock()
-        mock_instance.get_carrier_by_dot = AsyncMock(return_value=_CARRIER_DOSSIER)
+        mock_instance.get_carrier_by_dot = AsyncMock(
+            return_value=CarrierDossier(**_CARRIER_DOSSIER)
+        )
         mock_fmcsa_factory.return_value = mock_instance
 
         response = await client.get(
@@ -272,7 +277,9 @@ class TestResearchCarrierLookup:
         """Unconfigured, every lookup is empty; say so rather than "not found"."""
         mock_instance = MagicMock()
         mock_instance.web_key = ""
-        mock_instance.get_carrier_by_dot = AsyncMock(return_value=_CARRIER_DOSSIER)
+        mock_instance.get_carrier_by_dot = AsyncMock(
+            return_value=CarrierDossier(**_CARRIER_DOSSIER)
+        )
         mock_fmcsa_factory.return_value = mock_instance
 
         response = await client.get(

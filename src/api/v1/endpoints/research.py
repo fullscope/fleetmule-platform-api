@@ -86,12 +86,7 @@ async def get_carrier(
     # QCMobile answers an unknown number with 200 and no content, which
     # core turns into a dossier holding only the number that was asked
     # for. Every registered carrier has a legal name.
-    legal_name = (
-        dossier.get("legal_name")
-        if isinstance(dossier, dict)
-        else getattr(dossier, "legal_name", None)
-    )
-    if not legal_name:
+    if not dossier.legal_name:
         raise HTTPException(
             status_code=404,
             detail="No carrier with that number in the FMCSA registry",
