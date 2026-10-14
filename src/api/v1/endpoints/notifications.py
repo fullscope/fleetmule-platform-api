@@ -10,6 +10,7 @@ from fleetmule_core.models.notification import (
     UserNotification,
     in_app_visible,
 )
+from fleetmule_core.models.notification_preferences import EVENT_CATALOG
 from sqlmodel import func, select
 
 from src.api.agent_action import agent_action, agent_brief
@@ -29,51 +30,50 @@ router = APIRouter()
 # Category → NotificationType mapping
 # ---------------------------------------------------------------------------
 
-NOTIFICATION_CATEGORY_MAP: dict[str, list[NotificationType]] = {
-    "compliance": [
-        NotificationType.document_expiring_soon,
-        NotificationType.clearinghouse_completed,
-        NotificationType.mvr_completed,
-        NotificationType.psp_completed,
-        NotificationType.pev_completed,
-        NotificationType.background_check_completed,
-    ],
-    "monitoring": [
-        NotificationType.vehicle_inspection_found,
-        NotificationType.vehicle_pm_due,
-        NotificationType.work_order_created,
-        NotificationType.fmcsa_inspections_synced,
-    ],
-    "system": [
-        NotificationType.system_announcement,
-        NotificationType.system,
-    ],
-    "hiring": [
-        NotificationType.candidate_lead_created,
-        NotificationType.candidate_application_submitted,
-        NotificationType.candidate_consents_completed,
-        NotificationType.candidate_agreement_signed,
-        NotificationType.candidate_stage_changed,
-        NotificationType.application_completed,
-        NotificationType.screening_complete,
-        NotificationType.candidate_flagged,
-    ],
-    "documents": [
-        NotificationType.document_uploaded,
-        NotificationType.esign_agreement_signed,
-        NotificationType.esign_agreement_viewed,
-        NotificationType.contract_signed,
-    ],
-    "tasks": [
-        NotificationType.task_assigned,
-        NotificationType.task_completed,
-        NotificationType.task_due_soon,
-    ],
-    "safety": [
-        NotificationType.safety_event_created,
-        NotificationType.motive_event_created,
-    ],
+# The page's category names predate the preference catalog's; the web's tabs
+# and the agent briefs use them, so the catalog names that differ are
+# translated rather than adopted.
+_PAGE_CATEGORY_FOR_CATALOG: dict[str, str] = {
+    "fleet": "monitoring",
+    "esign": "documents",
 }
+
+# Types the catalog does not list (it holds only the events a user can set
+# preferences for), and the one event filed differently on this page: an
+# expiring document is what the Compliance tab exists to show.
+_PAGE_CATEGORY_OVERRIDES: dict[NotificationType, str] = {
+    NotificationType.document_expiring_soon: "compliance",
+    NotificationType.application_completed: "hiring",
+    NotificationType.screening_complete: "hiring",
+    NotificationType.contract_signed: "documents",
+    NotificationType.permit_fetch_completed: "monitoring",
+    NotificationType.system: "system",
+}
+
+
+def _build_category_map() -> dict[str, list[NotificationType]]:
+    """Group every notification type under the page category it is counted in.
+
+    Derived from fleetmule-core's ``EVENT_CATALOG`` so an event added there is
+    counted without an edit here. A type left out of every category drops out
+    of the per-category counts and tabs while the bell still counts it.
+    """
+    mapping: dict[str, list[NotificationType]] = {}
+    for event, config in EVENT_CATALOG.items():
+        try:
+            notif_type = NotificationType(event.value)
+        except ValueError:
+            continue  # never stored as a notification, so nothing to count
+        if notif_type in _PAGE_CATEGORY_OVERRIDES:
+            continue
+        category = _PAGE_CATEGORY_FOR_CATALOG.get(config.category, config.category)
+        mapping.setdefault(category, []).append(notif_type)
+    for notif_type, category in _PAGE_CATEGORY_OVERRIDES.items():
+        mapping.setdefault(category, []).append(notif_type)
+    return mapping
+
+
+NOTIFICATION_CATEGORY_MAP: dict[str, list[NotificationType]] = _build_category_map()
 
 # Allowed category values (for query param validation)
 _VALID_CATEGORIES = set(NOTIFICATION_CATEGORY_MAP.keys())
@@ -174,7 +174,7 @@ async def list_notifications(
 
     Optional filters:
     - ``is_read``: filter by read/unread status
-    - ``category``: one of compliance, monitoring, system, hiring, documents, tasks, safety
+    - ``category``: a key of ``NOTIFICATION_CATEGORY_MAP``
     - ``date_from`` / ``date_to``: ISO 8601 datetime range
 
     Only notifications the caller can currently access are returned: global

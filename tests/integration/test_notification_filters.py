@@ -16,9 +16,16 @@ from fleetmule_core.models.notification import (
     NotificationType,
     UserNotification,
 )
+from fleetmule_core.models.notification_preferences import EVENT_CATALOG
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.api.v1.endpoints.notifications import (
+    _PAGE_CATEGORY_FOR_CATALOG,
+    _PAGE_CATEGORY_OVERRIDES,
+    NOTIFICATION_CATEGORY_MAP,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -449,7 +456,7 @@ class TestNotificationCategoryCounts:
 
         assert response.status_code == 200
         items = response.json()
-        assert len(items) == 7  # 7 categories
+        assert len(items) == len(NOTIFICATION_CATEGORY_MAP)
         for item in items:
             assert item["total"] == 0
             assert item["unread"] == 0
@@ -521,9 +528,59 @@ class TestNotificationCategoryCounts:
             "documents",
             "tasks",
             "safety",
+            "claims",
+            "autopilot",
+            "molly",
+            "billing",
         }
         returned_categories = {item["category"] for item in items}
         assert returned_categories == expected_categories
+
+    @pytest.mark.asyncio
+    async def test_category_unread_counts_add_up_to_the_bell(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """One unread notification of every type: the categories hold them all."""
+        for notif_type in NotificationType:
+            await _create_notification(db, test_user.id, notif_type=notif_type)
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        counts = await client.get(
+            "/api/v1/notifications/category-counts", headers=headers
+        )
+        bell = await client.get("/api/v1/notifications/unread-count", headers=headers)
+
+        assert bell.json()["count"] == len(NotificationType)
+        assert sum(c["unread"] for c in counts.json()) == len(NotificationType)
+
+
+class TestNotificationCategoryMap:
+    """Every stored notification type has exactly one page category."""
+
+    def test_every_notification_type_has_one_category(self):
+        mapped = [t for types in NOTIFICATION_CATEGORY_MAP.values() for t in types]
+
+        assert len(mapped) == len(set(mapped)), "a type sits in two categories"
+        assert set(mapped) == set(NotificationType)
+
+    def test_catalog_events_keep_the_catalog_category(self):
+        """Derived from the catalog, translated only where the page's name differs."""
+        type_to_category = {
+            t: cat for cat, types in NOTIFICATION_CATEGORY_MAP.items() for t in types
+        }
+        checked = 0
+        for event, config in EVENT_CATALOG.items():
+            notif_type = NotificationType(event.value)
+            if notif_type in _PAGE_CATEGORY_OVERRIDES:
+                continue
+            expected = _PAGE_CATEGORY_FOR_CATALOG.get(config.category, config.category)
+            assert type_to_category[notif_type] == expected, notif_type
+            checked += 1
+        assert checked > 30
 
 
 # ---------------------------------------------------------------------------
