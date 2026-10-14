@@ -581,14 +581,17 @@ class SendEmailService:
         together in the recipient's mail client. After that comes the caller's
         ``fallback``, and last a subject naming who the message is from.
         """
-        conv_attrs = self.conversation.additional_attributes or {}
-        resolved = (
-            (subject or "").strip()
-            or conv_attrs.get("last_subject")
-            or await self._thread_reply_subject()
-            or fallback
-        )
+        resolved = (subject or "").strip() or await self.existing_subject() or fallback
         return resolved or f"Message from {await self._sender_label()}"
+
+    async def existing_subject(self) -> str | None:
+        """Return the subject this thread already has, if any.
+
+        The conversation's ``last_subject``, else "Re:" its latest email
+        subject. A message sent without a subject of its own goes out under it.
+        """
+        conv_attrs = self.conversation.additional_attributes or {}
+        return conv_attrs.get("last_subject") or await self._thread_reply_subject()
 
     async def _thread_reply_subject(self) -> str | None:
         """Return "Re: <subject>" for the thread's latest email with a subject."""

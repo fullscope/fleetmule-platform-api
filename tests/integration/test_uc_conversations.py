@@ -12,7 +12,7 @@ Endpoints tested:
 """
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
@@ -40,6 +40,7 @@ from src.db.models import (
     UcMessage,
 )
 from src.main import app
+from src.services.unifiedchat_service.email.send import SendEmailService
 from tests.conftest import requires_agent_policy_core
 
 BASE = "/api/v1/unifiedchat/conversations"
@@ -822,6 +823,86 @@ class TestStartConversation:
             headers={"Authorization": f"Bearer {token}"},
         )
         assert response.status_code == 422
+
+
+class TestStartConversationEmailSubject:
+    """ENG-1050: an initial email sent on a conversation that already has an
+    email thread keeps that thread's subject, so it replies there instead of
+    starting a new thread in the recipient's mailbox."""
+
+    @staticmethod
+    def _dispatch():
+        return patch.object(
+            SendEmailService,
+            "_dispatch_send",
+            new_callable=AsyncMock,
+            return_value=(
+                MagicMock(message_id="sent-1"),
+                None,
+                {"transport": "resend"},
+            ),
+        )
+
+    @staticmethod
+    async def _start(ac, token, inbox) -> dict:
+        response = await ac.post(
+            BASE + "/",
+            json={
+                "inbox_id": inbox.id,
+                "channel": "email",
+                "email": "contact@test.com",
+                "initial_message": "Hi Sam",
+                "subject": "  Random drug test  ",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    async def test_new_conversation_uses_the_typed_subject(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+
+        with self._dispatch() as dispatch:
+            data = await self._start(ac, token, inbox)
+
+        assert data["created"] is True
+        assert dispatch.call_args.kwargs["subject"] == "Random drug test"
+
+    async def test_existing_email_thread_keeps_its_subject(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        earlier = await _make_message(db, conv.id, inbox.id)
+        earlier.content_attributes = {"subject": "Drug test"}
+        await earlier.save(db)
+
+        with self._dispatch() as dispatch:
+            data = await self._start(ac, token, inbox)
+
+        assert data["created"] is False
+        assert data["conversation"]["id"] == conv.id
+        assert dispatch.call_args.kwargs["subject"] == "Re: Drug test"
+
+    async def test_existing_conversation_without_an_email_subject_uses_the_typed_one(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        with self._dispatch() as dispatch:
+            data = await self._start(ac, token, inbox)
+
+        assert data["created"] is False
+        assert data["conversation"]["id"] == conv.id
+        assert dispatch.call_args.kwargs["subject"] == "Random drug test"
 
 
 # ---------------------------------------------------------------------------

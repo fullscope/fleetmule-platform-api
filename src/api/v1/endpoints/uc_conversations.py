@@ -799,7 +799,9 @@ async def start_conversation(
     Finds or creates a contact by email/phone, finds or creates the
     conversation in the given inbox, and optionally sends an initial
     message. If a conversation already exists for this contact+inbox,
-    it is returned instead of creating a new one.
+    it is returned instead of creating a new one, and an initial email
+    on it goes out under the subject its thread already has, if any,
+    instead of ``subject``.
 
     Telegram is not supported here because Telegram bots cannot
     initiate chats with users who haven't first messaged the bot.
@@ -876,8 +878,12 @@ async def start_conversation(
                 transport_inbox=transport_inbox,
             )
             email_content_attrs: dict | None = None
-            if body.subject and body.subject.strip():
-                email_content_attrs = {"subject": body.subject.strip()}
+            subject = (body.subject or "").strip()
+            # Landing on a conversation that already has an email thread keeps
+            # its subject, so the message replies there instead of starting a
+            # new thread in the recipient's mailbox (ENG-1050).
+            if subject and (created or not await service.existing_subject()):
+                email_content_attrs = {"subject": subject}
             message = await service.send_text(
                 content=body.initial_message,
                 sender_id=current_user.id,
