@@ -519,9 +519,19 @@ async def delete_notification(
     current_user: CurrentUser,
     notification_id: int,
 ) -> None:
-    """Delete a notification."""
+    """Delete a notification.
+
+    A keyed row is the dedup ledger its sender matches on next run, so deleting
+    it would let the next sweep re-send it on every channel and re-fire the
+    carrier's automation rules. It is hidden as a ledger-only row instead,
+    which every in-app read already leaves out.
+    """
     notification = await _get_user_notification(db, current_user.id, notification_id)
-    await notification.delete(db)
+    if notification.dedup_key is None:
+        await notification.delete(db)
+        return
+    notification.in_app_suppressed = True
+    await notification.save(db)
 
 
 async def _get_user_notification(

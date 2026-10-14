@@ -510,6 +510,81 @@ class TestDeleteNotificationEndpoint:
         assert list_response.json()["total"] == 0
 
     @pytest.mark.asyncio
+    async def test_a_deleted_keyed_notification_is_not_sent_again(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        monkeypatch,
+    ):
+        """The keyed row is the sender's dedup ledger.
+
+        Deleting it outright let the next sweep find no row under the key and
+        send the notification again — bell, email, Telegram and the carrier's
+        automation rules.
+        """
+        from datetime import UTC, datetime, timedelta
+        from unittest.mock import MagicMock
+
+        import celery
+        from fleetmule_core.services import notification_service
+        from sqlmodel import func, select
+
+        carrier = await _make_carrier(db, usdot="7700991")
+        await _give_carrier_access(db, test_user, carrier)
+        app = MagicMock()
+        monkeypatch.setattr(celery, "current_app", app)
+        send = {
+            "client_id": carrier.id,
+            "document_id": 4401,
+            "document_type": "Medical Card",
+            "entity_name": "Jane Doe",
+            "expiry_date": datetime.now(UTC) + timedelta(days=10),
+            "db": db,
+        }
+        await notification_service.notify_document_expiring_soon(**send)
+        await db.commit()
+        key = notification_service.document_expiring_dedup_key(
+            carrier.id, 4401, send["expiry_date"]
+        )
+        (row,) = (
+            await db.exec(
+                select(UserNotification).where(
+                    UserNotification.user_id == test_user.id,
+                    UserNotification.dedup_key == key,
+                )
+            )
+        ).all()
+        assert app.send_task.called, "the fixture's first send must go out"
+
+        headers = {"Authorization": f"Bearer {test_token}"}
+        deleted = await client.delete(
+            f"/api/v1/notifications/{row.id}", headers=headers
+        )
+        assert deleted.status_code == 204
+
+        app.reset_mock()
+        await notification_service.notify_document_expiring_soon(**send)
+        await db.commit()
+
+        assert app.send_task.call_args_list == []
+        count = (
+            await db.exec(
+                select(func.count())
+                .select_from(UserNotification)
+                .where(UserNotification.dedup_key == key)
+            )
+        ).one()
+        assert count == 1
+        listed = await client.get("/api/v1/notifications/", headers=headers)
+        assert listed.json()["total"] == 0
+        unread = await client.get("/api/v1/notifications/unread-count", headers=headers)
+        assert unread.json()["count"] == 0
+        again = await client.delete(f"/api/v1/notifications/{row.id}", headers=headers)
+        assert again.status_code == 404
+
+    @pytest.mark.asyncio
     async def test_delete_other_users_notification(
         self,
         client: AsyncClient,
