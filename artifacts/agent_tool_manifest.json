@@ -36308,6 +36308,13 @@
               {
                 "description": "Per-client Telegram bot behavior settings.",
                 "properties": {
+                  "engagement_level": {
+                    "default": 5,
+                    "maximum": 5.0,
+                    "minimum": 0.0,
+                    "title": "Engagement Level",
+                    "type": "integer"
+                  },
                   "read_all_messages": {
                     "default": true,
                     "title": "Read All Messages",
@@ -36321,7 +36328,7 @@
                 "type": "null"
               }
             ],
-            "description": "Telegram bot behaviour: {read_all_messages: bool}. true (default) lets Molly read every message in connected groups; false only messages addressed to her."
+            "description": "Molly in Telegram groups: {engagement_level: 0-5}, how readily she answers messages not addressed to her. 0 only when tagged, named or replied to; 1 also follow-ups to her; 2 also explicit record or document requests; 3 also clear work questions; 4 also people stuck or confused; 5 (default) anything she could help with. read_all_messages is the legacy on/off form (false = 0)."
           },
           "winter_chains": {
             "anyOf": [
