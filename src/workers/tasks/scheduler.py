@@ -29,11 +29,13 @@ def _calculate_next_run(task) -> datetime | None:
 
     Thin wrapper over ``src.services.schedule_service`` so the
     interval / daily / weekly / once arithmetic stays identical to what the
-    ``scheduled-tasks`` REST endpoints compute at write time.
+    ``scheduled-tasks`` REST endpoints compute at write time. The occurrence
+    being dispatched is the anchor, so an interval task keeps its phase rather
+    than re-anchoring on whenever this pass happened to run.
     """
     from src.services.schedule_service import compute_next_run
 
-    return compute_next_run(task)
+    return compute_next_run(task, anchor=task.next_run_at)
 
 
 @app.task(

@@ -3,8 +3,10 @@
 Four schedule types are supported (see
 :class:`fleetmule_core.models.scheduled_task.ScheduleType`):
 
-``interval``  every ``interval_minutes`` minutes, measured from the moment the
-              next run is computed (the original, pre-existing behaviour).
+``interval``  every ``interval_minutes`` minutes. Measured from the moment the
+              next run is computed when a schedule is written, and from the
+              occurrence being dispatched (``anchor``) by the poller, so a
+              task keeps its phase however late a pass picks it up.
 ``daily``     every day at ``run_at_time`` wall-clock time in ``timezone``.
 ``weekly``    at ``run_at_time`` on each weekday listed in ``days_of_week``.
 ``once``      a single run at ``run_once_at``; the caller marks the task
@@ -173,8 +175,16 @@ def _normalize_days_of_week(value: Any) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
-def compute_next_run(task: Any, *, now: datetime | None = None) -> datetime | None:
+def compute_next_run(
+    task: Any, *, now: datetime | None = None, anchor: datetime | None = None
+) -> datetime | None:
     """Return the next UTC instant *task* should run, or ``None`` if never again.
+
+    *anchor* is the occurrence being dispatched, which only the poller has. An
+    interval schedule then steps from it by whole intervals to the first slot
+    after *now*, instead of starting a fresh interval at *now*: a catch-up
+    after downtime would otherwise move every overdue task onto the minute it
+    was caught up, undoing the phase spreading the system-task seeders apply.
 
     ``None`` means the schedule is exhausted — currently only for
     ``schedule_type=once`` whose ``run_once_at`` has already passed (or is
@@ -216,7 +226,12 @@ def compute_next_run(task: Any, *, now: datetime | None = None) -> datetime | No
         interval_minutes = getattr(task, "interval_minutes", None)
         if not isinstance(interval_minutes, int) or interval_minutes <= 0:
             return None
-        return now + timedelta(minutes=interval_minutes)
+        step = timedelta(minutes=interval_minutes)
+        if anchor is None:
+            return now + step
+        anchor = _as_utc(anchor)
+        missed = max(0, (now - anchor) // step)
+        return anchor + (missed + 1) * step
 
     # daily / weekly — wall-clock time in the task's own zone.
     zone = resolve_zone(getattr(task, "timezone", None))

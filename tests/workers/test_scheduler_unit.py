@@ -180,7 +180,8 @@ def _assert_released_with_own_token(redis_conn: MagicMock) -> None:
 
 
 class TestCalculateNextRun:
-    """_calculate_next_run returns now() + interval_minutes."""
+    """_calculate_next_run steps an interval task on from the occurrence being
+    dispatched (its ``next_run_at``), not from the moment the pass ran."""
 
     def test_returns_future_datetime(self):
         """Result must be strictly later than now."""
@@ -189,42 +190,37 @@ class TestCalculateNextRun:
         task = _make_mock_task(interval_minutes=30)
         before = datetime.now(UTC)
         result = _calculate_next_run(task)
-        after = datetime.now(UTC)
 
-        assert before < result <= after + timedelta(minutes=30)
+        assert before < result <= before + timedelta(minutes=30)
 
     def test_interval_one_minute(self):
-        """interval_minutes=1 advances next_run by ~60 seconds."""
+        """Due a minute ago with a one-minute interval: the slot that is now
+        has passed too, so the next is two intervals after the due time."""
         from src.workers.tasks.scheduler import _calculate_next_run
 
         task = _make_mock_task(interval_minutes=1)
-        before = datetime.now(UTC)
         result = _calculate_next_run(task)
 
-        delta = result - before
-        assert timedelta(seconds=59) <= delta <= timedelta(seconds=61)
+        assert result - task.next_run_at == timedelta(minutes=2)
 
     def test_interval_sixty_minutes(self):
-        """interval_minutes=60 advances next_run by ~3600 seconds."""
+        """interval_minutes=60 moves next_run exactly an hour past the due time."""
         from src.workers.tasks.scheduler import _calculate_next_run
 
         task = _make_mock_task(interval_minutes=60)
-        before = datetime.now(UTC)
         result = _calculate_next_run(task)
 
-        delta = result - before
-        assert timedelta(minutes=59) <= delta <= timedelta(minutes=61)
+        assert result - task.next_run_at == timedelta(minutes=60)
 
     def test_interval_ten_minutes(self):
-        """interval_minutes=10 advances next_run by ~600 seconds."""
+        """interval_minutes=10 moves next_run exactly ten minutes past the due
+        time."""
         from src.workers.tasks.scheduler import _calculate_next_run
 
         task = _make_mock_task(interval_minutes=10)
-        before = datetime.now(UTC)
         result = _calculate_next_run(task)
 
-        delta = result - before
-        assert timedelta(minutes=9) <= delta <= timedelta(minutes=11)
+        assert result - task.next_run_at == timedelta(minutes=10)
 
     def test_result_is_timezone_aware(self):
         """Returned datetime must be UTC-aware (tzinfo is not None)."""
@@ -236,20 +232,18 @@ class TestCalculateNextRun:
         assert result.tzinfo is not None
 
     def test_uses_interval_from_task(self):
-        """Two tasks with different interval_minutes produce different offsets."""
+        """Two tasks due at the same instant with different interval_minutes
+        land that many minutes apart."""
         from src.workers.tasks.scheduler import _calculate_next_run
 
-        task_short = _make_mock_task(interval_minutes=5)
-        task_long = _make_mock_task(interval_minutes=120)
+        due = datetime.now(UTC) - timedelta(minutes=1)
+        task_short = _make_mock_task(interval_minutes=5, next_run_at=due)
+        task_long = _make_mock_task(interval_minutes=120, next_run_at=due)
 
         result_short = _calculate_next_run(task_short)
         result_long = _calculate_next_run(task_long)
 
-        # The longer interval must produce a later result
-        assert result_short < result_long
-        # Difference must be ~115 minutes
-        diff = result_long - result_short
-        assert timedelta(minutes=114) <= diff <= timedelta(minutes=116)
+        assert result_long - result_short == timedelta(minutes=115)
 
 
 # ---------------------------------------------------------------------------
@@ -872,6 +866,7 @@ class TestCalculateNextRunScheduleTypes:
             "days_of_week": None,
             "timezone": None,
             "run_once_at": None,
+            "next_run_at": None,
         }
         fields.update(overrides)
         return SimpleNamespace(**fields)

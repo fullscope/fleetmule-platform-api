@@ -250,3 +250,32 @@ class TestASpentScheduleIsRetired:
             task = await db.get(ScheduledTask, task_id)
         assert task.status == ScheduledTaskStatus.active
         assert task.next_run_at.replace(tzinfo=UTC) > before
+
+
+class TestACatchUpKeepsEachTaskOnItsOwnPhase:
+    async def test_overdue_interval_tasks_are_not_moved_onto_one_minute(self, engine):
+        """Two six-hourly tasks overdue by different amounts — as after a
+        worker outage — are caught up in one pass. Each moves on from its own
+        missed occurrence, so they stay apart instead of both landing six hours
+        after the pass."""
+        first, second = await _due_tasks(engine, 2)
+        now = datetime.now(UTC)
+        first_due = now - timedelta(hours=7, minutes=10)
+        second_due = now - timedelta(hours=2, minutes=25)
+        async with _session(engine) as db:
+            for task_id, due in ((first, first_due), (second, second_due)):
+                task = await db.get(ScheduledTask, task_id)
+                task.interval_minutes = 360
+                task.next_run_at = due
+                db.add(task)
+            await db.commit()
+
+        await _poll(engine, MagicMock())
+
+        async with _session(engine) as db:
+            moved = {
+                task_id: (await db.get(ScheduledTask, task_id)).next_run_at
+                for task_id in (first, second)
+            }
+        assert moved[first].replace(tzinfo=UTC) == first_due + timedelta(hours=12)
+        assert moved[second].replace(tzinfo=UTC) == second_due + timedelta(hours=6)

@@ -69,6 +69,64 @@ class TestIntervalSchedule:
         assert describe_schedule(task) == "Every 1d 1h"
 
 
+class TestIntervalAnchoredOnTheDispatchedOccurrence:
+    """The poller passes the occurrence it is dispatching as ``anchor``."""
+
+    def test_a_late_pass_keeps_the_task_s_phase(self):
+        # Due at 11:57, picked up at 12:00: next is 17:57, not 18:00.
+        task = _task(interval_minutes=360)
+        anchor = datetime(2026, 7, 30, 11, 57, tzinfo=UTC)
+        assert compute_next_run(task, now=NOW, anchor=anchor) == datetime(
+            2026, 7, 30, 17, 57, tzinfo=UTC
+        )
+
+    def test_missed_occurrences_are_skipped_in_whole_intervals(self):
+        # Overdue by 13h after downtime: the 21:00 and 03:00 slots are gone,
+        # the next is 09:00 + 3 * 6h = 15:00 — still on the task's own phase.
+        task = _task(interval_minutes=360)
+        anchor = datetime(2026, 7, 29, 23, 0, tzinfo=UTC)
+        assert compute_next_run(task, now=NOW, anchor=anchor) == datetime(
+            2026, 7, 30, 17, 0, tzinfo=UTC
+        )
+
+    def test_overdue_tasks_keep_distinct_phases(self):
+        """Caught up in one pass, two tasks with different phases do not land
+        on the same minute."""
+        task = _task(interval_minutes=360)
+        a = compute_next_run(
+            task, now=NOW, anchor=datetime(2026, 7, 29, 20, 5, tzinfo=UTC)
+        )
+        b = compute_next_run(
+            task, now=NOW, anchor=datetime(2026, 7, 29, 21, 40, tzinfo=UTC)
+        )
+        assert (a, b) == (
+            datetime(2026, 7, 30, 14, 5, tzinfo=UTC),
+            datetime(2026, 7, 30, 15, 40, tzinfo=UTC),
+        )
+
+    def test_an_anchor_exactly_one_interval_ago_moves_a_whole_interval(self):
+        task = _task(interval_minutes=60)
+        anchor = datetime(2026, 7, 30, 11, 0, tzinfo=UTC)
+        assert compute_next_run(task, now=NOW, anchor=anchor) == datetime(
+            2026, 7, 30, 13, 0, tzinfo=UTC
+        )
+
+    def test_a_naive_anchor_is_read_as_utc(self):
+        """SQLite hands the stored instant back without its offset."""
+        task = _task(interval_minutes=360)
+        anchor = datetime(2026, 7, 30, 11, 57)
+        assert compute_next_run(task, now=NOW, anchor=anchor) == datetime(
+            2026, 7, 30, 17, 57, tzinfo=UTC
+        )
+
+    def test_wall_clock_schedules_ignore_the_anchor(self):
+        task = _task(schedule_type=ScheduleType.daily, run_at_time="18:00")
+        anchor = datetime(2026, 7, 29, 18, 0, tzinfo=UTC)
+        assert compute_next_run(task, now=NOW, anchor=anchor) == datetime(
+            2026, 7, 30, 18, 0, tzinfo=UTC
+        )
+
+
 # ---------------------------------------------------------------------------
 # Daily
 # ---------------------------------------------------------------------------
