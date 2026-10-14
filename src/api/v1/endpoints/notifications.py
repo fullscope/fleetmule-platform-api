@@ -272,18 +272,21 @@ async def get_notification_calendar(
     and whether any are unread. Scoped to accessible notifications only (see
     ``_visible_notifications_filter``).
     """
+    # The pattern admits 2026-13 and 0000-01, which only fail once a datetime is
+    # built from them, so everything that builds one sits inside this try.
     try:
         year, month_num = int(month[:4]), int(month[5:7])
-    except (ValueError, IndexError) as exc:
+        _, days_in_month = calendar.monthrange(year, month_num)
+        # Build range boundaries in UTC
+        range_start = datetime(year, month_num, 1, tzinfo=UTC)
+        range_end = datetime(
+            year, month_num, days_in_month, 23, 59, 59, 999999, tzinfo=UTC
+        )
+    except (ValueError, IndexError, OverflowError) as exc:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="month must be in YYYY-MM format",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="month must be a real month in YYYY-MM format, e.g. 2026-06",
         ) from exc
-
-    _, days_in_month = calendar.monthrange(year, month_num)
-    # Build range boundaries in UTC
-    range_start = datetime(year, month_num, 1, tzinfo=UTC)
-    range_end = datetime(year, month_num, days_in_month, 23, 59, 59, 999999, tzinfo=UTC)
 
     result = await db.execute(
         select(

@@ -280,6 +280,22 @@ class TestNotificationCalendar:
         assert response.status_code == 422
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("month", ["2026-13", "2026-00", "0000-01"])
+    async def test_calendar_month_that_does_not_exist_returns_422(
+        self,
+        client: AsyncClient,
+        test_token: str,
+        month: str,
+    ):
+        """A value the YYYY-MM pattern admits but no calendar has → 422, not 500."""
+        response = await client.get(
+            f"/api/v1/notifications/calendar?month={month}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
     async def test_calendar_requires_auth(self, client: AsyncClient):
         """No token → 401."""
         response = await client.get("/api/v1/notifications/calendar?month=2026-06")
