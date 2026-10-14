@@ -78,6 +78,19 @@ NOTIFICATION_CATEGORY_MAP: dict[str, list[NotificationType]] = _build_category_m
 
 # Allowed category values (for query param validation)
 _VALID_CATEGORIES = set(NOTIFICATION_CATEGORY_MAP.keys())
+_CATEGORY_PARAM_DESCRIPTION = "Filter by category, one of: " + ", ".join(
+    sorted(_VALID_CATEGORIES)
+)
+
+
+def _category_filter(category: str) -> "sa.ColumnElement[bool]":
+    """Restrict to one page category, or 400 when there is no such category."""
+    if category not in _VALID_CATEGORIES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid category '{category}'. Valid values: {sorted(_VALID_CATEGORIES)}",
+        )
+    return UserNotification.type.in_(NOTIFICATION_CATEGORY_MAP[category])
 
 
 def _visible_notifications_filter(carrier_ids: list[int]) -> "sa.ColumnElement[bool]":
@@ -163,7 +176,7 @@ async def list_notifications(
     carrier_ids: CarrierScope,
     sort: SortParams = Depends(),
     is_read: bool | None = Query(default=None),
-    category: str | None = Query(default=None, description="Filter by category"),
+    category: str | None = Query(default=None, description=_CATEGORY_PARAM_DESCRIPTION),
     date_from: datetime | None = Query(
         default=None, description="Filter notifications from this datetime (ISO 8601)"
     ),
@@ -192,13 +205,7 @@ async def list_notifications(
         stmt = stmt.where(UserNotification.is_read == is_read)
 
     if category is not None:
-        if category not in _VALID_CATEGORIES:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid category '{category}'. Valid values: {sorted(_VALID_CATEGORIES)}",
-            )
-        category_types = NOTIFICATION_CATEGORY_MAP[category]
-        stmt = stmt.where(UserNotification.type.in_(category_types))
+        stmt = stmt.where(_category_filter(category))
 
     if date_from is not None:
         stmt = stmt.where(UserNotification.created_at >= date_from)
@@ -255,7 +262,10 @@ async def get_unread_count(
     operation_id="get_notification_calendar",
     openapi_extra=agent_brief(
         "Returns, for one month, which days had notifications for the signed-in user: count, any unread, and per-category counts. Not the items: list_notifications.",
-        params={"tz": "IANA timezone the days are counted in; default UTC."},
+        params={
+            "tz": "IANA timezone the days are counted in; default UTC.",
+            "is_read": "true counts only read notifications, false only unread; omit for both.",
+        },
     ),
 )
 async def get_notification_calendar(
@@ -272,6 +282,8 @@ async def get_notification_calendar(
         max_length=64,
         description="IANA timezone the month and its days are taken in, e.g. America/Chicago",
     ),
+    is_read: bool | None = Query(default=None),
+    category: str | None = Query(default=None, description=_CATEGORY_PARAM_DESCRIPTION),
 ) -> Any:
     """Aggregate notifications by day for a given month.
 
@@ -282,6 +294,9 @@ async def get_notification_calendar(
     Days are the caller's local days in ``tz``: the web draws them on a local
     grid, so a 23:30 notification in Chicago on Oct 31 belongs to Oct 31, not
     to the UTC Nov 1 it was stored on.
+
+    ``is_read`` and ``category`` filter as they do on the list, so a day's
+    count is the number of items the same filters list for that day.
     """
     try:
         zone = ZoneInfo(tz)
@@ -309,18 +324,21 @@ async def get_notification_calendar(
             detail="month must be a real month in YYYY-MM format, e.g. 2026-06",
         ) from exc
 
-    result = await db.execute(
-        select(
-            UserNotification.created_at,
-            UserNotification.type,
-            UserNotification.is_read,
-        ).where(
-            UserNotification.user_id == current_user.id,
-            UserNotification.created_at >= range_start,
-            UserNotification.created_at < range_end,
-            _visible_notifications_filter(carrier_ids),
-        )
+    stmt = select(
+        UserNotification.created_at,
+        UserNotification.type,
+        UserNotification.is_read,
+    ).where(
+        UserNotification.user_id == current_user.id,
+        UserNotification.created_at >= range_start,
+        UserNotification.created_at < range_end,
+        _visible_notifications_filter(carrier_ids),
     )
+    if is_read is not None:
+        stmt = stmt.where(UserNotification.is_read == is_read)
+    if category is not None:
+        stmt = stmt.where(_category_filter(category))
+    result = await db.execute(stmt)
     rows = result.all()
 
     # Build a reverse map: NotificationType → category name (for per-day breakdown)

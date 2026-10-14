@@ -434,6 +434,65 @@ class TestNotificationCalendar:
         assert items[0]["count"] == 1  # only own notification counted
 
 
+class TestNotificationCalendarFilters:
+    """The calendar takes the list's filters, so a day's count matches its items."""
+
+    @pytest.mark.asyncio
+    async def test_calendar_counts_only_the_filtered_items(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        day = datetime(2020, 5, 6, 12, 0, tzinfo=UTC)
+        await _create_notification(
+            db,
+            test_user.id,
+            notif_type=NotificationType.candidate_lead_created,
+            created_at=day,
+        )
+        await _create_notification(
+            db,
+            test_user.id,
+            notif_type=NotificationType.candidate_flagged,
+            is_read=True,
+            created_at=day,
+        )
+        await _create_notification(
+            db,
+            test_user.id,
+            notif_type=NotificationType.vehicle_pm_due,
+            created_at=day,
+        )
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        async def count(query: str) -> int | None:
+            response = await client.get(
+                f"/api/v1/notifications/calendar?month=2020-05{query}", headers=headers
+            )
+            assert response.status_code == 200, response.text
+            days = response.json()
+            return days[0]["count"] if days else None
+
+        assert await count("") == 3
+        assert await count("&category=hiring") == 2
+        assert await count("&is_read=false") == 2
+        assert await count("&category=hiring&is_read=false") == 1
+        assert await count("&category=tasks") is None
+
+    @pytest.mark.asyncio
+    async def test_calendar_invalid_category_returns_400(
+        self, client: AsyncClient, test_token: str
+    ):
+        response = await client.get(
+            "/api/v1/notifications/calendar?month=2020-05&category=recruiting",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 400
+
+
 class TestNotificationCalendarTimezone:
     """Days and the month window are taken in the caller's ``tz``."""
 
