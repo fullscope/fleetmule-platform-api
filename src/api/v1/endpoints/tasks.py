@@ -1,6 +1,6 @@
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import structlog
@@ -397,6 +397,7 @@ async def _ensure_task_visible(
             "linked_entity_type": "Only tasks linked to this kind of record: driver, candidate, dispute, pev_request or insurance_notification. Pair with linked_entity_id.",
             "linked_entity_id": "Only tasks linked to this record id; use with linked_entity_type.",
             "overdue": "true returns only open tasks (todo or in_progress) whose due_date has passed.",
+            "today": "The caller's local date, YYYY-MM-DD, that overdue compares due dates against; default today's UTC date.",
             "size": "Page size, 1-100 (default 50).",
         },
     ),
@@ -413,13 +414,25 @@ async def list_tasks(
     linked_entity_type: str | None = None,
     linked_entity_id: int | None = None,
     overdue: bool | None = None,
+    today: date | None = None,
 ) -> Any:
     """List tasks for this client with optional filters.
 
     ``overdue=true`` returns only the derived "Overdue" group — open tasks
     (todo/in_progress) whose ``due_date`` has passed. There is no ``expired``
     status; overdue is computed from the due date on read.
+
+    A due date is a calendar day the user picked, so "passed" means before
+    *their* today: the board sends its local date as ``today``, the date it
+    labels due dates against. Without one, today's UTC date stands in. Any
+    real local date is within a day of it; one further off is refused.
     """
+    utc_today = datetime.now(UTC).date()
+    if today is not None and abs((today - utc_today).days) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="today must be within a day of the current UTC date",
+        )
     dialect_name = db.get_bind().dialect.name
     stmt = select(Task).where(Task.client_id == client.id)
 
@@ -448,7 +461,7 @@ async def list_tasks(
         stmt = stmt.where(Task.linked_entity_id == linked_entity_id)
     if overdue:
         # Derived "Overdue" group: open tasks whose due_date has passed.
-        stmt = stmt.where(overdue_open_predicate(datetime.now(UTC).date()))
+        stmt = stmt.where(overdue_open_predicate(today or utc_today))
 
     stmt = apply_sorting(
         stmt,

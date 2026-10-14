@@ -2080,6 +2080,43 @@ class TestOverdueFilterAndBulkStatus:
         assert items[0]["id"] == overdue.id
 
     @pytest.mark.asyncio
+    async def test_overdue_filter_counts_from_the_callers_today(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """8:30 pm in Chicago is already tomorrow in UTC; a task due on the
+        user's today is not overdue for them, whatever UTC says."""
+        carrier = await _make_carrier(db, "9990803")
+        await _add_membership(db, admin_user, carrier)
+        utc_today = datetime.now(UTC).date()
+        local_today = utc_today - timedelta(days=1)
+        await _make_task(db, carrier.id, title="Due today", due_date=local_today)
+        url = f"/api/v1/carriers/{carrier.id}/tasks/"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        by_utc = await client.get(url, headers=headers, params={"overdue": "true"})
+        by_local = await client.get(
+            url,
+            headers=headers,
+            params={"overdue": "true", "today": local_today.isoformat()},
+        )
+        far_off = await client.get(
+            url,
+            headers=headers,
+            params={
+                "overdue": "true",
+                "today": (utc_today + timedelta(days=30)).isoformat(),
+            },
+        )
+
+        assert [t["title"] for t in by_utc.json()["items"]] == ["Due today"]
+        assert by_local.json()["items"] == []
+        assert far_off.status_code == 422
+
+    @pytest.mark.asyncio
     async def test_bulk_status_to_done(
         self,
         client: AsyncClient,
