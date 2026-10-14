@@ -40,9 +40,9 @@ _SCHEDULE_TYPE_DESCRIPTION = (
 _INTERVAL_MINUTES_DESCRIPTION = (
     "Minutes between automated runs. Required when schedule_type=interval "
     "(the default) and must be a positive integer; ignored and cleared for the "
-    "daily, weekly and once schedule types. Minimum 720 (12 hours) when "
-    "task_type=cron_agent — smaller values are rejected with a 422. No "
-    "enforced minimum for other task types."
+    "daily, weekly and once schedule types. Minimum 60 (1 hour), and 720 "
+    "(12 hours) when task_type=cron_agent — smaller values are rejected with "
+    "a 422."
 )
 
 _RUN_AT_TIME_DESCRIPTION = (

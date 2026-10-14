@@ -342,3 +342,110 @@ class TestConfig:
             "maximum": 8760,
         }
         assert schemas["weekly_kpi_report"]["days"]["minimum"] == 1
+
+
+class TestMinimumInterval:
+    """One a minute, a KPI report went out 1,440 times a day."""
+
+    @pytest.mark.asyncio
+    async def test_create_refuses_an_interval_under_an_hour(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+
+        under = await client.post(
+            _url(carrier),
+            headers=_auth(admin_token),
+            json={**_CREATE, "interval_minutes": 59},
+        )
+        at = await client.post(
+            _url(carrier),
+            headers=_auth(admin_token),
+            json={**_CREATE, "interval_minutes": 60},
+        )
+
+        assert under.status_code == 422
+        assert "at least 60" in under.json()["detail"]
+        assert at.status_code == 201, at.text
+
+    @pytest.mark.asyncio
+    async def test_update_refuses_an_interval_under_an_hour(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+        task = await _stored(db, carrier)
+
+        response = await client.patch(
+            _url(carrier, task.id),
+            headers=_auth(admin_token),
+            json={"interval_minutes": 1},
+        )
+
+        assert response.status_code == 422
+        assert "at least 60" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_a_stored_short_interval_keeps_its_other_edits(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A row written before the floor still saves an edit that leaves its
+        schedule alone, and the edit that raises the interval."""
+        carrier = await _carrier(db, admin_user)
+        task = await _stored(db, carrier, interval_minutes=1)
+
+        rename = await client.patch(
+            _url(carrier, task.id),
+            headers=_auth(admin_token),
+            json={"name": "Renamed", "delivery_channels": ["in_app"]},
+        )
+        raise_it = await client.patch(
+            _url(carrier, task.id),
+            headers=_auth(admin_token),
+            json={"interval_minutes": 1440},
+        )
+
+        assert rename.status_code == 200, rename.text
+        assert raise_it.status_code == 200, raise_it.text
+
+    @pytest.mark.asyncio
+    async def test_a_system_row_resumes_whatever_its_interval(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Resuming re-validates the schedule; the floor is for user-created
+        rows, and the seeders own the system ones'."""
+        carrier = await _carrier(db, admin_user)
+        task = await _stored(
+            db,
+            carrier,
+            task_type=ScheduledTaskType.compliance_scan,
+            interval_minutes=30,
+            is_system=True,
+            status=ScheduledTaskStatus.paused,
+        )
+
+        response = await client.patch(
+            _url(carrier, task.id),
+            headers=_auth(admin_token),
+            json={"status": "active"},
+        )
+
+        assert response.status_code == 200, response.text
+
+    @pytest.mark.asyncio
+    async def test_a_wall_clock_schedule_is_not_held_to_it(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, admin_user)
+
+        response = await client.post(
+            _url(carrier),
+            headers=_auth(admin_token),
+            json={
+                "name": "Daily",
+                "task_type": "weekly_kpi_report",
+                "schedule_type": "daily",
+                "run_at_time": "07:00",
+            },
+        )
+
+        assert response.status_code == 201, response.text

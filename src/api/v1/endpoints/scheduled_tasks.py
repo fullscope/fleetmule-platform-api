@@ -175,6 +175,12 @@ TASK_TYPES = [
 # weekly and once are all ≥ 24h apart by construction.
 CRON_AGENT_MIN_INTERVAL_MINUTES = 720
 
+# Every other user-created interval task. One a minute sent a KPI report 1,440
+# times a day, and a document analysis pass can run for half an hour, so
+# anything tighter overlaps itself. The seeded system rows run every 6 or 24
+# hours and are not held to it.
+MIN_INTERVAL_MINUTES = 60
+
 # Fields that together define when a task runs. Touching any of them
 # re-validates the schedule and recomputes next_run_at.
 _SCHEDULE_FIELDS = frozenset(
@@ -205,6 +211,20 @@ def _validate_schedule_or_422(task: ScheduledTask) -> None:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+
+    if (
+        not task.is_system
+        and task.schedule_type == ScheduleType.interval
+        and (task.interval_minutes or 0) < MIN_INTERVAL_MINUTES
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"interval_minutes must be at least {MIN_INTERVAL_MINUTES} "
+                "(1 hour). Use schedule_type=daily or weekly to run at a fixed "
+                "time of day instead."
+            ),
+        )
 
     if (
         task.task_type == ScheduledTaskType.cron_agent
@@ -343,9 +363,10 @@ async def list_scheduled_tasks(
         "in days_of_week, 0=Monday … 6=Sunday) or 'once' (a single run at "
         "run_once_at). run_at_time is interpreted in the task's timezone (an "
         "IANA name; UTC when unset). A schedule missing a field its type "
-        "requires returns 422. Special rules for task_type=cron_agent: "
-        "agent_prompt is required (max 2000 chars), an interval schedule must "
-        "be at least 720 minutes (12 hours) — daily/weekly/once are always "
+        "requires, or an interval under 60 minutes, returns 422. Special "
+        "rules for task_type=cron_agent: agent_prompt is required (max 2000 "
+        "chars), an interval schedule must be at least 720 minutes (12 "
+        "hours) — daily/weekly/once are always "
         "far enough apart — and a carrier may have at most 3 cron_agent tasks. "
         "The response includes the computed next_run_at and a human-readable "
         "schedule_summary."
