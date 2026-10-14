@@ -57,6 +57,7 @@ from fleetmule_core.services.docs.pdf.utils import format_field_label
 from PIL import Image
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
 from starlette.responses import StreamingResponse
@@ -487,7 +488,7 @@ router = APIRouter()
 
 
 async def _audit_global_template(
-    db: AsyncSessionDep,
+    db: AsyncSession,
     actor: User,
     template: EsignTemplate,
     action: str,
