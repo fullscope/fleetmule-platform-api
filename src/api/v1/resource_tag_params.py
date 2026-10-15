@@ -4,33 +4,20 @@ A tag is the carrier's own key and optional value on a person or a unit;
 fleetmule-core's ``resource_tag_service`` stores and filters them. Lists take a
 repeatable ``tag`` filter and every row carries ``tags``; the reads of one
 record carry ``tags`` too.
-
-At a fleetmule-core pin that predates the service the lists take no ``tag``
-parameter at all, ``tags`` stays null and ``endpoints/resource_tags.py`` is not
-mounted — so the app still boots and the committed agent tool manifest offers
-nothing the service cannot run. The pin bump that carries it retires
-``TAGS_IN_CORE``, ``_NoTagFilterParams``, the conditional mount,
-``schemas/resource_tag.py``'s fallback, the condition on Molly Query's
-``resource_tags`` exclusion (``molly_query/catalog/exposure.py``) and
-``requires_eng818_core``.
 """
 
 from __future__ import annotations
 
-import importlib.util
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from fastapi import HTTPException, Query, status
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
+from fleetmule_core.services import resource_tag_service
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.schemas.resource_tag import TagRead
-
-TAGS_IN_CORE = (
-    importlib.util.find_spec("fleetmule_core.services.resource_tag_service") is not None
-)
 
 #: Tag filters one list request may carry. Each is an ``EXISTS`` on the
 #: list's statement; ten is past what anyone combines and keeps it bounded.
@@ -46,8 +33,8 @@ TAG_FILTER_DESCRIPTION = (
 
 
 @dataclass
-class _TagFilterParams:
-    """The lists' ``tag`` filter, as its own dependency so it can disappear."""
+class TagFilterParams:
+    """The lists' ``tag`` filter, as its own dependency."""
 
     tag: list[str] | None = Query(None, description=TAG_FILTER_DESCRIPTION)
 
@@ -64,8 +51,6 @@ class _TagFilterParams:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"At most {MAX_TAG_FILTERS} tag filters per request.",
             )
-        from fleetmule_core.services import resource_tag_service  # noqa: PLC0415
-
         try:
             filters = [resource_tag_service.parse_tag_filter(t) for t in self.tag]
         except DomainValidationError as exc:
@@ -75,29 +60,15 @@ class _TagFilterParams:
         return resource_tag_service.tag_filter_clause(target, filters)
 
 
-@dataclass
-class _NoTagFilterParams:
-    """What the lists take at a core without tags: nothing."""
-
-    def clause(self, target: str) -> Any:
-        return None
-
-
-TagFilterParams: type = _TagFilterParams if TAGS_IN_CORE else _NoTagFilterParams
-
-
 async def attach_tags(
     db: AsyncSession, *, client_id: int, target: str, items: Sequence[Any]
 ) -> None:
     """Set ``tags`` on each item (anything with ``id`` and ``tags``), one query.
 
-    An item with no tags gets ``[]``. At a core without tags this does nothing
-    and ``tags`` stays null — "not reported", never "none".
+    An item with no tags gets ``[]``.
     """
-    if not TAGS_IN_CORE or not items:
+    if not items:
         return
-    from fleetmule_core.services import resource_tag_service  # noqa: PLC0415
-
     found = await resource_tag_service.tags_by_resource(
         db, client_id=client_id, target=target, ids=[it.id for it in items]
     )

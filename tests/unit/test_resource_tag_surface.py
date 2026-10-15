@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from src.api.v1.resource_tag_params import TAG_FILTER_DESCRIPTION, TAGS_IN_CORE
+from src.api.v1.resource_tag_params import TAG_FILTER_DESCRIPTION
 
 TAG_ROUTES: dict[str, tuple[str, str]] = {
     "set_driver_tags": (
@@ -56,9 +56,9 @@ def operations(test_settings):  # noqa: ARG001 — ensures test env is set
     return found
 
 
-def test_the_tag_routes_exist_exactly_when_core_has_tags(operations):
+def test_every_tag_route_is_mounted(operations):
     present = {op_id for op_id in TAG_ROUTES if op_id in operations}
-    assert present == (set(TAG_ROUTES) if TAGS_IN_CORE else set())
+    assert present == set(TAG_ROUTES)
     for op_id in present:
         op = operations[op_id]
         assert (op["_method"], op["_path"]) == TAG_ROUTES[op_id]
@@ -66,19 +66,16 @@ def test_the_tag_routes_exist_exactly_when_core_has_tags(operations):
 
 def test_no_tag_route_is_on_the_agent_surface(operations):
     for op_id in TAG_ROUTES:
-        if op_id in operations:
-            tags = operations[op_id].get("tags", [])
-            assert not [t for t in tags if t.startswith("agent:")], op_id
+        tags = operations[op_id].get("tags", [])
+        assert not [t for t in tags if t.startswith("agent:")], op_id
 
 
 @pytest.mark.parametrize("op_id", FILTERED_LISTS)
-def test_the_lists_take_tag_exactly_when_core_has_tags(operations, op_id):
+def test_the_lists_take_tag(operations, op_id):
     op = operations[op_id]
     params = {p["name"]: p for p in op.get("parameters", [])}
-    assert ("tag" in params) == TAGS_IN_CORE
-    if TAGS_IN_CORE:
-        assert params["tag"]["in"] == "query"
-        assert params["tag"]["schema"]["anyOf"][0]["type"] == "array"
-        # No brief overrides it, so this is what the model reads.
-        assert "tag" not in op.get("x-agent-params", {})
-        assert params["tag"]["description"] == TAG_FILTER_DESCRIPTION
+    assert params["tag"]["in"] == "query"
+    assert params["tag"]["schema"]["anyOf"][0]["type"] == "array"
+    # No brief overrides it, so this is what the model reads.
+    assert "tag" not in op.get("x-agent-params", {})
+    assert params["tag"]["description"] == TAG_FILTER_DESCRIPTION

@@ -127,18 +127,6 @@ requires_eng809_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates ENG-809's release",
 )
 
-#: Whether the pinned ``fleetmule-core`` carries ENG-818's release: tags on
-#: drivers, candidates and units (``resource_tag_service``). Delete it in the
-#: commit that moves the pin past that release, with ``TAGS_IN_CORE`` in
-#: ``src/api/v1/resource_tag_params.py``.
-ENG818_IN_CORE = (
-    importlib.util.find_spec("fleetmule_core.services.resource_tag_service") is not None
-)
-requires_eng818_core = pytest.mark.skipif(
-    not ENG818_IN_CORE,
-    reason="fleetmule-core pin predates ENG-818's release",
-)
-
 #: Whether the pinned ``fleetmule-core`` carries ENG-615's release: the vehicle
 #: listing's ``exclude_status``, which is what lets the fleet list's "Active"
 #: tab ask for every unit that is not ``inactive`` rather than for ``active``

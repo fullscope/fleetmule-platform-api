@@ -72,6 +72,7 @@ from src.api.v1.endpoints import (
     public_binder,
     public_uploads,
     research,
+    resource_tags,
     safety_events,
     scheduled_tasks,
     screening_integrations,
@@ -106,7 +107,6 @@ from src.api.v1.endpoints import (
 from src.api.v1.endpoints.esign import global_router as esign_global_router
 from src.api.v1.endpoints.esign import pages_router as esign_pages_router
 from src.api.v1.endpoints.search import global_router as search_global_router
-from src.api.v1.resource_tag_params import TAGS_IN_CORE
 from src.deps.feature_flags import (
     require_subscription_enabled,
     require_unifiedchat_enabled,
@@ -185,12 +185,6 @@ _TELEMATICS_IN_CORE = (
 )
 if _TELEMATICS_IN_CORE:
     from src.api.v1.endpoints import telematics  # noqa: E402
-
-#: Tags on drivers, candidates and units (ENG-818) need ``resource_tag_service``
-#: from a core release after the pin; the lists drop their ``tag`` filter by
-#: the same test (``resource_tag_params.TAGS_IN_CORE``).
-if TAGS_IN_CORE:
-    from src.api.v1.endpoints import resource_tags  # noqa: E402
 
 api_router = APIRouter()
 
@@ -571,18 +565,17 @@ api_router.include_router(
 # Tags (ENG-818): human-only, so no ``agent:*`` tag on any of them — see
 # ``endpoints/resource_tags.py``. Each sits under the prefix of the record it
 # tags, behind that record's own edit permission.
-if TAGS_IN_CORE:
-    for _tag_router, _prefix, _tag in (
-        (resource_tags.driver_router, "/carriers/{client_id}/drivers", "drivers"),
-        (
-            resource_tags.candidate_router,
-            "/carriers/{client_id}/candidates",
-            "candidates",
-        ),
-        (resource_tags.vehicle_router, "/carriers/{client_id}/vehicles", "vehicles"),
-        (resource_tags.catalog_router, "/carriers/{client_id}/tags", "tags"),
-    ):
-        api_router.include_router(_tag_router, prefix=_prefix, tags=[_tag])
+for _tag_router, _prefix, _tag in (
+    (resource_tags.driver_router, "/carriers/{client_id}/drivers", "drivers"),
+    (
+        resource_tags.candidate_router,
+        "/carriers/{client_id}/candidates",
+        "candidates",
+    ),
+    (resource_tags.vehicle_router, "/carriers/{client_id}/vehicles", "vehicles"),
+    (resource_tags.catalog_router, "/carriers/{client_id}/tags", "tags"),
+):
+    api_router.include_router(_tag_router, prefix=_prefix, tags=[_tag])
 # vehicle equipment: a truck's tablets and toll transponders. ``agent:fleet``
 # only, like the binder: fleet already owns the vehicle, and driver_ops reaches
 # vehicles for assignments, which devices have nothing to do with.

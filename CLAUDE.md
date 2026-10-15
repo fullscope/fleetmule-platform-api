@@ -530,11 +530,7 @@ lists the keys and values in use. None of those routes carries an `agent:*`
 tag. `list_drivers`, `list_candidates` and `list_vehicles` take a repeatable
 `tag` (`key`, `key=value`, or `key=` for no value; all must match) and every
 row and single read carries `tags`, null where a route did not look them up.
-At a core pin without the service, `resource_tag_params.TAGS_IN_CORE` leaves
-the routes unmounted, the lists without `tag` and `tags` null, and Molly
-Query's catalog does not name `resource_tags`; the module's docstring lists
-what the pin bump deletes, and that bump regenerates
-`docs/molly-query/COLUMN-REVIEW.md` and the agent tool manifest.
+Molly Query's catalog excludes `resource_tags` until it is reviewed.
 
 The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
 ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
