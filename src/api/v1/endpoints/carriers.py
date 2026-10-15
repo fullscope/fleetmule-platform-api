@@ -103,6 +103,10 @@ from src.schemas.carrier import (
 )
 from src.schemas.carrier_invite import CarrierInviteRead
 from src.schemas.client import (
+    DEFAULT_ENGAGEMENT_LEVEL,
+    DEFAULT_READ_ALL_MESSAGES,
+    MAX_ENGAGEMENT_LEVEL,
+    MIN_ENGAGEMENT_LEVEL,
     AssistantSettings,
     ClientSettingsRead,
     ClientSettingsUpdate,
@@ -168,8 +172,65 @@ def _resolve_telegram_bot_settings(raw: dict) -> dict:
         )
     except ModuleNotFoundError:
         block = raw.get("telegram_bot")
-        return dict(block) if isinstance(block, dict) else {}
-    return dict(resolve_telegram_bot_settings(raw))
+        resolved = dict(block) if isinstance(block, dict) else {}
+        # The stored block, unvalidated: the level is read by the shim below.
+        resolved.pop("engagement_level", None)
+    else:
+        resolved = dict(resolve_telegram_bot_settings(raw))
+    if "engagement_level" not in resolved:
+        _resolve_engagement_level_shim(raw, resolved)
+    return resolved
+
+
+def _resolve_engagement_level_shim(raw: dict, resolved: dict) -> None:
+    """Core's ``engagement_level`` reading (ENG-1160), for a core that predates it.
+
+    Same rule as ``resolve_telegram_bot_settings`` in the core release that
+    carries the scale: a stored level in range wins; otherwise the switch
+    decides, off being level 0. Retires with ``_resolve_telegram_bot_settings``.
+    """
+    block = raw.get("telegram_bot") if isinstance(raw, dict) else None
+    level = block.get("engagement_level") if isinstance(block, dict) else None
+    valid = (
+        isinstance(level, int)
+        and not isinstance(level, bool)
+        and MIN_ENGAGEMENT_LEVEL <= level <= MAX_ENGAGEMENT_LEVEL
+    )
+    if not valid:
+        read_all = resolved.get("read_all_messages", DEFAULT_READ_ALL_MESSAGES)
+        level = MIN_ENGAGEMENT_LEVEL if read_all is False else DEFAULT_ENGAGEMENT_LEVEL
+    resolved["engagement_level"] = level
+    resolved["read_all_messages"] = level > MIN_ENGAGEMENT_LEVEL
+
+
+def _telegram_bot_block_to_store(raw: dict, tb_update: dict) -> dict:
+    """The ``telegram_bot`` block a PATCH stores, level and switch in step.
+
+    ``engagement_level`` is the setting; ``read_all_messages`` is stored beside
+    it as ``level > 0`` because a bot on a core release before the scale reads
+    only the switch, and the two must not disagree while both are deployed.
+    A body carrying only the switch (an older client, or Molly through the
+    agent tool) maps onto the scale: off is level 0, and on keeps the level
+    the carrier already had unless that was 0, which goes back to the default.
+    An empty block stays empty — it resolves to the default, as it always has.
+    """
+    if "engagement_level" in tb_update:
+        level = tb_update["engagement_level"]
+    elif "read_all_messages" in tb_update:
+        if not tb_update["read_all_messages"]:
+            level = MIN_ENGAGEMENT_LEVEL
+        else:
+            current = _resolve_telegram_bot_settings(raw)["engagement_level"]
+            level = (
+                current if current > MIN_ENGAGEMENT_LEVEL else DEFAULT_ENGAGEMENT_LEVEL
+            )
+    else:
+        return dict(tb_update)
+    return {
+        **tb_update,
+        "engagement_level": level,
+        "read_all_messages": level > MIN_ENGAGEMENT_LEVEL,
+    }
 
 
 def _merge_candidate_list(
@@ -1065,7 +1126,7 @@ async def get_carrier_settings(
         params={
             "carrier_id": "Id of the carrier (the current carrier).",
             "required_documents": "Required document types per entity: keys driver, candidate, vehicle, truck, trailer, global_driver, global_vehicle, carrier, each a list of document type names. Only the keys sent replace their list; null resets all to defaults.",
-            "telegram_bot": "Telegram bot behaviour: {read_all_messages: bool}. true (default) lets Molly read every message in connected groups; false only messages addressed to her.",
+            "telegram_bot": "Molly in Telegram groups: {engagement_level: 0-5}, how readily she answers messages not addressed to her. 0 only when tagged, named or replied to; 1 also follow-ups to her; 2 also explicit record or document requests; 3 also clear work questions; 4 also people stuck or confused; 5 (default) anything she could help with. read_all_messages is the legacy on/off form (false = 0).",
             "hiring_pipeline": "Hiring pipeline: {steps: [{id, enabled, position}], enforce_order: bool, auto_advance: {enabled, rules}}. Replaces the whole block. Step ids: cdl_review, clearinghouse, psp, mvr, background, drug_test, contracts, orientation, road_test, insurance_notification; positions unique. null resets to default.",
             "hiring_requirements": "The carrier's written criteria the AI review applies to each hiring step: {step_id: text up to 5000 characters}. Step ids: cdl_review, mvr, clearinghouse, psp, insurance_notification. Replaces the whole block; null clears it.",
             "insurance_notification": "Insurance-agent notice for candidates: {trigger_point: after_mvr|after_cdl, requirement_level: required|optional|disabled, auto_send: bool, include_mvr_report: bool, include_cdl_info: bool, custom_message}. Replaces the block. auto_send emails the insurer without asking.",
@@ -1115,7 +1176,9 @@ async def update_carrier_settings(
         if tb_update is None:
             current_settings.pop("telegram_bot", None)
         else:
-            current_settings["telegram_bot"] = tb_update
+            current_settings["telegram_bot"] = _telegram_bot_block_to_store(
+                current_settings, tb_update
+            )
 
     if "hiring_pipeline" in update_data:
         hp_update = update_data["hiring_pipeline"]
