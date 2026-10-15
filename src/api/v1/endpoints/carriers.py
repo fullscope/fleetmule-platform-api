@@ -843,6 +843,9 @@ async def archive_carrier(
         closable=(CarrierLifecycleStatus.active,),
     )
     owner_id = carrier.owner_id
+    await _end_subscription_with_last_carrier(
+        db, carrier_id=carrier_id, owner_id=owner_id
+    )
     await _disable_scheduled_tasks_on_delete(db, carrier_id=carrier_id)
     deactivated = await carrier_lifecycle_service.archive_carrier(db, carrier)
     await db.commit()
@@ -888,11 +891,12 @@ async def delete_carrier(
     account. This is new: before archiving existed, DELETE deactivated nobody.
     The response lists who was deactivated and whether the caller was.
 
-    Billing teardown (best-effort, never fails the delete): the orphaned
-    permit-card assignment is removed, and if this was the owner's **last**
-    active carrier their subscription is cancelled so they stop being charged
-    for a platform they no longer use.  The prepaid balance is intentionally
-    left intact (surfaced/refunded separately).
+    If this is the owner's **last** active carrier, their subscription is set
+    to cancel at period end *before* anything is written, so they stop being
+    charged for a platform they no longer use; when Stripe refuses, nothing
+    is deleted (502). Afterwards, best-effort, the orphaned permit-card
+    assignment is removed. The prepaid balance is intentionally left intact
+    (surfaced/refunded separately).
     """
     carrier = await _get_carrier_for_closing(
         db,
@@ -902,6 +906,9 @@ async def delete_carrier(
         closable=(CarrierLifecycleStatus.active, CarrierLifecycleStatus.archived),
     )
     owner_id = carrier.owner_id
+    await _end_subscription_with_last_carrier(
+        db, carrier_id=carrier_id, owner_id=owner_id
+    )
     await _disable_scheduled_tasks_on_delete(db, carrier_id=carrier_id)
     deactivated = await carrier_lifecycle_service.delete_carrier(db, carrier)
     await db.commit()
@@ -940,87 +947,90 @@ async def _disable_scheduled_tasks_on_delete(
     await db.flush()
 
 
+async def _end_subscription_with_last_carrier(
+    db: AsyncSessionDep, *, carrier_id: int, owner_id: int | None
+) -> None:
+    """Set the owner's subscription to cancel when this is their last carrier.
+
+    Runs before the archive or delete writes anything. It used to run after
+    the commit and only log a failure, and the owner, deactivated by the same
+    request, could no longer cancel it themselves: the card kept being
+    charged. Now a Stripe refusal is a 502 and nothing is closed. If Stripe
+    cancels and the close then fails, the subscription still ends at period
+    end, which the owner can undo; a closed carrier that keeps billing could
+    not be.
+    """
+    from fleetmule_core.integrations.stripe import get_stripe_service
+    from fleetmule_core.services.billing import balance_service, subscription_service
+
+    if owner_id is None:
+        return
+    owned = await balance_service.list_owned_carrier_ids(db, owner_id)
+    if any(cid != carrier_id for cid in owned):
+        return
+
+    sub = await subscription_service.get_subscription(db, owner_id)
+    if sub is None or not sub.stripe_subscription_id or sub.cancel_at_period_end:
+        return
+
+    stripe_svc = get_stripe_service()
+    if not stripe_svc.configured:
+        log.warning(
+            "carrier_delete_subscription_cancel_skipped_no_stripe",
+            owner_id=owner_id,
+            carrier_id=carrier_id,
+        )
+        return
+
+    stripe_subscription_id = sub.stripe_subscription_id
+    try:
+        await asyncio.to_thread(
+            lambda: stripe_svc.cancel_subscription(
+                stripe_subscription_id, at_period_end=True
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.exception(
+            "carrier_delete_subscription_cancel_failed",
+            owner_id=owner_id,
+            carrier_id=carrier_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "Could not cancel the owner's subscription at Stripe, so nothing "
+                "was closed. Try again."
+            ),
+        ) from exc
+
+    sub.cancel_at_period_end = True
+    await sub.save(db)
+    log.info(
+        "carrier_delete_subscription_cancelled",
+        owner_id=owner_id,
+        carrier_id=carrier_id,
+        stripe_subscription_id=stripe_subscription_id,
+    )
+
+
 async def _teardown_billing_on_delete(
     db: AsyncSessionDep, *, carrier_id: int, owner_id: int | None
 ) -> None:
-    """Clean up billing tied to a just-soft-deleted carrier.
+    """Drop the permit-card assignment of a just-soft-deleted carrier.
 
     Best-effort: the carrier soft-delete is already committed, so a failure
-    here (e.g. a Stripe outage) must not surface as a failed deletion.  Runs
-    after ``carrier.deleted_at`` is committed so ``list_owned_carrier_ids``
-    already excludes it when deciding whether this was the owner's last one.
+    here must not surface as a failed deletion (soft-delete never fires the
+    ``client_id`` CASCADE, so the row would otherwise linger). The owner's
+    subscription is handled before the close, by
+    ``_end_subscription_with_last_carrier``.
     """
-    from fleetmule_core.integrations.stripe import get_stripe_service
-    from fleetmule_core.services.billing import (
-        balance_service,
-        card_service,
-        subscription_service,
-    )
+    from fleetmule_core.services.billing import card_service
 
-    # Whole teardown is best-effort: the carrier soft-delete is already
-    # committed, so nothing here (even an unguarded DB error) may bubble up and
-    # turn a successful deletion into a 500.  The two inner handlers keep the
-    # steps isolated + give precise log context; this outer net backstops
-    # anything else (list_owned_carrier_ids / get_subscription / sub.save).
     try:
-        # 1. Drop the orphaned per-carrier permit-card assignment (soft-delete
-        #    never fires the client_id CASCADE, so the row would linger).
-        try:
-            await card_service.delete_assignment(db, carrier_id)
-        except Exception:  # noqa: BLE001
-            log.exception(
-                "carrier_delete_permit_assignment_cleanup_failed",
-                carrier_id=carrier_id,
-            )
-
-        if owner_id is None:
-            return
-
-        # 2. If the owner has no remaining active carriers, cancel their
-        #    subscription at period end so charging stops.  (deleted_at is
-        #    already committed, so this carrier is excluded from the count.)
-        remaining = await balance_service.list_owned_carrier_ids(db, owner_id)
-        if remaining:
-            return
-
-        sub = await subscription_service.get_subscription(db, owner_id)
-        if sub is None or not sub.stripe_subscription_id or sub.cancel_at_period_end:
-            return
-
-        stripe_svc = get_stripe_service()
-        if not stripe_svc.configured:
-            log.warning(
-                "carrier_delete_subscription_cancel_skipped_no_stripe",
-                owner_id=owner_id,
-                carrier_id=carrier_id,
-            )
-            return
-
-        try:
-            await asyncio.to_thread(
-                lambda: stripe_svc.cancel_subscription(
-                    sub.stripe_subscription_id, at_period_end=True
-                )
-            )
-        except Exception:  # noqa: BLE001
-            log.exception(
-                "carrier_delete_subscription_cancel_failed",
-                owner_id=owner_id,
-                carrier_id=carrier_id,
-            )
-            return
-
-        sub.cancel_at_period_end = True
-        await sub.save(db)
-        log.info(
-            "carrier_delete_subscription_cancelled",
-            owner_id=owner_id,
-            carrier_id=carrier_id,
-            stripe_subscription_id=sub.stripe_subscription_id,
-        )
+        await card_service.delete_assignment(db, carrier_id)
     except Exception:  # noqa: BLE001
         log.exception(
-            "carrier_delete_billing_teardown_failed",
+            "carrier_delete_permit_assignment_cleanup_failed",
             carrier_id=carrier_id,
             owner_id=owner_id,
         )

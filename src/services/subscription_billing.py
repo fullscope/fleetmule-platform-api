@@ -188,12 +188,13 @@ async def apply_custom_price(
     sub: CarrierSubscription,
     *,
     unit_amount_cents: int,
-) -> None:
+) -> str | None:
     """Move a live subscription onto the client's custom price, from the next cycle.
 
-    Mints (or reuses) a per-client Stripe Price for ``unit_amount_cents`` on the
-    subscription's billing interval, memoizes it on the client's
-    ``client_discounts`` row, then modifies the live Stripe subscription with
+    Mints a per-client Stripe Price for ``unit_amount_cents`` on the
+    subscription's billing interval (or reuses the one memoized on the client's
+    ``client_discounts`` row when that row already holds the amount), then
+    modifies the live Stripe subscription with
     ``proration_behavior="none"`` — the period the client has already paid for is
     left completely untouched (no credit, no charge, no adjustment line) and the
     new amount is simply what the next invoice bills.
@@ -208,17 +209,33 @@ async def apply_custom_price(
       truck-count auto-upgrade is cancelled, since ``is_custom_price`` exempts
       them from tier matching for good.
 
+    Returns the Stripe Price id the subscription now bills on, ``None`` when
+    there is no Stripe subscription. The caller memoizes it once the amount is
+    stored: ``set_custom_price`` clears the memo whenever the amount changes, so
+    memoizing here, before the store, would be undone.
+
     Raises on Stripe failure so the caller can surface it (nothing else is
     mutated on failure).
     """
     if not sub.stripe_subscription_id:
-        return
+        return None
     interval = SubscriptionInterval(sub.billing_interval)
     interval_str = str(interval)
 
     svc = get_stripe_service()
     row = await subscription_service.get_custom_price(db, sub.user_id)
-    price_id = subscription_service.custom_stripe_price_id_for_interval(row, interval)
+    # The admin routes call this before the new amount is stored, so the row
+    # may still hold the old one. Its memoized Price is for that old amount:
+    # reuse it only when the stored amount matches.
+    stored_matches = (
+        subscription_service.custom_price_for_interval(row, interval)
+        == unit_amount_cents
+    )
+    price_id = (
+        subscription_service.custom_stripe_price_id_for_interval(row, interval)
+        if stored_matches
+        else None
+    )
     if not price_id:
         price_id = await asyncio.to_thread(
             svc.ensure_price,
@@ -226,8 +243,6 @@ async def apply_custom_price(
             unit_amount_cents=unit_amount_cents,
             interval=interval_str,
         )
-        subscription_service.set_custom_stripe_price_id(row, interval, price_id)
-        await row.save(db)
 
     await asyncio.to_thread(
         lambda: svc.modify_subscription_price(
@@ -260,6 +275,7 @@ async def apply_custom_price(
         interval=interval_str,
         switched_from_tier_id=switched_from_tier_id,
     )
+    return price_id
 
 
 async def _reopen_select_plan_onboarding(db: AsyncSession, user_id: int) -> None:
