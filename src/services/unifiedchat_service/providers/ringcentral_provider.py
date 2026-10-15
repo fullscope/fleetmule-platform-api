@@ -182,7 +182,11 @@ class RingCentralService:
                 headers={"Accept": "application/json"},
             )
 
-        if response.status_code in (401, 403):
+        # A wrong client id/secret is a 401 (``invalid_client``). A JWT RC no
+        # longer honours (revoked, expired, issued for another app) is an OAuth
+        # ``invalid_grant`` / ``unauthorized_client``, which a token endpoint
+        # answers with 400 (RFC 6749 §5.2). Either way RC refused the credentials.
+        if response.status_code in (400, 401, 403):
             logger.error(
                 "rc_auth_failed",
                 status=response.status_code,
@@ -211,6 +215,15 @@ class RingCentralService:
         self._access_token = token
         self._access_token_expires_at = time.time() + expires_in
         return token
+
+    async def authenticate(self) -> None:
+        """Sign in with the stored credentials, raising if RC won't issue a token.
+
+        ``RingCentralAuthenticationError`` means RC refused them; any other
+        failure means RC could not be asked. The token is kept on the instance,
+        so a request made right after reuses it.
+        """
+        await self._get_access_token()
 
     async def _request(
         self,
@@ -501,6 +514,22 @@ class RingCentralService:
         }
         response = await self._request("POST", path, json=payload)
         return self._handle_response(response, action="subscription_create")
+
+    async def get_subscription(self, subscription_id: str) -> dict[str, Any] | None:
+        """Read a webhook subscription as RC currently holds it.
+
+        The resource's ``status`` is ``Active`` while RC is delivering, and
+        ``Suspended`` or ``Blacklisted`` once it has stopped (a webhook that
+        keeps failing gets blacklisted). Returns ``None`` when RC no longer has
+        the subscription (404), which is also how an expired one reads.
+        """
+        if not subscription_id:
+            return None
+        path = f"/restapi/v1.0/subscription/{subscription_id}"
+        response = await self._request("GET", path)
+        if response.status_code == 404:
+            return None
+        return self._handle_response(response, action="subscription_get")
 
     async def delete_subscription(self, subscription_id: str) -> None:
         if not subscription_id:

@@ -48,12 +48,14 @@ def make_message() -> MagicMock:
 
 def mock_db() -> AsyncMock:
     db = AsyncMock()
-    # ``db.exec(...)`` is awaited and returns a Result whose ``.first()`` is
-    # sync. Default to "no row found" so unconfigured lookups — e.g. the staff
-    # member resolution for group senders — don't surface mock coroutines.
-    # Tests that care about a specific row override ``db.exec.return_value``.
+    # ``db.exec(...)`` is awaited and returns a Result whose readers are sync.
+    # Default every reader to "no row found" so unconfigured lookups — e.g. the
+    # staff member resolution for group senders — find nothing, whichever one
+    # fleetmule-core's release calls. Tests that care about a specific row
+    # override ``db.exec.return_value`` or patch the lookup.
     result = MagicMock()
     result.first.return_value = None
+    result.one_or_none.return_value = None
     db.exec = AsyncMock(return_value=result)
     return db
 
@@ -499,7 +501,6 @@ class TestTelegramProcessMessageAttributes:
         """A group sender linked to a staff user is added as a member."""
         db = mock_db()
         staff = MagicMock(id=42)
-        db.exec.return_value.first.return_value = staff
         svc = _service(
             chat_id="g1",
             chat_type="supergroup",
@@ -532,6 +533,13 @@ class TestTelegramProcessMessageAttributes:
                 "src.services.unifiedchat_service.telegram.incoming.add_member",
                 new_callable=AsyncMock,
             ) as mock_add,
+            # The lookup itself, not the query inside it: how fleetmule-core
+            # reads the row is its own business and changes between releases.
+            patch(
+                "src.services.unifiedchat_service.telegram.incoming.user_service.find_by_telegram_id",
+                new_callable=AsyncMock,
+                return_value=staff,
+            ) as mock_lookup,
         ):
             await svc.process(
                 {
@@ -541,11 +549,12 @@ class TestTelegramProcessMessageAttributes:
                 }
             )
 
+        mock_lookup.assert_awaited_once_with(db, "42")
         mock_add.assert_awaited_once_with(db, conv.id, staff.id)
 
     async def test_group_chat_skips_member_when_sender_not_staff(self):
         """An external group sender (no linked staff user) adds no member."""
-        db = mock_db()  # default db.exec().first() → None
+        db = mock_db()
         svc = _service(
             chat_id="g1",
             chat_type="supergroup",
@@ -578,6 +587,11 @@ class TestTelegramProcessMessageAttributes:
                 "src.services.unifiedchat_service.telegram.incoming.add_member",
                 new_callable=AsyncMock,
             ) as mock_add,
+            patch(
+                "src.services.unifiedchat_service.telegram.incoming.user_service.find_by_telegram_id",
+                new_callable=AsyncMock,
+                return_value=None,
+            ) as mock_lookup,
         ):
             await svc.process(
                 {
@@ -587,6 +601,7 @@ class TestTelegramProcessMessageAttributes:
                 }
             )
 
+        mock_lookup.assert_awaited_once_with(db, "77")
         mock_add.assert_not_awaited()
 
 

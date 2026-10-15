@@ -1,11 +1,33 @@
 import structlog
 from fleetmule_core.models.user import User
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import email_fingerprint
+from src.utils.email_address import normalize_email
 
 logger = structlog.get_logger(__name__)
+
+
+async def find_user_by_email(db: AsyncSession, email: str) -> User | None:
+    """The user *email* names, whatever its case or surrounding whitespace.
+
+    Every lookup by email in this repo goes through here (ENG-1023). Until the
+    fleetmule-core release that normalises stored addresses has migrated, two
+    rows may still differ only by case; the exact spelling wins, then the
+    lowest id, so a lookup never fails on a pair it used to resolve. From that
+    release on the stored address is unique whatever its case, and this is
+    fleetmule-core's ``user_service.find_by_email`` — switch to it with the pin
+    bump.
+    """
+    result = await db.exec(
+        select(User)
+        .where(func.lower(User.email) == normalize_email(email))
+        .order_by((User.email == email.strip()).desc(), User.id)
+        .limit(1)
+    )
+    return result.first()
 
 
 async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User | None:
@@ -36,9 +58,7 @@ async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User | None:
         )
         return None
 
-    statement = select(User).where(User.email == email)
-    result = await db.exec(statement)
-    user = result.one_or_none()
+    user = await find_user_by_email(db, email) if email else None
 
     if user is None:
         logger.warning(

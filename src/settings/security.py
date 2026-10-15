@@ -108,6 +108,14 @@ class SecuritySettings(BaseSettings):
     #   APP_WEBHOOK_RATE_LIMIT_SMS=60/minute    (AgentPhone SMS — higher volume)
     #   APP_WEBHOOK_RATE_LIMIT_TELEMATICS=300/minute
     WEBHOOK_RATE_LIMIT: str = "30/minute"
+
+    # Largest body a webhook route reads (src/utils/webhook_body.py). Provider
+    # events are a few kilobytes; inbound email carries the message, inline
+    # images and all, so its two routes get their own limit.
+    #   APP_WEBHOOK_MAX_BODY_BYTES=1048576
+    #   APP_WEBHOOK_EMAIL_MAX_BODY_BYTES=26214400
+    WEBHOOK_MAX_BODY_BYTES: int = 1024 * 1024
+    WEBHOOK_EMAIL_MAX_BODY_BYTES: int = 25 * 1024 * 1024
     WEBHOOK_RATE_LIMIT_SMS: str = "60/minute"
     # Telematics safety-event webhooks (Motive). A whole fleet's events land
     # on one endpoint and arrive in bursts, so the general 30/minute limit is

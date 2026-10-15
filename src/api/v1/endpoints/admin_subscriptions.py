@@ -21,6 +21,7 @@ Mounted at:
 Requires the ``super_admin`` system role; hidden from the MCP surface.
 """
 
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from math import ceil
 from typing import Any, Literal
@@ -47,6 +48,7 @@ from fleetmule_core.services.billing import (
     subscription_service,
 )
 from sqlalchemy import distinct, func, or_
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, SuperAdminUser
@@ -183,7 +185,9 @@ def _client_filters(
 async def list_subscription_clients(
     db: AsyncSessionDep,
     current_user: SuperAdminUser,
-    q: str | None = Query(default=None, description="Search name/email."),
+    q: str | None = Query(
+        default=None, max_length=200, description="Search name/email."
+    ),
     status_filter: str | None = Query(
         default=None,
         alias="status",
@@ -522,6 +526,18 @@ def _incoming_custom_price(
     return getattr(body, _CUSTOM_PRICE_FIELD[interval])
 
 
+def _custom_cents_after_save(
+    sub: CarrierSubscription | None, body: ClientConfigUpdate | ClientCustomPriceUpdate
+) -> int | None:
+    """The amount this save stores for the interval *sub* is billed on.
+
+    Read off the body the way ``set_custom_price`` stores it (a value <= 0 is
+    no offer), so Stripe can be moved before anything is written.
+    """
+    value = _incoming_custom_price(sub, body)
+    return value if value and value > 0 else None
+
+
 def _clears_active_custom_interval(
     sub: CarrierSubscription | None, body: ClientConfigUpdate | ClientCustomPriceUpdate
 ) -> bool:
@@ -621,17 +637,20 @@ async def _cancel_for_cleared_custom_price(
     return refunded_cents
 
 
+@dataclass(frozen=True)
+class _Repriced:
+    """What a Stripe re-price leaves for :func:`_record_custom_reprice`."""
+
+    price_id: str | None
+    interval: SubscriptionInterval
+    next_billing_at: datetime | None
+
+
 async def _apply_custom_price_to_sub(
-    db: AsyncSessionDep,
-    *,
-    actor: User,
-    user_id: int,
-    sub: CarrierSubscription,
-    new_cents: int,
-    was_custom: bool,
-    from_tier_name: str | None,
-) -> None:
-    """Put the client's live subscription on *new_cents* from their next billing.
+    db: AsyncSession, *, user_id: int, sub: CarrierSubscription, new_cents: int
+) -> _Repriced:
+    """Put the client's live subscription on *new_cents* at Stripe, from their
+    next billing.
 
     Handles both a straight re-price of an existing custom subscription and the
     switch of a standard-tier subscription onto the negotiated price (which also
@@ -639,24 +658,18 @@ async def _apply_custom_price_to_sub(
     proration, so the period they already paid for is untouched and the new
     amount first bills on the next invoice.  Raises on Stripe failure.
 
-    ``was_custom`` — whether they were already billed on a custom price before
-    this save — is what separates the two cases, both in the audit reason and in
-    the ``switched_to_custom`` flag the callers return, so the log and the
-    response can never disagree.  ``from_tier_name`` only *names* the tier in the
-    client's notice, and may be ``None`` on a switch whose tier row is missing.
+    Runs before the pricing setters store the amount, so a refusal stores
+    nothing; :func:`_record_custom_reprice` runs after them.
     """
     if not get_stripe_service().configured:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Stripe is not configured",
         )
-    # The audit metadata wants the plain string; the client notice takes the enum
-    # so an unrecognised cadence can't render as the wrong wording.
-    billing_interval = SubscriptionInterval(sub.billing_interval)
-    interval = str(billing_interval)
+    interval = SubscriptionInterval(sub.billing_interval)
     next_billing_at = sub.current_period_end
     try:
-        await subscription_billing.apply_custom_price(
+        price_id = await subscription_billing.apply_custom_price(
             db, sub, unit_amount_cents=new_cents
         )
     except Exception as exc:  # noqa: BLE001
@@ -665,6 +678,43 @@ async def _apply_custom_price_to_sub(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Could not update the custom subscription price",
         ) from exc
+    return _Repriced(price_id, interval, next_billing_at)
+
+
+async def _record_custom_reprice(
+    db: AsyncSession,
+    repriced: _Repriced,
+    *,
+    actor: User,
+    user_id: int,
+    sub: CarrierSubscription,
+    new_cents: int,
+    was_custom: bool,
+    from_tier_name: str | None,
+) -> None:
+    """Memoize the re-price's Stripe Price, audit it and tell the owner.
+
+    Called once the setters have stored *new_cents*: memoizing earlier is undone
+    by ``set_custom_price``, which clears the memo when the amount changes, and
+    the owner is told only about an amount that is stored.
+
+    ``was_custom`` — whether they were already billed on a custom price before
+    this save — is what separates the two cases, both in the audit reason and in
+    the ``switched_to_custom`` flag the callers return, so the log and the
+    response can never disagree.  ``from_tier_name`` only *names* the tier in the
+    client's notice, and may be ``None`` on a switch whose tier row is missing.
+    """
+    row = await subscription_service.get_discount(db, user_id)
+    if (
+        repriced.price_id
+        and row is not None
+        and subscription_service.custom_price_for_interval(row, repriced.interval)
+        == new_cents
+    ):
+        subscription_service.set_custom_stripe_price_id(
+            row, repriced.interval, repriced.price_id
+        )
+        await row.save(db)
 
     await audit_service.record(
         db,
@@ -676,7 +726,9 @@ async def _apply_custom_price_to_sub(
             "user_id": user_id,
             "reason": "repriced_active" if was_custom else "switched_to_custom",
             "unit_amount_cents": new_cents,
-            "billing_interval": interval,
+            # The audit metadata wants the plain string; the client notice takes
+            # the enum so an unrecognised cadence can't render as the wrong wording.
+            "billing_interval": str(repriced.interval),
             "from_tier": from_tier_name,
         },
     )
@@ -686,8 +738,8 @@ async def _apply_custom_price_to_sub(
             await notification_service.notify_subscription_price_changed(
                 client_id=carrier_ids[0],
                 amount_cents=new_cents,
-                interval=billing_interval,
-                effective_at=next_billing_at,
+                interval=repriced.interval,
+                effective_at=repriced.next_billing_at,
                 switched_from_tier=from_tier_name,
                 db=db,
             )
@@ -809,6 +861,7 @@ async def set_client_config(
 
     canceled_subscription = False
     refunded_cents = 0
+    repriced: _Repriced | None = None
     repriced_subscription = False
     switched_to_custom = False
     if _clears_active_custom_interval(sub, body):
@@ -816,6 +869,30 @@ async def set_client_config(
             db, actor=current_user, user_id=user_id, sub=sub
         )
         canceled_subscription = True
+
+    # A non-zero custom price is pushed to the live Stripe subscription right
+    # away rather than only being offered at the next checkout — either as a
+    # re-price of an existing custom subscription, or as a switch off a standard
+    # tier (which also drops a pending truck-count auto-upgrade).  Gated on *this
+    # save changing the stored amount*, never on the client's current plan: a
+    # tier client whose row already carries an old custom offer must not be
+    # migrated onto it by an unrelated edit (this is a full-replace body, so the
+    # drawer echoes the offer back on every save).
+    # (A clear→cancel already ran above and is mutually exclusive.)
+    # Before the setters, which commit: if Stripe refuses, nothing is stored,
+    # so a retry still sees the change and tries Stripe again.
+    new_custom_cents = _custom_cents_after_save(sub, body) if sub_is_live else None
+    if (
+        sub_is_live
+        and not canceled_subscription
+        and new_custom_cents
+        and new_custom_cents != old_custom_cents
+    ):
+        repriced = await _apply_custom_price_to_sub(
+            db, user_id=user_id, sub=sub, new_cents=new_custom_cents
+        )
+        repriced_subscription = True
+        switched_to_custom = not was_custom
 
     await subscription_service.set_discount(
         db,
@@ -859,31 +936,24 @@ async def set_client_config(
             # session in a failed transaction — roll it back or the audit write
             # below 500s on a re-evaluation this endpoint treats as optional.
             # (The pricing writes above are already committed by their setters.)
+            # The rollback expires every instance in the session, and reading an
+            # expired attribute is IO the async session refuses, so reload what
+            # the rest of the save reads.
             await db.rollback()
+            for loaded in (current_user, user, sub):
+                if loaded is not None:
+                    await db.refresh(loaded)
+            row = await subscription_service.get_discount(db, user_id)
             log.warning(
                 "config_min_balance_reevaluate_failed",
                 target_user_id=user_id,
                 exc_info=True,
             )
 
-    # A non-zero custom price is pushed to the live Stripe subscription right
-    # away rather than only being offered at the next checkout — either as a
-    # re-price of an existing custom subscription, or as a switch off a standard
-    # tier (which also drops a pending truck-count auto-upgrade).  Gated on *this
-    # save changing the stored amount*, never on the client's current plan: a
-    # tier client whose row already carries an old custom offer must not be
-    # migrated onto it by an unrelated edit (this is a full-replace body, so the
-    # drawer echoes the offer back on every save).
-    # (A clear→cancel already ran above and is mutually exclusive.)
-    new_custom_cents = _custom_price_for_sub(row, sub) if sub_is_live else None
-    if (
-        sub_is_live
-        and not canceled_subscription
-        and new_custom_cents
-        and new_custom_cents != old_custom_cents
-    ):
-        await _apply_custom_price_to_sub(
+    if repriced is not None:
+        await _record_custom_reprice(
             db,
+            repriced,
             actor=current_user,
             user_id=user_id,
             sub=sub,
@@ -891,8 +961,6 @@ async def set_client_config(
             was_custom=was_custom,
             from_tier_name=from_tier_name,
         )
-        repriced_subscription = True
-        switched_to_custom = not was_custom
 
     await audit_service.record(
         db,
@@ -1019,6 +1087,7 @@ async def set_client_custom_price(
 
     canceled_subscription = False
     refunded_cents = 0
+    repriced: _Repriced | None = None
     repriced_subscription = False
     switched_to_custom = False
     if _clears_active_custom_interval(sub, body):
@@ -1026,6 +1095,23 @@ async def set_client_custom_price(
             db, actor=current_user, user_id=user_id, sub=sub
         )
         canceled_subscription = True
+
+    # Same gate as the config PUT: only a change to the stored amount is pushed,
+    # so a client on a standard tier is never migrated onto a stale offer. Also
+    # the same order: Stripe before the setter commits, so a refusal stores
+    # nothing and a retry tries Stripe again.
+    new_custom_cents = _custom_cents_after_save(sub, body) if sub_is_live else None
+    if (
+        sub_is_live
+        and not canceled_subscription
+        and new_custom_cents
+        and new_custom_cents != old_custom_cents
+    ):
+        repriced = await _apply_custom_price_to_sub(
+            db, user_id=user_id, sub=sub, new_cents=new_custom_cents
+        )
+        repriced_subscription = True
+        switched_to_custom = not was_custom
 
     row = await subscription_service.set_custom_price(
         db,
@@ -1036,17 +1122,10 @@ async def set_client_custom_price(
         updated_by=current_user.id,
     )
 
-    # Same gate as the config PUT: only a change to the stored amount is pushed,
-    # so a client on a standard tier is never migrated onto a stale offer.
-    new_custom_cents = _custom_price_for_sub(row, sub) if sub_is_live else None
-    if (
-        sub_is_live
-        and not canceled_subscription
-        and new_custom_cents
-        and new_custom_cents != old_custom_cents
-    ):
-        await _apply_custom_price_to_sub(
+    if repriced is not None:
+        await _record_custom_reprice(
             db,
+            repriced,
             actor=current_user,
             user_id=user_id,
             sub=sub,
@@ -1054,8 +1133,6 @@ async def set_client_custom_price(
             was_custom=was_custom,
             from_tier_name=from_tier_name,
         )
-        repriced_subscription = True
-        switched_to_custom = not was_custom
 
     await audit_service.record(
         db,
@@ -1136,6 +1213,17 @@ async def cancel_client_subscription(
 
     try:
         result = await subscription_billing.cancel_immediately(db, sub, refund=refund)
+    except subscription_billing.RefundUnavailable as exc:
+        log.warning("admin_subscription_refund_unavailable", target_user_id=user_id)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "The payment for the current period could not be found at "
+                "Stripe, so it cannot be refunded from here. Nothing was "
+                "cancelled. Refund it in the Stripe dashboard and cancel "
+                "without a refund, or try again."
+            ),
+        ) from exc
     except Exception as exc:  # noqa: BLE001
         log.exception("admin_subscription_cancel_failed", target_user_id=user_id)
         raise HTTPException(
