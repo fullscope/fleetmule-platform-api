@@ -23,7 +23,7 @@ The price of a lock that does not depend on the caller's IP is that anyone can
 lock an address for one window by guessing at it. A window is minutes, a
 reset lifts it, and every guess still costs the guesser.
 
-Two more counters use the same script, each with its own limit and window
+One more counter uses the same script, with its own limits and window
 (ENG-1044):
 
 - Reset emails per typed address and client address, and per typed address
@@ -32,12 +32,6 @@ Two more counters use the same script, each with its own limit and window
   nothing — so a script cannot fill somebody's inbox. The per-caller count is
   what keeps a stranger's requests from silencing the owner's reset mail; only
   requests that count there reach the ceiling.
-- Wrong ``X-Bot-Api-Key`` values per client address (``bot_key_key``). Only
-  failures are counted: the bot sends every user's token exchange from one
-  address, so counting every attempt would lock the bot out. A wrong key is
-  counted with ``admit`` and answered from that count, so concurrent guesses
-  each get their own number and the cap is exact; a right key asks ``peek``, so
-  past the limit it is refused too and a refusal says nothing about a guess.
 
 Redis being absent or broken admits the attempt: sign-in must not depend on
 the cache, and the per-IP limit still applies.
@@ -108,10 +102,6 @@ def reset_key(typed_email: str, client_ip: str | None = None) -> str:
     return key if client_ip is None else f"{key}:{client_ip}"
 
 
-def bot_key_key(client_ip: str) -> str:
-    return f"auth:bot_key_fail:{client_ip}"
-
-
 async def admit(
     key: str, *, limit: int | None = None, window: int | None = None
 ) -> int | None:
@@ -135,19 +125,6 @@ async def admit(
     if int(count) <= limit:
         return None
     return int(ttl) if int(ttl) > 0 else window
-
-
-async def peek(key: str, *, limit: int) -> bool:
-    """Whether *key* has already used up *limit*, without counting anything."""
-    redis = _redis()
-    if redis is None:
-        return False
-    try:
-        count = await redis.get(key)
-    except _REDIS_ERRORS:
-        logger.warning("login_throttle_unavailable", op="peek")
-        return False
-    return count is not None and int(count) >= limit
 
 
 async def clear(key: str) -> None:

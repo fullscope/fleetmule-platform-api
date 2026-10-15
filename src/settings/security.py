@@ -78,19 +78,13 @@ class SecuritySettings(BaseSettings):
     # answers 202 and sends nothing. The first limit is per client address, so
     # a stranger asking for someone else's address cannot use up the owner's
     # allowance; the second is the ceiling for that address from all callers
-    # together. Wrong bot keys per client address on the
-    # Telegram token exchange: past the limit it answers 429, even to the right
-    # key, until the window ends.
+    # together.
     #   APP_PASSWORD_RESET_EMAIL_LIMIT=3
     #   APP_PASSWORD_RESET_EMAIL_ADDRESS_LIMIT=10
     #   APP_PASSWORD_RESET_EMAIL_WINDOW_SECONDS=3600
-    #   APP_BOT_KEY_FAILURE_LIMIT=10
-    #   APP_BOT_KEY_FAILURE_WINDOW_SECONDS=3600
     PASSWORD_RESET_EMAIL_LIMIT: int = Field(default=3, ge=1)
     PASSWORD_RESET_EMAIL_ADDRESS_LIMIT: int = Field(default=10, ge=1)
     PASSWORD_RESET_EMAIL_WINDOW_SECONDS: int = Field(default=3600, ge=60)
-    BOT_KEY_FAILURE_LIMIT: int = Field(default=10, ge=1)
-    BOT_KEY_FAILURE_WINDOW_SECONDS: int = Field(default=3600, ge=60)
 
     # ── Screening-account live test-login (StarPoint, ticket 4) ─────────────
     # POST .../screening-accounts/{provider}/test-login is the only route that
@@ -175,14 +169,6 @@ class SecuritySettings(BaseSettings):
     # each task counted alone).
     #   APP_PUBLIC_RATE_LIMIT_PREVIEW=40/minute
     PUBLIC_RATE_LIMIT_PREVIEW: str = "40/minute"
-
-    # Per-IP limit for creating a lead through a carrier's universal apply link
-    # (POST /public/apply/start/{carrier_token}). Each call writes a driver row
-    # and notifies the carrier's hiring roles, so it is tighter than a submit:
-    # a real applicant starts once. The hourly ceiling is what stops a script
-    # that paces itself under the per-minute one.
-    #   APP_PUBLIC_RATE_LIMIT_APPLY_START=5/minute;20/hour
-    PUBLIC_RATE_LIMIT_APPLY_START: str = "5/minute;20/hour"
 
     # Per-IP limit for the FMCSA carrier name-search autocomplete endpoint.
     # This is intentionally tighter than PUBLIC_RATE_LIMIT_AUTOSAVE: the

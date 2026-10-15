@@ -178,81 +178,6 @@ class TestPasswordReset:
 
 
 # ---------------------------------------------------------------------------
-# Telegram token exchange
-# ---------------------------------------------------------------------------
-
-_BOT_KEY = "test-telegram-bot-api-key-abcdefgh"
-
-
-@pytest.fixture
-def bot_key(monkeypatch):
-    # On the object the route will read: another test may have cleared the
-    # settings cache, so ``test_settings`` is not necessarily that object.
-    monkeypatch.setattr(get_settings(), "BOT_API_KEY", SecretStr(_BOT_KEY))
-    return _BOT_KEY
-
-
-async def _exchange(client: AsyncClient, key: str, ip: str):
-    return await client.post(
-        "/api/v1/auth/telegram-token",
-        json={"telegram_chat_id": "no-such-chat"},
-        headers={"X-Bot-Api-Key": key, **_from(ip)},
-    )
-
-
-class TestTelegramToken:
-    async def test_wrong_keys_lock_their_address_only(
-        self, client: AsyncClient, bot_key: str
-    ):
-        limit = get_settings().BOT_KEY_FAILURE_LIMIT
-        for _ in range(limit):
-            assert (await _exchange(client, "wrong", "203.0.113.50")).status_code == 403
-
-        # The right key from that address is refused until the window ends ...
-        assert (await _exchange(client, bot_key, "203.0.113.50")).status_code == 429
-        # ... and the bot, elsewhere, is not affected (404: no such chat linked).
-        assert (await _exchange(client, bot_key, "10.0.2.15")).status_code == 404
-
-    async def test_concurrent_wrong_keys_are_capped_exactly(
-        self, client: AsyncClient, bot_key: str, login_throttle_store, monkeypatch
-    ):
-        # Each store call yields, as a network round trip does, so concurrent
-        # requests interleave between a read and the count that follows it.
-        for name in ("get", "eval"):
-            real = getattr(login_throttle_store, name)
-
-            async def yielding(*a, _real=real, **kw):
-                await asyncio.sleep(0)
-                return await _real(*a, **kw)
-
-            monkeypatch.setattr(login_throttle_store, name, yielding)
-        limit = get_settings().BOT_KEY_FAILURE_LIMIT
-        responses = await asyncio.gather(
-            *(_exchange(client, f"wrong-{i}", "203.0.113.60") for i in range(limit + 6))
-        )
-
-        statuses = sorted(r.status_code for r in responses)
-        assert statuses == [403] * limit + [429] * 6
-
-    async def test_the_right_key_is_never_counted(
-        self, client: AsyncClient, bot_key: str
-    ):
-        limit = get_settings().BOT_KEY_FAILURE_LIMIT
-        for _ in range(limit + 5):
-            assert (await _exchange(client, bot_key, "10.0.2.15")).status_code == 404
-
-    async def test_a_non_ascii_key_is_refused_not_a_500(
-        self, client: AsyncClient, bot_key: str
-    ):
-        resp = await client.post(
-            "/api/v1/auth/telegram-token",
-            json={"telegram_chat_id": "x"},
-            headers={"X-Bot-Api-Key": "clé".encode()},
-        )
-        assert resp.status_code == 403
-
-
-# ---------------------------------------------------------------------------
 # Limits sized for the shared count
 # ---------------------------------------------------------------------------
 
@@ -325,41 +250,6 @@ class TestLimitsClearObservedTraffic:
     async def test_the_submit_limit_is_left_where_it_was(self):
         assert get_settings().PUBLIC_RATE_LIMIT_SUBMIT == "10/minute"
         assert get_settings().WEBHOOK_RATE_LIMIT == "30/minute"
-
-
-# ---------------------------------------------------------------------------
-# Universal apply link
-# ---------------------------------------------------------------------------
-
-
-class TestApplyStart:
-    async def test_lead_creation_is_limited_per_address(self, client: AsyncClient, db):
-        carrier = Client(name="Lead Co", usdot_number="1044001", driver_count=0)
-        carrier.public_application_enabled = True
-        carrier.public_application_token = "eng1044-lead-token"
-        await carrier.save(db)
-        per_minute = int(
-            get_settings().PUBLIC_RATE_LIMIT_APPLY_START.split(";")[0].split("/")[0]
-        )
-
-        statuses = [
-            (
-                await client.post(
-                    "/api/v1/public/apply/start/eng1044-lead-token",
-                    json={
-                        "first_name": "Lee",
-                        "last_name": f"Applicant{i}",
-                        "email": f"lee{i}@example.com",
-                        "phone": f"+1555000{i:04d}",
-                    },
-                    headers=_from("203.0.113.77", forged=f"6.6.6.{i}"),
-                )
-            ).status_code
-            for i in range(per_minute + 1)
-        ]
-
-        assert statuses[:per_minute] == [201] * per_minute
-        assert statuses[per_minute] == 429
 
 
 # ---------------------------------------------------------------------------

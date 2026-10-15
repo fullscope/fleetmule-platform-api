@@ -584,10 +584,6 @@ class _InMemoryLoginThrottleRedis:
         self.counts.pop(key, None)
         self.ttls.pop(key, None)
 
-    async def get(self, key):
-        count = self.counts.get(key)
-        return None if count is None else str(count).encode()
-
 
 @pytest.fixture(autouse=True)
 def _fresh_ip_limits():
