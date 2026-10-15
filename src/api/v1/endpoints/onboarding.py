@@ -20,11 +20,11 @@ from fleetmule_core.models.subscription import SubscriptionStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.services import audit_service
 from fleetmule_core.services.billing import subscription_service
-from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission, resolve_carrier_billing_owner
 from src.schemas.onboarding import OnboardingStateRead, OnboardingStepRequest
+from src.services.onboarding_state import get_or_create_state
 from src.settings import get_settings
 
 logger = structlog.get_logger()
@@ -94,28 +94,6 @@ def _next_step(completed: set[str], skipped: set[str]) -> str | None:
     return None
 
 
-async def _get_or_create_state(
-    db: AsyncSessionDep,
-    client_id: int,
-) -> CarrierOnboardingState:
-    """Fetch the onboarding state for a carrier, creating a new one if absent."""
-    result = await db.execute(
-        select(CarrierOnboardingState).where(
-            CarrierOnboardingState.client_id == client_id
-        )
-    )
-    state = result.scalar_one_or_none()
-    if state is None:
-        state = CarrierOnboardingState(
-            client_id=client_id,
-            completed_steps=[],
-            skipped_steps=[],
-            current_step=ONBOARDING_STEP_ORDER[0] if ONBOARDING_STEP_ORDER else None,
-        )
-        await state.save(db)
-    return state
-
-
 async def _reopen_select_plan_if_unsubscribed(
     db: AsyncSessionDep,
     current_user: User,
@@ -158,13 +136,19 @@ async def _reopen_select_plan_if_unsubscribed(
     if sub is not None and sub.status in _SUBSCRIBED_STATUSES:
         return
 
-    # Not subscribed → reopen the step and mark onboarding incomplete again.
+    # Not subscribed → reopen the step and mark onboarding incomplete again,
+    # from the row as it stands under the lock: a step recorded since the read
+    # above must survive.
+    state = await get_or_create_state(db, carrier.id, lock=True)
+    completed = set(state.completed_steps or [])
+    if OnboardingStep.select_plan not in completed:
+        return
     completed.discard(OnboardingStep.select_plan)
     skipped = set(state.skipped_steps or [])
     state.completed_steps = list(completed)
     state.current_step = _next_step(completed, skipped)
     state.completed_at = None
-    await state.save(db)
+    db.add(state)
 
     logger.info(
         "onboarding_select_plan_reopened",
@@ -191,10 +175,11 @@ async def get_onboarding_state(
     client: ClientDep,
 ) -> Any:
     """Get the onboarding state for the carrier, creating it if it does not exist."""
-    state = await _get_or_create_state(db, client.id)
+    state = await get_or_create_state(db, client.id)
     # Reconcile a subscription step left completed by a since-fixed UI bug: if the
     # owner isn't actually subscribed, reopen it so they're prompted to subscribe.
     await _reopen_select_plan_if_unsubscribed(db, current_user, client, state)
+    await db.commit()
     return _build_read(state)
 
 
@@ -216,6 +201,9 @@ async def complete_onboarding_step(
     - Advances ``current_step`` to the next incomplete, non-skipped step.
     - Sets ``completed_at`` when all steps are either completed or skipped.
     """
+    # Read before the write: after a failed flush every ORM attribute is a
+    # reload, and the handler below would raise reading one.
+    carrier_id = client.id
     try:
         if body.step not in _VALID_STEPS:
             raise HTTPException(
@@ -223,7 +211,7 @@ async def complete_onboarding_step(
                 detail=f"Invalid step '{body.step}'. Valid steps: {sorted(_VALID_STEPS)}",
             )
 
-        state = await _get_or_create_state(db, client.id)
+        state = await get_or_create_state(db, client.id, lock=True)
 
         completed = set(state.completed_steps or [])
         skipped = set(state.skipped_steps or [])
@@ -242,7 +230,9 @@ async def complete_onboarding_step(
         if all_done and state.completed_at is None:
             state.completed_at = datetime.now(UTC)
 
-        await state.save(db)
+        # Not committed here: the audit write below commits the change and its
+        # audit row together, so one never lands without the other.
+        db.add(state)
 
         logger.info(
             "onboarding_step_completed",
@@ -271,13 +261,13 @@ async def complete_onboarding_step(
     except Exception as exc:
         logger.exception(
             "complete_onboarding_step_failed",
-            carrier_id=client.id,
+            carrier_id=carrier_id,
             step=body.step,
             error=str(exc),
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to complete onboarding step: {exc}",
+            detail="Failed to complete onboarding step",
         ) from exc
 
 
@@ -300,6 +290,9 @@ async def skip_onboarding_step(
     - Advances ``current_step`` to the next eligible step.
     - Sets ``completed_at`` when all steps are either completed or skipped.
     """
+    # Read before the write: after a failed flush every ORM attribute is a
+    # reload, and the handler below would raise reading one.
+    carrier_id = client.id
     try:
         if body.step not in _VALID_STEPS:
             raise HTTPException(
@@ -307,7 +300,7 @@ async def skip_onboarding_step(
                 detail=f"Invalid step '{body.step}'. Valid steps: {sorted(_VALID_STEPS)}",
             )
 
-        state = await _get_or_create_state(db, client.id)
+        state = await get_or_create_state(db, client.id, lock=True)
 
         completed = set(state.completed_steps or [])
         skipped = set(state.skipped_steps or [])
@@ -323,7 +316,9 @@ async def skip_onboarding_step(
         if all_done and state.completed_at is None:
             state.completed_at = datetime.now(UTC)
 
-        await state.save(db)
+        # Not committed here: the audit write below commits the change and its
+        # audit row together, so one never lands without the other.
+        db.add(state)
 
         logger.info(
             "onboarding_step_skipped",
@@ -352,11 +347,11 @@ async def skip_onboarding_step(
     except Exception as exc:
         logger.exception(
             "skip_onboarding_step_failed",
-            carrier_id=client.id,
+            carrier_id=carrier_id,
             step=body.step,
             error=str(exc),
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to skip onboarding step: {exc}",
+            detail="Failed to skip onboarding step",
         ) from exc

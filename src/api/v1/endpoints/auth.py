@@ -19,11 +19,10 @@ from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from fleetmule_core.models.user import User
 from slowapi import Limiter
-from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
 from src.core import security, two_factor
-from src.db.crud.user import sync_user_with_db
+from src.db.crud.user import find_user_by_email, sync_user_with_db
 from src.deps.feature_flags import require_password_reset_enabled
 from src.schemas.password_reset import (
     ForgotPasswordRequest,
@@ -115,9 +114,7 @@ async def login(
     throttle_key = login_throttle.password_key(form_data.username)
     await _count_attempt(throttle_key)
 
-    statement = select(User).where(User.email == form_data.username)
-    result = await db.exec(statement)
-    user = result.one_or_none()
+    user = await find_user_by_email(db, form_data.username)
 
     # A service account (Molly) answers exactly like a wrong password: it has
     # no credential to sign in with, and a distinct response would confirm the
@@ -418,8 +415,7 @@ async def forgot_password(
         )
         return ForgotPasswordResponse(detail=_FORGOT_ACK)
 
-    result = await db.exec(select(User).where(User.email == body.email))
-    user = result.one_or_none()
+    user = await find_user_by_email(db, body.email)
 
     # Skip Google-OAuth-only accounts (no hashed_password) so we do not silently
     # create a password-auth path they never opted into.  Skip inactive accounts

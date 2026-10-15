@@ -1630,7 +1630,10 @@ async def _build_deps(
     which one the conversation is working in and whether the user confirmed it."""
     from fleetmule_agents import CarrierSummary, PlatformDeps  # noqa: PLC0415
 
-    from src.services.chat.web_surface import FILE_OFFERS_KEY  # noqa: PLC0415
+    from src.services.chat.web_surface import (  # noqa: PLC0415
+        FILE_OFFERS_KEY,
+        attach_unavailable_connectors,
+    )
 
     settings = _settings_module.get_settings()
     metadata: dict[str, Any] = {
@@ -1653,7 +1656,7 @@ async def _build_deps(
     )
     if has_turns:
         metadata["conversation_has_turns"] = True
-    return PlatformDeps(
+    deps = PlatformDeps(
         external_user_id=str(user.id),
         api_base_url=f"http://localhost:{settings.API_PORT or 8000}",
         frontend_base_url=settings.FRONTEND_BASE_URL,
@@ -1679,6 +1682,10 @@ async def _build_deps(
         # route catalog and never echoed back to the client.
         current_path=page_context.pathname if page_context is not None else None,
     )
+    # Connectors this deployment has not set up (computed from Settings, not
+    # os.environ). No-op on an agents pin without the field.
+    attach_unavailable_connectors(deps)
+    return deps
 
 
 async def _stream_turn(
@@ -1707,6 +1714,7 @@ async def _stream_turn(
     from src.services.chat.molly import get_molly  # noqa: PLC0415
     from src.services.chat.turn_recorder import TurnRecorder  # noqa: PLC0415
     from src.services.chat.turn_session import TurnDb  # noqa: PLC0415
+    from src.services.chat.web_surface import EXPORT_CARDS_KEY  # noqa: PLC0415
 
     assert user.id is not None
     conversation_id = conv.id
@@ -1772,7 +1780,11 @@ async def _stream_turn(
             # wrap-up and ``Failed`` path end it instead of an unbounded run.
             budget_seconds=_settings_module.get_settings().CHAT_TURN_BUDGET_SECONDS,
         )
-        recorder = TurnRecorder(ChatService(), conversation_id)
+        recorder = TurnRecorder(
+            ChatService(),
+            conversation_id,
+            extra_file_cards=lambda: deps.metadata.get(EXPORT_CARDS_KEY, []),
+        )
         user_attachments = (
             [
                 {"filename": f.filename or "", "mediaType": f.mediaType}

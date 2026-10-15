@@ -3,7 +3,7 @@ global delinquency flow (Active → Grace → Warning → Restricted → Suspend
 
 Mounted at:
 - ``GET /api/v1/admin/delinquency/steps``  — read the current flow
-- ``PUT /api/v1/admin/delinquency/steps``  — bulk-replace the flow
+- ``PUT /api/v1/admin/delinquency/steps``  — save the flow (steps edited in place)
 
 These endpoints require the ``super_admin`` system role and must NOT be exposed
 to MCP sub-agents.  The advancement logic itself lives in fleetmule-core's
@@ -13,7 +13,8 @@ to MCP sub-agents.  The advancement logic itself lives in fleetmule-core's
 from typing import Any
 
 import structlog
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, status
+from fleetmule_core.exceptions import ValidationError
 from fleetmule_core.services import audit_service
 from fleetmule_core.services.billing import delinquency_service
 
@@ -48,15 +49,26 @@ async def update_delinquency_flow(
     current_user: SuperAdminUser,
     body: DelinquencyFlowUpdate,
 ) -> Any:
-    """Replace the entire delinquency flow (super_admin only).
+    """Save the delinquency flow (super_admin only).
 
-    The submitted steps fully replace the existing flow; positions are assigned
-    from list order.  Accounts pointing at removed steps fall back to Active and
-    are re-resolved on the next evaluation.
+    The list is the whole flow in order; positions follow it.  Steps are edited
+    in place: an entry carrying an ``id`` (or, without one, the name of an
+    existing step) updates that step, so the accounts on it stay on it with
+    their timers.  A step left out is deleted, and the accounts that were on it
+    are placed again by balance straight away, without a notice.
+
+    Answers 422 for a flow that would restrict accounts it should not: a first
+    step that blocks, two steps with one name, or balance thresholds that do
+    not go down from one step to the next.
     """
-    steps = await delinquency_service.replace_flow(
-        db, [step.model_dump() for step in body.steps]
-    )
+    try:
+        steps = await delinquency_service.replace_flow(
+            db, [step.model_dump() for step in body.steps]
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
 
     await audit_service.record(
         db,

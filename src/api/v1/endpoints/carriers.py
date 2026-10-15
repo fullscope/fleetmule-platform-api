@@ -60,7 +60,7 @@ from fleetmule_core.rbac.errors import (
     RoleInUse,
     RoleNotFound,
 )
-from fleetmule_core.services import carrier_lifecycle_service
+from fleetmule_core.services import audit_service, carrier_lifecycle_service
 from fleetmule_core.services.client_service import list_clients_for_user
 from fleetmule_core.services.compliance_service import (
     system_automations_pausable,
@@ -78,6 +78,7 @@ from src.api.deps import (
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
+from src.db.crud.user import find_user_by_email
 from src.deps.rbac import (
     MOLLY_SERVICE_ROLE,
     require_carrier_permission,
@@ -98,6 +99,10 @@ from src.schemas.carrier import (
     OwnerSummary,
 )
 from src.schemas.client import (
+    DEFAULT_ENGAGEMENT_LEVEL,
+    DEFAULT_READ_ALL_MESSAGES,
+    MAX_ENGAGEMENT_LEVEL,
+    MIN_ENGAGEMENT_LEVEL,
     AssistantSettings,
     ClientSettingsRead,
     ClientSettingsUpdate,
@@ -163,8 +168,65 @@ def _resolve_telegram_bot_settings(raw: dict) -> dict:
         )
     except ModuleNotFoundError:
         block = raw.get("telegram_bot")
-        return dict(block) if isinstance(block, dict) else {}
-    return dict(resolve_telegram_bot_settings(raw))
+        resolved = dict(block) if isinstance(block, dict) else {}
+        # The stored block, unvalidated: the level is read by the shim below.
+        resolved.pop("engagement_level", None)
+    else:
+        resolved = dict(resolve_telegram_bot_settings(raw))
+    if "engagement_level" not in resolved:
+        _resolve_engagement_level_shim(raw, resolved)
+    return resolved
+
+
+def _resolve_engagement_level_shim(raw: dict, resolved: dict) -> None:
+    """Core's ``engagement_level`` reading (ENG-1160), for a core that predates it.
+
+    Same rule as ``resolve_telegram_bot_settings`` in the core release that
+    carries the scale: a stored level in range wins; otherwise the switch
+    decides, off being level 0. Retires with ``_resolve_telegram_bot_settings``.
+    """
+    block = raw.get("telegram_bot") if isinstance(raw, dict) else None
+    level = block.get("engagement_level") if isinstance(block, dict) else None
+    valid = (
+        isinstance(level, int)
+        and not isinstance(level, bool)
+        and MIN_ENGAGEMENT_LEVEL <= level <= MAX_ENGAGEMENT_LEVEL
+    )
+    if not valid:
+        read_all = resolved.get("read_all_messages", DEFAULT_READ_ALL_MESSAGES)
+        level = MIN_ENGAGEMENT_LEVEL if read_all is False else DEFAULT_ENGAGEMENT_LEVEL
+    resolved["engagement_level"] = level
+    resolved["read_all_messages"] = level > MIN_ENGAGEMENT_LEVEL
+
+
+def _telegram_bot_block_to_store(raw: dict, tb_update: dict) -> dict:
+    """The ``telegram_bot`` block a PATCH stores, level and switch in step.
+
+    ``engagement_level`` is the setting; ``read_all_messages`` is stored beside
+    it as ``level > 0`` because a bot on a core release before the scale reads
+    only the switch, and the two must not disagree while both are deployed.
+    A body carrying only the switch (an older client, or Molly through the
+    agent tool) maps onto the scale: off is level 0, and on keeps the level
+    the carrier already had unless that was 0, which goes back to the default.
+    An empty block stays empty — it resolves to the default, as it always has.
+    """
+    if "engagement_level" in tb_update:
+        level = tb_update["engagement_level"]
+    elif "read_all_messages" in tb_update:
+        if not tb_update["read_all_messages"]:
+            level = MIN_ENGAGEMENT_LEVEL
+        else:
+            current = _resolve_telegram_bot_settings(raw)["engagement_level"]
+            level = (
+                current if current > MIN_ENGAGEMENT_LEVEL else DEFAULT_ENGAGEMENT_LEVEL
+            )
+    else:
+        return dict(tb_update)
+    return {
+        **tb_update,
+        "engagement_level": level,
+        "read_all_messages": level > MIN_ENGAGEMENT_LEVEL,
+    }
 
 
 def _merge_candidate_list(
@@ -418,7 +480,7 @@ async def list_carriers(
         log.exception("list_carriers_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load carriers: {exc}",
+            detail="Failed to load carriers",
         ) from exc
 
 
@@ -620,7 +682,7 @@ async def get_carrier(
         log.exception("get_carrier_failed", carrier_id=carrier.id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load carrier: {exc}",
+            detail="Failed to load carrier",
         ) from exc
 
 
@@ -782,9 +844,21 @@ async def archive_carrier(
         closable=(CarrierLifecycleStatus.active,),
     )
     owner_id = carrier.owner_id
+    await _end_subscription_with_last_carrier(
+        db, carrier_id=carrier_id, owner_id=owner_id
+    )
     await _disable_scheduled_tasks_on_delete(db, carrier_id=carrier_id)
     deactivated = await carrier_lifecycle_service.archive_carrier(db, carrier)
-    await db.commit()
+    # Commits the close with its entry, which names who lost access by it.
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="carrier.archived",
+        target_type="carrier",
+        target_id=carrier_id,
+        metadata={"deactivated_user_ids": deactivated},
+        client_id=carrier_id,
+    )
     log.info(
         "carrier_archived",
         carrier_id=carrier_id,
@@ -827,11 +901,12 @@ async def delete_carrier(
     account. This is new: before archiving existed, DELETE deactivated nobody.
     The response lists who was deactivated and whether the caller was.
 
-    Billing teardown (best-effort, never fails the delete): the orphaned
-    permit-card assignment is removed, and if this was the owner's **last**
-    active carrier their subscription is cancelled so they stop being charged
-    for a platform they no longer use.  The prepaid balance is intentionally
-    left intact (surfaced/refunded separately).
+    If this is the owner's **last** active carrier, their subscription is set
+    to cancel at period end *before* anything is written, so they stop being
+    charged for a platform they no longer use; when Stripe refuses, nothing
+    is deleted (502). Afterwards, best-effort, the orphaned permit-card
+    assignment is removed. The prepaid balance is intentionally left intact
+    (surfaced/refunded separately).
     """
     carrier = await _get_carrier_for_closing(
         db,
@@ -841,9 +916,21 @@ async def delete_carrier(
         closable=(CarrierLifecycleStatus.active, CarrierLifecycleStatus.archived),
     )
     owner_id = carrier.owner_id
+    await _end_subscription_with_last_carrier(
+        db, carrier_id=carrier_id, owner_id=owner_id
+    )
     await _disable_scheduled_tasks_on_delete(db, carrier_id=carrier_id)
     deactivated = await carrier_lifecycle_service.delete_carrier(db, carrier)
-    await db.commit()
+    # Commits the close with its entry, which names who lost access by it.
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="carrier.deleted",
+        target_type="carrier",
+        target_id=carrier_id,
+        metadata={"deactivated_user_ids": deactivated},
+        client_id=carrier_id,
+    )
     log.info(
         "carrier_deleted",
         carrier_id=carrier_id,
@@ -879,87 +966,90 @@ async def _disable_scheduled_tasks_on_delete(
     await db.flush()
 
 
+async def _end_subscription_with_last_carrier(
+    db: AsyncSessionDep, *, carrier_id: int, owner_id: int | None
+) -> None:
+    """Set the owner's subscription to cancel when this is their last carrier.
+
+    Runs before the archive or delete writes anything. It used to run after
+    the commit and only log a failure, and the owner, deactivated by the same
+    request, could no longer cancel it themselves: the card kept being
+    charged. Now a Stripe refusal is a 502 and nothing is closed. If Stripe
+    cancels and the close then fails, the subscription still ends at period
+    end, which the owner can undo; a closed carrier that keeps billing could
+    not be.
+    """
+    from fleetmule_core.integrations.stripe import get_stripe_service
+    from fleetmule_core.services.billing import balance_service, subscription_service
+
+    if owner_id is None:
+        return
+    owned = await balance_service.list_owned_carrier_ids(db, owner_id)
+    if any(cid != carrier_id for cid in owned):
+        return
+
+    sub = await subscription_service.get_subscription(db, owner_id)
+    if sub is None or not sub.stripe_subscription_id or sub.cancel_at_period_end:
+        return
+
+    stripe_svc = get_stripe_service()
+    if not stripe_svc.configured:
+        log.warning(
+            "carrier_delete_subscription_cancel_skipped_no_stripe",
+            owner_id=owner_id,
+            carrier_id=carrier_id,
+        )
+        return
+
+    stripe_subscription_id = sub.stripe_subscription_id
+    try:
+        await asyncio.to_thread(
+            lambda: stripe_svc.cancel_subscription(
+                stripe_subscription_id, at_period_end=True
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.exception(
+            "carrier_delete_subscription_cancel_failed",
+            owner_id=owner_id,
+            carrier_id=carrier_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "Could not cancel the owner's subscription at Stripe, so nothing "
+                "was closed. Try again."
+            ),
+        ) from exc
+
+    sub.cancel_at_period_end = True
+    await sub.save(db)
+    log.info(
+        "carrier_delete_subscription_cancelled",
+        owner_id=owner_id,
+        carrier_id=carrier_id,
+        stripe_subscription_id=stripe_subscription_id,
+    )
+
+
 async def _teardown_billing_on_delete(
     db: AsyncSessionDep, *, carrier_id: int, owner_id: int | None
 ) -> None:
-    """Clean up billing tied to a just-soft-deleted carrier.
+    """Drop the permit-card assignment of a just-soft-deleted carrier.
 
     Best-effort: the carrier soft-delete is already committed, so a failure
-    here (e.g. a Stripe outage) must not surface as a failed deletion.  Runs
-    after ``carrier.deleted_at`` is committed so ``list_owned_carrier_ids``
-    already excludes it when deciding whether this was the owner's last one.
+    here must not surface as a failed deletion (soft-delete never fires the
+    ``client_id`` CASCADE, so the row would otherwise linger). The owner's
+    subscription is handled before the close, by
+    ``_end_subscription_with_last_carrier``.
     """
-    from fleetmule_core.integrations.stripe import get_stripe_service
-    from fleetmule_core.services.billing import (
-        balance_service,
-        card_service,
-        subscription_service,
-    )
+    from fleetmule_core.services.billing import card_service
 
-    # Whole teardown is best-effort: the carrier soft-delete is already
-    # committed, so nothing here (even an unguarded DB error) may bubble up and
-    # turn a successful deletion into a 500.  The two inner handlers keep the
-    # steps isolated + give precise log context; this outer net backstops
-    # anything else (list_owned_carrier_ids / get_subscription / sub.save).
     try:
-        # 1. Drop the orphaned per-carrier permit-card assignment (soft-delete
-        #    never fires the client_id CASCADE, so the row would linger).
-        try:
-            await card_service.delete_assignment(db, carrier_id)
-        except Exception:  # noqa: BLE001
-            log.exception(
-                "carrier_delete_permit_assignment_cleanup_failed",
-                carrier_id=carrier_id,
-            )
-
-        if owner_id is None:
-            return
-
-        # 2. If the owner has no remaining active carriers, cancel their
-        #    subscription at period end so charging stops.  (deleted_at is
-        #    already committed, so this carrier is excluded from the count.)
-        remaining = await balance_service.list_owned_carrier_ids(db, owner_id)
-        if remaining:
-            return
-
-        sub = await subscription_service.get_subscription(db, owner_id)
-        if sub is None or not sub.stripe_subscription_id or sub.cancel_at_period_end:
-            return
-
-        stripe_svc = get_stripe_service()
-        if not stripe_svc.configured:
-            log.warning(
-                "carrier_delete_subscription_cancel_skipped_no_stripe",
-                owner_id=owner_id,
-                carrier_id=carrier_id,
-            )
-            return
-
-        try:
-            await asyncio.to_thread(
-                lambda: stripe_svc.cancel_subscription(
-                    sub.stripe_subscription_id, at_period_end=True
-                )
-            )
-        except Exception:  # noqa: BLE001
-            log.exception(
-                "carrier_delete_subscription_cancel_failed",
-                owner_id=owner_id,
-                carrier_id=carrier_id,
-            )
-            return
-
-        sub.cancel_at_period_end = True
-        await sub.save(db)
-        log.info(
-            "carrier_delete_subscription_cancelled",
-            owner_id=owner_id,
-            carrier_id=carrier_id,
-            stripe_subscription_id=sub.stripe_subscription_id,
-        )
+        await card_service.delete_assignment(db, carrier_id)
     except Exception:  # noqa: BLE001
         log.exception(
-            "carrier_delete_billing_teardown_failed",
+            "carrier_delete_permit_assignment_cleanup_failed",
             carrier_id=carrier_id,
             owner_id=owner_id,
         )
@@ -1038,7 +1128,7 @@ async def get_carrier_settings(
         params={
             "carrier_id": "Id of the carrier (the current carrier).",
             "required_documents": "Required document types per entity: keys driver, candidate, vehicle, truck, trailer, global_driver, global_vehicle, carrier, each a list of document type names. Only the keys sent replace their list; null resets all to defaults.",
-            "telegram_bot": "Telegram bot behaviour: {read_all_messages: bool}. true (default) lets Molly read every message in connected groups; false only messages addressed to her.",
+            "telegram_bot": "Molly in Telegram groups: {engagement_level: 0-5}, how readily she answers messages not addressed to her. 0 only when tagged, named or replied to; 1 also follow-ups to her; 2 also explicit record or document requests; 3 also clear work questions; 4 also people stuck or confused; 5 (default) anything she could help with. read_all_messages is the legacy on/off form (false = 0).",
             "hiring_pipeline": "Hiring pipeline: {steps: [{id, enabled, position}], enforce_order: bool, auto_advance: {enabled, rules}}. Replaces the whole block. Step ids: cdl_review, clearinghouse, psp, mvr, background, drug_test, contracts, orientation, road_test, insurance_notification; positions unique. null resets to default.",
             "hiring_requirements": "The carrier's written criteria the AI review applies to each hiring step: {step_id: text up to 5000 characters}. Step ids: cdl_review, mvr, clearinghouse, psp, insurance_notification. Replaces the whole block; null clears it.",
             "insurance_notification": "Insurance-agent notice for candidates: {trigger_point: after_mvr|after_cdl, requirement_level: required|optional|disabled, auto_send: bool, include_mvr_report: bool, include_cdl_info: bool, custom_message}. Replaces the block. auto_send emails the insurer without asking.",
@@ -1088,7 +1178,9 @@ async def update_carrier_settings(
         if tb_update is None:
             current_settings.pop("telegram_bot", None)
         else:
-            current_settings["telegram_bot"] = tb_update
+            current_settings["telegram_bot"] = _telegram_bot_block_to_store(
+                current_settings, tb_update
+            )
 
     if "hiring_pipeline" in update_data:
         hp_update = update_data["hiring_pipeline"]
@@ -1323,8 +1415,7 @@ async def invite_member(
         )
 
     # Resolve or create the user.
-    result = await db.exec(select(User).where(User.email == data.email))
-    existing_user = result.one_or_none()
+    existing_user = await find_user_by_email(db, data.email)
 
     # A service account is never a member anyone invites. Its address is a
     # fixed internal one, so refusing it by name leaks nothing — and letting
@@ -1667,6 +1758,7 @@ async def transfer_carrier_ownership(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the current carrier owner can transfer ownership.",
         )
+    previous_owner_id = carrier.owner_id
 
     try:
         carrier = await carrier_ownership_service.transfer_carrier_owner(
@@ -1699,7 +1791,18 @@ async def transfer_carrier_ownership(
             detail=str(exc),
         ) from exc
 
-    await db.commit()
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="carrier.ownership_transferred",
+        target_type="carrier",
+        target_id=carrier.id,
+        metadata={
+            "previous_owner_id": previous_owner_id,
+            "new_owner_id": data.new_owner_user_id,
+        },
+        client_id=carrier.id,
+    )
     await db.refresh(carrier)
 
     log.info(

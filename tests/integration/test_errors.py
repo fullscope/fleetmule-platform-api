@@ -34,8 +34,8 @@ class TestErrorHandling:
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        # May be accepted or rejected depending on email validation strictness
-        assert response.status_code in [200, 400, 422]
+        # PATCH /users/me changes no email address (ENG-1017).
+        assert response.status_code == 400
 
     @pytest.mark.asyncio
     async def test_update_with_invalid_field_type(
@@ -197,17 +197,13 @@ class TestEdgeCases:
     async def test_very_long_email_address(self, client: AsyncClient, test_token: str):
         """Test handling very long email address"""
         long_email = "a" * 200 + "@" + "b" * 200 + ".com"
-        try:
-            response = await client.patch(
-                "/api/v1/users/me",
-                json={"email": long_email},
-                headers={"Authorization": f"Bearer {test_token}"},
-            )
-            # Should validate email length
-            assert response.status_code in [200, 400, 422]
-        except Exception:
-            # Response validation error is acceptable
-            pass
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"email": long_email},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        # PATCH /users/me changes no email address (ENG-1017).
+        assert response.status_code == 400
 
     @pytest.mark.asyncio
     async def test_multiple_at_signs_in_email(
@@ -220,8 +216,8 @@ class TestEdgeCases:
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        # May be accepted or rejected based on email validation
-        assert response.status_code in [200, 400, 422]
+        # PATCH /users/me changes no email address (ENG-1017).
+        assert response.status_code == 400
 
     @pytest.mark.asyncio
     async def test_consecutive_updates(self, client: AsyncClient, test_token: str):
@@ -242,7 +238,6 @@ class TestEdgeCases:
             json={
                 "first_name": "Updated",
                 "last_name": "Name",
-                "email": "updated@example.com",
             },
             headers={"Authorization": f"Bearer {test_token}"},
         )

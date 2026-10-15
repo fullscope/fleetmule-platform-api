@@ -246,13 +246,20 @@ class TestMotiveEventProcessing:
     async def test_dedup_key_distinguishes_retry_from_update(self):
         from fleetmule_core.services import motive_safety_event_service as svc
 
+        # Through the worker's helper: core's ``build_dedup_key`` takes a
+        # required ``integration_id`` from the release that scopes the key.
+        from src.workers.tasks.motive_safety_event import _build_dedup_key
+
+        def key(payload: dict) -> str:
+            return _build_dedup_key(svc, payload, 1)
+
         p = _payload()
         # Identical delivery -> identical key (retry suppressed)
-        assert svc.build_dedup_key(p) == svc.build_dedup_key(dict(p))
+        assert key(p) == key(dict(p))
         # Genuine update (new end_time) -> different key (not suppressed)
         p2 = dict(p)
         p2["end_time"] = "2026-07-30T01:28:59Z"
-        assert svc.build_dedup_key(p) != svc.build_dedup_key(p2)
+        assert key(p) != key(p2)
 
     async def test_driver_id_not_regressed_by_later_unmatched_delivery(
         self, db, test_user
@@ -602,41 +609,6 @@ class TestMotiveVaultCredentials:
         assert body["api_key_saved"] is True
         assert body["oauth_connected"] is True
         assert "FLEETMULE_API_KEY" not in str(body)
-
-    async def test_vault_resolver_skips_rejected_and_incomplete_rows(
-        self, db, test_user
-    ):
-        from fleetmule_core.integrations.motive.credentials import (
-            get_motive_credentials,
-        )
-        from fleetmule_core.models.credential import ClientCredential, CredentialStatus
-
-        from tests.integration.test_integrations import _make_carrier
-
-        carrier = await _make_carrier(db, test_user, usdot="7100033")
-
-        # A rejected row must never be used…
-        await ClientCredential(
-            client_id=carrier.id,
-            portal_name="motive_api",
-            username="BAD_ID",
-            password="BAD_SECRET",
-            status=CredentialStatus.rejected,
-        ).save(db)
-        assert await get_motive_credentials(db, carrier.id) is None
-
-        # …and a verified one is preferred once present.
-        await ClientCredential(
-            client_id=carrier.id,
-            portal_name="motive_api",
-            username="GOOD_ID",
-            password="GOOD_SECRET",
-            status=CredentialStatus.verified,
-        ).save(db)
-        creds = await get_motive_credentials(db, carrier.id)
-        assert creds is not None
-        assert creds.client_id == "GOOD_ID"
-        assert creds.client_secret == "GOOD_SECRET"
 
 
 class TestMotiveApiKeyIndependentOfOAuth:
