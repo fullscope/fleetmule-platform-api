@@ -69,8 +69,9 @@ class AlertRead(SQLModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     # Derived from the fields above on every response, never read from input.
-    # True for an expired dispatch-blocking item: acknowledging records that the
-    # fleet manager was informed and leaves it active.
+    # True for an unresolved expired dispatch-blocking item: acknowledging
+    # records that the fleet manager was informed and leaves it active. A
+    # resolved alert blocks nothing, so clients need no status guard of their own.
     dispatch_blocking: bool = False
     # When the scan next reopens a hidden alert unless it gets worse first;
     # null unless ``status`` is acknowledged.
@@ -97,7 +98,10 @@ class AlertRead(SQLModel):
         # fm-core's rules read only category, severity, due date, status and
         # acknowledged_at, which this schema carries under the same names.
         if ACK_RULES_IN_CORE:
-            self.dispatch_blocking = compliance_service.is_dispatch_blocking(self)
+            self.dispatch_blocking = (
+                self.status != AlertStatus.resolved
+                and compliance_service.is_dispatch_blocking(self)
+            )
             self.hidden_until = compliance_service.acknowledgment_hidden_until(self)
         return self
 

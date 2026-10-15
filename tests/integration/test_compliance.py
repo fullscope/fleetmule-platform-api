@@ -3009,6 +3009,61 @@ class TestAlertAcknowledgeRules:
         assert summary.json()["critical"] == 1
 
     @pytest.mark.asyncio
+    async def test_bulk_acknowledge_leaves_a_blocking_alert_active(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7750011")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        blocking = await _expired_cdl_alert(db, carrier)
+        other = await _make_alert_row(
+            db, carrier, category="doc:Registration", entity_type="vehicle", entity_id=2
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts/acknowledge-bulk",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"alert_ids": [blocking.id, other.id], "note": "Quarterly sweep"},
+        )
+
+        assert response.status_code == 200, response.text
+        states = {
+            a["id"]: (a["status"], a["dispatch_blocking"])
+            for a in response.json()["acknowledged"]
+        }
+        assert states == {
+            blocking.id: ("active", True),
+            other.id: ("acknowledged", False),
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_resolved_expired_alert_does_not_report_blocking(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7750012")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        alert = await _expired_cdl_alert(db, carrier)
+        alert.status = AlertStatus.resolved
+        alert.resolved_at = datetime.now(UTC)
+        await alert.save(db)
+
+        listed = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts?status_filter=resolved",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert [(a["id"], a["dispatch_blocking"]) for a in listed.json()["items"]] == [
+            (alert.id, False)
+        ]
+
+    @pytest.mark.asyncio
     async def test_other_alerts_are_hidden_for_seven_days(
         self,
         client: AsyncClient,
