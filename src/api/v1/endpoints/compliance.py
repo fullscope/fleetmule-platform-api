@@ -9,6 +9,8 @@ from typing import Any
 import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.exceptions import NotFound as DomainNotFound
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.fmcsa import (
     INSPECTION_FACILITY_MAP,
     decode_crash_condition,
@@ -27,7 +29,7 @@ from fleetmule_core.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
-from fleetmule_core.services import compliance_service
+from fleetmule_core.services import compliance_service, fleet_service
 from fleetmule_core.services.basic_measure_service import (
     compute_inspection_total_severity_weight,
 )
@@ -58,6 +60,7 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.compliance import (
+    ACK_RULES_IN_CORE,
     AlertAcknowledge,
     AlertAcknowledgmentRead,
     AlertBulkAcknowledge,
@@ -65,6 +68,7 @@ from src.schemas.compliance import (
     AlertComment,
     AlertGenerateResponse,
     AlertRead,
+    AlertReopen,
     AlertSummary,
     BasicCsaTrend,
     BasicMeasureHistoryPoint,
@@ -88,6 +92,8 @@ from src.schemas.compliance import (
     InspectionCsaImpact,
     InspectionDriverAssign,
     InspectionKpiStats,
+    InspectionLinkAcknowledgement,
+    InspectionLinkAcknowledgementResult,
     InspectionRead,
     InspectionUpdate,
     InspectionVehicleAssign,
@@ -114,6 +120,17 @@ LIST_LIMIT_MAX = 2000
 
 router = APIRouter()
 alerts_router = APIRouter()
+#: Mounted without an ``agent:*`` tag (``api.py``): acknowledging an inspection
+#: takes it out of the "not yet linked" warning, which is a person's call.
+inspection_ack_router = APIRouter()
+
+#: Whether the ``fleetmule-core`` pin carries the acknowledgement columns and
+#: service. Until it does, the acknowledgement routes answer 503 and every
+#: inspection reads as not acknowledged. Delete with the pin bump past the
+#: release carrying ``set_inspection_link_acknowledgement``.
+INSPECTION_LINK_ACK_IN_CORE = hasattr(
+    fleet_service, "set_inspection_link_acknowledgement"
+)
 
 
 # ---------- FMCSA basics TTL cache ----------
@@ -462,6 +479,37 @@ async def _get_alert_or_404(db: AsyncSession, alert_id: int, client_id: int) -> 
     return alert
 
 
+async def _alert_reads(
+    db: AsyncSession, client_id: int, alerts: list[Alert]
+) -> list[AlertRead]:
+    """``AlertRead`` for each alert, carrying its newest noted acknowledgment.
+
+    One query for the whole list: a returning alert shows that acknowledgment
+    and offers its note back (``reacknowledge_alert``).
+    """
+    last = (
+        await compliance_service.latest_acknowledgments(
+            db, client_id=client_id, alert_ids=[a.id for a in alerts]
+        )
+        if ACK_RULES_IN_CORE
+        else {}
+    )
+    reads = []
+    for alert in alerts:
+        read = AlertRead.model_validate(alert, from_attributes=True)
+        entry = last.get(alert.id)
+        if entry is not None:
+            read.last_acknowledgment = AlertAcknowledgmentRead.model_validate(
+                entry, from_attributes=True
+            )
+        reads.append(read)
+    return reads
+
+
+async def _alert_read(db: AsyncSession, alert: Alert) -> AlertRead:
+    return (await _alert_reads(db, alert.client_id, [alert]))[0]
+
+
 # list_alerts has no operation_id and no ``agent:*`` tag on purpose: the
 # compliance specialist already has a direct (Tier-1) ``list_alerts`` /
 # ``get_alert`` tool that returns the alert ids the write operations below
@@ -542,7 +590,10 @@ async def list_alerts(
         # then newest first within each severity band.
         stmt = stmt.order_by(_SEVERITY_RANK.asc(), Alert.created_at.desc())
 
-    return await paginate(db, stmt)
+    async def transform(items: list[Alert]) -> list[AlertRead]:
+        return await _alert_reads(db, client.id, items)
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @alerts_router.get(
@@ -695,11 +746,15 @@ async def document_status_summary(
 
 # ---------- Alert acknowledgment ----------
 #
-# Acknowledging moves an alert out of `active` without claiming the underlying
-# condition is fixed. Every active-alert surface already filters on
-# `status == active`, so an acknowledged alert drops out of the alerts list,
-# the "needs attention" card, the severity summary and the scheduled
-# compliance report without those call sites changing.
+# Acknowledging records who saw an alert and why — a note is required — without
+# claiming the underlying condition is fixed. It moves the alert out of
+# `active` for seven days (fm-core's `ACKNOWLEDGMENT_HIDE_DAYS`), or until the
+# scan finds it got worse; every active-alert surface already filters on
+# `status == active`, so the alert drops out of the alerts list, the "needs
+# attention" card, the severity summary and the scheduled compliance report
+# without those call sites changing. An expired dispatch-blocking item is the
+# exception: acknowledging records that the fleet manager was informed and the
+# alert stays active (`AlertRead.dispatch_blocking`).
 #
 # Gated on `compliance.alerts.acknowledge` rather than `compliance.manage`:
 # driver_ops and fleet_manager own the driver and vehicle alerts respectively
@@ -720,7 +775,12 @@ async def acknowledge_alert(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """Acknowledge an active alert, optionally recording why."""
+    """Acknowledge an active alert with the reason in ``note``.
+
+    Hides it for seven days, unless it is an expired dispatch-blocking item:
+    that stays active, with the acknowledgment recorded as the fleet manager
+    informed.
+    """
     alert = await _get_alert_or_404(db, alert_id, client.id)
     try:
         alert = await compliance_service.acknowledge_alert(
@@ -732,7 +792,47 @@ async def acknowledge_alert(
         ) from exc
     await db.commit()
     await db.refresh(alert)
-    return alert
+    return await _alert_read(db, alert)
+
+
+# Untagged, like `acknowledge_alert`: the one click copies a note somebody else
+# wrote under the clicker's name, which is a person's call on a note they can
+# see. Molly acknowledges with the user's own words through her own tool.
+@alerts_router.post(
+    "/alerts/{alert_id}/reacknowledge",
+    response_model=AlertRead,
+    dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
+    operation_id="reacknowledge_alert",
+)
+async def reacknowledge_alert(
+    alert_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Acknowledge an alert again with its last acknowledgment's note.
+
+    The acknowledgment is the caller's and dated now; the note keeps the date
+    it was first written. 409 when the alert is already acknowledged, resolved,
+    or has no earlier note to reuse.
+    """
+    if not ACK_RULES_IN_CORE:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Re-acknowledging is not available yet",
+        )
+    alert = await _get_alert_or_404(db, alert_id, client.id)
+    try:
+        alert = await compliance_service.reacknowledge_alert(
+            db, alert=alert, actor=current_user
+        )
+    except AlertAcknowledgmentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
+    await db.commit()
+    await db.refresh(alert)
+    return await _alert_read(db, alert)
 
 
 @alerts_router.post(
@@ -757,7 +857,7 @@ async def reopen_alert(
     client: ClientDep,
     # Defaulted because every field is optional, so a bare call is a valid
     # one; required, a bare call was a 422 naming only the body.
-    body: AlertAcknowledge = AlertAcknowledge(),
+    body: AlertReopen = AlertReopen(),
 ) -> Any:
     """Undo an acknowledgment, returning the alert to the active list."""
     alert = await _get_alert_or_404(db, alert_id, client.id)
@@ -771,7 +871,7 @@ async def reopen_alert(
         ) from exc
     await db.commit()
     await db.refresh(alert)
-    return alert
+    return await _alert_read(db, alert)
 
 
 @alerts_router.post(
@@ -800,7 +900,10 @@ async def acknowledge_alerts_bulk(
     Alerts that are not in an acknowledgeable state (already acknowledged, or
     resolved by a scan that ran since the list was fetched) are reported in
     ``skipped`` instead of failing the whole batch. IDs belonging to another
-    carrier are skipped the same way — they are never touched.
+    carrier are skipped the same way — they are never touched. Each
+    acknowledged alert's ``status`` says whether it was hidden: one still
+    ``active`` was recorded without being hidden, because it is expired and
+    blocks dispatch.
     """
     result = await db.exec(
         select(Alert).where(
@@ -822,9 +925,7 @@ async def acknowledge_alerts_bulk(
     await db.commit()
 
     return AlertBulkAcknowledgeResponse(
-        acknowledged=[
-            AlertRead.model_validate(a, from_attributes=True) for a in acknowledged
-        ],
+        acknowledged=await _alert_reads(db, client.id, acknowledged),
         skipped=skipped,
     )
 
@@ -2452,8 +2553,93 @@ async def relink_inspection(
 
     from fleetmule_core.services import fleet_service
 
-    return await fleet_service.link_inspections_for_client(
+    result = await fleet_service.link_inspections_for_client(
         db, client_id=client.id, inspection_ids=[inspection_id]
+    )
+    # The linker only flushes and get_db never commits.
+    await db.commit()
+    return result
+
+
+async def _set_link_acknowledgement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    body: InspectionLinkAcknowledgement,
+    *,
+    acknowledged: bool,
+) -> InspectionLinkAcknowledgementResult:
+    if not INSPECTION_LINK_ACK_IN_CORE:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Acknowledging inspections is not available yet.",
+        )
+    try:
+        inspections = await fleet_service.set_inspection_link_acknowledgement(
+            db,
+            client_id=client.id,
+            inspection_ids=body.inspection_ids,
+            acknowledged=acknowledged,
+            actor=current_user,
+        )
+    except DomainNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        ) from None
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from None
+    # fleet_service leaves the commit to its caller and get_db never commits.
+    # Today the service's audit write commits anyway; this does not rely on it.
+    await db.commit()
+    return InspectionLinkAcknowledgementResult(
+        inspection_ids=[insp.id for insp in inspections],
+        acknowledged=acknowledged,
+    )
+
+
+@inspection_ack_router.post(
+    "/inspections/link-acknowledgements",
+    response_model=InspectionLinkAcknowledgementResult,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="acknowledge_inspection_links",
+)
+async def acknowledge_inspection_links(
+    body: InspectionLinkAcknowledgement,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Accept that these inspections will stay unlinked.
+
+    The "not yet linked" warning stops counting them; they stay listed, and a
+    driver or vehicle can still be linked to them. All-or-nothing: an id that
+    is not one of this carrier's inspections is a 404 and nothing changes. An
+    inspection already acknowledged keeps its first who and when.
+    """
+    return await _set_link_acknowledgement(
+        db, current_user, client, body, acknowledged=True
+    )
+
+
+@inspection_ack_router.post(
+    "/inspections/link-acknowledgements/clear",
+    response_model=InspectionLinkAcknowledgementResult,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="clear_inspection_link_acknowledgements",
+)
+async def clear_inspection_link_acknowledgements(
+    body: InspectionLinkAcknowledgement,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Undo an acknowledgement, so the warning counts these inspections again
+    while they have no driver or vehicle. All-or-nothing, as acknowledging is.
+    """
+    return await _set_link_acknowledgement(
+        db, current_user, client, body, acknowledged=False
     )
 
 
@@ -3007,6 +3193,11 @@ async def sync_compliance_data(
             detail="FMCSA sync service encountered an error",
         ) from None
 
+    # sync_all's last step links drivers and vehicles to inspections and only
+    # flushes; get_db never commits, so without this the links are rolled
+    # back when the request ends.
+    await db.commit()
+
     # Notify fleet roles about newly-found inspections. Mirrors the same call
     # in the scheduled fmcsa_auto_sync task (automation_runner._handle_fmcsa_auto_sync)
     # so a manually-triggered sync notifies identically. Never fails the sync.
@@ -3023,6 +3214,7 @@ async def sync_compliance_data(
                 db=db,
                 inspection_ids=result.get("inspections", {}).get("created_ids", []),
             )
+            await db.commit()
         except Exception as exc:
             logger.error(
                 "fmcsa_inspections_synced_notify_failed",

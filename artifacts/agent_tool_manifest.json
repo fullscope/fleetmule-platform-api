@@ -1799,7 +1799,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/clearinghouse-cancel",
       "risk_tier": "b",
-      "summary": "Cancel an in-flight Clearinghouse check."
+      "summary": "Cancel an in-flight Clearinghouse check or a full query open at FMCSA."
     },
     {
       "action_type": "other",
@@ -2530,14 +2530,32 @@
           },
           "driver_type": {
             "default": "company",
-            "description": "How the driver works for the carrier: company, owner_operator or lease.",
+            "description": "How the driver works for the carrier: company, owner_operator, lease or lease_to_own (lease-purchase).",
             "enum": [
               "company",
               "owner_operator",
-              "lease"
+              "lease",
+              "lease_to_own"
             ],
             "title": "DriverType",
             "type": "string"
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "solo or team. Separate from driver_type: \"Owner/O TEAM\" is owner_operator plus team. Leave it out when nobody said."
           },
           "email": {
             "anyOf": [
@@ -3567,14 +3585,32 @@
           },
           "driver_type": {
             "default": "company",
-            "description": "How the driver works for the carrier: company, owner_operator or lease.",
+            "description": "How the driver works for the carrier: company, owner_operator, lease or lease_to_own (lease-purchase).",
             "enum": [
               "company",
               "owner_operator",
-              "lease"
+              "lease",
+              "lease_to_own"
             ],
             "title": "DriverType",
             "type": "string"
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "solo or team. Separate from driver_type: \"Owner/O TEAM\" is owner_operator plus team. Leave it out when nobody said."
           },
           "email": {
             "anyOf": [
@@ -17996,6 +18032,45 @@
             "title": "Date Of Hire To",
             "x-param-in": "query"
           },
+          "driver_type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "company",
+                  "owner_operator",
+                  "lease",
+                  "lease_to_own"
+                ],
+                "title": "DriverType",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only candidates of this type: company, owner_operator, lease or lease_to_own.",
+            "title": "Driver Type",
+            "x-param-in": "query"
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only solo or only team candidates. A candidate with neither recorded is left out of both.",
+            "title": "Driving Mode",
+            "x-param-in": "query"
+          },
           "env": {
             "anyOf": [
               {
@@ -18149,6 +18224,22 @@
             ],
             "description": "Only one pipeline stage: lead, screening, background_check, offer or onboarding. Ignored with archived_only.",
             "title": "Stage",
+            "x-param-in": "query"
+          },
+          "tag": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only records carrying this tag (the carrier's own labels). Repeat for more; all must match. 'key' matches any value, 'key=value' exactly that value, 'key=' the key with no value. Keys are case-sensitive.",
+            "title": "Tag",
             "x-param-in": "query"
           }
         },
@@ -19800,14 +19891,40 @@
           "driver_type": {
             "anyOf": [
               {
+                "enum": [
+                  "company",
+                  "owner_operator",
+                  "lease",
+                  "lease_to_own"
+                ],
+                "title": "DriverType",
                 "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Only drivers of this type: company, owner_operator or lease.",
+            "description": "Only drivers of this type: company, owner_operator, lease or lease_to_own.",
             "title": "Driver Type",
+            "x-param-in": "query"
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only solo or only team drivers. A driver with neither recorded is left out of both.",
+            "title": "Driving Mode",
             "x-param-in": "query"
           },
           "env": {
@@ -19970,6 +20087,22 @@
             ],
             "description": "Exact status to list: lead, screening, background_check, offer, onboarding, active, inactive, terminated or archived. Omit for active, inactive and terminated.",
             "title": "Status",
+            "x-param-in": "query"
+          },
+          "tag": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only records carrying this tag (the carrier's own labels). Repeat for more; all must match. 'key' matches any value, 'key=value' exactly that value, 'key=' the key with no value. Keys are case-sensitive.",
+            "title": "Tag",
             "x-param-in": "query"
           }
         },
@@ -22995,6 +23128,7 @@
           "postal_code": {
             "anyOf": [
               {
+                "maxLength": 20,
                 "type": "string"
               },
               {
@@ -23008,6 +23142,7 @@
           "q": {
             "anyOf": [
               {
+                "maxLength": 200,
                 "type": "string"
               },
               {
@@ -23021,6 +23156,7 @@
           "state": {
             "anyOf": [
               {
+                "maxLength": 64,
                 "type": "string"
               },
               {
@@ -23997,6 +24133,8 @@
           "limit": {
             "default": 5,
             "description": "How many defects to return, newest first. Default 5.",
+            "maximum": 100,
+            "minimum": 1,
             "title": "Limit",
             "type": "integer",
             "x-param-in": "query"
@@ -24399,6 +24537,22 @@
             "title": "Status",
             "x-param-in": "query"
           },
+          "tag": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only records carrying this tag (the carrier's own labels). Repeat for more; all must match. 'key' matches any value, 'key=value' exactly that value, 'key=' the key with no value. Keys are case-sensitive.",
+            "title": "Tag",
+            "x-param-in": "query"
+          },
           "type": {
             "anyOf": [
               {
@@ -24424,7 +24578,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/",
-      "summary": "List all vehicles for a carrier."
+      "summary": "List a carrier's vehicles. Archived units are left out unless ``archived_only=true``, which lists only them: a unit missing from the default list may be archived rather than absent."
     },
     {
       "agent_domains": [
@@ -29932,7 +30086,7 @@
         "type": "object"
       },
       "path": "/api/v1/research/carrier",
-      "summary": "Look up a motor carrier by DOT number or MC number. Returns carrier dossier with aggregated stats."
+      "summary": "Look up a motor carrier by DOT number or MC number. Returns carrier dossier with aggregated stats, or 404 when the registry has no carrier with that number."
     },
     {
       "agent_domains": [
@@ -29963,6 +30117,7 @@
           },
           "name": {
             "description": "Company name or part of it, e.g. 'Acme Trucking'.",
+            "maxLength": 120,
             "title": "Name",
             "type": "string",
             "x-param-in": "path"
@@ -30431,7 +30586,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/clearinghouse-retry",
       "risk_tier": "b",
-      "summary": "Retry a failed or stale Clearinghouse check. Returns 202 Accepted."
+      "summary": "Retry a failed or stuck Clearinghouse check. Returns 202 Accepted."
     },
     {
       "action_type": "other",
@@ -33840,7 +33995,8 @@
                 "enum": [
                   "company",
                   "owner_operator",
-                  "lease"
+                  "lease",
+                  "lease_to_own"
                 ],
                 "title": "DriverType",
                 "type": "string"
@@ -33849,7 +34005,24 @@
                 "type": "null"
               }
             ],
-            "description": "How the driver works for the carrier: company, owner_operator or lease."
+            "description": "How the driver works for the carrier: company, owner_operator, lease or lease_to_own (lease-purchase)."
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "solo or team. Separate from driver_type: \"Owner/O TEAM\" is owner_operator plus team. Leave it out when nobody said."
           },
           "email": {
             "anyOf": [
@@ -36308,6 +36481,13 @@
               {
                 "description": "Per-client Telegram bot behavior settings.",
                 "properties": {
+                  "engagement_level": {
+                    "default": 5,
+                    "maximum": 5.0,
+                    "minimum": 0.0,
+                    "title": "Engagement Level",
+                    "type": "integer"
+                  },
                   "read_all_messages": {
                     "default": true,
                     "title": "Read All Messages",
@@ -36321,7 +36501,7 @@
                 "type": "null"
               }
             ],
-            "description": "Telegram bot behaviour: {read_all_messages: bool}. true (default) lets Molly read every message in connected groups; false only messages addressed to her."
+            "description": "Molly in Telegram groups: {engagement_level: 0-5}, how readily she answers messages not addressed to her. 0 only when tagged, named or replied to; 1 also follow-ups to her; 2 also explicit record or document requests; 3 also clear work questions; 4 also people stuck or confused; 5 (default) anything she could help with. read_all_messages is the legacy on/off form (false = 0)."
           },
           "winter_chains": {
             "anyOf": [
@@ -37762,7 +37942,8 @@
                 "enum": [
                   "company",
                   "owner_operator",
-                  "lease"
+                  "lease",
+                  "lease_to_own"
                 ],
                 "title": "DriverType",
                 "type": "string"
@@ -37771,7 +37952,24 @@
                 "type": "null"
               }
             ],
-            "description": "How the driver works for the carrier: company, owner_operator or lease."
+            "description": "How the driver works for the carrier: company, owner_operator, lease or lease_to_own (lease-purchase)."
+          },
+          "driving_mode": {
+            "anyOf": [
+              {
+                "description": "Solo or team driver. Separate from driver_type: any type can be either.",
+                "enum": [
+                  "solo",
+                  "team"
+                ],
+                "title": "DrivingMode",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "solo or team. Separate from driver_type: \"Owner/O TEAM\" is owner_operator plus team. Leave it out when nobody said."
           },
           "email": {
             "anyOf": [

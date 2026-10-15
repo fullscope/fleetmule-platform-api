@@ -30,9 +30,9 @@ from fleetmule_core.services import resource_tag_service
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import (
-    AnyVehicleDep,
     AsyncSessionDep,
     CandidateDep,
+    CarrierVehicleDep,
     ClientDep,
     CurrentUser,
     DriverDep,
@@ -197,7 +197,7 @@ async def set_vehicle_tags(
     operation_id="remove_vehicle_tags",
 )
 async def remove_vehicle_tags(
-    vehicle: AnyVehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
     current_user: CurrentUser,
     key: list[str] = Query(

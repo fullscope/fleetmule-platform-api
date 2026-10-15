@@ -539,3 +539,54 @@ class TestSendApplicationInvalidPhone:
             )
 
         assert response.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# ENG-1113: core sends the text itself and raises on a refused number
+# ---------------------------------------------------------------------------
+
+
+class TestCoreRefusedNumberIs422:
+    """The refusal reaches the recruiter the same way whichever layer sent it."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("route", "core_function"),
+        [
+            ("send-application", "send_application_link"),
+            ("send-consents", "send_consent_link"),
+        ],
+    )
+    async def test_core_raising_invalid_number_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        route: str,
+        core_function: str,
+    ):
+        carrier = await _make_carrier(db, usdot=f"CORE422{route[-5:].upper()}")
+        carrier.public_application_enabled = True
+        await carrier.save(db)
+        await _give_access(db, admin_user, carrier)
+        candidate = await _make_candidate(db, carrier.id, phone="12345")
+
+        with (
+            patch(
+                f"src.api.v1.endpoints.candidates.hiring_service.{core_function}",
+                new_callable=AsyncMock,
+                side_effect=SmsInvalidNumberError("'To' number cannot be a Short Code"),
+            ),
+            patch("src.api.v1.endpoints.candidates.get_sms_service") as mock_get_sms,
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/{route}",
+                json={"send_email": True, "send_sms": True},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 422, response.text
+        assert "12345" in response.json()["detail"]
+        # Nothing left for this layer to send.
+        mock_get_sms.assert_not_called()

@@ -842,6 +842,160 @@ class TestClientTelegramBotSettings:
         assert get_response.json()["telegram_bot"]["read_all_messages"] is True
 
     @pytest.mark.asyncio
+    async def test_engagement_level_defaults_to_5(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """An untouched carrier reads at the top of the scale (ENG-1160)."""
+        test_client = await self._make_client(db, admin_user, usdot="9200011")
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["telegram_bot"] == {
+            "read_all_messages": True,
+            "engagement_level": 5,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_switched_off_carrier_reads_as_level_0(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A block from before the scale keeps the off it chose."""
+        test_client = await self._make_client(db, admin_user, usdot="9200012")
+        test_client.settings = {"telegram_bot": {"read_all_messages": False}}
+        await test_client.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["telegram_bot"]["engagement_level"] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level", [0, 3, 5])
+    async def test_set_engagement_level_stores_the_switch_beside_it(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        level: int,
+    ):
+        """The switch is stored as ``level > 0`` for a bot that reads only it."""
+        test_client = await self._make_client(db, admin_user, usdot=f"920002{level}")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_bot": {"engagement_level": level}},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["telegram_bot"] == {
+            "read_all_messages": level > 0,
+            "engagement_level": level,
+        }
+        await db.refresh(test_client)
+        assert test_client.settings["telegram_bot"] == {
+            "engagement_level": level,
+            "read_all_messages": level > 0,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level", [-1, 6])
+    async def test_engagement_level_out_of_range_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        level: int,
+    ):
+        test_client = await self._make_client(db, admin_user, usdot="9200031")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_bot": {"engagement_level": level}},
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_the_legacy_switch_maps_onto_the_scale(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Off is level 0; on keeps a level the carrier chose, or goes to 5.
+
+        The agent tool and any client built before the scale still send only
+        ``read_all_messages``; it must not leave the two keys disagreeing.
+        """
+        test_client = await self._make_client(db, admin_user, usdot="9200032")
+        url = f"/api/v1/carriers/{test_client.id}/settings"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        await client.patch(
+            url, headers=headers, json={"telegram_bot": {"engagement_level": 2}}
+        )
+        on = await client.patch(
+            url, headers=headers, json={"telegram_bot": {"read_all_messages": True}}
+        )
+        assert on.json()["telegram_bot"]["engagement_level"] == 2
+
+        off = await client.patch(
+            url, headers=headers, json={"telegram_bot": {"read_all_messages": False}}
+        )
+        assert off.json()["telegram_bot"] == {
+            "read_all_messages": False,
+            "engagement_level": 0,
+        }
+
+        back_on = await client.patch(
+            url, headers=headers, json={"telegram_bot": {"read_all_messages": True}}
+        )
+        assert back_on.json()["telegram_bot"]["engagement_level"] == 5
+
+    @pytest.mark.asyncio
+    async def test_the_level_wins_when_both_keys_are_sent(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A body carrying both is read by its level; the switch is derived."""
+        test_client = await self._make_client(db, admin_user, usdot="9200033")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_bot": {"engagement_level": 3, "read_all_messages": False}},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["telegram_bot"] == {
+            "read_all_messages": True,
+            "engagement_level": 3,
+        }
+
+    @pytest.mark.asyncio
     async def test_telegram_bot_does_not_clobber_required_documents(
         self,
         client: AsyncClient,

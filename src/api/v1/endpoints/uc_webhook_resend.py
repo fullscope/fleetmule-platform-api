@@ -1,11 +1,10 @@
-import json
-
 import structlog
 from fastapi import APIRouter, Header, HTTPException, Request
 
 from src.api.v1.endpoints.auth import limiter
 from src.settings.settings import get_settings
 from src.utils.svix_sig import verify_svix_signature
+from src.utils.webhook_body import json_object
 from src.workers.celery_app import app as celery_app
 
 logger = structlog.get_logger(__name__)
@@ -62,11 +61,7 @@ async def receive_email(
             )
         logger.warning("resend_uc_webhook_no_secret_configured")
 
-    try:
-        payload: dict = json.loads(raw_body)
-    except json.JSONDecodeError:
-        logger.warning("resend_uc_webhook_invalid_json")
-        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
+    payload = json_object(raw_body)
 
     event_type = payload.get("type")
     # Only inbound deliveries carry a message to ingest; ack everything else.

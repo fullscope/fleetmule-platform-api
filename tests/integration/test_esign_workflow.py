@@ -250,6 +250,61 @@ class TestEsignAgreementDownload:
         assert "url" in response.json()
 
     @pytest.mark.asyncio
+    async def test_download_agreement_non_ascii_filename_is_ascii_safe(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """An em dash in the stored filename never reaches Content-Disposition.
+
+        S3 rejects a presigned GET whose response-content-disposition holds a
+        non-Latin-1 character (ENG-1170); rows written before the fix keep the
+        raw name, so the download endpoint sanitizes it.
+        """
+        test_client = Client(
+            name="Download Dash Co",
+            usdot_number="5555556",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=1,
+            entity_type="driver",
+            entity_id=1,
+            status="completed",
+        )
+        await agreement.save(db)
+
+        artifact = EsignArtifact(
+            agreement_id=agreement.id,
+            type="final_pdf",
+            s3_key="esign/agreements/dash.pdf",
+            filename="FM_Contract_\u2014_Owner-Operator_[Solo]_signed.pdf",
+            size_bytes=1024,
+        )
+        await artifact.save(db)
+
+        with (
+            patch("fleetmule_core.integrations.s3.get_s3_service") as mock_get_s3,
+        ):
+            mock_s3 = mock_get_s3.return_value
+            mock_s3.object_exists.return_value = True
+            mock_s3.get_presigned_download_url.return_value = (
+                "https://s3.example.com/dash.pdf?signed=1"
+            )
+
+            response = await client.get(
+                f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}/download",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        filename = mock_s3.get_presigned_download_url.call_args.kwargs["filename"]
+        assert filename == "FM_Contract_-_Owner-Operator_[Solo]_signed.pdf"
+
+    @pytest.mark.asyncio
     async def test_download_agreement_not_completed(
         self, client: AsyncClient, db, admin_user, admin_token: str
     ):
