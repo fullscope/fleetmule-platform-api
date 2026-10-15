@@ -19,7 +19,7 @@ import asyncio
 from datetime import UTC, datetime
 
 import structlog
-from fleetmule_core.integrations.stripe import get_stripe_service
+from fleetmule_core.integrations.stripe import StripeService, get_stripe_service
 from fleetmule_core.models.onboarding import (
     ONBOARDING_STEP_ORDER,
     CarrierOnboardingState,
@@ -307,11 +307,25 @@ async def _reopen_select_plan_onboarding(db: AsyncSession, user_id: int) -> None
         logger.warning("reopen_select_plan_onboarding_failed", user_id=user_id)
 
 
-def _unused_refund_cents(payment: SubscriptionPayment | None, now: datetime) -> int:
+class RefundUnavailable(Exception):
+    """A refund was asked for and is owed, but the payment to refund is unknown.
+
+    Raised before anything is cancelled, so the caller can say so instead of
+    cancelling the subscription and silently refunding nothing.
+    """
+
+
+def _unused_refund_cents(
+    payment: SubscriptionPayment | None,
+    now: datetime,
+    *,
+    amount_cents: int | None = None,
+) -> int:
     """Prorated unused portion (cents) of *payment* remaining after *now*.
 
-    ``amount_cents`` scaled by the fraction of the paid period still in the
-    future.  Zero when the period has ended, hasn't started, or is unknown.
+    The amount (``amount_cents``, default the payment's own) scaled by the
+    fraction of the paid period still in the future.  Zero when the period has
+    ended, hasn't started, or is unknown.
     """
     if payment is None or not payment.period_start or not payment.period_end:
         return 0
@@ -326,7 +340,46 @@ def _unused_refund_cents(payment: SubscriptionPayment | None, now: datetime) -> 
     if total <= 0 or remaining <= 0:
         return 0
     fraction = min(1.0, remaining / total)
-    return max(0, int(round(payment.amount_cents * fraction)))
+    base = payment.amount_cents if amount_cents is None else amount_cents
+    return max(0, int(round(base * fraction)))
+
+
+async def _refund_basis(
+    svc: StripeService, payment: SubscriptionPayment
+) -> tuple[str | None, int]:
+    """``(payment_intent_id, plan_cents)`` for the paid invoice behind *payment*.
+
+    Both come from the invoice as Stripe holds it now:
+
+    * The PaymentIntent.  Invoice webhooks from Stripe API versions since
+      2025-03-31 carry no ``payment_intent``, so rows recorded from them have
+      none stored, and a refund that looked only at the row found nothing to
+      refund.
+    * The plan amount.  ``amount_cents`` is everything the invoice collected.
+      A first invoice can include the one-off catch-up for use before
+      subscribing; that was for days already used and is not part of what the
+      unused period is worth.
+
+    Falls back to what the row holds when the invoice cannot be read.
+    """
+    intent_id = payment.stripe_payment_intent_id
+    plan_cents = payment.amount_cents
+    invoice_id = payment.stripe_invoice_id
+    if not invoice_id or invoice_id.startswith("refund:"):
+        return intent_id, plan_cents
+    try:
+        invoice = await asyncio.to_thread(svc.get_invoice, invoice_id)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "subscription_refund_invoice_unreadable",
+            payment_id=payment.id,
+            invoice_id=invoice_id,
+            exc_info=True,
+        )
+        return intent_id, plan_cents
+    intent_id = intent_id or StripeService.invoice_payment_intent_id(invoice)
+    one_off = StripeService.invoice_one_off_cents(invoice)
+    return intent_id, max(0, plan_cents - one_off)
 
 
 async def cancel_immediately(
@@ -344,28 +397,41 @@ async def cancel_immediately(
 
     Refund is attempted *before* cancellation so a refund failure aborts the whole
     operation (nothing is canceled); the idempotency key makes a retry safe.
+
+    Raises :class:`RefundUnavailable` — again before anything is canceled —
+    when a refund is owed but the payment behind it cannot be identified.
+    Having nothing to refund (no paid charge, or the paid period is over) is
+    not that: the subscription is canceled and ``refund_issued`` is false.
     """
     svc = get_stripe_service()
     now = datetime.now(UTC)
 
-    # The current period's charge = newest paid payment that has a refundable
-    # PaymentIntent.  Its proration gives the amount to return.
+    # The current period's charge = the newest paid payment.  Its proration
+    # gives the amount to return.
     current: SubscriptionPayment | None = None
     refund_cents = 0
+    intent_id: str | None = None
     if refund:
         payments = await subscription_service.list_payments(db, user_id=sub.user_id)
-        current = next(
-            (p for p in payments if p.status == "paid" and p.stripe_payment_intent_id),
-            None,
-        )
-        refund_cents = _unused_refund_cents(current, now)
+        current = next((p for p in payments if p.status == "paid"), None)
+        if current is not None and _unused_refund_cents(current, now) > 0:
+            intent_id, plan_cents = await _refund_basis(svc, current)
+            refund_cents = _unused_refund_cents(current, now, amount_cents=plan_cents)
+            if refund_cents > 0 and not intent_id:
+                raise RefundUnavailable(
+                    f"No PaymentIntent found for subscription payment {current.id}"
+                )
+            if intent_id and not current.stripe_payment_intent_id:
+                # Keep it, so the history row and any later look-up have it.
+                current.stripe_payment_intent_id = intent_id
+                await current.save(db)
 
     refund_id: str | None = None
     if current is not None and refund_cents > 0:
         period_key = int(current.period_end.timestamp()) if current.period_end else 0
         result = await asyncio.to_thread(
             lambda: svc.refund_payment_intent(
-                payment_intent_id=current.stripe_payment_intent_id,
+                payment_intent_id=intent_id,
                 amount_cents=refund_cents,
                 idempotency_key=f"subcancel-{sub.id}-{period_key}",
             )

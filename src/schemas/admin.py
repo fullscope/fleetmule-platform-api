@@ -176,6 +176,10 @@ class DelinquencyStepInput(SQLModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    # The step this entry edits. Send it back for every step read from the
+    # flow: it is what lets a rename or a reorder keep the same row, and so
+    # keep the accounts that are on it. Omit it for a new step.
+    id: int | None = Field(default=None, ge=1)
     name: str = Field(min_length=1, max_length=80)
     # Exit threshold in signed cents (negative for the usual below-zero
     # thresholds; positive values are also accepted).
@@ -300,3 +304,21 @@ class CarrierAutomationPolicyRead(SQLModel):
 
     carrier_id: int
     system_automations_pausable: bool
+
+
+class PspReopenRequest(SQLModel):
+    """Support request to clear a driver's PSP so it can be ordered again."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    # Credit the charge for the cleared order back to whoever paid it.
+    refund: bool = False
+    # Why — kept on the driver's activity and in the audit log.
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class PspReopenResult(SQLModel):
+    driver_id: int
+    # 0 when no refund was asked for, the order was never charged, or it had
+    # already been refunded.
+    refunded_cents: int = 0

@@ -76,6 +76,7 @@ from fleetmule_core.services import (
     hiring_service,
 )
 from pydantic import ValidationError
+from sqlalchemy import and_, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 from starlette.responses import JSONResponse, StreamingResponse
@@ -6144,6 +6145,50 @@ async def record_drug_test_result(
     )
 
 
+_PSP_ALREADY_RUN = (
+    "PSP has already been run for this candidate and cannot be re-ordered."
+)
+
+# A claim on a PSP order (see run_psp) whose request never came back — the
+# process died mid-call — stops blocking after this long. The provider call
+# itself times out well inside it.
+_PSP_CLAIM_STALE_AFTER = timedelta(minutes=5)
+# The columns the claim writes.
+_PSP_CLAIM_FIELDS = ["psp_ordered_at", "psp_status", "psp_order_id"]
+
+
+def _psp_can_be_ordered(candidate: Driver, now: datetime) -> bool:
+    """Whether a PSP may be ordered for *candidate* (mirrors :func:`_psp_orderable`).
+
+    A PSP is ordered once. The exceptions are the cases where nothing was
+    delivered: an order that came back as an error (not charged), and a claim
+    left behind by a request that died before it reached the provider.
+    """
+    if candidate.psp_ordered_at is None or candidate.psp_status == "error":
+        return True
+    ordered_at = candidate.psp_ordered_at
+    if ordered_at.tzinfo is None:
+        ordered_at = ordered_at.replace(tzinfo=UTC)
+    return (
+        candidate.psp_status == "pending"
+        and candidate.psp_order_id is None
+        and ordered_at < now - _PSP_CLAIM_STALE_AFTER
+    )
+
+
+def _psp_orderable(now: datetime):
+    """The same rule as :func:`_psp_can_be_ordered`, as a SQL condition."""
+    return or_(
+        Driver.psp_ordered_at.is_(None),
+        Driver.psp_status == "error",
+        and_(
+            Driver.psp_status == "pending",
+            Driver.psp_order_id.is_(None),
+            Driver.psp_ordered_at < now - _PSP_CLAIM_STALE_AFTER,
+        ),
+    )
+
+
 @router.post(
     "/{candidate_id}/run-psp",
     response_model=ScreeningRunResult,
@@ -6170,11 +6215,8 @@ async def run_psp(
     ``confirm_license_number=true`` only once they confirm that number is right.
     """
     await ensure_can_charge(db, client.id)
-    if candidate.psp_ordered_at is not None:
-        raise HTTPException(
-            status_code=409,
-            detail="PSP has already been run for this candidate and cannot be re-ordered.",
-        )
+    if not _psp_can_be_ordered(candidate, datetime.now(UTC)):
+        raise HTTPException(status_code=409, detail=_PSP_ALREADY_RUN)
 
     # The order below goes straight to the provider, past core's run_psp, so
     # the licence check that core runs for every MVR is asked for here.
@@ -6193,14 +6235,49 @@ async def run_psp(
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
+    # Claim the order before the provider is called. The check above read the
+    # candidate as this request loaded it; two requests a moment apart both pass
+    # it, both order and both get charged. The claim is one conditional UPDATE,
+    # so only one of them can make it.
+    now = datetime.now(UTC)
+    before = (candidate.psp_status, candidate.psp_ordered_at, candidate.psp_order_id)
+    claim = await db.execute(
+        update(Driver)
+        .where(Driver.id == candidate.id, _psp_orderable(now))
+        .values(psp_ordered_at=now, psp_status="pending", psp_order_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    if claim.rowcount != 1:
+        raise HTTPException(status_code=409, detail=_PSP_ALREADY_RUN)
+    # Re-read what the UPDATE wrote. Setting the attributes by hand would leave
+    # the session believing the old values are still stored, and a later change
+    # back to one of them (an error result clears psp_ordered_at) would not be
+    # written.
+    await db.refresh(candidate, attribute_names=_PSP_CLAIM_FIELDS)
+
     psp_svc = get_psp_service()
     try:
         order = await psp_svc.order_psp(candidate)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except Exception as exc:
+        # Nothing was ordered: give the claim back so the PSP can be tried
+        # again, and leave the candidate as it was. (A request cancelled
+        # mid-call cannot do this; its claim goes stale instead.)
+        await db.execute(
+            update(Driver)
+            .where(Driver.id == candidate.id)
+            .values(
+                psp_status=before[0], psp_ordered_at=before[1], psp_order_id=before[2]
+            )
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        await db.refresh(candidate, attribute_names=_PSP_CLAIM_FIELDS)
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        raise
 
     psp_provider = get_settings().psp_default_provider
-    now = datetime.now(UTC)
 
     candidate.psp_provider = psp_provider
     candidate.psp_order_id = order.order_id
@@ -6210,7 +6287,9 @@ async def run_psp(
         if order.status == "clear"
         else ("review" if order.status == "review" else None)
     )
-    candidate.psp_ordered_at = now
+    # An error result is no report and no charge (see the debit below), so it
+    # does not use up the candidate's one PSP: it can be ordered again.
+    candidate.psp_ordered_at = None if order.status == "error" else now
     # PSP is synchronous — completed immediately
     candidate.psp_completed_at = (
         now if order.status not in ("pending", "error") else None
