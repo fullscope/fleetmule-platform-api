@@ -782,14 +782,14 @@ class TestPevSendEndpoint:
         assert refreshed_entry.employer_email == "old@example.com"
 
     @pytest.mark.asyncio
-    async def test_send_without_email_does_not_crash(
+    async def test_send_without_email_is_refused(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Send when PEV has no email set calls service (service handles gracefully)."""
+        """No address means nothing can go out, so the caller is told, not 200 (B5-08)."""
         carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
         driver, app = await _make_driver_with_application(db, carrier.id)
         entry = await _make_employment_history(db, app.id, employer_email=None)
@@ -813,9 +813,47 @@ class TestPevSendEndpoint:
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
-        # Endpoint should still succeed (200) even with no email set
-        assert resp.status_code == 200
-        mock_send.assert_awaited_once()
+        assert resp.status_code == 400
+        assert "email" in resp.json()["detail"].lower()
+        mock_send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_send_that_the_provider_refuses_answers_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A refused address is a failed send, not a "PEV request sent" (B5-08)."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+        failed = PevAttempt(
+            pev_request_id=pev.id,
+            email_sent_to=pev.employer_email,
+            method=PevAttemptMethod.manual,
+            sent_at=datetime.now(UTC),
+            success=False,
+            error_message="502: Failed to send email",
+        )
+        await failed.save(db)
+
+        with patch(
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
+            new_callable=AsyncMock,
+            return_value=failed,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/send",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 502
+        detail = resp.json()["detail"]
+        assert pev.employer_email in detail
+        assert "Failed to send email" in detail
 
     @pytest.mark.asyncio
     async def test_send_pev_not_found_returns_404(
@@ -1522,6 +1560,59 @@ class TestPevSendAllEndpoint:
         mock_send.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_send_all_reports_a_refused_address_as_an_error(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A recorded failed attempt is an error, not one more "sent" (B5-08)."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        good_entry = await _make_employment_history(db, app.id, employer_name="Good Co")
+        bad_entry = await _make_employment_history(db, app.id, employer_name="Bad Co")
+        good = await _make_pev_request(
+            db, driver.id, carrier.id, good_entry.id, employer_name="Good Co"
+        )
+        await _make_pev_request(
+            db,
+            driver.id,
+            carrier.id,
+            bad_entry.id,
+            employer_name="Bad Co",
+            employer_email="not-an-email",
+        )
+
+        async def send(*, db, pev_request, **kwargs):
+            attempt = PevAttempt(
+                pev_request_id=pev_request.id,
+                email_sent_to=pev_request.employer_email,
+                method=PevAttemptMethod.manual,
+                sent_at=datetime.now(UTC),
+                success=pev_request.id == good.id,
+                error_message=None
+                if pev_request.id == good.id
+                else "502: Failed to send email",
+            )
+            await attempt.save(db)
+            return attempt
+
+        with patch(
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
+            new=send,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/send-all",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["sent"] == 1
+        assert data["errors"] == ["Bad Co (not-an-email): 502: Failed to send email"]
+
+    @pytest.mark.asyncio
     async def test_send_all_returns_errors_on_service_exception(
         self,
         client: AsyncClient,
@@ -2068,3 +2159,103 @@ class TestPevEmployerPhoneField:
         assert resp.status_code == 200
         data = resp.json()
         assert data["employer_phone"] == "555-111-2222"
+
+
+# ---------------------------------------------------------------------------
+# TestPevSigningLinkVisibility
+# ---------------------------------------------------------------------------
+
+
+class TestPevSigningLinkVisibility:
+    """The employer's signing link is a credential, not a read-only field.
+
+    Whoever holds it can open the form and submit the verification as the
+    employer, so the ``hiring.view`` reads return it only to a caller who also
+    holds ``hiring.manage`` (B5-17).
+    """
+
+    async def _pev_with_live_link(
+        self, db: AsyncSession, owner: User
+    ) -> tuple[Client, Driver, PevRequest]:
+        carrier = await _make_carrier(db, owner, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        template = await _make_pev_esign_template(db)
+        agreement = await _make_esign_agreement(db, carrier.id, driver.id, template.id)
+        await _make_esign_signer(
+            db, agreement.id, name="Old Trucking Co", email="hr@oldtrucking.example.com"
+        )
+        pev = PevRequest(
+            driver_id=driver.id,
+            client_id=carrier.id,
+            employment_history_id=entry.id,
+            employer_name="Old Trucking Co",
+            employer_email="hr@oldtrucking.example.com",
+            status=PevRequestStatus.sent,
+            esign_agreement_id=agreement.id,
+        )
+        await pev.save(db)
+        await db.flush()
+        db.expunge(agreement)
+        return carrier, driver, pev
+
+    async def _as_viewer(self, db: AsyncSession, user: User, carrier: Client) -> None:
+        from fleetmule_core.models.carrier_role import CarrierRole
+        from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+        role = (
+            await db.exec(
+                select(CarrierRole).where(
+                    CarrierRole.name == "viewer", CarrierRole.carrier_id.is_(None)
+                )
+            )
+        ).first()
+        assert role is not None, "built-in viewer role not seeded"
+        await UserCarrierRole(
+            user_id=user.id, carrier_id=carrier.id, carrier_role_id=role.id
+        ).save(db)
+
+    @pytest.mark.asyncio
+    async def test_a_manager_still_gets_the_link(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier, driver, pev = await self._pev_with_live_link(db, admin_user)
+        base = f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        listed = await client.get(f"{base}/", headers=headers)
+        detail = await client.get(f"{base}/{pev.id}", headers=headers)
+
+        assert listed.status_code == 200
+        assert listed.json()[0]["esign_signing_url"]
+        assert detail.status_code == 200
+        assert detail.json()["esign_signing_url"]
+
+    @pytest.mark.asyncio
+    async def test_a_viewer_reads_the_pev_without_the_link(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        test_user: User,
+        test_token: str,
+    ):
+        carrier, driver, pev = await self._pev_with_live_link(db, admin_user)
+        await self._as_viewer(db, test_user, carrier)
+        base = f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev"
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        listed = await client.get(f"{base}/", headers=headers)
+        detail = await client.get(f"{base}/{pev.id}", headers=headers)
+
+        assert listed.status_code == 200
+        (row,) = listed.json()
+        assert row["id"] == pev.id
+        assert row["esign_agreement_status"] == "pending"
+        assert row["esign_signing_url"] is None
+        assert detail.status_code == 200
+        assert detail.json()["esign_signing_url"] is None
