@@ -27152,8 +27152,8 @@
           },
           "limit": {
             "default": 50,
-            "description": "Rows per page, 1-50 (default 50). Page on with offset or next_offset.",
-            "maximum": 50.0,
+            "description": "Rows per page, 1-200 (default 50). `total` is the true count whatever the page. For more rows, page on with next_offset, or use export.",
+            "maximum": 200.0,
             "minimum": 1.0,
             "title": "Limit",
             "type": "integer"
@@ -27533,7 +27533,7 @@
                 "type": "null"
               }
             ],
-            "description": "Company ids to include. Omit for every company the user belongs to (at most 50).",
+            "description": "Company ids to include. Omit for every company the user belongs to (up to 50 per call; `skipped` counts the rest).",
             "title": "Companies"
           },
           "env": {
@@ -27669,7 +27669,7 @@
               },
               "limit": {
                 "default": 50,
-                "maximum": 50.0,
+                "maximum": 200.0,
                 "minimum": 1.0,
                 "title": "Limit",
                 "type": "integer"

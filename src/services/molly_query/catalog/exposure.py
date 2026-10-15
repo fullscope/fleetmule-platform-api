@@ -969,6 +969,10 @@ _exclude(
     "no read schema in the app matches this table (the activity feed reads audit_logs)",
     "activities",
 )
+_exclude(
+    "not reviewed for querying yet (carrier tags on drivers and units, core ENG-818)",
+    "resource_tags",
+)
 
 
 def entity_defs_by_name() -> dict[str, EntityDef]:

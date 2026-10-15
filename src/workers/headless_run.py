@@ -274,6 +274,45 @@ async def preflight_headless_run(
     return user
 
 
+async def preflight_personal_run(db: AsyncSession, *, user: User | None) -> User:
+    """Check a personal schedule's run may start; return the owner it acts as.
+
+    Personal runs have no carrier, so there is no membership, carrier credit or
+    pause to check: the owner must exist and be active, nothing else. Usage is
+    booked to the owner with carrier NULL by the usage sink.
+    """
+    if user is None or not user.is_active:
+        raise HeadlessPreflightError(
+            "This schedule's owner is missing or deactivated, so it did not run."
+        )
+    return user
+
+
+async def user_carrier_summaries(
+    db: AsyncSession, user_id: int
+) -> list[tuple[int, str, list[str]]]:
+    """``(id, name, role names)`` of the user's live carriers, by membership.
+
+    Same rule as the web chat's ``_user_carriers``: explicit
+    ``user_carrier_roles`` rows only, soft-deleted carriers left out.
+    """
+    from fleetmule_core.models.carrier import Carrier  # noqa: PLC0415
+
+    rows = (
+        await db.exec(  # type: ignore[call-overload]
+            select(UserCarrierRole.carrier_id, Carrier.name, CarrierRole.name)
+            .join(Carrier, Carrier.id == UserCarrierRole.carrier_id)
+            .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+            .where(UserCarrierRole.user_id == user_id, Carrier.deleted_at.is_(None))
+            .order_by(UserCarrierRole.carrier_id)
+        )
+    ).all()
+    carriers: dict[int, tuple[str, list[str]]] = {}
+    for carrier_id, carrier_name, role_name in rows:
+        carriers.setdefault(carrier_id, (carrier_name or "", []))[1].append(role_name)
+    return [(cid, name, sorted(roles)) for cid, (name, roles) in carriers.items()]
+
+
 #: What :func:`pause_refusal` answers when it could not tell whether Molly is
 #: paused — the one refusal a caller may offer to retry.
 PAUSE_CHECK_FAILED = "Could not check whether Molly is paused for this carrier"
@@ -366,10 +405,11 @@ UNATTENDED_METADATA_KEY = "unattended"
 def build_headless_deps(
     *,
     user: User,
-    client_id: int,
+    client_id: int | None,
     db: AsyncSession,
     surface_name: str,
     metadata: dict[str, Any],
+    available_carriers: list[tuple[int, str, list[str]]] | None = None,
 ) -> Any:
     """The ``PlatformDeps`` an unattended run needs.
 
@@ -395,6 +435,17 @@ def build_headless_deps(
     except Exception:
         api_base_url = f"http://localhost:{settings.API_PORT or 8000}"
 
+    carriers: dict[str, Any] = {}
+    if available_carriers is not None:
+        # A personal run has no active carrier (``client_id`` None), as a web
+        # chat that started without one: the reachable set is the user's own.
+        from fleetmule_agents import CarrierSummary  # noqa: PLC0415
+
+        carriers["available_carriers"] = [
+            CarrierSummary(id=cid, name=name, role_names=list(roles))
+            for cid, name, roles in available_carriers
+        ]
+
     return PlatformDeps(
         external_user_id=str(user.id),
         api_base_url=api_base_url,
@@ -409,4 +460,5 @@ def build_headless_deps(
         user=user,
         system_role=getattr(user, "role", None),
         surface="web",
+        **carriers,
     )
