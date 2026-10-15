@@ -21,7 +21,6 @@ import structlog
 from fleetmule_core.integrations.stripe import StripeService, get_stripe_service
 from fleetmule_core.models.onboarding import (
     ONBOARDING_STEP_ORDER,
-    CarrierOnboardingState,
     OnboardingStep,
 )
 from fleetmule_core.models.subscription import (
@@ -34,6 +33,8 @@ from fleetmule_core.services import notification_service
 from fleetmule_core.services.billing import balance_service, subscription_service
 from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.services.onboarding_state import get_or_create_state
 
 logger = structlog.get_logger()
 
@@ -769,33 +770,28 @@ async def _complete_onboarding_step(
 ) -> None:
     """Idempotently mark an onboarding step complete for a carrier (best-effort)."""
     try:
-        state = (
-            await db.exec(
-                select(CarrierOnboardingState).where(
-                    CarrierOnboardingState.client_id == carrier_id
-                )
+        # Savepoint: a failure undoes only this step, not the activation the
+        # caller has already committed. The row is read under the same lock the
+        # onboarding endpoints take, so a step they record meanwhile is kept.
+        async with db.begin_nested():
+            state = await get_or_create_state(db, carrier_id, lock=True)
+            completed = set(state.completed_steps or [])
+            completed.add(step.value)
+            skipped = set(state.skipped_steps or [])
+            skipped.discard(step.value)
+            state.completed_steps = list(completed)
+            state.skipped_steps = list(skipped)
+            state.current_step = next(
+                (
+                    s
+                    for s in ONBOARDING_STEP_ORDER
+                    if s not in completed and s not in skipped
+                ),
+                None,
             )
-        ).first()
-        if state is None:
-            state = CarrierOnboardingState(
-                client_id=carrier_id, completed_steps=[], skipped_steps=[]
-            )
-        completed = set(state.completed_steps or [])
-        completed.add(step.value)
-        skipped = set(state.skipped_steps or [])
-        skipped.discard(step.value)
-        state.completed_steps = list(completed)
-        state.skipped_steps = list(skipped)
-        state.current_step = next(
-            (
-                s
-                for s in ONBOARDING_STEP_ORDER
-                if s not in completed and s not in skipped
-            ),
-            None,
-        )
-        if state.current_step is None and state.completed_at is None:
-            state.completed_at = datetime.now(UTC)
-        await state.save(db)
+            if state.current_step is None and state.completed_at is None:
+                state.completed_at = datetime.now(UTC)
+            db.add(state)
+        await db.commit()
     except Exception:  # noqa: BLE001
         logger.warning("onboarding_step_complete_failed", carrier_id=carrier_id)
