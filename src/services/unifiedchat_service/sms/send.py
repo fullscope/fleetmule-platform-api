@@ -108,9 +108,10 @@ class SendSmsService:
                 f"Invalid or unreachable phone number '{to_phone}'",
             ) from exc
         except TwilioDeliveryError as exc:
+            logger.warning("twilio_delivery_failed", exc_info=True)
             raise HTTPException(
                 status.HTTP_502_BAD_GATEWAY,
-                f"Twilio delivery error: {exc}",
+                "The text message could not be delivered",
             ) from exc
 
         logger.info(
@@ -218,8 +219,9 @@ class SendSmsService:
                 f"Invalid or unreachable phone number '{to_phone}'",
             ) from exc
         except TwilioDeliveryError as exc:
+            logger.warning("twilio_delivery_failed", exc_info=True)
             raise HTTPException(
-                status.HTTP_502_BAD_GATEWAY, f"Twilio delivery error: {exc}"
+                status.HTTP_502_BAD_GATEWAY, "The text message could not be delivered"
             ) from exc
 
         logger.info(

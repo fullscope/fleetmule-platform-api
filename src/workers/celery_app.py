@@ -237,6 +237,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.delinquency_scan.scan_delinquency",
         "schedule": crontab(hour=7, minute=0),  # Run daily at 7:00 AM UTC
     },
+    "reconcile-pending-topups": {
+        # Top-ups left pending by a request that died or lost Stripe mid-charge:
+        # credit the ones Stripe did charge, fail the rest. Cheap when there is
+        # nothing pending (one indexed query, no Stripe call).
+        "task": "billing.reconcile_pending_topups",
+        "schedule": crontab(minute="*/5"),
+    },
     "scan-subscriptions-daily": {
         "task": "src.workers.tasks.subscription_scan.scan_subscriptions",
         "schedule": crontab(hour=7, minute=30),  # Run daily at 7:30 AM UTC
@@ -371,6 +378,8 @@ app.conf.include = [
     "src.workers.tasks.permit_automation",
     "src.workers.tasks.irp_extraction",
     "src.workers.tasks.cdl_extraction",
+    # National Registry check of a read medical card; default queue.
+    "src.workers.tasks.examiner_verification",
     "src.workers.tasks.permit_renewal",
     "src.workers.tasks.permit_sync",
     "src.workers.tasks.permit_poll",
@@ -389,6 +398,8 @@ app.conf.include = [
     "src.workers.tasks.autopilot",
     # Notification dispatch (email, Telegram, automation rules)
     "src.workers.tasks.notification_dispatch",
+    # Security notices to an account's owner, queued by fleetmule-core
+    "src.workers.tasks.account_notices",
     # Carrier document export zips (built on request, swept hourly)
     "src.workers.tasks.document_export",
     # Files staged by MCP clients for upload tools (swept hourly)
@@ -424,6 +435,8 @@ app.conf.include = [
     "src.workers.tasks.carrierok_sms_refresh",
     # Billing — topup receipt PDF generation + email
     "src.workers.tasks.topup_receipt",
+    # Billing — settle top-ups whose charge outcome was never learned
+    "src.workers.tasks.topup_reconcile",
     # Billing — daily delinquency-flow scan
     "src.workers.tasks.delinquency_scan",
     # Billing — daily subscription scan (scheduled auto-upgrades + advance notice)

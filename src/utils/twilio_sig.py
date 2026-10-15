@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import structlog
-from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -53,51 +52,103 @@ def validate_twilio_signature(
     return validator.validate(url, body if body is not None else form, signature)
 
 
-async def resolve_inbox_auth_token(
-    db: AsyncSession, payload: dict[str, str]
-) -> str | None:
-    """Return the auth token of the inbox the webhook payload is for.
+def _inbox_token(inbox: UcInbox | None) -> str | None:
+    """A custom inbox's own auth token; ``None`` means the platform token.
 
-    Looks up the ``UcInbox`` row whose ``phone_number`` matches one of
-    the phone-number fields Twilio includes in webhook payloads (``To``,
-    ``Called``, ``From`` — different webhooks expose different ones).
-
-    - Custom inbox match → returns the carrier's decrypted auth token.
-      (Empty string if the operator hasn't set one yet — caller will
-      fall back to the platform token.)
-    - Primary inbox match (or no match) → returns ``None`` so the
-      caller falls through to the platform settings token.
+    ``None`` for no inbox, the primary inbox, or a custom inbox with no token
+    of its own (it sends through the platform account).
     """
-    candidates: list[str] = []
-    for field in ("To", "Called", "From"):
-        value = payload.get(field)
-        if value:
-            candidates.append(value)
-            try:
-                candidates.append(BaseSmsService.format_phone_number(value))
-            except Exception:
-                logger.debug("phone_format_fallback", exc_info=True)
-
-    seen: set[str] = set()
-    for number in candidates:
-        if number in seen:
-            continue
-        seen.add(number)
-        result = await db.exec(select(UcInbox).where(UcInbox.phone_number == number))
-        inbox = result.first()
-        if not inbox or inbox.type == UcInboxType.primary:
-            continue
-        return _inbox_auth_token(inbox)
-    return None
-
-
-def _inbox_auth_token(inbox: UcInbox) -> str | None:
-    """The token Twilio signs ``inbox``'s webhooks with; ``None`` = platform's."""
     from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
 
-    if inbox.type == UcInboxType.primary:
+    if inbox is None or inbox.type == UcInboxType.primary:
         return None
     return get_phone_credentials(inbox)["twilio_auth_token"] or None
+
+
+async def resolve_inbox_auth_token(
+    db: AsyncSession, payload: dict[str, str], *, number_field: str
+) -> str | None:
+    """Return the auth token of the inbox whose number is in *number_field*.
+
+    *number_field* is the one field the route's processing routes the event
+    by (``To`` for an inbound message or call). Only that field is read: a
+    token chosen from any number in the payload let a carrier sign with its
+    own inbox's token — ``From`` set to its number — an event addressed
+    ``To`` the primary inbox, which processing then delivered there.
+
+    - Custom inbox match → the carrier's decrypted auth token.
+    - Primary inbox, no match, or no token of its own → ``None``, so the
+      caller validates against the platform settings token.
+    """
+    from src.services.unifiedchat_service.inbox_resolver import (
+        find_inbox_by_phone_number,
+    )
+
+    inbox = await find_inbox_by_phone_number(db, payload.get(number_field))
+    return _inbox_token(inbox)
+
+
+async def resolve_operator_auth_token(db: AsyncSession, from_field: str) -> str | None:
+    """Return the auth token for a browser-SDK leg from ``client:<identity>``.
+
+    The operator's Voice SDK token is minted with the credentials of the
+    *transport* inbox of the inbox the identity names
+    (``operator-{user}-{inbox}-{hex}``), so Twilio signs the leg's webhooks
+    with that account's token. A legacy identity without an inbox, or one
+    naming no inbox, resolves to the platform token.
+    """
+    from fastapi import HTTPException
+
+    from src.services.unifiedchat_service.calls.operator_identity import (
+        inbox_id_from_identity,
+    )
+    from src.services.unifiedchat_service.inbox_resolver import (
+        resolve_transport_inbox,
+    )
+
+    inbox_id = inbox_id_from_identity(from_field.removeprefix("client:"))
+    inbox = await UcInbox.find(db, inbox_id) if inbox_id else None
+    if inbox is None:
+        return None
+    try:
+        transport = await resolve_transport_inbox(db, inbox, "phone")
+    except HTTPException:
+        return None  # no primary inbox provisioned: the platform token
+    return _inbox_token(transport)
+
+
+async def resolve_call_auth_token(db: AsyncSession, call_sid: str | None) -> str | None:
+    """Return the auth token for a callback naming only its ``CallSid``.
+
+    Recording status callbacks carry no phone fields, so the call's message
+    (``source_id == CallSid``) names the inbox, and its transport inbox the
+    account that placed or received the call.
+    """
+    from fastapi import HTTPException
+    from fleetmule_core.models.uc_message import UcMessage
+
+    from src.services.unifiedchat_service.inbox_resolver import (
+        resolve_transport_inbox,
+    )
+
+    if not call_sid:
+        return None
+    result = await db.exec(
+        select(UcMessage).where(UcMessage.source_id == call_sid).limit(1)
+    )
+    message = result.first()
+    inbox = (
+        await UcInbox.find(db, message.inbox_id)
+        if message is not None and message.inbox_id
+        else None
+    )
+    if inbox is None:
+        return None
+    try:
+        transport = await resolve_transport_inbox(db, inbox, "phone")
+    except HTTPException:
+        return None
+    return _inbox_token(transport)
 
 
 async def sms_sender_auth_token(db: AsyncSession, record_inbox: UcInbox) -> str | None:
@@ -114,7 +165,7 @@ async def sms_sender_auth_token(db: AsyncSession, record_inbox: UcInbox) -> str 
     )
 
     transport = await resolve_transport_inbox(db, record_inbox, "sms")
-    return _inbox_auth_token(transport)
+    return _inbox_token(transport)
 
 
 async def resolve_voice_intelligence_auth_token(
@@ -137,8 +188,6 @@ async def resolve_voice_intelligence_auth_token(
     from sqlalchemy import cast
     from sqlalchemy.dialects.postgresql import JSONB
 
-    from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
-
     service_sid = payload.get("ServiceSid") or payload.get("service_sid")
     if not service_sid:
         return None
@@ -160,6 +209,4 @@ async def resolve_voice_intelligence_auth_token(
         )
         return None
 
-    if not inbox or inbox.type == UcInboxType.primary:
-        return None
-    return get_phone_credentials(inbox)["twilio_auth_token"] or None
+    return _inbox_token(inbox)

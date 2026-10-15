@@ -14,14 +14,17 @@ from fastapi.responses import JSONResponse
 from fleetmule_core.constants.required_documents import MVR_REPORT_DOC_TYPE
 from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
 from fleetmule_core.models.driver import Driver
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
 from src.api.v1.endpoints.auth import limiter
 from src.services import subscription_webhook
 from src.settings import get_settings
+from src.utils import webhook_replay
 from src.utils.secret_compare import secrets_equal
 from src.utils.svix_sig import verify_svix_signature
+from src.utils.webhook_body import as_dict, json_object
 
 if TYPE_CHECKING:
     from fleetmule_core.integrations.accusource.client import AccuSourceClient
@@ -99,99 +102,111 @@ async def checkr_webhook(
             hint="Set CHECKR_WEBHOOK_SECRET to enable signature validation",
         )
 
-    payload = json.loads(raw_body)
+    payload = json_object(raw_body)
 
     event_type = payload.get("type")
-    obj = payload.get("data", {}).get("object", {})
+    obj = as_dict(as_dict(payload.get("data")).get("object"))
 
-    if event_type == "report.completed":
-        # report.completed is the top-level report — maps to background check
-        report_id = obj.get("id")
-        if not report_id:
-            return {"status": "received"}
+    # Checkr signs no timestamp, so a captured delivery stays valid for good;
+    # each repeat re-sent the notification and re-ran the paid AI review.
+    claim_key = webhook_replay.delivery_key("checkr", raw_body, payload.get("id"))
+    if not await webhook_replay.claim(claim_key):
+        logger.info("checkr_webhook_repeat_delivery", event_type=event_type)
+        return {"status": "received"}
 
-        result = await db.execute(
-            select(Driver).where(Driver.checkr_report_id == report_id)
-        )
-        driver = result.scalar_one_or_none()
-        if not driver:
-            return {"status": "received"}  # idempotent
+    try:
+        if event_type == "report.completed":
+            # report.completed is the top-level report — maps to background check
+            report_id = obj.get("id")
+            if not report_id:
+                return {"status": "received"}
 
-        check_result = obj.get("result", "")  # clear / consider / suspended
-        driver.checkr_background_status = check_result
-        driver.checkr_background_result = check_result
-        await driver.save(db)
+            result = await db.execute(
+                select(Driver).where(Driver.checkr_report_id == report_id)
+            )
+            driver = result.scalar_one_or_none()
+            if not driver:
+                return {"status": "received"}  # idempotent
 
-        # In-app notification for background check result
-        from fleetmule_core.services.notification_service import (
-            notify_screening_complete,
-        )
+            check_result = obj.get("result", "")  # clear / consider / suspended
+            driver.checkr_background_status = check_result
+            driver.checkr_background_result = check_result
+            await driver.save(db)
 
-        await notify_screening_complete(
-            client_id=driver.client_id,
-            candidate_id=driver.id,
-            candidate_name=f"{driver.first_name} {driver.last_name}",
-            screening_type="Background Check",
-            passed=check_result == "clear",
-            db=db,
-        )
+            # In-app notification for background check result
+            from fleetmule_core.services.notification_service import (
+                notify_screening_complete,
+            )
 
-        # SMS temporarily disabled — uncomment when ready to enable
-        # from fleetmule_core.integrations.sms import get_sms_service
-        # sms_service = get_sms_service()
-        # if sms_service.is_configured() and driver.phone:
-        #     sms_type = (
-        #         "background_passed" if check_result == "clear" else "background_failed"
-        #     )
-        #     background_tasks.add_task(
-        #         sms_service.send_hiring_sms,
-        #         driver,
-        #         sms_type,
-        #         {
-        #             "candidateName": f"{driver.first_name} {driver.last_name}",
-        #         },
-        #     )
+            await notify_screening_complete(
+                client_id=driver.client_id,
+                candidate_id=driver.id,
+                candidate_name=f"{driver.first_name} {driver.last_name}",
+                screening_type="Background Check",
+                passed=check_result == "clear",
+                db=db,
+            )
 
-    elif event_type == "motor_vehicle_report.completed":
-        # MVR subreport completed — only update MVR fields
-        parent_report_id = obj.get("report_id")
-        if not parent_report_id:
-            return {"status": "received"}
+            # SMS temporarily disabled — uncomment when ready to enable
+            # from fleetmule_core.integrations.sms import get_sms_service
+            # sms_service = get_sms_service()
+            # if sms_service.is_configured() and driver.phone:
+            #     sms_type = (
+            #         "background_passed" if check_result == "clear" else "background_failed"
+            #     )
+            #     background_tasks.add_task(
+            #         sms_service.send_hiring_sms,
+            #         driver,
+            #         sms_type,
+            #         {
+            #             "candidateName": f"{driver.first_name} {driver.last_name}",
+            #         },
+            #     )
 
-        result = await db.execute(
-            select(Driver).where(Driver.checkr_report_id == parent_report_id)
-        )
-        driver = result.scalar_one_or_none()
-        if not driver:
-            return {"status": "received"}
+        elif event_type == "motor_vehicle_report.completed":
+            # MVR subreport completed — only update MVR fields
+            parent_report_id = obj.get("report_id")
+            if not parent_report_id:
+                return {"status": "received"}
 
-        mvr_result = obj.get("result", "")
-        driver.checkr_mvr_status = mvr_result
-        driver.checkr_mvr_result = mvr_result
-        await driver.save(db)
+            result = await db.execute(
+                select(Driver).where(Driver.checkr_report_id == parent_report_id)
+            )
+            driver = result.scalar_one_or_none()
+            if not driver:
+                return {"status": "received"}
 
-        # Enqueue AI review + notification for MVR result
-        from src.workers.tasks.screening_ai_review import run_screening_ai_review
+            mvr_result = obj.get("result", "")
+            driver.checkr_mvr_status = mvr_result
+            driver.checkr_mvr_result = mvr_result
+            await driver.save(db)
 
-        run_screening_ai_review.delay(
-            driver_id=driver.id,
-            screening_type="mvr",
-            send_notification=True,
-        )
+            # Enqueue AI review + notification for MVR result
+            from src.workers.tasks.screening_ai_review import run_screening_ai_review
 
-        # SMS temporarily disabled — uncomment when ready to enable
-        # from fleetmule_core.integrations.sms import get_sms_service
-        # sms_service = get_sms_service()
-        # if sms_service.is_configured() and driver.phone:
-        #     sms_type = "mvr_passed" if mvr_result == "clear" else "mvr_failed"
-        #     background_tasks.add_task(
-        #         sms_service.send_hiring_sms,
-        #         driver,
-        #         sms_type,
-        #         {
-        #             "candidateName": f"{driver.first_name} {driver.last_name}",
-        #         },
-        #     )
+            run_screening_ai_review.delay(
+                driver_id=driver.id,
+                screening_type="mvr",
+                send_notification=True,
+            )
+
+            # SMS temporarily disabled — uncomment when ready to enable
+            # from fleetmule_core.integrations.sms import get_sms_service
+            # sms_service = get_sms_service()
+            # if sms_service.is_configured() and driver.phone:
+            #     sms_type = "mvr_passed" if mvr_result == "clear" else "mvr_failed"
+            #     background_tasks.add_task(
+            #         sms_service.send_hiring_sms,
+            #         driver,
+            #         sms_type,
+            #         {
+            #             "candidateName": f"{driver.first_name} {driver.last_name}",
+            #         },
+            #     )
+    except BaseException:
+        # Not processed: Checkr's retry of this delivery has to run.
+        await webhook_replay.release(claim_key)
+        raise
 
     return {"status": "received"}
 
@@ -531,12 +546,20 @@ async def tazworks_webhook(
             hint="Set APP_TAZWORKS__WEBHOOK_SECRET to enable postback verification",
         )
 
-    payload = await request.json()
+    raw_body = await request.body()
+    payload = json_object(raw_body)
 
-    tw_event: str = payload.get("event", "")
-    resource_guid: str = payload.get("resourceGuid", "")
-    resource_path: str = payload.get("resourcePath", "")
-    event_timestamp: int | None = payload.get("timestamp")
+    tw_event: str = str(payload.get("event") or "")
+    resource_guid: str = str(payload.get("resourceGuid") or "")
+    resource_path: str = str(payload.get("resourcePath") or "")
+    # Compared against stored instants in the background task, where anything
+    # but an int raised; a value that is not one is treated as absent.
+    raw_timestamp = payload.get("timestamp")
+    event_timestamp: int | None = (
+        raw_timestamp
+        if isinstance(raw_timestamp, int) and not isinstance(raw_timestamp, bool)
+        else None
+    )
 
     logger.info(
         "tazworks_webhook_received",
@@ -577,6 +600,14 @@ async def tazworks_webhook(
         return {"status": "received"}
 
     order_guid = match.group(1)
+
+    # A retry or replay of a delivery already handed off re-ran the refund,
+    # the AI review and the notifications; acknowledge it and stop.
+    if not await webhook_replay.claim(
+        webhook_replay.delivery_key("tazworks", raw_body)
+    ):
+        logger.info("tazworks_webhook_repeat_delivery", order_guid=order_guid)
+        return {"status": "received"}
 
     # Return 200 immediately — TazWorks will retry if we take > 5 seconds.
     # All heavy processing (API calls, DB writes, PDF fetch, notifications)
@@ -638,6 +669,38 @@ def _is_service_complete(status: str) -> bool:
 def _drug_profile_status_implies_scheduled(raw: str) -> bool:
     text = raw.strip().lower()
     return any(hint in text for hint in _DRUG_SCHEDULED_STATUS_HINTS)
+
+
+# Lifecycle-text keys seen across AccuSource profile/order payloads (same
+# family ``AccuSourceClient.normalize_mvr_status`` reads).
+_ACCUSOURCE_STATUS_TEXT_KEYS = (
+    "status",
+    "profile_status",
+    "profileStatus",
+    "order_status",
+    "orderStatus",
+)
+
+
+def _accusource_status_text(payload: dict) -> str:
+    """Return the lifecycle status text of a profile/order status webhook.
+
+    Only plain, non-numeric strings count: statusId is sometimes the
+    lifecycle string itself ("in progress"), sometimes a numeric id. A
+    generic ``status`` of ok/success/error is an envelope value, not a
+    lifecycle one (same rule as ``normalize_mvr_status``).
+    """
+    for key in (*_ACCUSOURCE_STATUS_TEXT_KEYS, "statusId", "status_id"):
+        val = payload.get(key)
+        if not isinstance(val, str):
+            continue
+        text = val.strip()
+        if not text or text.isdigit():
+            continue
+        if key == "status" and text.lower() in ("ok", "success", "error"):
+            continue
+        return text
+    return ""
 
 
 async def _resolve_service_channel(payload: dict, client=None) -> str | None:
@@ -925,8 +988,10 @@ async def _process_accusource_webhook(
       - final_report_ready → report_ready + PDF URL + attach + AI
       - drug_report_ready → drug_test_status=results_ready + PDF
         (NOT passed — API has no pass/fail boolean; verdict is in the PDF)
-      - profile_status_change (drug) stores AccuSource status; may advance to
-        ``scheduled`` when the status text implies collection is underway
+      - order_status_change / profile_status_change (drug) stores AccuSource
+        status; may advance to ``scheduled`` when the status text implies
+        collection is underway. Ignored once a drug test has results or an
+        MVR is report_ready.
       - Adjudication (AI / manual) sets clear|consider / passed|failed
 
     AccuSource OAuth is per-carrier. PDF fetches use that carrier's vault
@@ -982,19 +1047,43 @@ async def _process_accusource_webhook(
 
         service_channel = await _resolve_service_channel(payload, client=channel_client)
 
-        if event_type == "profile_status_change":
-            raw = str(payload.get("status") or payload.get("profile_status") or "")
+        if event_type in ("profile_status_change", "order_status_change"):
+            # order_status_change is what AccuSource actually sends for
+            # order/profile progress; profile_status_change is kept for
+            # accounts configured to send it.
+            raw = _accusource_status_text(payload)
+            logger.info(
+                "accusource_webhook_status",
+                event_type=event_type,
+                profile_id=pid,
+                accusource_status=raw,
+                status_id=payload.get("status_id") or payload.get("statusId"),
+                payload_keys=sorted(payload.keys()),
+            )
+            if not raw:
+                return
             for driver, channel in matches:
                 notes = dict(driver.drug_test_notes or {})
                 if channel == "mvr":
                     mapped = _ACCUSOURCE_MVR_STATUS_MAP.get(
                         raw.strip().lower(), "pending"
                     )
-                    if driver.mvr_status not in _MVR_TERMINAL_ADJUDICATED:
+                    # Once the report is ready, final_report_ready and
+                    # adjudication own the status — a progress event must
+                    # not move it back or lock it as cancelled/error.
+                    if driver.mvr_status not in _MVR_TERMINAL_ADJUDICATED | {
+                        "report_ready"
+                    }:
                         driver.mvr_status = mapped
                 elif channel == "drug":
+                    if driver.drug_test_status not in _DRUG_PRE_RESULT:
+                        # Results are in; a late progress event must not
+                        # overwrite the status text shown for them.
+                        continue
                     notes["accusource_status"] = raw
-                    notes["accusource_status_id"] = payload.get("status_id")
+                    notes["accusource_status_id"] = payload.get(
+                        "status_id"
+                    ) or payload.get("statusId")
                     driver.drug_test_notes = notes
                     if (
                         driver.drug_test_status == "pending"
@@ -1158,7 +1247,8 @@ async def accusource_webhook(
             hint="Set APP_ACCUSOURCE__WEBHOOK_SECRET to enable verification",
         )
 
-    body = await request.json()
+    raw_body = await request.body()
+    body = json_object(raw_body)
     event_type = str(body.get("type") or "")
     payload = body.get("payload") or {}
     if not isinstance(payload, dict):
@@ -1169,6 +1259,14 @@ async def accusource_webhook(
         event_type=event_type,
         profile_id=payload.get("profile_id"),
     )
+
+    # A repeat re-ran the AI review and the results notification, and grew the
+    # service-event history; acknowledge it and stop.
+    if not await webhook_replay.claim(
+        webhook_replay.delivery_key("accusource", raw_body)
+    ):
+        logger.info("accusource_webhook_repeat_delivery", event_type=event_type)
+        return {"status": "received"}
 
     background_tasks.add_task(_process_accusource_webhook, event_type, payload)
     return {"status": "received"}
@@ -1235,7 +1333,7 @@ async def resend_webhook(
             hint="Set APP_RESEND__WEBHOOK_SECRET to enable signature validation",
         )
 
-    payload = json.loads(raw_body)
+    payload = json_object(raw_body)
     event_type = payload.get("type")
     logger.info("resend_webhook_received", event_type=event_type)
 
@@ -1318,7 +1416,7 @@ async def agentphone_sms_webhook(
             hint="Set APP_AGENTPHONE_SMS__WEBHOOK_SECRET or APP_AGENTPHONE_SMS__WEBHOOK_URL to auto-register",
         )
 
-    payload = json.loads(raw_body)
+    payload = json_object(raw_body)
 
     # AgentPhone sends the platform's own notification texts; no Inbox can use
     # it as its provider (``inbox_channels.PHONE_PROVIDERS``), so a reply has
@@ -1497,6 +1595,28 @@ async def quest_webhook(
 # verification (or the deliberate skip of it) has passed.
 
 
+#: How far a Samsara timestamp may be from now, either way — Svix's tolerance.
+SAMSARA_TIMESTAMP_TOLERANCE_SECONDS = 5 * 60
+
+
+def _samsara_timestamp_age(timestamp: str) -> float | None:
+    """Seconds since ``X-Samsara-Timestamp``, negative when it is ahead of now;
+    ``None`` when it is not a number.
+
+    Samsara documents Unix seconds; a value too large to be seconds is read as
+    milliseconds rather than refused, so a unit mismatch costs nothing.
+    """
+    import time
+
+    try:
+        ts = int(timestamp)
+    except (TypeError, ValueError):
+        return None
+    if ts > 10**11:
+        ts //= 1000
+    return time.time() - ts
+
+
 def _verify_samsara_signature(
     body: bytes, timestamp: str, signature: str, secret_b64: str
 ) -> bool:
@@ -1539,7 +1659,7 @@ def _extract_samsara_condition_identity(payload: dict) -> dict[str, str | int | 
         "happened_at_time": None,
     }
 
-    data = payload.get("data") or {}
+    data = as_dict(payload.get("data"))
     result["happened_at_time"] = data.get("happenedAtTime")
 
     conditions = data.get("conditions") or []
@@ -1632,6 +1752,24 @@ async def samsara_webhook(
                 "samsara_webhook_invalid_signature", integration_id=integration.id
             )
             raise HTTPException(status_code=401, detail="Invalid webhook signature")
+        # A late timestamp is logged, not refused. Samsara retries a failed
+        # delivery up to five times without saying whether each attempt is
+        # re-signed, and every 401 counts toward it disabling the webhook. A
+        # replayed delivery is harmless already: the event-id store below is
+        # never pruned, so an event seen once is not processed again. A
+        # timestamp from the future cannot be a retry and is still refused.
+        age = _samsara_timestamp_age(timestamp)
+        if age is None or age < -SAMSARA_TIMESTAMP_TOLERANCE_SECONDS:
+            logger.warning(
+                "samsara_webhook_bad_timestamp", integration_id=integration.id
+            )
+            raise HTTPException(status_code=401, detail="Invalid webhook timestamp")
+        if age > SAMSARA_TIMESTAMP_TOLERANCE_SECONDS:
+            logger.info(
+                "samsara_webhook_late_delivery",
+                integration_id=integration.id,
+                age_seconds=int(age),
+            )
 
         logger.info("samsara_webhook_signature_verified", integration_id=integration.id)
     else:
@@ -1653,7 +1791,15 @@ async def samsara_webhook(
             hint="Integration has no samsara_webhook_secret_encrypted — signature validation skipped (dev/local only)",
         )
 
-    payload = json.loads(raw_body)
+    # Past the signature check a body Samsara sent is acknowledged even when
+    # it does not parse: it disables a webhook that keeps failing.
+    try:
+        payload = json_object(raw_body)
+    except HTTPException:
+        logger.warning(
+            "samsara_webhook_unparseable_body", integration_id=integration.id
+        )
+        return {"status": "received"}
 
     # `Ping` test events (Samsara dashboard "Test" button) — acknowledge, no-op.
     if payload.get("eventType") == "Ping":
@@ -1694,7 +1840,21 @@ async def samsara_webhook(
         if identity["vehicle_id"] or identity["driver_id"]
         else "no vehicle/driver identity found in payload — see raw_payload",
     )
-    await webhook_event.save(db)
+    # Two concurrent deliveries of one event both pass the check above; the
+    # second then fails the unique constraint, which answered 500 — a failure
+    # Samsara counts towards disabling the webhook.
+    integration_id = integration.id  # a rollback expires every loaded row
+    try:
+        await webhook_event.save(db)
+    except IntegrityError:
+        await db.rollback()
+        logger.info(
+            "samsara_webhook_duplicate_event",
+            integration_id=integration_id,
+            external_event_id=external_event_id,
+            raced=True,
+        )
+        return {"status": "received"}
 
     integration.last_webhook_at = datetime.now(UTC)
     await integration.save(db)
@@ -1811,7 +1971,7 @@ async def _i3screen_webhook(
     raw_body = await request.body()
     try:
         payload = json.loads(raw_body)
-    except json.JSONDecodeError:
+    except ValueError:  # malformed, or not UTF-8 (UnicodeDecodeError)
         logger.warning("i3screen_webhook_invalid_json", kind=kind)
         return _i3screen_error(400, "Invalid JSON")
     if not isinstance(payload, dict):

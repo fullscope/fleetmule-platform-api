@@ -26,7 +26,9 @@ from src.services.unifiedchat_service.inbox_resolver import (
 from src.services.unifiedchat_service.message_attributes import reread_for_update
 from src.settings import get_settings, settings
 from src.utils.twilio_sig import (
+    resolve_call_auth_token,
     resolve_inbox_auth_token,
+    resolve_operator_auth_token,
     resolve_voice_intelligence_auth_token,
     validate_twilio_signature,
 )
@@ -40,10 +42,56 @@ def _webhook_base() -> str:
     return (settings.API_BASE_URL or "").rstrip("/")
 
 
+async def _operator_call_message(
+    db: AsyncSession, payload: dict[str, str]
+) -> UcMessage | None:
+    """The outgoing call message a browser leg's ``MessageId`` names, if it may.
+
+    ``MessageId`` is whatever the browser passed to ``device.connect``, so it
+    is believed only for an outgoing ``voice_call`` message of the inbox the
+    operator's identity names, not yet bound to a call. Anything else read as
+    "no message": stamping it bound this call to another carrier's record, and
+    its inbox's number became the caller ID.
+    """
+    from fleetmule_core.models.uc_message import ContentType, MessageType
+
+    from src.services.unifiedchat_service.calls.operator_identity import (
+        inbox_id_from_identity,
+    )
+
+    raw = payload.get("MessageId")
+    call_sid = payload.get("CallSid")
+    if not raw:
+        return None
+    try:
+        message = await UcMessage.find(db, int(raw))
+    except (TypeError, ValueError):
+        message = None
+    identity_inbox = inbox_id_from_identity(
+        (payload.get("From") or "").removeprefix("client:")
+    )
+    if (
+        message is None
+        or identity_inbox is None
+        or message.inbox_id != identity_inbox
+        or message.content_type != ContentType.voice_call
+        or message.message_type != MessageType.outgoing
+        or (message.source_id and message.source_id != call_sid)
+    ):
+        logger.warning(
+            "twilio_voice_message_refused",
+            message_id_raw=raw,
+            identity_inbox_id=identity_inbox,
+            call_sid=call_sid,
+        )
+        return None
+    return message
+
+
 async def _stamp_outbound_call_sid(
     db: AsyncSession,
     dispatcher,
-    message_id_raw: str | None,
+    message: UcMessage | None,
     call_sid: str | None,
     to_phone: str,
 ) -> None:
@@ -56,25 +104,7 @@ async def _stamp_outbound_call_sid(
     Subsequent /status callbacks look up by ``source_id == call_sid``, so
     stamping it here is what hooks the message into the lifecycle.
     """
-    if not message_id_raw or not call_sid:
-        return
-    try:
-        message_id = int(message_id_raw)
-    except (TypeError, ValueError):
-        logger.warning(
-            "twilio_voice_bad_message_id",
-            message_id_raw=message_id_raw,
-            call_sid=call_sid,
-        )
-        return
-
-    message = await UcMessage.find(db, message_id)
-    if not message:
-        logger.warning(
-            "twilio_voice_message_not_found",
-            message_id=message_id,
-            call_sid=call_sid,
-        )
+    if message is None or not call_sid:
         return
 
     await reread_for_update(db, message)
@@ -140,7 +170,12 @@ async def receive_voice(
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    inbox_token = await resolve_inbox_auth_token(db, payload)
+    # A browser-SDK leg is signed by the account its operator token came
+    # from; anything else by the account owning the called number.
+    if (payload.get("From") or "").startswith("client:"):
+        inbox_token = await resolve_operator_auth_token(db, payload["From"])
+    else:
+        inbox_token = await resolve_inbox_auth_token(db, payload, number_field="To")
     if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_voice_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
@@ -172,25 +207,19 @@ async def receive_voice(
     # we use it to bind the Twilio-assigned CallSid back to the pre-created
     # outgoing message so /status callbacks can find it.
     if from_field.startswith("client:"):
-        message_id_raw = payload.get("MessageId")
-        call_sid = payload.get("CallSid")
+        message = await _operator_call_message(db, payload)
         await _stamp_outbound_call_sid(
-            db, dispatcher, message_id_raw, call_sid, to_field
+            db, dispatcher, message, payload.get("CallSid"), to_field
         )
 
         # Prefer the inbox's own phone number as caller ID (multi-inbox
         # carriers can each own a different number); fall back to the global
         # if we can't resolve the inbox.
         caller_id = settings.unifiedchat.twilio.phone_number or None
-        if message_id_raw:
-            try:
-                message = await UcMessage.find(db, int(message_id_raw))
-                if message and message.inbox_id:
-                    inbox = await UcInbox.find(db, message.inbox_id)
-                    if inbox and inbox.phone_number:
-                        caller_id = inbox.phone_number
-            except (TypeError, ValueError):
-                pass
+        if message is not None and message.inbox_id:
+            inbox = await UcInbox.find(db, message.inbox_id)
+            if inbox and inbox.phone_number:
+                caller_id = inbox.phone_number
 
         vr = VoiceResponse()
         if not to_field.strip():
@@ -374,7 +403,8 @@ async def voice_voicemail(
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    inbox_token = await resolve_inbox_auth_token(db, payload)
+    # Only on the inbound leg, whose called number names the inbox.
+    inbox_token = await resolve_inbox_auth_token(db, payload, number_field="To")
     if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_voicemail_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
@@ -423,7 +453,8 @@ async def voice_recorded(
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    inbox_token = await resolve_inbox_auth_token(db, payload)
+    # Only on the inbound leg, whose called number names the inbox.
+    inbox_token = await resolve_inbox_auth_token(db, payload, number_field="To")
     if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_voice_recorded_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
@@ -462,7 +493,8 @@ async def voice_call_recorded(
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    inbox_token = await resolve_inbox_auth_token(db, payload)
+    # A recording callback carries no phone fields; its call names the inbox.
+    inbox_token = await resolve_call_auth_token(db, payload.get("CallSid"))
     if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_call_recording_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
@@ -589,7 +621,12 @@ async def call_status(
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    inbox_token = await resolve_inbox_auth_token(db, payload)
+    # A browser-SDK leg is signed by the account its operator token came
+    # from; anything else by the account owning the called number.
+    if (payload.get("From") or "").startswith("client:"):
+        inbox_token = await resolve_operator_auth_token(db, payload["From"])
+    else:
+        inbox_token = await resolve_inbox_auth_token(db, payload, number_field="To")
     if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_call_status_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")

@@ -21,7 +21,7 @@ mid-transaction) at the same moment.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -51,12 +51,23 @@ def _turn_state_entries(cards: TurnCards) -> list[dict[str, Any]]:
     return entries
 
 
-def _attachments(cards: TurnCards, run_id: str | None) -> list[dict[str, Any]]:
+def _attachments(
+    cards: TurnCards,
+    run_id: str | None,
+    extra_file_cards: Iterable[dict[str, str]] = (),
+) -> list[dict[str, Any]]:
     # Stored shape matches the frontend ``ChatAttachment`` schema so the DB
-    # refetch replaces the in-flight cards seamlessly.
+    # refetch replaces the in-flight cards seamlessly. A file the surface made
+    # itself (a spreadsheet export) joins the streamed ones, once per link.
+    file_cards = list(cards.file_cards)
+    seen = {c["signed_url"] for c in file_cards}
+    for card in extra_file_cards:
+        if card.get("signed_url") and card["signed_url"] not in seen:
+            seen.add(card["signed_url"])
+            file_cards.append(card)
     entries: list[dict[str, Any]] = [
         {"filename": c["filename"], "mediaType": c["mime"], "url": c["signed_url"]}
-        for c in cards.file_cards
+        for c in file_cards
     ]
     entries += [{**card, "kind": ACTION_CARD_KIND} for card in cards.action_cards]
     entries += _turn_state_entries(cards)
@@ -66,9 +77,16 @@ def _attachments(cards: TurnCards, run_id: str | None) -> list[dict[str, Any]]:
 
 
 class TurnRecorder:
-    def __init__(self, service: ChatService, conversation_id: UUID) -> None:
+    def __init__(
+        self,
+        service: ChatService,
+        conversation_id: UUID,
+        extra_file_cards: Callable[[], Iterable[dict[str, str]]] | None = None,
+    ) -> None:
         self.service = service
         self.conversation_id = conversation_id
+        #: File cards the surface made outside the event stream (exports).
+        self._extra_file_cards = extra_file_cards
         #: True once this turn's user row is written. A tombstone answers a
         #: stored message; without one it would be a reply to nothing.
         self.user_row_stored = False
@@ -143,7 +161,11 @@ class TurnRecorder:
                     model_spec=done.model,
                     input_tokens=done.input_tokens,
                     output_tokens=done.output_tokens,
-                    attachments=_attachments(result.cards, done.run_id),
+                    attachments=_attachments(
+                        result.cards,
+                        done.run_id,
+                        self._extra_file_cards() if self._extra_file_cards else (),
+                    ),
                 )
         except Exception:
             logger.warning(

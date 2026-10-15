@@ -68,6 +68,10 @@ class UserPublic(UserBase):
     permissions: list[str] = []
     system_permissions: list[str] = []
     telegram_chat_id: str | None = None
+    # The pending connect link is a bearer secret — whoever opens it is linked
+    # to this account — and the client gets the link itself from
+    # ``POST /users/me/telegram/link-token``, so it is never echoed here.
+    telegram_link_token: str | None = Field(default=None, exclude=True)
     # Set when Telegram refused a send permanently — the account is gone, the
     # bot is blocked, the chat does not exist. ``telegram_chat_id`` is still
     # populated, so a screen keyed on it alone shows "Connected" over a channel

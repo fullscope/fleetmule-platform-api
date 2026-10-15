@@ -434,6 +434,20 @@ class ThirdPartySettings(BaseSettings):
     GOOGLE_CLIENT_ID: str = ""
     GOOGLE_CLIENT_SECRET: SecretStr = SecretStr("")
 
+    # Molly connectors directory (see docs/connectors.md). All optional and
+    # empty by default: a connector whose env is unset reads "not configured"
+    # in the catalog instead of failing.
+    #
+    # Platform-key connector: our own Google Maps Platform MCP key, built in
+    # for every user (no connect step).
+    GOOGLE_MAPS_MCP_API_KEY: SecretStr = SecretStr("")
+    # Preregistered OAuth apps (Wave B). The env NAMES are the ones the core
+    # catalog's ``OAuthVendorConfig`` points at (``APP_<VENDOR>_OAUTH_*``).
+    SLACK_OAUTH_CLIENT_ID: str = ""
+    SLACK_OAUTH_CLIENT_SECRET: SecretStr = SecretStr("")
+    BOX_OAUTH_CLIENT_ID: str = ""
+    BOX_OAUTH_CLIENT_SECRET: SecretStr = SecretStr("")
+
     # Email — global default inboxes (provider-agnostic fallbacks)
     email_default_provider: Literal["resend", "agentmail"] = "agentmail"
     email_inboxes: EmailInboxes = Field(
