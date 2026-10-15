@@ -9,6 +9,7 @@ from typing import Any
 import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.exceptions import Conflict as DomainConflict
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.fmcsa import (
@@ -91,6 +92,9 @@ from src.schemas.compliance import (
     DocumentStatusSummary,
     InspectionCsaImpact,
     InspectionDriverAssign,
+    InspectionDriverSuggestionDecision,
+    InspectionDriverSuggestionDecisionResult,
+    InspectionDriverSuggestionRead,
     InspectionKpiStats,
     InspectionLinkAcknowledgement,
     InspectionLinkAcknowledgementResult,
@@ -130,6 +134,19 @@ inspection_ack_router = APIRouter()
 #: release carrying ``set_inspection_link_acknowledgement``.
 INSPECTION_LINK_ACK_IN_CORE = hasattr(
     fleet_service, "set_inspection_link_acknowledgement"
+)
+
+#: Whether the ``fleetmule-core`` pin carries suggested drivers for inspections
+#: (``fmcsa_inspection_driver_suggestions`` and its services). Until it does,
+#: the suggestion routes answer 503 and every inspection lists none. Delete it,
+#: and ``requires_inspection_driver_suggestions_core`` in ``tests/conftest.py``,
+#: with the pin bump past the release carrying
+#: ``decide_inspection_driver_suggestions`` — the same commit makes the
+#: ``fmcsa_inspection_driver_suggestions`` exclusion in
+#: ``services/molly_query/catalog/exposure.py`` unconditional and regenerates
+#: ``docs/molly-query/COLUMN-REVIEW.md``, which gains that table.
+INSPECTION_DRIVER_SUGGESTIONS_IN_CORE = hasattr(
+    fleet_service, "decide_inspection_driver_suggestions"
 )
 
 
@@ -1716,6 +1733,49 @@ def _apply_dispute_summary(
     data.dispute_count = summary.dispute_count
 
 
+async def _driver_suggestions(
+    db: AsyncSessionDep,
+    client_id: int,
+    inspection_ids: list[int] | None = None,
+) -> list[InspectionDriverSuggestionRead]:
+    """Pending suggested drivers, newest inspection first; none before the pin."""
+    if not INSPECTION_DRIVER_SUGGESTIONS_IN_CORE:
+        return []
+    if inspection_ids is not None and not inspection_ids:
+        return []
+    views = await fleet_service.list_pending_driver_suggestions(
+        db, client_id=client_id, inspection_ids=inspection_ids
+    )
+    return [
+        InspectionDriverSuggestionRead(
+            id=v.id,
+            inspection_id=v.inspection_id,
+            driver_id=v.driver_id,
+            driver_name=f"{v.driver_first_name or ''} {v.driver_last_name or ''}".strip(),
+            source=v.source,
+            vehicle_id=v.vehicle_id,
+            vehicle_unit_number=v.vehicle_unit_number,
+            assignment_role=v.assignment_role,
+            assignment_start=v.assignment_start,
+            assignment_end=v.assignment_end,
+            created_at=v.created_at,
+        )
+        for v in views
+    ]
+
+
+async def _attach_driver_suggestions(
+    db: AsyncSessionDep, client_id: int, reads: list[InspectionRead]
+) -> None:
+    """Fill ``driver_suggestions`` on the reads that have no driver."""
+    unlinked = [r.id for r in reads if r.driver_id is None and r.id is not None]
+    by_inspection: dict[int, list[InspectionDriverSuggestionRead]] = {}
+    for suggestion in await _driver_suggestions(db, client_id, unlinked):
+        by_inspection.setdefault(suggestion.inspection_id, []).append(suggestion)
+    for read in reads:
+        read.driver_suggestions = by_inspection.get(read.id, [])
+
+
 def _enrich_inspection(
     insp: FmcsaInspection,
     first_name: str | None = None,
@@ -1983,6 +2043,7 @@ async def get_inspections(
             )
         enriched.append(read)
 
+    await _attach_driver_suggestions(db, client.id, enriched)
     return enriched
 
 
@@ -2210,7 +2271,7 @@ async def get_inspection_detail(
     dispute_map = await _inspection_dispute_map(
         db, client.id, [insp.id] if insp.id is not None else []
     )
-    return _enrich_inspection(
+    read = _enrich_inspection(
         insp,
         first_name,
         last_name,
@@ -2219,6 +2280,8 @@ async def get_inspection_detail(
         document_count=int(document_count or 0),
         dispute=dispute_map.get(insp.id) if insp.id is not None else None,
     )
+    await _attach_driver_suggestions(db, client.id, [read])
+    return read
 
 
 @router.patch(
@@ -2640,6 +2703,137 @@ async def clear_inspection_link_acknowledgements(
     """
     return await _set_link_acknowledgement(
         db, current_user, client, body, acknowledged=False
+    )
+
+
+def _suggestions_unavailable() -> None:
+    if not INSPECTION_DRIVER_SUGGESTIONS_IN_CORE:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Suggested drivers are not available yet.",
+        )
+
+
+@inspection_ack_router.get(
+    "/inspections/driver-suggestions",
+    response_model=list[InspectionDriverSuggestionRead],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="list_inspection_driver_suggestions",
+)
+async def list_inspection_driver_suggestions(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Every driver suggested for one of this carrier's inspections and not yet
+    approved or rejected, newest inspection first. Only inspections that still
+    have no driver are included.
+    """
+    _suggestions_unavailable()
+    return await _driver_suggestions(db, client.id)
+
+
+async def _decide_driver_suggestions(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    body: InspectionDriverSuggestionDecision,
+    *,
+    approve: bool,
+) -> InspectionDriverSuggestionDecisionResult:
+    _suggestions_unavailable()
+    try:
+        suggestions = await fleet_service.decide_inspection_driver_suggestions(
+            db,
+            client_id=client.id,
+            suggestion_ids=body.suggestion_ids,
+            approve=approve,
+            actor=current_user,
+        )
+    except DomainNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Suggestion not found"
+        ) from None
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from None
+    except DomainConflict as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from None
+    driver_ids = sorted({s.driver_id for s in suggestions})
+    # fleet_service leaves the commit to its caller and get_db never commits.
+    await db.commit()
+
+    if approve:
+        # An inspection newly linked to a driver moves their score, as a
+        # manual link does.
+        for driver_id in driver_ids:
+            try:
+                from src.utils.broker_dispatch import dispatch_off_request
+                from src.workers.tasks.driver_scoring_sync import (
+                    recompute_driver_score,
+                )
+
+                dispatch_off_request(
+                    "driver_score_recompute", recompute_driver_score.delay, driver_id
+                )
+            except Exception:
+                logger.warning(
+                    "composite_score_recompute_dispatch_failed_after_suggestion",
+                    driver_id=driver_id,
+                    exc_info=True,
+                )
+
+    return InspectionDriverSuggestionDecisionResult(
+        suggestion_ids=[s.id for s in suggestions],
+        status="approved" if approve else "rejected",
+    )
+
+
+@inspection_ack_router.post(
+    "/inspections/driver-suggestions/approve",
+    response_model=InspectionDriverSuggestionDecisionResult,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="approve_inspection_driver_suggestions",
+)
+async def approve_inspection_driver_suggestions(
+    body: InspectionDriverSuggestionDecision,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Link each suggested driver to their inspection.
+
+    One driver per inspection; the inspection's other suggestions are set
+    aside. All-or-nothing: an id that is not one of this carrier's suggestions
+    is a 404, and one already rejected or set aside, or whose inspection has
+    since got another driver, is a 409 — nothing changes in either case.
+    Approving again is a no-op. Each driver's safety score is recomputed.
+    """
+    return await _decide_driver_suggestions(
+        db, current_user, client, body, approve=True
+    )
+
+
+@inspection_ack_router.post(
+    "/inspections/driver-suggestions/reject",
+    response_model=InspectionDriverSuggestionDecisionResult,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="reject_inspection_driver_suggestions",
+)
+async def reject_inspection_driver_suggestions(
+    body: InspectionDriverSuggestionDecision,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Decline suggested drivers; the linker never suggests that driver for
+    that inspection again. All-or-nothing, as approving is.
+    """
+    return await _decide_driver_suggestions(
+        db, current_user, client, body, approve=False
     )
 
 

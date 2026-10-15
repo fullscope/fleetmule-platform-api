@@ -152,6 +152,11 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         # warning no longer applies is a person's decision, not a tool call.
         "acknowledge_inspection_links",
         "clear_inspection_link_acknowledgements",
+        # Suggested drivers for inspections — approving links a driver to an
+        # inspection and moves their safety score; the suggestion exists so a
+        # person makes that call, which a tool call would skip.
+        "approve_inspection_driver_suggestions",
+        "reject_inspection_driver_suggestions",
     }
 )
 

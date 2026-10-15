@@ -261,6 +261,28 @@ class ComplianceBasicsPercentilesResponse(BaseModel):
     available: bool = False
 
 
+class InspectionDriverSuggestionRead(BaseModel):
+    """A driver suggested for an inspection, with why.
+
+    ``source`` is ``vehicle_assignment`` when the driver was assigned to the
+    inspected truck on the inspection date (the truck and that assignment's
+    window are given), or ``employment`` when they were the only driver
+    employed that day.
+    """
+
+    id: int
+    inspection_id: int
+    driver_id: int
+    driver_name: str
+    source: str
+    vehicle_id: int | None = None
+    vehicle_unit_number: str | None = None
+    assignment_role: str | None = None
+    assignment_start: datetime | None = None
+    assignment_end: datetime | None = None
+    created_at: datetime | None = None
+
+
 class InspectionRead(SQLModel):
     id: int
     report_number: str
@@ -363,6 +385,12 @@ class InspectionRead(SQLModel):
     has_documents: bool = False
     # Number of documents attached to this inspection.
     document_count: int = 0
+    # Drivers the linker suggests for an inspection that has none, waiting on
+    # a person to approve one. Filled by the list and detail reads only, and
+    # empty at a fleetmule-core pin that predates suggestions.
+    driver_suggestions: list[InspectionDriverSuggestionRead] = Field(
+        default_factory=list
+    )
 
 
 class InspectionKpiStats(SQLModel):
@@ -421,12 +449,29 @@ class InspectionLinkAcknowledgementResult(BaseModel):
     acknowledged: bool
 
 
+class InspectionDriverSuggestionDecision(BaseModel):
+    """Suggested drivers to approve or reject. At most 2000, as acknowledging."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    suggestion_ids: list[int] = Field(min_length=1, max_length=2000)
+
+
+class InspectionDriverSuggestionDecisionResult(BaseModel):
+    """The requested suggestions and the decision now on them."""
+
+    suggestion_ids: list[int]
+    status: Literal["approved", "rejected"]
+
+
 class LinkingResultRead(SQLModel):
     """Result of auto-linking."""
 
     driver_linked: int = 0
     vehicle_linked: int = 0
     unlinked: int = 0
+    # Suggestions the run made pending; 0 at a core pin without suggestions.
+    driver_suggested: int = 0
 
 
 class ViolationRead(SQLModel):

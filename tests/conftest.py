@@ -300,6 +300,18 @@ requires_inspection_link_ack_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates inspection link acknowledgement",
 )
 
+#: Whether the installed ``fleetmule-core`` carries suggested drivers for
+#: inspections, keyed on the function as ``INSPECTION_DRIVER_SUGGESTIONS_IN_CORE``
+#: in ``endpoints/compliance.py`` is. Delete both with the pin bump past it.
+INSPECTION_DRIVER_SUGGESTIONS_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.fleet_service"),
+    "decide_inspection_driver_suggestions",
+)
+requires_inspection_driver_suggestions_core = pytest.mark.skipif(
+    not INSPECTION_DRIVER_SUGGESTIONS_IN_CORE,
+    reason="fleetmule-core pin predates suggested drivers for inspections",
+)
+
 
 def telegram_send_outcome(
     *, delivered: bool = True, status_code: int | None = None, kind=None, reason=None

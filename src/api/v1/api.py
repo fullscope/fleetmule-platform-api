@@ -602,7 +602,10 @@ api_router.include_router(
     tags=["compliance"],
 )
 # Untagged: acknowledging an inspection hides it from the "not yet linked"
-# warning, a person's decision, so it is no agent tool (CRITICAL_OPERATION_IDS).
+# warning, and approving a suggested driver links them to it — each a person's
+# decision, so no agent tool (CRITICAL_OPERATION_IDS). Mounted before
+# compliance.router, whose /inspections/{inspection_id} would otherwise claim
+# /inspections/driver-suggestions.
 api_router.include_router(
     compliance.inspection_ack_router,
     prefix="/carriers/{client_id}/compliance",
