@@ -102,3 +102,15 @@ MIN_TOPUP_CENTS = 5000  # $50.00
 # Auto top-up: minimum time between charge attempts for one account. Guards a
 # repeatedly-declining saved card from being charged on every screening run.
 AUTO_TOPUP_COOLDOWN_SECONDS = 6 * 3600  # 6 hours
+
+# One manual top-up at a time per account: while a top-up younger than this is
+# still ``pending`` (its charge is at Stripe), a second request is refused. The
+# charge normally settles in a few seconds; the window only has to outlast a
+# slow one, and it bounds how long a top-up abandoned mid-flight can block the
+# next attempt.
+TOPUP_IN_FLIGHT_SECONDS = 120
+
+# A top-up still ``pending`` after the in-flight window is checked against
+# Stripe by the reconciliation sweep. If Stripe has no record of a charge for it
+# (or the charge never completed) by this age, the top-up is marked failed.
+TOPUP_UNCONFIRMED_GIVE_UP_SECONDS = 30 * 60

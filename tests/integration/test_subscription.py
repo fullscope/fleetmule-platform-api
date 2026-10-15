@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from fleetmule_core.integrations.stripe import SubscriptionNotOnCustomer
 from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.billing import UserBillingAccount
 from fleetmule_core.models.carrier import Carrier as Client
@@ -89,6 +90,26 @@ class _FakeStripe:
         self.ensure_coupon_calls: list[dict] = []
         self.checkout_calls: list[dict] = []
         self.modify_calls: list[dict] = []
+        # What Stripe holds for the customer, as checkout sees it (newest first).
+        self.stripe_subscriptions: list[dict] = []
+        self.list_error: Exception | None = None
+        self.cancel_calls: list[tuple[str, bool]] = []
+        self.expired_for: list[str] = []
+        # Subscription ids that live on some other Stripe customer.
+        self.on_another_customer: set[str] = set()
+
+    def list_customer_subscriptions(self, customer_id):
+        if self.list_error is not None:
+            raise self.list_error
+        return list(self.stripe_subscriptions)
+
+    def expire_open_checkout_sessions(self, customer_id, *, mode="subscription"):
+        self.expired_for.append(customer_id)
+        return []
+
+    def cancel_subscription(self, subscription_id, *, at_period_end=True):
+        self.cancel_calls.append((subscription_id, at_period_end))
+        return {"id": subscription_id}
 
     def ensure_price(self, *, tier_name, unit_amount_cents, interval="month"):
         self.ensure_price_calls.append(
@@ -109,6 +130,8 @@ class _FakeStripe:
         return {"id": "cs_fake", "url": "https://checkout.stripe.test/cs_fake"}
 
     def modify_subscription_price(self, **kwargs):
+        if kwargs.get("subscription_id") in self.on_another_customer:
+            raise SubscriptionNotOnCustomer(kwargs["subscription_id"])
         self.modify_calls.append(kwargs)
         return {"id": kwargs.get("subscription_id")}
 
@@ -440,6 +463,505 @@ class TestCheckout:
         assert res.status_code == 409
 
 
+class TestCheckoutFromOnboarding:
+    """ENG-1128: the carrier whose onboarding started the checkout must be one
+    the billing account pays for. The webhook completes that carrier's plan
+    step from the id, so an unchecked one let any carrier's step be marked."""
+
+    async def test_a_carrier_on_the_account_is_stamped_on_the_session(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880098")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tiers[0].id,
+                "terms_accepted": True,
+                "carrier_id": carrier.id,
+            },
+        )
+
+        assert res.status_code == 200
+        call = fake.checkout_calls[0]
+        assert call["metadata"]["carrier_id"] == str(carrier.id)
+        assert f"/onboarding/{carrier.id}?checkout=success" in call["success_url"]
+
+    async def test_someone_elses_carrier_is_refused(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        mine = await _make_carrier(db, usdot="8880099")
+        await give_carrier_access(db, test_user, mine)
+        await _seed_account(db, test_user.id)
+        other_owner = await _make_user(db, "other-owner-onboarding@example.com")
+        theirs = await _make_carrier(db, usdot="8880100")
+        await give_carrier_access(db, other_owner, theirs)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tiers[0].id,
+                "terms_accepted": True,
+                "carrier_id": theirs.id,
+            },
+        )
+
+        assert res.status_code == 403
+        assert fake.checkout_calls == []
+
+
+class TestInheritedSubscription:
+    """ENG-1139: a plan inherited through an ownership transfer is still a
+    Stripe subscription on the previous owner's customer and card."""
+
+    async def _inherited(self, db, user, usdot):
+        carrier = await _make_carrier(db, usdot=usdot)
+        await give_carrier_access(db, user, carrier)
+        await _seed_account(db, user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        sub = CarrierSubscription(
+            user_id=user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_previous_owner",
+            cancel_at_period_end=True,
+            started_at=datetime.now(UTC) - timedelta(days=40),
+        )
+        await sub.save(db)
+        return tiers, sub
+
+    async def test_a_plan_change_does_not_touch_the_previous_owners_subscription(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        tiers, sub = await self._inherited(db, test_user, "8880120")
+        fake = _FakeStripe()
+        fake.on_another_customer = {"sub_previous_owner"}
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[1].id, "terms_accepted": True},
+        )
+
+        assert res.status_code == 200
+        # Not changed in place: the new owner is sent to Checkout, which opens
+        # on their own customer.
+        assert fake.modify_calls == []
+        assert res.json()["url"].startswith("https://checkout.stripe.test/")
+        call = fake.checkout_calls[0]
+        assert call["customer_id"] == "cus_test"
+        # The period the previous owner paid for is not billed again as
+        # "use before subscribing".
+        assert not call.get("one_time_amount_cents")
+        # The inherited plan stays as it is until that Checkout is paid.
+        await db.refresh(sub)
+        assert sub.stripe_subscription_id == "sub_previous_owner"
+        assert sub.tier_id == tiers[0].id
+
+    async def test_the_change_is_asked_to_check_whose_subscription_it_is(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880121")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        await CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_own",
+        ).save(db)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[1].id, "terms_accepted": True},
+        )
+
+        assert res.status_code == 200
+        assert res.json()["updated"] is True
+        assert fake.modify_calls[0]["expected_customer_id"] == "cus_test"
+
+    async def test_paying_for_their_own_plan_leaves_the_inherited_one_to_end(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        """The inherited subscription was set to end at the transfer. When the
+        new owner's Checkout completes there is nothing more to stop."""
+        tiers, sub = await self._inherited(db, test_user, "8880122")
+
+        class _Ending(_FakeSupersedeStripe):
+            def get_subscription(self, subscription_id):
+                return {
+                    "id": subscription_id,
+                    "status": "active",
+                    "cancel_at_period_end": subscription_id == "sub_previous_owner",
+                }
+
+        fake = _Ending({})
+        monkeypatch.setattr(subscription_webhook, "get_stripe_service", lambda: fake)
+
+        await subscription_webhook.process_stripe_event(
+            db,
+            {
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "mode": "subscription",
+                        "subscription": "sub_new_owner",
+                        "metadata": {
+                            "user_id": str(test_user.id),
+                            "tier_id": str(tiers[1].id),
+                            "billing_interval": "month",
+                        },
+                    }
+                },
+            },
+        )
+
+        assert fake.cancel_calls == []
+        await db.refresh(sub)
+        assert sub.stripe_subscription_id == "sub_new_owner"
+        assert sub.tier_id == tiers[1].id
+        assert sub.cancel_at_period_end is False
+
+
+class TestOneSubscriptionPerCustomer:
+    """ENG-1125: a checkout must not leave the customer with two subscriptions.
+
+    Our row only learns of a subscription from the webhook, so it cannot be
+    what decides whether to open another Checkout. Stripe is asked.
+    """
+
+    async def _owner(self, db, user, usdot):
+        carrier = await _make_carrier(db, usdot=usdot)
+        await give_carrier_access(db, user, carrier)
+        await _seed_account(db, user.id)
+        return await subscription_service.get_or_seed_tiers(db)
+
+    async def test_a_subscription_already_paid_for_is_changed_not_duplicated(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        """Paid in another tab, or seconds ago with the webhook still on its
+        way: the row has nothing, Stripe has an active subscription."""
+        tiers = await self._owner(db, test_user, "8880090")
+        tiers[1].stripe_price_id = "price_t2"
+        await tiers[1].save(db)
+        fake = _FakeStripe()
+        fake.stripe_subscriptions = [{"id": "sub_just_paid", "status": "active"}]
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[1].id, "terms_accepted": True},
+        )
+
+        assert res.status_code == 200
+        assert res.json() == {"url": None, "updated": True}
+        assert fake.checkout_calls == []  # no second Checkout
+        assert [c["subscription_id"] for c in fake.modify_calls] == ["sub_just_paid"]
+        sub = await subscription_service.get_subscription(db, test_user.id)
+        assert sub.stripe_subscription_id == "sub_just_paid"
+        assert sub.status == SubscriptionStatus.active
+        assert sub.tier_id == tiers[1].id
+        assert sub.started_at is not None
+
+    async def test_a_past_due_subscription_at_stripe_is_adopted_as_past_due(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        tiers = await self._owner(db, test_user, "8880091")
+        # The row was left "canceled" by an event that should not have applied.
+        await CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.canceled,
+            stripe_subscription_id="sub_still_billing",
+        ).save(db)
+        fake = _FakeStripe()
+        fake.stripe_subscriptions = [{"id": "sub_still_billing", "status": "past_due"}]
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[0].id, "terms_accepted": True},
+        )
+
+        assert res.status_code == 200
+        assert res.json()["updated"] is True
+        assert fake.checkout_calls == []
+        sub = await subscription_service.get_subscription(db, test_user.id)
+        assert sub.stripe_subscription_id == "sub_still_billing"
+        assert sub.cancel_at_period_end is False
+
+    async def test_leftovers_are_cancelled_and_open_sessions_expired(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        """An unpaid subscription, or a first payment never completed, is not a
+        reason to refuse — but it must not sit beside the new one."""
+        tiers = await self._owner(db, test_user, "8880092")
+        fake = _FakeStripe()
+        fake.stripe_subscriptions = [
+            {"id": "sub_abandoned", "status": "incomplete"},
+            {"id": "sub_unpaid", "status": "unpaid"},
+        ]
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[0].id, "terms_accepted": True},
+        )
+
+        assert res.status_code == 200
+        assert res.json()["url"].startswith("https://checkout.stripe.test/")
+        assert fake.cancel_calls == [("sub_abandoned", False), ("sub_unpaid", False)]
+        assert fake.expired_for == ["cus_test"]
+        assert len(fake.checkout_calls) == 1
+
+    async def test_no_checkout_when_stripe_cannot_be_asked(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        tiers = await self._owner(db, test_user, "8880093")
+        fake = _FakeStripe()
+        fake.list_error = RuntimeError("stripe is down")
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[0].id, "terms_accepted": True},
+        )
+
+        assert res.status_code == 502
+        assert fake.checkout_calls == []
+
+    async def test_a_live_row_is_changed_without_asking_stripe_for_the_list(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        tiers = await self._owner(db, test_user, "8880094")
+        await CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_live",
+        ).save(db)
+        fake = _FakeStripe()
+        fake.list_error = AssertionError("the row is live; no list call is needed")
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[1].id, "terms_accepted": True},
+        )
+
+        assert res.status_code == 200
+        assert [c["subscription_id"] for c in fake.modify_calls] == ["sub_live"]
+
+
+class _FakeSupersedeStripe:
+    """Stripe for a checkout.session.completed that replaces a live subscription."""
+
+    configured = True
+
+    def __init__(self, statuses: dict[str, str]):
+        self._statuses = statuses
+        self.cancel_calls: list[tuple[str, bool]] = []
+
+    def get_subscription(self, subscription_id):
+        return {"id": subscription_id, "status": self._statuses.get(subscription_id)}
+
+    def cancel_subscription(self, subscription_id, *, at_period_end=True):
+        self.cancel_calls.append((subscription_id, at_period_end))
+        return {"id": subscription_id}
+
+
+class TestInvoicePlanLine:
+    """ENG-1137: an invoice is read by its plan line, not by its first line."""
+
+    async def test_period_and_tier_come_from_the_plan_line(
+        self, db: AsyncSession, test_user
+    ):
+        carrier = await _make_carrier(db, usdot="8880114")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tiers[1].stripe_price_id = "price_tier_2"
+        await tiers[1].save(db)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_plan_line",
+        )
+        await sub.save(db)
+
+        await subscription_webhook.process_stripe_event(
+            db,
+            {
+                "type": "invoice.payment_succeeded",
+                "data": {
+                    "object": {
+                        "id": "in_catch_up_first",
+                        "subscription": "sub_plan_line",
+                        "amount_paid": 130_000,
+                        "lines": {
+                            "data": [
+                                {
+                                    # The one-off catch-up: a different period,
+                                    # and no plan price.
+                                    "amount": 30_000,
+                                    "type": "invoiceitem",
+                                    "proration": False,
+                                    "period": {
+                                        "start": 1_700_000_000,
+                                        "end": 1_700_000_000,
+                                    },
+                                    "price": {"id": "price_one_off"},
+                                },
+                                {
+                                    "amount": 100_000,
+                                    "type": "subscription",
+                                    "proration": False,
+                                    "period": {
+                                        "start": 1_700_000_000,
+                                        "end": 1_702_592_000,
+                                    },
+                                    "price": {"id": "price_tier_2"},
+                                },
+                            ]
+                        },
+                    }
+                },
+            },
+        )
+
+        await db.refresh(sub)
+        assert int(sub.current_period_end.replace(tzinfo=UTC).timestamp()) == (
+            1_702_592_000
+        )
+        assert sub.tier_id == tiers[1].id
+
+
+class TestSupersededSubscription:
+    """ENG-1125: when two sessions were both paid, the app keeps the later
+    subscription — the earlier one must stop renewing, not bill on unseen."""
+
+    def _completed(self, user_id: int, tier_id: int, subscription_id: str) -> dict:
+        return {
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "mode": "subscription",
+                    "subscription": subscription_id,
+                    "metadata": {
+                        "user_id": str(user_id),
+                        "tier_id": str(tier_id),
+                        "billing_interval": "month",
+                    },
+                }
+            },
+        }
+
+    async def test_the_replaced_subscription_is_set_to_end(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880095")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        await CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_first",
+        ).save(db)
+        fake = _FakeSupersedeStripe({"sub_first": "active", "sub_second": "active"})
+        monkeypatch.setattr(subscription_webhook, "get_stripe_service", lambda: fake)
+
+        await subscription_webhook.process_stripe_event(
+            db, self._completed(test_user.id, tiers[0].id, "sub_second")
+        )
+
+        assert fake.cancel_calls == [("sub_first", True)]
+        sub = await subscription_service.get_subscription(db, test_user.id)
+        assert sub.stripe_subscription_id == "sub_second"
+
+    async def test_an_ended_subscription_is_simply_replaced(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        """Re-subscribing after a cancellation replaces a dead id; there is
+        nothing at Stripe to stop."""
+        carrier = await _make_carrier(db, usdot="8880096")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        await CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.canceled,
+            stripe_subscription_id="sub_ended",
+        ).save(db)
+        fake = _FakeSupersedeStripe({"sub_ended": "canceled"})
+        monkeypatch.setattr(subscription_webhook, "get_stripe_service", lambda: fake)
+
+        await subscription_webhook.process_stripe_event(
+            db, self._completed(test_user.id, tiers[0].id, "sub_again")
+        )
+
+        assert fake.cancel_calls == []
+        sub = await subscription_service.get_subscription(db, test_user.id)
+        assert sub.stripe_subscription_id == "sub_again"
+        assert sub.status == SubscriptionStatus.active
+
+    async def test_an_invoice_for_an_untracked_subscription_does_not_move_the_row(
+        self, db: AsyncSession, test_user
+    ):
+        carrier = await _make_carrier(db, usdot="8880097")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        await CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_tracked",
+        ).save(db)
+
+        await subscription_webhook.process_stripe_event(
+            db,
+            {
+                "type": "invoice.payment_succeeded",
+                "data": {
+                    "object": {
+                        "id": "in_duplicate",
+                        "parent": {
+                            "subscription_details": {
+                                "subscription": "sub_duplicate",
+                                "metadata": {"user_id": str(test_user.id)},
+                            }
+                        },
+                        "amount_paid": 75000,
+                        "lines": {"data": []},
+                    }
+                },
+            },
+        )
+
+        sub = await subscription_service.get_subscription(db, test_user.id)
+        assert sub.stripe_subscription_id == "sub_tracked"
+
+
 class TestPlanChangeInPlace:
     """Changing tier on a live subscription modifies it in place (one sub, prorated).
 
@@ -616,6 +1138,70 @@ class TestAdminTiers:
         # The edited annual price round-trips back through the write + read.
         assert updated[0]["annual_price_cents"] == 500000
 
+    async def test_an_edit_keeps_subscribers_on_their_tier(
+        self, client: AsyncClient, db: AsyncSession, test_user, super_admin_token: str
+    ):
+        """ENG-1126: the page sends the catalog back with ids; a rename and a
+        price change edit the same row, so the subscription stays attached."""
+        headers = {"Authorization": f"Bearer {super_admin_token}"}
+        catalog = (
+            await client.get("/api/v1/admin/subscription/tiers", headers=headers)
+        ).json()
+        tier2 = catalog[1]
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier2["id"],
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_on_tier_2",
+        )
+        await sub.save(db)
+
+        catalog[1] = {**tier2, "name": "Growth", "price_cents": 110_000}
+        res = await client.put(
+            "/api/v1/admin/subscription/tiers", headers=headers, json={"tiers": catalog}
+        )
+
+        assert res.status_code == 200
+        saved = res.json()
+        assert [t["id"] for t in saved] == [t["id"] for t in catalog]
+        assert saved[1]["name"] == "Growth"
+        assert saved[1]["price_cents"] == 110_000
+        await db.refresh(sub)
+        assert sub.tier_id == tier2["id"]
+
+    async def test_a_removed_tier_with_subscribers_comes_back_switched_off(
+        self, client: AsyncClient, db: AsyncSession, test_user, super_admin_token: str
+    ):
+        headers = {"Authorization": f"Bearer {super_admin_token}"}
+        catalog = (
+            await client.get("/api/v1/admin/subscription/tiers", headers=headers)
+        ).json()
+        tier3 = catalog[2]
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier3["id"],
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_on_tier_3",
+        )
+        await sub.save(db)
+
+        res = await client.put(
+            "/api/v1/admin/subscription/tiers",
+            headers=headers,
+            json={"tiers": [t for t in catalog if t["id"] != tier3["id"]]},
+        )
+
+        assert res.status_code == 200
+        saved = res.json()
+        assert len(saved) == 5
+        assert saved[-1]["id"] == tier3["id"]
+        assert saved[-1]["is_active"] is False
+        await db.refresh(sub)
+        assert sub.tier_id == tier3["id"]
+        # Owners are no longer offered it.
+        offered = await subscription_service.list_active_tiers(db)
+        assert tier3["id"] not in [t.id for t in offered]
+
 
 class TestAdminDiscount:
     async def test_non_super_admin_403(
@@ -718,9 +1304,15 @@ class TestAdminCustomPrice:
 class _FakeCancelStripe:
     configured = True
 
-    def __init__(self):
+    def __init__(self, invoices: dict[str, dict] | None = None):
         self.refund_calls: list[dict] = []
         self.cancel_calls: list[dict] = []
+        # Invoices as Stripe holds them, by id. One that is not here cannot be
+        # read, and the refund falls back to what the payment row holds.
+        self.invoices = invoices or {}
+
+    def get_invoice(self, invoice_id):
+        return self.invoices[invoice_id]
 
     def refund_payment_intent(
         self, *, payment_intent_id, amount_cents=None, idempotency_key=None
@@ -823,6 +1415,198 @@ class TestAdminCancelSubscription:
             )
         ).all()
         assert len(notes) == 1
+
+    async def _paid_period(
+        self, db, user, usdot, *, amount_cents, invoice_id, payment_intent_id=None
+    ):
+        """A live subscription 10 days into a paid 30-day period (2/3 unused)."""
+        carrier = await _make_carrier(db, usdot=usdot)
+        await give_carrier_access(db, user, carrier)
+        await _seed_account(db, user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        now = datetime.now(UTC)
+        sub = CarrierSubscription(
+            user_id=user.id,
+            tier_id=tiers[2].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id=f"sub_{invoice_id}",
+            current_period_start=now - timedelta(days=10),
+            current_period_end=now + timedelta(days=20),
+        )
+        await sub.save(db)
+        payment = await subscription_service.record_payment(
+            db,
+            user_id=user.id,
+            subscription_id=sub.id,
+            tier_id=tiers[2].id,
+            tier_name=tiers[2].name,
+            amount_cents=amount_cents,
+            status="paid",
+            stripe_invoice_id=invoice_id,
+            stripe_payment_intent_id=payment_intent_id,
+            period_start=now - timedelta(days=10),
+            period_end=now + timedelta(days=20),
+            paid_at=now - timedelta(days=10),
+        )
+        return sub, payment
+
+    def _use(self, monkeypatch, fake) -> None:
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+    async def test_refund_finds_the_payment_the_webhook_did_not_record(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        """ENG-1137: newer Stripe invoices carry no payment_intent, so the
+        payment row has none. The refund used to find "nothing refundable",
+        cancel anyway and report refund_issued=false."""
+        _sub, payment = await self._paid_period(
+            db, test_user, "8880110", amount_cents=150_000, invoice_id="in_new_shape"
+        )
+        fake = _FakeCancelStripe(
+            invoices={
+                "in_new_shape": {
+                    "id": "in_new_shape",
+                    "payments": {
+                        "data": [
+                            {
+                                "status": "paid",
+                                "payment": {"payment_intent": "pi_found"},
+                            }
+                        ]
+                    },
+                    "lines": {"data": []},
+                }
+            }
+        )
+        self._use(monkeypatch, fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert res.status_code == 200
+        body = res.json()
+        assert body["refund_issued"] is True
+        assert 99_900 <= body["refunded_cents"] <= 100_100
+        assert fake.refund_calls[0]["payment_intent_id"] == "pi_found"
+        await db.refresh(payment)
+        assert payment.stripe_payment_intent_id == "pi_found"
+
+    async def test_nothing_is_cancelled_when_the_payment_cannot_be_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        sub, _payment = await self._paid_period(
+            db, test_user, "8880111", amount_cents=150_000, invoice_id="in_no_payment"
+        )
+        fake = _FakeCancelStripe(
+            invoices={"in_no_payment": {"id": "in_no_payment", "lines": {"data": []}}}
+        )
+        self._use(monkeypatch, fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert res.status_code == 409
+        assert "Nothing was cancelled" in res.json()["detail"]
+        assert fake.refund_calls == []
+        assert fake.cancel_calls == []
+        await db.refresh(sub)
+        assert sub.status == SubscriptionStatus.active
+
+    async def test_the_same_subscription_can_still_be_cancelled_without_a_refund(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        await self._paid_period(
+            db, test_user, "8880112", amount_cents=150_000, invoice_id="in_no_payment"
+        )
+        fake = _FakeCancelStripe(
+            invoices={"in_no_payment": {"id": "in_no_payment", "lines": {"data": []}}}
+        )
+        self._use(monkeypatch, fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"refund": False},
+        )
+
+        assert res.status_code == 200
+        assert res.json()["refund_issued"] is False
+        assert len(fake.cancel_calls) == 1
+
+    async def test_refund_leaves_out_the_one_off_catch_up(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        """The first invoice also collected $300 for use before subscribing.
+        Those days were used; only the plan's unused time is given back."""
+        await self._paid_period(
+            db,
+            test_user,
+            "8880113",
+            amount_cents=180_000,
+            invoice_id="in_first",
+            payment_intent_id="pi_first",
+        )
+        fake = _FakeCancelStripe(
+            invoices={
+                "in_first": {
+                    "id": "in_first",
+                    "lines": {
+                        "data": [
+                            {
+                                "amount": 30_000,
+                                "parent": {
+                                    "type": "invoice_item_details",
+                                    "invoice_item_details": {},
+                                },
+                            },
+                            {
+                                "amount": 150_000,
+                                "parent": {
+                                    "type": "subscription_item_details",
+                                    "subscription_item_details": {"proration": False},
+                                },
+                            },
+                        ]
+                    },
+                }
+            }
+        )
+        self._use(monkeypatch, fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert res.status_code == 200
+        # 2/3 of the $1,500 plan, not of the $1,800 invoice.
+        assert 99_900 <= res.json()["refunded_cents"] <= 100_100
+        assert fake.refund_calls[0]["payment_intent_id"] == "pi_first"
 
     async def test_cancel_without_refund_keeps_the_charge(
         self,

@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any, Literal
 
 from fleetmule_core.models.uc_inbox import UcInboxType
@@ -293,6 +294,40 @@ class PhoneChannelUpdate(BaseModel):
     ringcentral_phone_number: str | None = None
     ringcentral_extension: str | None = None
     ringcentral_webhook_verification_token: str | None = None
+
+
+RingCentralConnectionStatus = Literal[
+    # RC accepts the saved credentials and is delivering to the webhook.
+    "connected",
+    # RingCentral is not this inbox's phone provider, or credentials are missing.
+    "not_configured",
+    # RC refused the saved client id / secret / JWT.
+    "auth_failed",
+    # Signed in, but RC holds no webhook subscription for this inbox: none was
+    # ever registered, or the one on file is gone or expired.
+    "webhook_missing",
+    # Signed in and the subscription exists, but RC has stopped delivering to
+    # it (suspended, or blacklisted after failed deliveries).
+    "webhook_inactive",
+    # RC could not be asked, so the state is unknown rather than bad.
+    "unreachable",
+]
+
+
+class RingCentralConnectionRead(BaseModel):
+    """What RingCentral itself says about an inbox's saved connection.
+
+    Only ``connected`` means texts and calls flow both ways. The webhook
+    states still send: it is inbound that never arrives.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    status: RingCentralConnectionStatus
+    checked_at: datetime
+    subscription_id: str | None = None
+    # A subscription lives at most 7 days; the renewal task keeps extending it.
+    subscription_expires_at: datetime | None = None
 
 
 ChannelName = Literal["email", "telegram", "phone"]

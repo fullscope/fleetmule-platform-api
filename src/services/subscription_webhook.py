@@ -18,10 +18,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fleetmule_core.integrations.stripe import get_stripe_service
+from fleetmule_core.integrations.stripe import StripeService, get_stripe_service
 from fleetmule_core.models.onboarding import (
     ONBOARDING_STEP_ORDER,
-    CarrierOnboardingState,
     OnboardingStep,
 )
 from fleetmule_core.models.subscription import (
@@ -34,6 +33,8 @@ from fleetmule_core.services import notification_service
 from fleetmule_core.services.billing import balance_service, subscription_service
 from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.services.onboarding_state import get_or_create_state
 
 logger = structlog.get_logger()
 
@@ -71,6 +72,10 @@ def _ts(value: Any) -> datetime | None:
     if not value:
         return None
     return datetime.fromtimestamp(int(value), tz=UTC)
+
+
+# Local statuses under which the row's Stripe subscription is still billing.
+_LIVE_STATUSES = (SubscriptionStatus.active, SubscriptionStatus.past_due)
 
 
 def _map_status(stripe_status: str | None) -> SubscriptionStatus:
@@ -127,6 +132,17 @@ async def _resolve_subscription_for_invoice(
     sub = await subscription_service.get_or_create_subscription(db, user_id)
     changed = False
     if stripe_subscription_id and sub.stripe_subscription_id != stripe_subscription_id:
+        if sub.stripe_subscription_id and sub.status in _LIVE_STATUSES:
+            # The row is on another live subscription. This invoice belongs to
+            # one the app does not track (a duplicate); linking to it would
+            # flip the row back and forth between the two with every invoice.
+            logger.error(
+                "stripe_invoice_for_untracked_subscription",
+                user_id=user_id,
+                tracked=sub.stripe_subscription_id,
+                invoiced=stripe_subscription_id,
+            )
+            return sub
         sub.stripe_subscription_id = stripe_subscription_id
         changed = True
     tier_id = _safe_int(meta.get("tier_id"))
@@ -242,6 +258,15 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
     stripe_subscription_id = session.get("subscription")
 
     sub = await subscription_service.get_or_create_subscription(db, user_id)
+    if (
+        sub.stripe_subscription_id
+        and stripe_subscription_id
+        and sub.stripe_subscription_id != stripe_subscription_id
+        and sub.status in _LIVE_STATUSES
+    ):
+        await _retire_superseded_subscription(
+            user_id, sub.stripe_subscription_id, stripe_subscription_id
+        )
     sub.stripe_subscription_id = stripe_subscription_id
     if is_custom:
         # Negotiated custom price — no tier, exempt from truck-count upgrade.
@@ -290,6 +315,48 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
         await _complete_onboarding_step(db, carrier_id, OnboardingStep.select_plan)
 
     logger.info("subscription_activated", user_id=user_id, tier_id=tier_id)
+
+
+async def _retire_superseded_subscription(
+    user_id: int, old_subscription_id: str, new_subscription_id: str
+) -> None:
+    """Stop the subscription a newly completed Checkout has replaced.
+
+    The row is about to point at the new subscription; the old one would keep
+    billing in Stripe with nothing in the app able to show, change or cancel it.
+    It is set to end at its period end (no further charges) rather than cut off,
+    since the customer has paid for that period. Logged as an error because the
+    customer has now paid for two overlapping periods and someone should decide
+    about the difference. Best-effort: never blocks the activation.
+    """
+    svc = get_stripe_service()
+    try:
+        old = _to_plain(
+            await asyncio.to_thread(svc.get_subscription, old_subscription_id)
+        )
+        if old.get("status") not in ("active", "trialing", "past_due", "paused"):
+            return
+        if old.get("cancel_at_period_end"):
+            # Already ending: a subscription inherited through an ownership
+            # transfer, which the new owner has now replaced with their own.
+            # That is the expected way out, not a duplicate to chase.
+            return
+        await asyncio.to_thread(
+            lambda: svc.cancel_subscription(old_subscription_id, at_period_end=True)
+        )
+        logger.error(
+            "subscription_superseded",
+            user_id=user_id,
+            retired=old_subscription_id,
+            kept=new_subscription_id,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "subscription_supersede_failed",
+            user_id=user_id,
+            retired=old_subscription_id,
+            kept=new_subscription_id,
+        )
 
 
 async def _apply_setup_payment_method(
@@ -544,9 +611,14 @@ def _invoice_subscription_metadata(invoice: Any) -> dict:
 
 
 def _invoice_period(invoice: Any) -> tuple[datetime | None, datetime | None]:
-    lines = (invoice.get("lines") or {}).get("data") or []
-    if lines:
-        period = lines[0].get("period") or {}
+    """The billing period an invoice paid for: its plan line's period.
+
+    An invoice can carry other lines (the one-off catch-up on a first invoice,
+    prorations after a plan change), and the plan line is not always first.
+    """
+    line = StripeService.invoice_plan_line(invoice)
+    if line is not None:
+        period = line.get("period") or {}
         return _ts(period.get("start")), _ts(period.get("end"))
     return _ts(invoice.get("period_start")), _ts(invoice.get("period_end"))
 
@@ -557,15 +629,14 @@ def _invoice_discount(invoice: Any) -> int:
 
 
 def _invoice_price_id(invoice: Any) -> str | None:
-    """The Stripe Price id billed on a subscription invoice's first line.
+    """The Stripe Price id billed on a subscription invoice's plan line.
 
     Newer API versions replace the line's ``price``/``plan`` object with a
     ``pricing.price_details.price`` id string.
     """
-    lines = (invoice.get("lines") or {}).get("data") or []
-    if not lines:
+    line = StripeService.invoice_plan_line(invoice)
+    if line is None:
         return None
-    line = lines[0]
     price = line.get("price") or line.get("plan") or {}
     if price.get("id"):
         return price.get("id")
@@ -699,33 +770,28 @@ async def _complete_onboarding_step(
 ) -> None:
     """Idempotently mark an onboarding step complete for a carrier (best-effort)."""
     try:
-        state = (
-            await db.exec(
-                select(CarrierOnboardingState).where(
-                    CarrierOnboardingState.client_id == carrier_id
-                )
+        # Savepoint: a failure undoes only this step, not the activation the
+        # caller has already committed. The row is read under the same lock the
+        # onboarding endpoints take, so a step they record meanwhile is kept.
+        async with db.begin_nested():
+            state = await get_or_create_state(db, carrier_id, lock=True)
+            completed = set(state.completed_steps or [])
+            completed.add(step.value)
+            skipped = set(state.skipped_steps or [])
+            skipped.discard(step.value)
+            state.completed_steps = list(completed)
+            state.skipped_steps = list(skipped)
+            state.current_step = next(
+                (
+                    s
+                    for s in ONBOARDING_STEP_ORDER
+                    if s not in completed and s not in skipped
+                ),
+                None,
             )
-        ).first()
-        if state is None:
-            state = CarrierOnboardingState(
-                client_id=carrier_id, completed_steps=[], skipped_steps=[]
-            )
-        completed = set(state.completed_steps or [])
-        completed.add(step.value)
-        skipped = set(state.skipped_steps or [])
-        skipped.discard(step.value)
-        state.completed_steps = list(completed)
-        state.skipped_steps = list(skipped)
-        state.current_step = next(
-            (
-                s
-                for s in ONBOARDING_STEP_ORDER
-                if s not in completed and s not in skipped
-            ),
-            None,
-        )
-        if state.current_step is None and state.completed_at is None:
-            state.completed_at = datetime.now(UTC)
-        await state.save(db)
+            if state.current_step is None and state.completed_at is None:
+                state.completed_at = datetime.now(UTC)
+            db.add(state)
+        await db.commit()
     except Exception:  # noqa: BLE001
         logger.warning("onboarding_step_complete_failed", carrier_id=carrier_id)
