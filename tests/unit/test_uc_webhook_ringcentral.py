@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,7 +20,8 @@ _PAYLOAD = {
 def _request(payload: dict) -> MagicMock:
     request = MagicMock()
     request.headers = {}
-    request.json = AsyncMock(return_value=payload)
+    # The route reads the raw body and parses it itself.
+    request.body = AsyncMock(return_value=json.dumps(payload).encode())
     return request
 
 
