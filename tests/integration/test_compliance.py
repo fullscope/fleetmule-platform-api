@@ -40,11 +40,15 @@ from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlmodel import SQLModel
+from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession as SQLModelSession
 
 from src.api.v1.endpoints import compliance as compliance_endpoints
-from tests.conftest import ENG776_IN_CORE, requires_eng776_core
+from tests.conftest import (
+    ENG776_IN_CORE,
+    INSPECTION_DRIVER_SUGGESTIONS_IN_CORE,
+    requires_eng776_core,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -2346,25 +2350,41 @@ class TestAutoLinksSurviveTheRequest:
 
     @staticmethod
     async def _seed(engine) -> tuple[int, int, int]:
-        """A carrier whose one driver was employed on the inspection date, so
-        the employment tier links the inspection to them."""
+        """A carrier whose truck matches the inspection's VIN, so the VIN tier
+        links it, and whose one driver was employed on the inspection date, so
+        the linker suggests them (a core that predates suggestions links them)."""
         async with SQLModelSession(engine, expire_on_commit=False) as db:
             carrier = await _make_client_with_dot(db)
-            driver = await _make_driver(
+            await _make_driver(
                 db, carrier.id, date_of_hire=datetime(2020, 1, 1, tzinfo=UTC)
             )
-            insp = await _make_inspection(db, carrier.id)
+            truck = await _make_vehicle(db, carrier.id, vin="1FUJGLDR5CLBP8834")
+            insp = await _make_inspection(db, carrier.id, vin="1FUJGLDR5CLBP8834")
             await db.commit()
-            return carrier.id, driver.id, insp.id
+            return carrier.id, truck.id, insp.id
 
     @staticmethod
-    async def _driver_id(engine, inspection_id: int) -> int | None:
+    async def _saved(engine, inspection_id: int) -> tuple[int | None, int]:
+        """The inspection's vehicle, and how many driver links or suggestions
+        were committed for it."""
         async with SQLModelSession(engine) as db:
-            return (await db.get(FmcsaInspection, inspection_id)).driver_id
+            insp = await db.get(FmcsaInspection, inspection_id)
+            if not INSPECTION_DRIVER_SUGGESTIONS_IN_CORE:
+                return insp.vehicle_id, int(insp.driver_id is not None)
+            from fleetmule_core.models.fmcsa import FmcsaInspectionDriverSuggestion
+
+            rows = (
+                await db.exec(
+                    select(FmcsaInspectionDriverSuggestion).where(
+                        FmcsaInspectionDriverSuggestion.inspection_id == inspection_id
+                    )
+                )
+            ).all()
+            return insp.vehicle_id, len(rows)
 
     @pytest.mark.asyncio
     async def test_relink_commits_the_link(self, engine):
-        client_id, driver_id, insp_id = await self._seed(engine)
+        client_id, truck_id, insp_id = await self._seed(engine)
 
         async with SQLModelSession(engine, expire_on_commit=False) as db:
             carrier = await db.get(Client, client_id)
@@ -2372,14 +2392,14 @@ class TestAutoLinksSurviveTheRequest:
                 inspection_id=insp_id, db=db, current_user=None, client=carrier
             )
 
-        assert result["driver_linked"] == 1
-        assert await self._driver_id(engine, insp_id) == driver_id
+        assert result["vehicle_linked"] == 1
+        assert await self._saved(engine, insp_id) == (truck_id, 1)
 
     @pytest.mark.asyncio
     async def test_sync_commits_the_links_without_a_carrierok_refresh(self, engine):
         """CarrierOk's refresh bookkeeping commits the session, which used to
         save the links by accident; with it off nothing else did."""
-        client_id, driver_id, insp_id = await self._seed(engine)
+        client_id, truck_id, insp_id = await self._seed(engine)
 
         async def sync_all(client_id, usdot_number, db, link_fn=None):
             # sync_all's own last step, minus the FMCSA fetches before it.
@@ -2409,7 +2429,7 @@ class TestAutoLinksSurviveTheRequest:
                     db=db, current_user=None, client=carrier, refresh=True
                 )
 
-        assert await self._driver_id(engine, insp_id) == driver_id
+        assert await self._saved(engine, insp_id) == (truck_id, 1)
 
 
 # ---------------------------------------------------------------------------
