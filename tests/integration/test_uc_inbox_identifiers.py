@@ -395,7 +395,9 @@ class TestInboundPicksTheOriginalHolder:
             "src.services.unifiedchat_service.inbox_channels.get_phone_credentials",
             side_effect=lambda inbox: {"twilio_auth_token": tokens[inbox.id]},
         ):
-            token = await resolve_inbox_auth_token(db, {"To": "+15559870001"})
+            token = await resolve_inbox_auth_token(
+                db, {"To": "+15559870001"}, number_field="To"
+            )
         assert token == "token-a"
 
     async def test_telegram_chat_goes_to_the_original_holder(

@@ -25,6 +25,7 @@ from src.schemas.uc_inbox import (
     InboxChannelsUpdate,
     InboxRead,
     InboxReadWithChannels,
+    RingCentralConnectionRead,
 )
 from src.services.unifiedchat_service import email_oauth
 from src.services.unifiedchat_service.calls.initialize import provision_voice_for_inbox
@@ -46,6 +47,9 @@ from src.services.unifiedchat_service.inbox_identifiers import (
     identifiers_of,
 )
 from src.services.unifiedchat_service.providers import resolve_oauth_account_email
+from src.services.unifiedchat_service.ringcentral_calls.connection_status import (
+    check_ringcentral_connection,
+)
 from src.services.unifiedchat_service.ringcentral_calls.subscription import (
     provision_ringcentral_subscription,
 )
@@ -793,8 +797,14 @@ async def start_email_oauth(
             provider_key=body.provider, state=state
         )
     except email_oauth.EmailOAuthError as exc:
+        logger.warning(
+            "email_oauth_authorize_unavailable",
+            provider=body.provider,
+            reason=str(exc),
+        )
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="This mail provider is not available on this environment",
         ) from exc
 
     logger.info(
@@ -839,6 +849,26 @@ async def disconnect_email_oauth(
         telegram=view.get(CHANNEL_TELEGRAM),
         phone=view.get(CHANNEL_PHONE),
     )
+
+
+@router.get(
+    "/{inbox_id}/channels/phone/ringcentral/status",
+    response_model=RingCentralConnectionRead,
+)
+async def get_ringcentral_connection_status(
+    inbox_id: int,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """Ask RingCentral whether this inbox's saved connection is live.
+
+    Saving the phone channel never fails on a RingCentral problem (see
+    :func:`_provision_if_applicable`), so this is how the settings modal finds
+    out whether the credentials are accepted and the webhook is registered.
+    Each call signs in to RingCentral, so it is fetched on demand, not polled.
+    """
+    inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
+    return await check_ringcentral_connection(inbox)
 
 
 def _merge_channel_defaults(inbox: UcInbox, incoming: dict[str, Any] | None) -> None:

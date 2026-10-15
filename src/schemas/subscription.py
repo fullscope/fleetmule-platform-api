@@ -31,6 +31,10 @@ class SubscriptionTierRead(BaseModel):
 class SubscriptionTierInput(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    # The tier this entry edits. Send it back for every tier read from the
+    # catalog: it is what lets a rename or a reorder keep the same row, and so
+    # keep the subscribers who are on it. Omit it for a new tier.
+    id: int | None = Field(default=None, ge=1)
     name: str = Field(min_length=1, max_length=80)
     max_trucks: int | None = Field(default=None, ge=0)
     price_cents: int = Field(ge=0)
