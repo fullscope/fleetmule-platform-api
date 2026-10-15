@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import distinct, func
 from sqlmodel import select
 
+from src.api.agent_action import agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import not_service_account, require_carrier_permission
 from src.schemas.usage import (
@@ -120,7 +121,12 @@ def _parse_month(month_str: str | None) -> date:
 
 
 @router.get(
-    "/summary", response_model=UsageSummaryResponse, operation_id="get_usage_summary"
+    "/summary",
+    response_model=UsageSummaryResponse,
+    operation_id="get_usage_summary",
+    openapi_extra=agent_brief(
+        "Carrier-wide usage for one billing month: Molly and Document AI credits vs limits, inbox email/SMS/call usage, seats, storage, record counts. Not per person.",
+    ),
 )
 async def get_usage_summary(
     db: AsyncSessionDep,
@@ -391,7 +397,17 @@ async def get_usage_summary(
     )
 
 
-@router.get("/daily", response_model=DailyUsageResponse, operation_id="get_usage_daily")
+@router.get(
+    "/daily",
+    response_model=DailyUsageResponse,
+    operation_id="get_usage_daily",
+    openapi_extra=agent_brief(
+        "Carrier-wide day-by-day credits and counts for one usage category in a month. For who used it, get_usage_members; for all categories, get_usage_summary.",
+        params={
+            "category": "Usage category: molly_agent (default), document_ai or bulk_intake.",
+        },
+    ),
+)
 async def get_usage_daily(
     db: AsyncSessionDep,
     client: ClientDep,
@@ -449,7 +465,15 @@ async def get_usage_daily(
 
 
 @router.get(
-    "/members", response_model=MemberUsageResponse, operation_id="get_usage_members"
+    "/members",
+    response_model=MemberUsageResponse,
+    operation_id="get_usage_members",
+    openapi_extra=agent_brief(
+        "Carrier-wide usage per team member for one category in a month (credits, count, last used, by source). Totals per day: get_usage_daily.",
+        params={
+            "category": "Usage category: molly_agent (default), document_ai or bulk_intake.",
+        },
+    ),
 )
 async def get_usage_members(
     db: AsyncSessionDep,
@@ -589,7 +613,12 @@ def _build_metric(current: int, previous: int) -> MetricMoM:
 
 
 @router.get(
-    "/counts-mom", response_model=CountsMoMResponse, operation_id="get_counts_mom"
+    "/counts-mom",
+    response_model=CountsMoMResponse,
+    operation_id="get_counts_mom",
+    openapi_extra=agent_brief(
+        "Active driver and active tractor counts now vs the end of last month, with change and percent. Last month is an estimate. Not AI usage.",
+    ),
 )
 async def get_counts_mom(
     db: AsyncSessionDep,

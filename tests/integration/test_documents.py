@@ -1879,6 +1879,7 @@ class TestRequiredDocumentTypesEndpoint:
 # background rescan for the owning carrier.
 
 
+@pytest.mark.usefixtures("broker_dispatch_inline")
 class TestDocumentComplianceRescanDispatch:
     """Document create/upload/update/delete dispatch a compliance rescan."""
 
@@ -2334,6 +2335,64 @@ class TestHtmlDocumentUpload:
         assert (
             mock_s3.get_presigned_download_url.call_args.kwargs["disposition"]
             == "inline"
+        )
+
+    @pytest.mark.asyncio
+    async def test_non_ascii_filename_is_ascii_safe(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A linked e-sign PDF named after an em-dash template downloads (ENG-1170)."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200014"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Pdf",
+            last_name="Download",
+            status=DriverStatus.active,
+        )
+        await driver.save(db)
+
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type="CDL",
+            status=DocumentStatus.pending_review,
+        )
+        await doc.save(db)
+        file_record = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key=f"clients/{c.id}/driver/{driver.id}/CDL/cdl.pdf",
+            filename="FM_Contract_\u2014_Owner-Operator_[Solo]_signed.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+        )
+        await file_record.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = True
+        mock_s3.get_presigned_download_url.return_value = "https://s3.test/signed"
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/files/"
+                f"{file_record.id}/download?disposition=inline",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert (
+            mock_s3.get_presigned_download_url.call_args.kwargs["filename"]
+            == "FM_Contract_-_Owner-Operator_[Solo]_signed.pdf"
         )
 
     @pytest.mark.asyncio
@@ -3100,3 +3159,60 @@ class TestDocumentCountsDoesNotWidenFleetVisibility:
 
         assert resp.status_code == 200
         assert resp.json()["items"][0]["entity_name"] == "TRK-SECRET"
+
+    @pytest.mark.asyncio
+    async def test_a_type_the_carrier_uses_but_this_record_lacks_lists_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Filed on another unit, so known to the carrier: "none on file", not
+        "not a known document type" (SR-16 set out to remove that confusion)."""
+        from fleetmule_core.constants import required_documents
+
+        if not hasattr(required_documents, "stored_types_for_request"):
+            pytest.skip("fleetmule-core pin predates SR-16")
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7100010"
+        )
+        with_doc = Vehicle(client_id=c.id, unit_number="0080", type="tractor")
+        without = Vehicle(client_id=c.id, unit_number="0081", type="tractor")
+        await with_doc.save(db)
+        await without.save(db)
+        filed = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.vehicle,
+            entity_id=with_doc.id,
+            document_type="Dealer Warranty Letter",
+            status=DocumentStatus.valid,
+        )
+        await filed.save(db)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        async def _list(vehicle_id: int, document_type: str):
+            return await client.get(
+                f"/api/v1/carriers/{c.id}/documents/",
+                headers=headers,
+                params={
+                    "entity_type": "vehicle",
+                    "entity_id": vehicle_id,
+                    "document_type": document_type,
+                },
+            )
+
+        empty = await _list(without.id, "Dealer Warranty Letter")
+        assert empty.status_code == 200, empty.text
+        assert empty.json()["items"] == []
+        assert empty.json()["total"] == 0
+
+        # The entity filter still applies where the copy exists.
+        found = await _list(with_doc.id, "dealer warranty letter")
+        assert found.status_code == 200
+        assert [i["id"] for i in found.json()["items"]] == [filed.id]
+
+        # A type nobody has, and no slot names, is still a 422.
+        unknown = await _list(without.id, "Totally Made Up Paper")
+        assert unknown.status_code == 422
+        assert "not a known document type" in unknown.json()["detail"]

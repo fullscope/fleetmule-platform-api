@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fleetmule_core.db.session import AsyncSessionPool
@@ -14,11 +14,17 @@ from fleetmule_core.services.docs.system_templates import sync_system_templates
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.agents_setup import configure_agents, is_agents_configured
 from src.api.agent_action import AGENT_ACTIONS_IN_CORE
+from src.api.errors import (
+    bounded_path_ids,
+    database_error_handler,
+    unhandled_exception_handler,
+)
 from src.api.v1.api import api_router
 from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
@@ -28,6 +34,7 @@ from src.middleware.audit_middleware import AuditMiddleware
 from src.middleware.security_headers import SecurityHeadersMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
+from src.telemetry import API_SERVICE, flush_telemetry, init_telemetry
 
 # Re-exported for backward compatibility — `is_agents_configured` used to live
 # on this module.  New code should import directly from `src.agents_setup`.
@@ -152,21 +159,22 @@ async def lifespan(app: FastAPI):
     # definition time), which is why the sentinel pattern works here.
     async with _mcp_http_app.lifespan(app):
         logger.info("application_startup")
+        # Telemetry first and independent of chat config: configure_agents()
+        # bails out in three cases and used to be the only Logfire entry point.
+        init_telemetry(API_SERVICE)
         agents_ok = configure_agents()
 
         # Probe providers to seed the health tracker so build_model() ranks
         # unhealthy providers last in fallback chains (same pattern as tgbot).
         if agents_ok:
             try:
-                from fleetmule_agents.core.config import (  # noqa: PLC0415
-                    _current_config,
-                )
+                from fleetmule_agents import current_config  # noqa: PLC0415
                 from fleetmule_agents.core.model_factory import (  # noqa: PLC0415
                     ModelFactoryError,
                     probe_providers,
                 )
 
-                probe_results = await probe_providers(_current_config())
+                probe_results = await probe_providers(current_config())
                 logger.info("provider_probe_startup", results=probe_results)
             except ModelFactoryError as exc:
                 # All providers broken — chat feature will degrade but
@@ -281,15 +289,18 @@ async def lifespan(app: FastAPI):
         elif hasattr(app.state, "medstop_redis"):
             await app.state.medstop_redis.aclose()
 
-        from fleetmule_core.services.chat.chat_service import (  # noqa: PLC0415
-            reset_web_orchestrator,
-        )
+        from src.services.chat.molly import reset_molly  # noqa: PLC0415
 
-        reset_web_orchestrator()
+        reset_molly()
+
+        flush_telemetry()
 
 
 app = FastAPI(
     version=_APP_VERSION,
+    # 422 for an integer path id no row can have, before any route dependency
+    # runs (see ``src/api/errors.py``).
+    dependencies=[Depends(bounded_path_ids)],
     docs_url="/docs" if settings.ENABLE_DOCS else None,
     redoc_url="/redoc" if settings.ENABLE_DOCS else None,
     openapi_url="/openapi.json" if settings.ENABLE_DOCS else None,
@@ -310,6 +321,10 @@ app = FastAPI(
 # (audit issue #6 — brute-force protection on login / OAuth routes).
 app.state.limiter = auth_limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+# A value Postgres refuses answers 400, and an unhandled exception is logged
+# where Logfire sees it; neither response carries exception text (ENG-1045).
+app.add_exception_handler(DBAPIError, database_error_handler)
+app.add_exception_handler(Exception, unhandled_exception_handler)
 
 # The agent policy gate, added before every other middleware so it runs
 # innermost: after request ids, access logging and the RBAC cache are in place,
@@ -319,6 +334,14 @@ if AGENT_ACTIONS_IN_CORE:
     from src.middleware.agent_policy import AgentPolicyMiddleware  # noqa: E402
 
     app.add_middleware(AgentPolicyMiddleware)
+
+# Fields a route says an agent may not send (``server_owned=`` on its
+# ``agent_action``). Added after the policy gate so it wraps it: a write that
+# names a field it may not is refused with a 422 before it can be proposed for
+# approval. Not behind AGENT_ACTIONS_IN_CORE — it needs nothing from core.
+from src.middleware.agent_input import AgentInputMiddleware  # noqa: E402
+
+app.add_middleware(AgentInputMiddleware)
 
 app.add_middleware(
     SessionMiddleware,
@@ -432,12 +455,16 @@ from src.mcp.bot_auth_middleware import (  # noqa: E402
     BotTokenVerifier,
 )
 
-_mcp_auth = None
-if settings.MCP_BASE_URL:
-    from fastmcp.server.auth.auth import MultiAuth  # noqa: E402
-    from fastmcp.server.auth.providers.google import GoogleProvider  # noqa: E402
-    from key_value.aio.stores.redis import RedisStore  # noqa: E402
-    from redis.asyncio import Redis as AsyncRedis  # noqa: E402
+
+def _build_mcp_auth(settings):
+    """Build the MCP auth provider, or ``None`` when OAuth is not configured."""
+    if not settings.MCP_BASE_URL:
+        return None
+
+    from fastmcp.server.auth.auth import MultiAuth
+    from fastmcp.server.auth.providers.google import GoogleProvider
+    from key_value.aio.stores.redis import RedisStore
+    from redis.asyncio import Redis as AsyncRedis
 
     # Use Redis-backed client storage so OAuth client registrations are shared
     # across all ECS task instances.  Without this, registration lands on Task A
@@ -493,7 +520,7 @@ if settings.MCP_BASE_URL:
         require_authorization_consent=True,
         client_storage=_mcp_client_storage,
     )
-    _mcp_auth = MultiAuth(
+    return MultiAuth(
         server=_google_provider,
         verifiers=[
             BotTokenVerifier(
@@ -502,6 +529,9 @@ if settings.MCP_BASE_URL:
             )
         ],
     )
+
+
+_mcp_auth = _build_mcp_auth(settings)
 
 from src.mcp import file_bridge  # noqa: E402
 

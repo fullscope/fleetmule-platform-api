@@ -25,6 +25,7 @@ from fleetmule_core.constants.required_documents import (
 )
 from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
+from fleetmule_core.exceptions import Conflict as DomainConflict
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -50,6 +51,8 @@ from fleetmule_core.models.driver import (
     ClearinghouseSubmissionStatus,
     Driver,
     DriverStatus,
+    DriverType,
+    DrivingMode,
 )
 from fleetmule_core.models.driver_application import (
     Accident,
@@ -76,11 +79,12 @@ from fleetmule_core.services import (
     hiring_service,
 )
 from pydantic import ValidationError
+from sqlalchemy import and_, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 from starlette.responses import JSONResponse, StreamingResponse
 
-from src.api.agent_action import NO_SIDE_EFFECT, agent_action
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     CandidateDep,
@@ -88,6 +92,12 @@ from src.api.deps import (
     CurrentUser,
     SettingsDep,
     get_uc_dispatcher,
+)
+from src.api.v1.agent_person_fields import (
+    PROTECTED_APPLICATION_FIELDS,
+    application_server_owned,
+    person_params,
+    person_server_owned,
 )
 from src.api.v1.pagination import (
     FleetPage,
@@ -205,10 +215,12 @@ from src.schemas.driver_application import (
     ViolationCreate,
 )
 from src.services import attribution_read, duplicate_read
+from src.services.application_progress import persist_progress as _persist_progress
 from src.services.archive_fields import fill_archive_fields, fill_archive_fields_on
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
+from src.utils.person_name import user_display_name
 from src.utils.recruiter import resolve_recruiter_assignment
 
 # Pin-window guard (see api.py's _SCREENING_ACCOUNTS_IN_CORE): the StarPoint
@@ -299,6 +311,11 @@ internal_router = APIRouter()
 # result: a model has no way to pass one on, and the tag is what would offer
 # it as something to call. The web app downloads them exactly as before.
 export_router = APIRouter()
+# ``create_medstop_test_request``: the legacy spelling of
+# ``order_medstop_drug_test``, kept for the web app and mounted with no
+# ``agent:*`` tag. Tagged, it was a second PAID order tool for one action and
+# a model choosing between the two could pick the old one (CA-01).
+legacy_router = APIRouter()
 logger = structlog.get_logger(__name__)
 
 
@@ -324,6 +341,20 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     if "not configured" in msg:
         raise HTTPException(status_code=503, detail=msg) from exc
     raise HTTPException(status_code=400, detail=msg) from exc
+
+
+def _invalid_sms_number(candidate: Driver, exc: Exception) -> HTTPException:
+    """The 422 for a text the provider refused to send to this number."""
+    phone = candidate.phone or "unknown"
+    error = HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=(
+            f"SMS could not be sent — the phone number {phone} appears to be "
+            "invalid. Please update the candidate's phone number."
+        ),
+    )
+    error.__cause__ = exc
+    return error
 
 
 # What a carrier is told to do about a ``geo_blocked`` failure. Core's own
@@ -632,21 +663,6 @@ async def _get_active_datatruck_integration(
     return result.one_or_none()
 
 
-async def _persist_progress(candidate, app, db: AsyncSession) -> None:
-    """Recalculate application progress and persist it on the candidate.
-
-    While the driver is still filling in their application on the driver
-    portal, the portal's number is how close they are to applying, and an
-    edit made here must not knock it back to what the carrier's own copy
-    holds — so the higher of the two stands until the portal reports again.
-    """
-    progress, _, _ = app.get_progress()
-    if candidate.portal_progress:
-        progress = max(progress, candidate.portal_progress.get("progress") or 0)
-    candidate.application_progress = progress
-    await candidate.save(db)
-
-
 class ConsentType(StrEnum):
     fcra = "fcra"
     psp = "psp"
@@ -735,7 +751,21 @@ CandidateSortParams = sort_params_for(_CANDIDATE_SORT_COLUMNS)
 
 
 @router.get(
-    "/", response_model=FleetPage[CandidateListItem], operation_id="list_candidates"
+    "/",
+    response_model=FleetPage[CandidateListItem],
+    operation_id="list_candidates",
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    openapi_extra=agent_brief(
+        "Lists hiring candidates (lead to onboarding), newest first, paged. Hired drivers: list_drivers. Who is stuck and why: list_candidate_readiness.",
+        params={
+            "archived_only": "True lists only archived candidates (every stage) instead of the live pipeline.",
+            "driver_type": "Only candidates of this type: company, owner_operator, lease or lease_to_own.",
+            "driving_mode": "Only solo or only team candidates. A candidate with neither recorded is left out of both.",
+            "recruiter_user_id": "Only candidates assigned to this recruiter (a user id; the user must be a member of the carrier).",
+            "size": "Rows per page, 1-100 (default 50). Ask for the next page with page.",
+            "stage": "Only one pipeline stage: lead, screening, background_check, offer or onboarding. Ignored with archived_only.",
+        },
+    ),
 )
 async def list_candidates(
     db: AsyncSessionDep,
@@ -749,12 +779,16 @@ async def list_candidates(
     ),
     archived_only: bool = False,
     recruiter_user_id: int | None = None,
+    driver_type: DriverType | None = None,
+    driving_mode: DrivingMode | None = None,
 ) -> Any:
     """List candidates for a client with pagination and sorting.
 
     By default only non-archived candidates in hiring statuses are returned.
     Pass ``archived_only=true`` to return only archived candidates (all stages).
     Pass ``recruiter_user_id`` to filter to candidates assigned to that recruiter.
+    ``driving_mode`` matches only candidates with solo or team on file; one
+    with none recorded is left out of either.
     """
     stmt = await hiring_service.list_for_client(
         db,
@@ -763,6 +797,8 @@ async def list_candidates(
         search=search,
         archived_only=archived_only,
         recruiter_user_id=recruiter_user_id,
+        driver_type=driver_type,
+        driving_mode=driving_mode,
         **dates.service_kwargs(),
     )
     stmt = apply_sorting(
@@ -787,7 +823,12 @@ async def list_candidates(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_candidate",
-    openapi_extra=agent_action("create_candidate"),
+    openapi_extra=agent_action(
+        "create_candidate",
+        brief="Creates a hiring candidate (stage lead). Check for a duplicate first. Sends nothing; follow with send_application. Hired drivers: create_driver.",
+        params=person_params(creating=True),
+        server_owned=person_server_owned(creating=True, record="candidate"),
+    ),
 )
 # ``hiring_service.create_candidate`` takes the application-backed keys out of
 # the payload before building the ``Driver`` row — see
@@ -943,6 +984,9 @@ def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     response_model=ApplicationLinkRead,
     dependencies=[Depends(require_carrier_permission("applications.manage_link"))],
     operation_id="get_application_link",
+    openapi_extra=agent_brief(
+        "Returns the carrier's shared apply link (url, on/off, token, tracking sources). Creates the token on first use. Sends nothing; send_application emails it.",
+    ),
 )
 async def get_application_link(
     db: AsyncSessionDep,
@@ -965,7 +1009,15 @@ async def get_application_link(
     response_model=ApplicationLinkRead,
     dependencies=[Depends(require_carrier_permission("applications.manage_link"))],
     operation_id="update_application_link",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Turns the carrier's shared apply link on or off, replaces its tracking sources, or regenerates it (old URL dies). Sends nothing. Confirm before regenerating.",
+        params={
+            "enabled": "True turns the shared apply link on; false turns it off, so candidates opening it see a closed page. Omit to leave as is.",
+            "regenerate": "True issues a new link and permanently kills the old URL, including every flyer, text or email already sent. Confirm first; no undo.",
+            "custom_sources": "REPLACES the saved list of tracking source names (utm_source values such as 'facebook', up to 20). Send the full list. Omit to leave as is.",
+        },
+    ),
 )
 async def update_application_link(
     db: AsyncSessionDep,
@@ -1020,6 +1072,9 @@ class ReadinessOwnerFilter(StrEnum):
     response_model=list[CandidateReadiness],
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="list_candidate_readiness",
+    openapi_extra=agent_brief(
+        "Scans the hiring pipeline for blocked candidates with owner and next action, by surname. Empty = none blocked. One person: get_candidate_readiness.",
+    ),
 )
 async def list_candidate_readiness(
     db: AsyncSessionDep,
@@ -1130,6 +1185,12 @@ async def list_candidate_readiness(
     response_model=CandidateReadiness,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="get_candidate_readiness",
+    openapi_extra=agent_brief(
+        "Explains why one candidate is stuck: reasons, each with an owner and next action. Works for any candidate. Whole carrier: list_candidate_readiness.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_candidate_readiness(
     db: AsyncSessionDep,
@@ -1154,6 +1215,12 @@ async def get_candidate_readiness(
     response_model=list[PossibleDuplicateRead],
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="list_candidate_possible_duplicates",
+    openapi_extra=agent_brief(
+        "Other live records here that look like the same person as this candidate. Usually empty. Read-only; merges nothing. Drivers: list_driver_possible_duplicates.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def list_candidate_possible_duplicates(
     db: AsyncSessionDep,
@@ -1171,7 +1238,16 @@ async def list_candidate_possible_duplicates(
 
 
 @router.get(
-    "/{candidate_id}", response_model=CandidateDetailRead, operation_id="get_candidate"
+    "/{candidate_id}",
+    response_model=CandidateDetailRead,
+    operation_id="get_candidate",
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    openapi_extra=agent_brief(
+        "Returns one candidate's profile: stage, hiring-step statuses, activity log, insurance notices, carrier-question answers. Form answers: get_candidate_application",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_candidate(
     db: AsyncSessionDep,
@@ -1199,7 +1275,15 @@ async def get_candidate(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_candidate",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Edits a candidate's profile (name, contact, CDL, address, recruiter). Sends nothing. Hiring steps, archive and termination have their own tools.",
+        params=person_params(
+            creating=False,
+            candidate_id="Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        ),
+        server_owned=person_server_owned(creating=False, record="candidate"),
+    ),
 )
 async def update_candidate(
     db: AsyncSessionDep,
@@ -1262,7 +1346,13 @@ async def update_candidate(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="archive_candidate",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Archives a candidate (hidden from hiring lists, history kept); restore_candidate undoes it. Not for a hired driver (archive_driver) or a rejection.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates."
+        },
+    ),
 )
 async def archive_candidate(
     db: AsyncSessionDep,
@@ -1298,7 +1388,13 @@ async def archive_candidate(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="restore_candidate",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Restores an archived candidate to the hiring stage it was archived from. Not for archived drivers (restore_driver) or vehicles (restore_vehicle).",
+        params={
+            "candidate_id": "Id of the ARCHIVED candidate; find it with list_candidates (archived_only=true)."
+        },
+    ),
 )
 async def restore_candidate(
     db: AsyncSessionDep,
@@ -1325,7 +1421,14 @@ async def restore_candidate(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="transfer_candidate",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Copies a candidate, application and documents to another carrier as a new lead and archives the original here. Sends nothing. Confirm first.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "target_carrier_id": "Id of the carrier to copy the candidate into; find it with list_carriers. The user needs hiring access to that carrier.",
+        },
+    ),
 )
 async def transfer_candidate(
     db: AsyncSessionDep,
@@ -1392,7 +1495,16 @@ async def transfer_candidate(
     response_model=AdvanceResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="advance_stage",
-    openapi_extra=agent_action("advance_stage"),
+    openapi_extra=agent_action(
+        "advance_stage",
+        brief="Moves a candidate to a pipeline stage, no step checks; active = hired (documents move to the driver). Notifies staff, not the candidate. Not terminate/archive",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "stage": "Target stage: lead, screening, background_check, offer, onboarding, active (hired) or inactive. Terminated and archived have their own tools.",
+            "notes": "Optional reason saved on the stage-change entry in the activity log.",
+            "create_in_datatruck": "True also creates the driver in Datatruck when stage is active and the carrier has Datatruck connected (needs the carrier's MC number). Default false.",
+        },
+    ),
 )
 async def advance_stage(
     db: AsyncSessionDep,
@@ -1485,7 +1597,17 @@ async def advance_stage(
     response_model=SendApplicationResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_application",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="Emails the candidate the carrier's application link (needs an email on file); they fill it in. Not consents (send_consents). withdraw_application cancels it.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "Optional. {send_email: bool} - email the link (default true). Omit to send the email.",
+        },
+        server_owned={
+            "send_sms": "Texting needs the candidate's recorded SMS consent, which an agent cannot confirm. Email the link, or ask a person to send the text."
+        },
+    ),
 )
 async def send_application(
     db: AsyncSessionDep,
@@ -1538,8 +1660,13 @@ async def send_application(
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
+    except SmsInvalidNumberError as exc:
+        # Core sends the text itself and raises this before it writes
+        # anything, so a refused number is not counted as a send.
+        raise _invalid_sms_number(candidate, exc) from exc
 
-    # Send SMS inline so delivery errors surface as actionable 4xx responses
+    # A core that predates that reports "sms_pending" and leaves the text to
+    # this layer; without this it would be counted and never sent.
     if send_sms and "sms_pending" in result.get("channels", []):
         application_link = apply_url
         sms_service = get_sms_service()
@@ -1555,14 +1682,7 @@ async def send_application(
                     },
                 )
             except SmsInvalidNumberError as exc:
-                phone = candidate.phone or "unknown"
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"SMS could not be sent — the phone number {phone} appears to be "
-                        "invalid. Please update the candidate's phone number."
-                    ),
-                ) from exc
+                raise _invalid_sms_number(candidate, exc) from exc
 
     warnings = result.get("warnings", [])
     return SendApplicationResponse(candidate=candidate, warnings=warnings)
@@ -1573,7 +1693,17 @@ async def send_application(
     response_model=SendConsentsResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_consents",
-    openapi_extra=agent_action("send_agreement"),
+    openapi_extra=agent_action(
+        "send_agreement",
+        brief="Emails the candidate the consent forms to sign (needs an email on file); they sign, you cannot. Not the application. withdraw_consents cancels it.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "Optional. {send_email: bool} - email the link (default true). Omit to send the email.",
+        },
+        server_owned={
+            "send_sms": "Texting needs the candidate's recorded SMS consent, which an agent cannot confirm. Email the link, or ask a person to send the text."
+        },
+    ),
 )
 async def send_consents(
     db: AsyncSessionDep,
@@ -1599,8 +1729,10 @@ async def send_consents(
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
+    except SmsInvalidNumberError as exc:
+        raise _invalid_sms_number(candidate, exc) from exc
 
-    # Send SMS inline so delivery errors surface as actionable 4xx responses
+    # For a core that still reports "sms_pending" (see send-application).
     if send_sms and "sms_pending" in result.get("channels", []):
         consent_url = result.get("consent_url", "")
         sms_service = get_sms_service()
@@ -1616,14 +1748,7 @@ async def send_consents(
                     },
                 )
             except SmsInvalidNumberError as exc:
-                phone = candidate.phone or "unknown"
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"SMS could not be sent — the phone number {phone} appears to be "
-                        "invalid. Please update the candidate's phone number."
-                    ),
-                ) from exc
+                raise _invalid_sms_number(candidate, exc) from exc
 
     warnings = result.get("warnings", [])
     return SendConsentsResponse(candidate=candidate, warnings=warnings)
@@ -1634,7 +1759,14 @@ async def send_consents(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="withdraw_application",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Cancels the candidate's application link and marks it withdrawn. Refused once submitted. Does not notify the candidate. Consents: withdraw_consents.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "Optional. {reason: text up to 500 chars}, saved in the activity log. Omit for no reason.",
+        },
+    ),
 )
 async def withdraw_application(
     db: AsyncSessionDep,
@@ -1665,7 +1797,14 @@ async def withdraw_application(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="withdraw_consents",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Cancels the candidate's consent-forms link and marks it withdrawn. Refused once consents are submitted. Does not notify them. Application: withdraw_application.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "Optional. {reason: text up to 500 chars}, saved in the activity log. Omit for no reason.",
+        },
+    ),
 )
 async def withdraw_consents(
     db: AsyncSessionDep,
@@ -1696,7 +1835,14 @@ async def withdraw_consents(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="reject_application",
-    openapi_extra=agent_action("advance_stage"),
+    openapi_extra=agent_action(
+        "advance_stage",
+        brief="Marks a SUBMITTED application rejected, with an optional reason. Does not change the stage, archive or notify the candidate. Refused if not submitted.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "Optional. {reason: text up to 500 chars} for the rejection, saved on the candidate. Omit for no reason.",
+        },
+    ),
 )
 async def reject_application(
     db: AsyncSessionDep,
@@ -1727,6 +1873,12 @@ async def reject_application(
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="get_candidate_application",
+    openapi_extra=agent_brief(
+        "Returns the candidate's full application: personal data, job, address, violation and accident history, SSN last four only. Edit: update_candidate_application.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_candidate_application(
     db: AsyncSessionDep,
@@ -1774,6 +1926,12 @@ async def _standalone_pev_employer_names(
     response_model=PspPevComparisonStatusRead,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="get_psp_pev_comparison",
+    openapi_extra=agent_brief(
+        "Compares carriers in the candidate's PSP report (last 3 years) with employment history and PEV requests to spot unverified employers. Fix: add_psp_pev_employer.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_psp_pev_comparison(
     db: AsyncSessionDep,
@@ -1806,7 +1964,15 @@ async def get_psp_pev_comparison(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="add_psp_pev_employer",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Adds a carrier found in the PSP report to the application's employment history and creates its PEV request. Emails nobody (send_pev_request does).",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "dot": "USDOT number of the employer carrier as shown by get_psp_pev_comparison (digits).",
+            "carrier_name": "Name of the employer carrier as shown by get_psp_pev_comparison.",
+        },
+    ),
 )
 async def add_psp_pev_employer(
     db: AsyncSessionDep,
@@ -1860,7 +2026,7 @@ async def add_psp_pev_employer(
         type="application_entry_added",
         description=(
             f"PSP employer {ref.carrier_name} (DOT {ref.dot}) added to "
-            f"employment by {current_user.first_name} {current_user.last_name}"
+            f"employment by {user_display_name(current_user)}"
         ),
         metadata_={
             "collection": "employment",
@@ -1879,6 +2045,11 @@ async def add_psp_pev_employer(
             entry, from_attributes=True
         ),
     )
+
+
+def _has_digits(value: object) -> bool:
+    """True when *value* is a string holding at least one digit."""
+    return isinstance(value, str) and any(ch.isdigit() for ch in value)
 
 
 def _ssn_last_four(raw: str | None) -> str | None:
@@ -1921,7 +2092,14 @@ def _build_application_response(app, candidate) -> dict:
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_candidate_application",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Edits the candidate's application answers as a manager (marks it manager-modified). Consents and signatures can't be set. Sends nothing.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates."
+        },
+        server_owned=application_server_owned(),
+    ),
 )
 async def update_candidate_application(
     db: AsyncSessionDep,
@@ -1932,27 +2110,14 @@ async def update_candidate_application(
     """Update driver application fields (manager edit)."""
     app = await candidate.get_application(db)
 
-    PROTECTED_FIELDS = {
-        "promotional_communications_consent",
-        "fcra_consent",
-        "psp_consent",
-        "drug_alcohol_consent",
-        "electronic_signature_consent",
-        "clearinghouse_consent",
-        "mvr_release_consent",
-        "license_compliance_consent",
-        "other_compensated_work_consent",
-        "investigation_release_consent",
-        "drug_alcohol_policy_receipt",
-        "sms_consent",
-        "signature_name",
-        "signature_data",
-        "submitted_at",
-        "submission_ip",
-    }
+    PROTECTED_FIELDS = PROTECTED_APPLICATION_FIELDS
 
     data = body.model_dump(exclude_unset=True)
     data = {k: v for k, v in data.items() if k not in PROTECTED_FIELDS}
+    # A blank, null, whitespace-only or digit-free SSN keeps the one on file
+    # (the setter would erase it). Dropped before the diff and apply loops.
+    if "ssn" in data and not _has_digits(data["ssn"]):
+        del data["ssn"]
 
     if not data:
         await db.refresh(app, ["driving_experience"])
@@ -1995,7 +2160,7 @@ async def update_candidate_application(
         activity = CandidateActivity(
             driver_id=candidate.id,
             type="application_edited",
-            description=f"Application edited by {current_user.first_name} {current_user.last_name} ({len(changes)} field(s) changed)",
+            description=f"Application edited by {user_display_name(current_user)} ({len(changes)} field(s) changed)",
             metadata_={"changes": changes},
             actor_id=str(current_user.id),
         )
@@ -2010,7 +2175,15 @@ async def update_candidate_application(
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="add_candidate_application_entry",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Adds one entry (job, address, violation, accident, gap, driving experience) to the application. A job WITH employer email also emails them a PEV request.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "collection": "Which list to add to: employment, address-history, violations, accidents, unemployment or driving-experience.",
+            "body": "The entry's fields as an object, by collection. employment: employer_name, start_date, end_date, employer_address, employer_city, employer_state, employer_zip, employer_country, employer_phone, employer_email (emails them a PEV request), employer_dot. address-history: street_address, city, state_province, zip_postal, country, from_date, to_date. violations: violation_date, violation_type, location, state_province, in_commercial_vehicle, penalty, fine_amount. accidents: accident_date, location, city, state_province, description, fatalities, injuries, hazmat_spill, preventable, vehicle_towed, in_commercial_vehicle, dot_recordable, ticketed. unemployment: from_date, to_date, reason. driving-experience: equipment_type, date_from, date_to, approx_miles. Dates are ISO (YYYY-MM-DD).",
+        },
+    ),
 )
 async def add_application_entry(
     db: AsyncSessionDep,
@@ -2044,7 +2217,7 @@ async def add_application_entry(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_entry_added",
-        description=f"{collection.value} entry added by {current_user.first_name} {current_user.last_name}",
+        description=f"{collection.value} entry added by {user_display_name(current_user)}",
         metadata_={"collection": collection.value, "entry_id": entry.id},
         actor_id=str(current_user.id),
     )
@@ -2095,7 +2268,16 @@ async def add_application_entry(
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_candidate_application_entry",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Edits one application history entry (job, address, violation...), changing only the fields sent. Sends nothing. Remove: delete_candidate_application_entry.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "collection": "Which list the entry is in: employment, address-history, violations, accidents, unemployment or driving-experience.",
+            "entry_id": "Id of the entry to change; read it from get_candidate_application (its id inside that list).",
+            "body": "Only the fields to change, same names as add_candidate_application_entry for that collection. Dates are ISO (YYYY-MM-DD). Fields left out keep their value.",
+        },
+    ),
 )
 async def update_application_entry(
     db: AsyncSessionDep,
@@ -2140,7 +2322,7 @@ async def update_application_entry(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_entry_updated",
-        description=f"{collection.value} entry updated by {current_user.first_name} {current_user.last_name}",
+        description=f"{collection.value} entry updated by {user_display_name(current_user)}",
         metadata_={"collection": collection.value, "entry_id": entry_id},
         actor_id=str(current_user.id),
     )
@@ -2171,7 +2353,15 @@ async def update_application_entry(
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="delete_candidate_application_entry",
-    openapi_extra=agent_action("delete_record"),
+    openapi_extra=agent_action(
+        "delete_record",
+        brief="PERMANENTLY deletes one entry (a job, address, violation, accident...) from the candidate's application. No undo.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "collection": "Which list the entry is in, e.g. employment, address-history, violations, accidents.",
+            "entry_id": "Id of the entry; get_candidate_application lists them.",
+        },
+    ),
 )
 async def delete_application_entry(
     db: AsyncSessionDep,
@@ -2245,7 +2435,7 @@ async def delete_application_entry(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_entry_deleted",
-        description=f"{collection.value} entry deleted by {current_user.first_name} {current_user.last_name}",
+        description=f"{collection.value} entry deleted by {user_display_name(current_user)}",
         metadata_={"collection": collection.value, "entry_id": entry_id},
         actor_id=str(current_user.id),
     )
@@ -2506,7 +2696,13 @@ async def export_candidate_consent_pdf(
     response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_mvr",
-    openapi_extra=agent_action("order_mvr"),
+    openapi_extra=agent_action(
+        "order_mvr",
+        brief="Orders a PAID MVR from the default provider. Ask first: name the cost and consent status; order only on a yes. Licence mismatch refused. Status: get_mvr_status.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates."
+        },
+    ),
 )
 async def run_mvr(
     db: AsyncSessionDep,
@@ -2589,7 +2785,13 @@ async def run_mvr(
     response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_tazworks_mvr",
-    openapi_extra=agent_action("order_mvr"),
+    openapi_extra=agent_action(
+        "order_mvr",
+        brief="Orders a PAID TazWorks MVR. Only when the user names it, else run_mvr. Ask first: name the cost and consent status; order only on a yes.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates."
+        },
+    ),
 )
 async def order_tazworks_mvr(
     db: AsyncSessionDep,
@@ -2620,7 +2822,13 @@ async def order_tazworks_mvr(
     response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_starpoint_mvr",
-    openapi_extra=agent_action("order_mvr"),
+    openapi_extra=agent_action(
+        "order_mvr",
+        brief="Orders a PAID StarPoint MVR. Only when the user names it, else run_mvr. Ask first: name the cost and consent status; order only on a yes.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates."
+        },
+    ),
 )
 async def order_starpoint_mvr(
     db: AsyncSessionDep,
@@ -2683,6 +2891,12 @@ async def order_starpoint_mvr(
     response_model=AccuSourceMvrPrefillResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_accusource_mvr_prefill",
+    openapi_extra=agent_brief(
+        "Returns AccuSource MVR order-form defaults for the candidate and what is missing. Read-only; needs AccuSource as MVR provider. Order: order_accusource_mvr.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_accusource_mvr_prefill(
     db: AsyncSessionDep,
@@ -2717,7 +2931,14 @@ async def get_accusource_mvr_prefill(
     response_model=AccuSourceMvrOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_accusource_mvr",
-    openapi_extra=agent_action("order_mvr"),
+    openapi_extra=agent_action(
+        "order_mvr",
+        brief="Orders a PAID AccuSource MVR. Only when the user names it, else run_mvr. Ask first: name the cost and consent status; order only on a yes.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "AccuSource order form values (identity, address, licence); all optional. get_accusource_mvr_prefill returns what the candidate record supplies; send those, adjusted as the user directs.",
+        },
+    ),
 )
 async def order_accusource_mvr(
     db: AsyncSessionDep,
@@ -2861,7 +3082,13 @@ async def _run_mvr_and_debit(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_background_check",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Orders a PAID Checkr check. Needs licence no./state and a SUBMITTED application. Ask first: name the cost and consent status; order only on a yes.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def run_background_check(
     db: AsyncSessionDep,
@@ -2907,7 +3134,7 @@ async def run_background_check(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="background_check_initiated",
-        description=f"Background check initiated by {current_user.first_name} {current_user.last_name}",
+        description=f"Background check initiated by {user_display_name(current_user)}",
         metadata_={"report_id": result.get("report_id"), "status": "pending"},
         actor_id=str(current_user.id),
     )
@@ -2920,7 +3147,14 @@ async def run_background_check(
     "/{candidate_id}/run-clearinghouse-check",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="query_clearinghouse_check",
-    openapi_extra=agent_action("run_clearinghouse"),
+    openapi_extra=agent_action(
+        "run_clearinghouse",
+        brief="PAID Clearinghouse query. Limited needs candidate consent (400 if missing). Ask first (cost, consent); yes to order. Poll: get_clearinghouse_check_status",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "Optional. {query_type: 'limited' (default; billed, needs the candidate's consent on file) or 'full'; employer_id: carrier id, default the candidate's own carrier}.",
+        },
+    ),
 )
 async def query_clearinghouse_check(
     db: AsyncSessionDep,
@@ -2929,6 +3163,10 @@ async def query_clearinghouse_check(
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Run an FMCSA Clearinghouse check for this candidate.
+
+    Answers 409 for a full query while an earlier full query is still open at
+    FMCSA (waiting on driver consent): a second one sends the driver a second
+    consent request. Cancel it with cancel_clearinghouse_check first.
 
     Runs as a background job on a dedicated queue. Returns 202 Accepted with
     a task ID that can be polled for status.
@@ -2955,7 +3193,7 @@ async def query_clearinghouse_check(
     if not (ch_cfg.email and ch_cfg.password and ch_cfg.totp_secret):
         raise HTTPException(
             status_code=503,
-            detail="Clearinghouse check is not configured on this server",
+            detail="Clearinghouse checks aren't available for this account yet. Contact Fleetmule support.",
         )
 
     query_type = body.query_type if body else ClearinghouseQueryType.limited
@@ -3002,14 +3240,18 @@ async def query_clearinghouse_check(
         )
 
     # Core sets DB status AND enqueues the Celery task in one call.
-    candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
-        db,
-        actor=current_user,
-        client_id=candidate.client_id,
-        candidate=candidate,
-        query_type=query_type,
-        employer_usdot=employer_usdot,
-    )
+    try:
+        candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type,
+            employer_usdot=employer_usdot,
+        )
+    except DomainConflict as exc:
+        # A full query is still open at FMCSA — nothing was written or queued.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if task_id is None:
         raise HTTPException(
@@ -3046,6 +3288,13 @@ async def query_clearinghouse_check(
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     response_model=ClearinghouseTaskStatusResponse,
     operation_id="get_clearinghouse_check_status",
+    openapi_extra=agent_brief(
+        "Polls a queued Clearinghouse query by task_id: pending, running, completed, failed (with error) or retrying. The stored result: get_clearinghouse_status.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "task_id": "Task id returned by query_clearinghouse_check or retry_clearinghouse_check.",
+        },
+    ),
 )
 async def get_clearinghouse_check_status(
     current_user: CurrentUser,
@@ -3085,7 +3334,14 @@ async def get_clearinghouse_check_status(
     "/{candidate_id}/clearinghouse-retry",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="retry_clearinghouse_check",
-    openapi_extra=agent_action("run_clearinghouse"),
+    openapi_extra=agent_action(
+        "run_clearinghouse",
+        brief="Re-queues an errored or stale PAID Clearinghouse query. Limited needs consent (400 if missing). Ask first; yes to order. Stop: cancel_clearinghouse_check",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "Optional. {query_type: 'limited' or 'full'}; omit to retry the type last used (default limited).",
+        },
+    ),
 )
 async def retry_clearinghouse_check(
     db: AsyncSessionDep,
@@ -3093,7 +3349,12 @@ async def retry_clearinghouse_check(
     candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
-    """Retry a failed or stale Clearinghouse check. Returns 202 Accepted."""
+    """Retry a failed or stuck Clearinghouse check. Returns 202 Accepted.
+
+    Answers 409 when the check is not retryable, including a full query still
+    open at FMCSA (waiting on driver consent, however long): cancel it with
+    cancel_clearinghouse_check first.
+    """
     # --- Pre-checks (mirror the primary dispatch endpoint's order) ---
 
     # 1. Missing driver fields check (cheapest, no external deps)
@@ -3120,7 +3381,7 @@ async def retry_clearinghouse_check(
     if not (ch_cfg.email and ch_cfg.password and ch_cfg.totp_secret):
         raise HTTPException(
             status_code=503,
-            detail="Clearinghouse check is not configured on this server",
+            detail="Clearinghouse checks aren't available for this account yet. Contact Fleetmule support.",
         )
 
     query_type_override = body.query_type if body and body.query_type else None
@@ -3151,9 +3412,10 @@ async def retry_clearinghouse_check(
             candidate=candidate,
             query_type=query_type_override,
         )
-    except DomainValidationError as exc:
+    except (DomainValidationError, DomainConflict) as exc:
         # Core raises ValidationError for non-retryable state (not missing
-        # fields -- those are now caught by the pre-check above with 400).
+        # fields -- those are now caught by the pre-check above with 400) and
+        # Conflict for a full query still open at FMCSA.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if task_id is None:
@@ -3184,7 +3446,14 @@ async def retry_clearinghouse_check(
     "/{candidate_id}/clearinghouse-cancel",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_clearinghouse_check",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Cancels an in-flight Clearinghouse query and resets it so it can be re-run; also cancels at FMCSA if already recorded. Confirm first. Refused if none in flight.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "Optional. {query_type: 'limited' or 'full'}: which query to cancel; omit to cancel the one in flight.",
+        },
+    ),
 )
 async def cancel_clearinghouse_check(
     db: AsyncSessionDep,
@@ -3192,7 +3461,10 @@ async def cancel_clearinghouse_check(
     candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
-    """Cancel an in-flight Clearinghouse check.
+    """Cancel an in-flight Clearinghouse check or a full query open at FMCSA.
+
+    "Open at FMCSA" includes a full query whose tracking stopped (status error,
+    result pending): it is still waiting on the driver there.
 
     Cancels the running background job (best-effort) and resets the
     cancelled query type so it can be re-run. When the query was already
@@ -3249,6 +3521,12 @@ async def cancel_clearinghouse_check(
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="get_mvr_status",
+    openapi_extra=agent_brief(
+        "Returns the stored MVR status, result, order and completion times and report link. Reads the saved record; refresh_mvr_status polls the provider.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_mvr_status(
     db: AsyncSessionDep,
@@ -3271,7 +3549,13 @@ async def get_mvr_status(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="refresh_mvr_status",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Polls the MVR provider for the latest status of the order and saves it. Orders nothing new; may cost nothing. Reading it: get_mvr_status.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates."
+        },
+    ),
 )
 async def refresh_mvr_status(
     db: AsyncSessionDep,
@@ -3514,6 +3798,12 @@ async def refresh_mvr_status(
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="get_background_check_status",
+    openapi_extra=agent_brief(
+        "Returns the stored Checkr background-check status, result, order time and dashboard link. Orders nothing: run_background_check orders.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_background_check_status(
     db: AsyncSessionDep,
@@ -3541,6 +3831,12 @@ async def get_background_check_status(
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="get_clearinghouse_status",
+    openapi_extra=agent_brief(
+        "Returns the stored Clearinghouse status, result and dates. A query still running: get_clearinghouse_check_status. New query: query_clearinghouse_check.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_clearinghouse_status(
     db: AsyncSessionDep,
@@ -3564,7 +3860,15 @@ async def get_clearinghouse_status(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cdl_review",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Records the CDL review verdict, verified or failed, with notes. Verified may auto-send the insurance notice and auto-advance the stage. AI route: ai_cdl_review.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "status": "verified or failed: the user's verdict on the candidate's CDL. Do not decide it yourself; ai_cdl_review is the AI route.",
+            "notes": "Why it was verified or failed; saved on the candidate.",
+        },
+    ),
 )
 async def cdl_review(
     db: AsyncSessionDep,
@@ -3595,7 +3899,14 @@ async def cdl_review(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="send_insurance_notification",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="EMAILS the carrier's insurance contacts a new-hire notice now; each call re-sends. Needs contacts set up. Reply: record_insurance_response.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "contact_ids": "Optional list of insurance-contact ids to notify; omit to notify all contacts on the carrier.",
+        },
+    ),
 )
 async def send_insurance_notification(
     db: AsyncSessionDep,
@@ -3633,7 +3944,15 @@ async def send_insurance_notification(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="record_insurance_response",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Records the insurer's answer for the candidate, confirmed or declined. Sends nothing. Notice first: send_insurance_notification.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "result": "confirmed or declined: what the insurance company answered.",
+            "notes": "What the insurer said or who answered; saved as the response.",
+        },
+    ),
 )
 async def record_insurance_response(
     db: AsyncSessionDep,
@@ -3670,7 +3989,13 @@ async def record_insurance_response(
     response_model=MedStopLoginTestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="test_medstop_login",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Checks the carrier's MedStop credentials by logging in. Changes nothing, orders nothing. Needs MedStop as the drug-test provider.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def test_medstop_login(
     db: AsyncSessionDep,
@@ -3770,7 +4095,13 @@ async def test_medstop_login(
     response_model=MedStopFindApplicantResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="find_medstop_applicant",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Searches MedStop by the candidate's last name, confirms by CDL, and returns their MedStop applicant id. Read-only. Not found: register_medstop_applicant.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def find_medstop_applicant(
     db: AsyncSessionDep,
@@ -3854,6 +4185,12 @@ async def find_medstop_applicant(
     response_model=MedStopRegistrationPrefillResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_medstop_registration_prefill",
+    openapi_extra=agent_brief(
+        "Returns MedStop new-applicant form defaults built from the candidate's record, plus missing required fields. Read-only; register_medstop_applicant submits it.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_medstop_registration_prefill(
     db: AsyncSessionDep,
@@ -3906,7 +4243,15 @@ async def get_medstop_registration_prefill(
     response_model=MedStopZipLookupResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="validate_medstop_zip",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Looks up city and state for a ZIP in MedStop, to validate an address before registering an applicant. Read-only despite POST.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "zip": "ZIP or postal code to look up, e.g. 75201.",
+            "country": "Two-letter country code, default US.",
+        },
+    ),
 )
 async def validate_medstop_zip(
     db: AsyncSessionDep,
@@ -3979,7 +4324,35 @@ async def validate_medstop_zip(
     response_model=MedStopRegisterApplicantResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="register_medstop_applicant",
-    openapi_extra=agent_action("order_drug_test"),
+    openapi_extra=agent_action(
+        "order_drug_test",
+        brief="Creates the candidate's applicant record in MedStop (needed before ordering a test); returns applicant_id. Orders no test. Check find_medstop_applicant first.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "lname": "Last name as on the CDL.",
+            "fname": "First name as on the CDL.",
+            "mname": "Middle name or initial; optional.",
+            "birthdate": "Date of birth, ISO date YYYY-MM-DD.",
+            "gender": "MALE or FEMALE (MedStop's two values).",
+            "ssn": "Social Security number, digits; optional. Leave empty unless the user gives it; get_medstop_registration_prefill shows what is on file.",
+            "address": "Street address line 1.",
+            "address1": "Street address line 2 (apartment, suite); optional.",
+            "zip": "ZIP or postal code; check it with validate_medstop_zip.",
+            "city": "City.",
+            "state": "Two-letter state code, e.g. TX.",
+            "country": "Two-letter country code, default US.",
+            "phone1": "Primary phone number with area code.",
+            "email": "Email address; optional.",
+            "emergencycontact": "Emergency contact name and phone, one line; optional.",
+            "license": "CDL number exactly as printed.",
+            "licensestate": "Two-letter code of the state that issued the CDL.",
+            "licenseclass": "CDL class: A, B or C.",
+            "licenseexpiration": "Expiration date of the CDL, ISO date YYYY-MM-DD. NOT the DOT medical card's expiry (medexpiration).",
+            "medexpiration": "Expiration date of the DOT medical card, ISO date YYYY-MM-DD; optional.",
+            "zip_validated": "True if the ZIP was checked with validate_medstop_zip. Default false.",
+            "save_to_fleetmule": "True also saves these values onto the candidate's profile. False (default) only copies the CDL details back after MedStop accepts.",
+        },
+    ),
 )
 async def register_medstop_applicant(
     db: AsyncSessionDep,
@@ -4073,7 +4446,15 @@ async def register_medstop_applicant(
     response_model=MedStopSchedulePrefillResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_medstop_schedule_prefill",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Returns defaults for MedStop's schedule sheet (phone, email, ZIP, SMS/email flags) for an applicant. Read-only despite POST. Booking: order_medstop_drug_test.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "applicant_id": "MedStop's id for this applicant (not the Fleetmule candidate id); from find_medstop_applicant or register_medstop_applicant.",
+            "employee": "Applicant display name to echo back as MedStop shows it; optional.",
+        },
+    ),
 )
 async def get_medstop_schedule_prefill(
     db: AsyncSessionDep,
@@ -4119,7 +4500,16 @@ async def get_medstop_schedule_prefill(
     response_model=MedStopLocationSearchResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="search_medstop_locations",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Finds MedStop collection sites near a ZIP for an applicant, optionally for a date. Read-only despite POST. Pick one with the user, then order_medstop_drug_test.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "applicant_id": "MedStop's id for this applicant (not the Fleetmule candidate id); from find_medstop_applicant.",
+            "zip": "ZIP code to search around, e.g. 75201.",
+            "request_date": "Appointment date to check, ISO date YYYY-MM-DD; optional.",
+        },
+    ),
 )
 async def search_medstop_locations(
     db: AsyncSessionDep,
@@ -4199,6 +4589,13 @@ async def search_medstop_locations(
     response_model=MedStopLocationDetailResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_medstop_location_detail",
+    openapi_extra=agent_brief(
+        "Returns one MedStop collection site's address, phone and weekly hours, for choosing an appointment time. Read-only. Site ids come from search_medstop_locations.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "location_id": "MedStop collection site id from search_medstop_locations. Do not invent one.",
+        },
+    ),
 )
 async def get_medstop_location_detail(
     db: AsyncSessionDep,
@@ -4313,7 +4710,7 @@ async def _create_medstop_test_request_impl(
             actor_id=current_user.id,
         )
 
-    actor_name = f"{current_user.first_name} {current_user.last_name}".strip()
+    actor_name = user_display_name(current_user)
     result = await create_test_request_for_candidate(
         db,
         client.id,
@@ -4371,7 +4768,29 @@ async def _create_medstop_test_request_impl(
     response_model=MedStopCreateTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_medstop_drug_test",
-    openapi_extra=agent_action("order_drug_test"),
+    openapi_extra=agent_action(
+        "order_drug_test",
+        brief="Orders a PAID MedStop DOT drug test at a site; may notify the candidate. Ask first: name the cost and consent status; yes to order.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "applicant_id": "MedStop's id for this applicant (not the Fleetmule candidate id).",
+            "location_id": "MedStop collection site id the user chose from the site search. Do not invent one.",
+            "search_zip": "ZIP code the site search was run around.",
+            "request_date": "Appointment date, as MedStop expects it (MM/DD/YYYY).",
+            "request_time": "Appointment time, as MedStop expects it (e.g. 09:30 AM).",
+            "billing_address_id": "MedStop billing address id; only needed when MedStop asks for card payment.",
+            "employee_display": "Name shown to the site for the donor. Optional.",
+            "loc": "Site label echoed back by the site search. Optional.",
+            "location_state": "State of the chosen site. Optional.",
+            "location_zip": "ZIP of the chosen site. Optional.",
+            "save_to_fleetmule": "True files the order paperwork on the candidate's documents.",
+            "sendemail": "Y has MedStop email the appointment details to toemail; N does not.",
+            "sendsms": "Y has MedStop text the appointment details to tosms; N does not.",
+            "toemail": "Email address MedStop should send to when sendemail is Y.",
+            "tosms": "Phone number MedStop should text when sendsms is Y.",
+            "use_payment_card": "True charges the stored card instead of prepaid credit. Only after a person agreed to the charge.",
+        },
+    ),
 )
 async def order_medstop_drug_test(
     db: AsyncSessionDep,
@@ -4390,12 +4809,11 @@ async def order_medstop_drug_test(
     )
 
 
-@router.post(
+@legacy_router.post(
     "/{candidate_id}/drug-test/medstop/create-test-request",
     response_model=MedStopCreateTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_medstop_test_request",
-    openapi_extra=agent_action("order_drug_test"),
 )
 async def create_medstop_test_request(
     db: AsyncSessionDep,
@@ -4425,6 +4843,13 @@ async def create_medstop_test_request(
     response_model=MedStopBillingAddressListResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="list_medstop_billing_addresses",
+    openapi_extra=agent_brief(
+        "Lists the employer's saved MedStop billing addresses, needed only when MedStop asks for card payment. Read-only; order_medstop_drug_test uses the id.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "employer_id": "MedStop's own id for the carrier's employer account (not the Fleetmule carrier id).",
+        },
+    ),
 )
 async def list_medstop_billing_addresses(
     db: AsyncSessionDep,
@@ -4493,6 +4918,12 @@ async def list_medstop_billing_addresses(
     response_model=AccuSourceDrugPrefillResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_accusource_drug_prefill",
+    openapi_extra=agent_brief(
+        "Returns AccuSource drug-test order-form defaults and what is missing. Read-only; needs AccuSource as drug-test provider. Order: order_accusource_drug_test.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_accusource_drug_prefill(
     db: AsyncSessionDep,
@@ -4528,7 +4959,14 @@ async def get_accusource_drug_prefill(
     response_model=AccuSourceDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_accusource_drug_test",
-    openapi_extra=agent_action("order_drug_test"),
+    openapi_extra=agent_action(
+        "order_drug_test",
+        brief="Orders a PAID AccuSource drug screen; may notify the candidate. Only when the user names it. Ask first: name the cost and consent status; order only on a yes.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "AccuSource drug-screen order values (identity, address, reason, testing authority); all optional. get_accusource_drug_prefill returns what the candidate record supplies.",
+        },
+    ),
 )
 async def order_accusource_drug_test(
     db: AsyncSessionDep,
@@ -4630,6 +5068,12 @@ async def order_accusource_drug_test(
     response_model=QuestDrugPrefillResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_quest_drug_prefill",
+    openapi_extra=agent_brief(
+        "Returns Quest drug-test order-form defaults for the candidate and what is missing. Read-only; needs Quest as drug-test provider. Order: order_quest_drug_test.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_quest_drug_prefill(
     db: AsyncSessionDep,
@@ -4659,7 +5103,14 @@ async def get_quest_drug_prefill(
     response_model=QuestDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_quest_drug_test",
-    openapi_extra=agent_action("order_drug_test"),
+    openapi_extra=agent_action(
+        "order_drug_test",
+        brief="Creates a PAID Quest drug-test order. Only when the user names Quest. Ask first: name the cost and consent status; order only on a yes.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "Quest order values (identity, collection_site_id, DOT or non-DOT, observation); all optional. get_quest_drug_prefill returns what the candidate record supplies.",
+        },
+    ),
 )
 async def order_quest_drug_test(
     db: AsyncSessionDep,
@@ -4773,6 +5224,12 @@ async def order_quest_drug_test(
     response_model=I3ScreenDrugPrefillResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_i3screen_drug_prefill",
+    openapi_extra=agent_brief(
+        "Returns i3screen drug-test order-form defaults and what is missing. Read-only; needs i3screen as drug-test provider. Order: order_i3screen_drug_test.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_i3screen_drug_prefill(
     db: AsyncSessionDep,
@@ -4804,7 +5261,14 @@ async def get_i3screen_drug_prefill(
     response_model=I3ScreenDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_i3screen_drug_test",
-    openapi_extra=agent_action("order_drug_test"),
+    openapi_extra=agent_action(
+        "order_drug_test",
+        brief="Creates a PAID i3screen drug-test order. Only when user names it. Ask first: name the cost and consent status; yes to order. Site: schedule_i3screen_drug_test",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "i3screen order values (identity, address, package and location codes); all optional. get_i3screen_drug_prefill returns what the candidate record supplies.",
+        },
+    ),
 )
 async def order_i3screen_drug_test(
     db: AsyncSessionDep,
@@ -4919,7 +5383,14 @@ def _i3screen_site_item(site: Any) -> I3ScreenSiteItem:
     response_model=I3ScreenSiteListResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="list_i3screen_collection_sites",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Searches i3screen collection sites near the candidate (or a given ZIP) for their open case. Read-only despite POST. Book one: schedule_i3screen_drug_test.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "body": "Optional filters: {postal_code, search_radius in miles (snaps to 5, 10, 15, 20, 25, 30, 40, 50 or 100; default 25), address, municipality, province (two-letter state), show_price (bool, default true)}. Blank falls back to the candidate's address, then the carrier's. An explicit ZIP searches by ZIP only unless address and municipality are also sent.",
+        },
+    ),
 )
 async def list_i3screen_collection_sites(
     db: AsyncSessionDep,
@@ -4976,7 +5447,15 @@ async def list_i3screen_collection_sites(
     response_model=I3ScreenScheduleResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_i3screen_drug_test",
-    openapi_extra=agent_action("order_drug_test"),
+    openapi_extra=agent_action(
+        "order_drug_test",
+        brief="Books the PAID i3screen test at a chosen site; may notify the candidate. After order_i3screen_drug_test. Ask first: name cost and consent status; yes to book.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "collection_site_link_id": "Id of the collection site the user picked, from the i3screen site search. Do not invent one.",
+            "site": "Details of the chosen site as the site search returned them. Optional.",
+        },
+    ),
 )
 async def schedule_i3screen_drug_test(
     db: AsyncSessionDep,
@@ -5060,7 +5539,13 @@ async def schedule_i3screen_drug_test(
     response_model=QuestUiUrlResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_quest_drug_ui_url",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Returns a short-lived Quest page URL to view or edit the candidate's open Quest order, only while Ordered or Scheduled. Read-only; hand the link over promptly.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_quest_drug_ui_url(
     db: AsyncSessionDep,
@@ -5127,7 +5612,10 @@ async def get_quest_drug_ui_url(
             reference_test_id=reference_test_id,
         )
     except QuestEspError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.warning("quest_esp_request_failed", exc_info=True)
+        raise HTTPException(
+            status_code=502, detail="The Quest service returned an error"
+        ) from exc
 
     display_url = (resp.parsed.get("DisplayURL") or "").strip()
     if not display_url:
@@ -5195,6 +5683,7 @@ async def get_quest_drug_document(
     except QuestEspCredentialsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except QuestEspError as exc:
+        logger.warning("quest_esp_request_failed", exc_info=True)
         raise HTTPException(
             status_code=502,
             detail="Document is not available",
@@ -5215,7 +5704,13 @@ async def get_quest_drug_document(
     response_model=QuestDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_quest_drug_test",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Cancels a Quest drug-test order while it is Ordered or Scheduled. Not for other providers. Confirm with the user first.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates."
+        },
+    ),
 )
 async def cancel_quest_drug_test(
     db: AsyncSessionDep,
@@ -5270,7 +5765,10 @@ async def cancel_quest_drug_test(
     except QuestEspCredentialsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except QuestEspError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.warning("quest_esp_request_failed", exc_info=True)
+        raise HTTPException(
+            status_code=502, detail="The Quest service returned an error"
+        ) from exc
 
     notes["quest_status"] = "CANCELLED"
     notes["terminal_no_result"] = True
@@ -5289,6 +5787,17 @@ async def cancel_quest_drug_test(
     response_model=QuestCollectionSiteListResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="list_quest_collection_sites",
+    openapi_extra=agent_brief(
+        "Lists cached Quest collection sites (DOT by default) filtered by state, ZIP or text, for picking a site. Read-only. Order: order_quest_drug_test.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "is_dot": "True (default) lists sites that do DOT collections; false lists non-DOT (SAP) sites.",
+            "state": "Two-letter state code to filter by, e.g. TX.",
+            "q": "Free text matched against site name, city, state, site code, address and ZIP.",
+            "postal_code": "ZIP or ZIP+4 to narrow to (matches by digit prefix).",
+            "limit": "Maximum sites returned (default 50, capped at 200).",
+        },
+    ),
 )
 async def list_quest_collection_sites(
     db: AsyncSessionDep,
@@ -5296,9 +5805,9 @@ async def list_quest_collection_sites(
     client: ClientDep,
     candidate: CandidateDep,
     is_dot: bool = True,
-    state: str | None = None,
-    q: str | None = None,
-    postal_code: str | None = None,
+    state: str | None = Query(None, max_length=64),
+    q: str | None = Query(None, max_length=200),
+    postal_code: str | None = Query(None, max_length=20),
     limit: int = 50,
 ) -> Any:
     """List cached Quest collection sites for the admin site picker.
@@ -5425,7 +5934,14 @@ async def list_quest_collection_sites(
     response_model=MedStopCancelTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_medstop_test_request",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Cancels a scheduled MedStop drug-test request. Not for other providers. Confirm with the user first.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "comment": "Why it is being cancelled; sent to MedStop. Optional.",
+        },
+    ),
 )
 async def cancel_medstop_test_request(
     db: AsyncSessionDep,
@@ -5456,7 +5972,7 @@ async def cancel_medstop_test_request(
         candidate,
         comment=(body.comment or "").strip(),
         session_cache=medstop_session_cache_from_settings(settings),
-        actor_name=f"{current_user.first_name} {current_user.last_name}".strip(),
+        actor_name=user_display_name(current_user),
         actor_id=str(current_user.id) if current_user.id is not None else None,
     )
     logger.info(
@@ -5482,6 +5998,12 @@ async def cancel_medstop_test_request(
     response_model=MedStopTrackingResponse,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="get_medstop_test_tracking",
+    openapi_extra=agent_brief(
+        brief="Current status of this candidate's MedStop drug test: request state, collection details and result history. Read-only.",
+        params={
+            "candidate_id": "Id of the candidate whose drug test to check; find it with list_candidates.",
+        },
+    ),
 )
 async def get_medstop_test_tracking(
     db: AsyncSessionDep,
@@ -5567,7 +6089,16 @@ async def get_medstop_test_tracking(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_drug_test",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Records a drug-test appointment (link, clinic, date) and emails the candidate; marks the test scheduled. Orders nothing and bills nothing.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "scheduling_url": "Link the candidate uses to book or find the test. Required; ask the user, do not guess.",
+            "clinic_name": "Name of the clinic. Optional.",
+            "scheduled_date": "Appointment date as the user stated it, e.g. '2026-10-14'. Optional.",
+        },
+    ),
 )
 async def schedule_drug_test(
     db: AsyncSessionDep,
@@ -5605,7 +6136,15 @@ async def schedule_drug_test(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="record_drug_test_result",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Records a drug-test outcome by hand: scheduled, passed, failed or cancelled (cancelled resets it for re-ordering). Passed may auto-advance. Orders nothing.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "result": "scheduled, passed, failed or cancelled. Only what the user says the lab or clinic reported; ordering is done by the provider tools.",
+            "notes": "Optional free-text comment saved with the result.",
+        },
+    ),
 )
 async def record_drug_test_result(
     db: AsyncSessionDep,
@@ -5635,12 +6174,62 @@ async def record_drug_test_result(
     )
 
 
+_PSP_ALREADY_RUN = (
+    "PSP has already been run for this candidate and cannot be re-ordered."
+)
+
+# A claim on a PSP order (see run_psp) whose request never came back — the
+# process died mid-call — stops blocking after this long. The provider call
+# itself times out well inside it.
+_PSP_CLAIM_STALE_AFTER = timedelta(minutes=5)
+# The columns the claim writes.
+_PSP_CLAIM_FIELDS = ["psp_ordered_at", "psp_status", "psp_order_id"]
+
+
+def _psp_can_be_ordered(candidate: Driver, now: datetime) -> bool:
+    """Whether a PSP may be ordered for *candidate* (mirrors :func:`_psp_orderable`).
+
+    A PSP is ordered once. The exceptions are the cases where nothing was
+    delivered: an order that came back as an error (not charged), and a claim
+    left behind by a request that died before it reached the provider.
+    """
+    if candidate.psp_ordered_at is None or candidate.psp_status == "error":
+        return True
+    ordered_at = candidate.psp_ordered_at
+    if ordered_at.tzinfo is None:
+        ordered_at = ordered_at.replace(tzinfo=UTC)
+    return (
+        candidate.psp_status == "pending"
+        and candidate.psp_order_id is None
+        and ordered_at < now - _PSP_CLAIM_STALE_AFTER
+    )
+
+
+def _psp_orderable(now: datetime):
+    """The same rule as :func:`_psp_can_be_ordered`, as a SQL condition."""
+    return or_(
+        Driver.psp_ordered_at.is_(None),
+        Driver.psp_status == "error",
+        and_(
+            Driver.psp_status == "pending",
+            Driver.psp_order_id.is_(None),
+            Driver.psp_ordered_at < now - _PSP_CLAIM_STALE_AFTER,
+        ),
+    )
+
+
 @router.post(
     "/{candidate_id}/run-psp",
     response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_psp",
-    openapi_extra=agent_action("order_psp"),
+    openapi_extra=agent_action(
+        "order_psp",
+        brief="Orders a PAID PSP report (crash/inspection history). Ask first: name the cost and consent status; order only on a yes. Licence mismatch refused. Not an MVR.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates."
+        },
+    ),
 )
 async def run_psp(
     db: AsyncSessionDep,
@@ -5655,11 +6244,8 @@ async def run_psp(
     ``confirm_license_number=true`` only once they confirm that number is right.
     """
     await ensure_can_charge(db, client.id)
-    if candidate.psp_ordered_at is not None:
-        raise HTTPException(
-            status_code=409,
-            detail="PSP has already been run for this candidate and cannot be re-ordered.",
-        )
+    if not _psp_can_be_ordered(candidate, datetime.now(UTC)):
+        raise HTTPException(status_code=409, detail=_PSP_ALREADY_RUN)
 
     # The order below goes straight to the provider, past core's run_psp, so
     # the licence check that core runs for every MVR is asked for here.
@@ -5678,14 +6264,49 @@ async def run_psp(
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
+    # Claim the order before the provider is called. The check above read the
+    # candidate as this request loaded it; two requests a moment apart both pass
+    # it, both order and both get charged. The claim is one conditional UPDATE,
+    # so only one of them can make it.
+    now = datetime.now(UTC)
+    before = (candidate.psp_status, candidate.psp_ordered_at, candidate.psp_order_id)
+    claim = await db.execute(
+        update(Driver)
+        .where(Driver.id == candidate.id, _psp_orderable(now))
+        .values(psp_ordered_at=now, psp_status="pending", psp_order_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    if claim.rowcount != 1:
+        raise HTTPException(status_code=409, detail=_PSP_ALREADY_RUN)
+    # Re-read what the UPDATE wrote. Setting the attributes by hand would leave
+    # the session believing the old values are still stored, and a later change
+    # back to one of them (an error result clears psp_ordered_at) would not be
+    # written.
+    await db.refresh(candidate, attribute_names=_PSP_CLAIM_FIELDS)
+
     psp_svc = get_psp_service()
     try:
         order = await psp_svc.order_psp(candidate)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except Exception as exc:
+        # Nothing was ordered: give the claim back so the PSP can be tried
+        # again, and leave the candidate as it was. (A request cancelled
+        # mid-call cannot do this; its claim goes stale instead.)
+        await db.execute(
+            update(Driver)
+            .where(Driver.id == candidate.id)
+            .values(
+                psp_status=before[0], psp_ordered_at=before[1], psp_order_id=before[2]
+            )
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        await db.refresh(candidate, attribute_names=_PSP_CLAIM_FIELDS)
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        raise
 
     psp_provider = get_settings().psp_default_provider
-    now = datetime.now(UTC)
 
     candidate.psp_provider = psp_provider
     candidate.psp_order_id = order.order_id
@@ -5695,7 +6316,9 @@ async def run_psp(
         if order.status == "clear"
         else ("review" if order.status == "review" else None)
     )
-    candidate.psp_ordered_at = now
+    # An error result is no report and no charge (see the debit below), so it
+    # does not use up the candidate's one PSP: it can be ordered again.
+    candidate.psp_ordered_at = None if order.status == "error" else now
     # PSP is synchronous — completed immediately
     candidate.psp_completed_at = (
         now if order.status not in ("pending", "error") else None
@@ -5789,7 +6412,7 @@ async def run_psp(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="psp_check_initiated",
-        description=f"PSP check initiated by {current_user.first_name} {current_user.last_name}",
+        description=f"PSP check initiated by {user_display_name(current_user)}",
         metadata_={
             "order_id": order.order_id,
             "status": order.status,
@@ -5825,9 +6448,12 @@ async def run_psp(
 
     # Opportunistic composite score recompute after PSP result
     try:
+        from src.utils.broker_dispatch import dispatch_off_request
         from src.workers.tasks.driver_scoring_sync import recompute_driver_score
 
-        recompute_driver_score.delay(candidate.id)
+        dispatch_off_request(
+            "driver_score_recompute", recompute_driver_score.delay, candidate.id
+        )
     except Exception:
         logger.warning(
             "composite_score_recompute_dispatch_failed_after_psp",
@@ -5845,7 +6471,13 @@ async def run_psp(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="regenerate_psp_pdf",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Rebuilds the candidate's PSP report PDF (re-downloads the FMCSA original within 5 days, else rebuilds from stored data) and files it. Does not order a new PSP.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def regenerate_psp_pdf(
     db: AsyncSessionDep,
@@ -5964,9 +6596,7 @@ async def regenerate_psp_pdf(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="psp_pdf_regenerated",
-        description=(
-            f"PSP PDF regenerated by {current_user.first_name} {current_user.last_name}"
-        ),
+        description=f"PSP PDF regenerated by {user_display_name(current_user)}",
         metadata_={
             "order_id": candidate.psp_order_id,
             "document_id": doc_id,
@@ -5983,7 +6613,13 @@ async def regenerate_psp_pdf(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="backfill_mvr_pdf",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Fetches and files the MVR report PDF for an already-completed MVR order (TazWorks, AccuSource or StarPoint). Orders nothing new. Needs an MVR order on file.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def backfill_mvr_pdf(
     db: AsyncSessionDep,
@@ -6135,9 +6771,7 @@ async def backfill_mvr_pdf(
         activity = CandidateActivity(
             driver_id=candidate.id,
             type="mvr_pdf_backfilled",
-            description=(
-                f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
-            ),
+            description=f"MVR PDF backfilled by {user_display_name(current_user)}",
             metadata_={
                 "order_guid": candidate.mvr_order_id,
                 "document_id": doc_id,
@@ -6158,7 +6792,13 @@ async def backfill_mvr_pdf(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="backfill_drug_pdf",
-    openapi_extra=agent_action("file_document"),
+    openapi_extra=agent_action(
+        "file_document",
+        brief="Fetches and files the AccuSource drug-test report PDF for an existing order. AccuSource only; orders nothing new. No-op if already filed.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def backfill_drug_pdf(
     db: AsyncSessionDep,
@@ -6251,10 +6891,7 @@ async def backfill_drug_pdf(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="drug_pdf_backfilled",
-        description=(
-            f"Drug test PDF backfilled by "
-            f"{current_user.first_name} {current_user.last_name}"
-        ),
+        description=f"Drug test PDF backfilled by {user_display_name(current_user)}",
         metadata_={
             "profile_id": profile_id,
             "document_id": doc_id,
@@ -6272,6 +6909,12 @@ async def backfill_drug_pdf(
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="get_psp_status",
+    openapi_extra=agent_brief(
+        "Returns the stored PSP status, result, inspection/violation/crash counts, out-of-service rate and report link. run_psp orders; refresh_psp re-reads.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_psp_status(
     db: AsyncSessionDep,
@@ -6298,7 +6941,13 @@ async def get_psp_status(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="refresh_psp",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Returns the stored PSP result without a new FMCSA order (free). A new order is run_psp.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates."
+        },
+    ),
 )
 async def refresh_psp(
     candidate: CandidateDep,
@@ -6322,7 +6971,15 @@ async def refresh_psp(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="complete_step_manually",
-    openapi_extra=agent_action("advance_stage"),
+    openapi_extra=agent_action(
+        "advance_stage",
+        brief="Marks a hiring step done (passed/clear) by hand WITHOUT running the check. Only on the user's say-so; not mid-Clearinghouse run. Undo: undo_step_completion.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "step": "Which step to mark done: cdl_review, clearinghouse, psp, mvr, background, drug_test, contracts, orientation, road_test or insurance_notification.",
+            "notes": "Why it was marked by hand; kept in the activity log (and as CDL review notes for cdl_review).",
+        },
+    ),
 )
 async def complete_step_manually(
     db: AsyncSessionDep,
@@ -6368,7 +7025,15 @@ async def complete_step_manually(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="undo_step_completion",
-    openapi_extra=agent_action("advance_stage"),
+    openapi_extra=agent_action(
+        "advance_stage",
+        brief="Clears a hiring step's result so it reads not done. MVR drops its report; drug test wipes order data to re-order. PSP can't be undone once run. Confirm first.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "step": "Which step to clear: cdl_review, clearinghouse, psp, mvr, background, drug_test, contracts, orientation, road_test or insurance_notification.",
+            "notes": "Why it is being undone; kept in the activity log.",
+        },
+    ),
 )
 async def undo_step_completion(
     db: AsyncSessionDep,
@@ -6400,7 +7065,15 @@ async def undo_step_completion(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_orientation",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Records the orientation date and sets the step to scheduled. Sends nothing, books nothing outside Fleetmule. Result: record_orientation_result.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "scheduled_date": "Orientation date, ISO date YYYY-MM-DD.",
+            "notes": "Optional comment saved with the schedule (location, time, who runs it).",
+        },
+    ),
 )
 async def schedule_orientation(
     db: AsyncSessionDep,
@@ -6425,7 +7098,36 @@ async def schedule_orientation(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="record_orientation_result",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Records orientation as completed or no_show; form data also files a Post-Orientation Summary PDF. Completed may auto-advance the stage. Sends nothing.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "result": "completed or no_show.",
+            "notes": "Optional comment saved with the result.",
+            "session_date": "Date the orientation took place, printed as given on the summary PDF (e.g. 10/08/2026). Defaults to today.",
+            "instructor_name": "Name of the instructor who ran the session.",
+            "location": "Where the orientation was held.",
+            "duration_hours": "Length of the session in hours, e.g. 4.5.",
+            "cdl_number": "CDL number to print on the summary; defaults to the one on the candidate's record.",
+            "cdl_state": "Two-letter state of the CDL to print; defaults to the candidate's.",
+            "years_of_experience": "Driver's years of driving experience, a number.",
+            "prior_carrier": "Name of the driver's previous carrier.",
+            "accident_history_reviewed": "True if the driver's accident history was reviewed with them. Default false.",
+            "violation_history_reviewed": "True if the driver's violation history was reviewed with them. Default false.",
+            "driving_history_notes": "Instructor's notes on the driver's history.",
+            "topics_covered": "List of {topic, covered (bool), notes} for each orientation topic.",
+            "pti_performance": "Pre-trip inspection performance: satisfactory, needs_improvement or unsatisfactory.",
+            "pti_notes": "Notes on the pre-trip inspection.",
+            "skill_ratings": "List of {category, rating 1-5 (5 best), notes} for each skill assessed.",
+            "risk_classification": "Instructor's risk rating of the driver: low, medium or high.",
+            "instructor_narrative": "Instructor's written summary of the session.",
+            "instructor_signature": "Instructor's signature as captured by the form. Do not make one up; only text the user supplies.",
+            "instructor_signature_date": "Date the instructor signed, as text (e.g. 10/08/2026).",
+            "driver_signature": "Driver's signature as captured by the form. Do not make one up; only text the user supplies.",
+            "driver_signature_date": "Date the driver signed, as text (e.g. 10/08/2026).",
+        },
+    ),
 )
 async def record_orientation_result(
     db: AsyncSessionDep,
@@ -6521,7 +7223,15 @@ async def record_orientation_result(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_road_test",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Records the road-test date for a candidate and sets the step to scheduled. Sends nothing and books nothing outside Fleetmule. Result: record_road_test_result.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "scheduled_date": "Road test date, ISO date YYYY-MM-DD.",
+            "notes": "Optional comment saved with the schedule (location, time, examiner).",
+        },
+    ),
 )
 async def schedule_road_test(
     db: AsyncSessionDep,
@@ -6546,7 +7256,28 @@ async def schedule_road_test(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="record_road_test_result",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Records the road test as passed or failed; form data also files the Road Test Examination PDF (49 CFR 391.31). Passed may auto-advance the stage. Sends nothing.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "result": "passed or failed.",
+            "notes": "Optional comment saved with the result.",
+            "examiner_name": "Name of the examiner who gave the road test.",
+            "vehicle_type": "Type of vehicle driven for the test, e.g. tractor-trailer.",
+            "trailer_type": "Type of trailer used, e.g. dry van; blank if none.",
+            "unit_number": "Unit number of the truck used for the test.",
+            "license_number": "CDL number to print on the form; defaults to the one on the candidate's record.",
+            "pre_trip_inspection": "List of {item, result satisfactory|unsatisfactory, notes} for the pre-trip inspection checklist.",
+            "on_road_skills": "List of {item, result satisfactory|unsatisfactory, notes} for the on-road skills checklist.",
+            "driving_habits": "List of {item, result satisfactory|unsatisfactory, notes} for the driving-habits checklist.",
+            "remarks": "Examiner's overall remarks.",
+            "examiner_signature": "Examiner's signature as captured by the form. Do not make one up; only text the user supplies.",
+            "examiner_signature_date": "Date the examiner signed, as text (e.g. 10/08/2026).",
+            "driver_signature": "Driver's signature as captured by the form. Do not make one up; only text the user supplies.",
+            "driver_signature_date": "Date the driver signed, as text (e.g. 10/08/2026).",
+        },
+    ),
 )
 async def record_road_test_result(
     db: AsyncSessionDep,
@@ -6634,7 +7365,15 @@ async def record_road_test_result(
     "/{candidate_id}/send-sms",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_sms",
-    openapi_extra=agent_action("send_external_message"),
+    openapi_extra=agent_action(
+        "send_external_message",
+        brief="Texts the candidate now (hiring template or custom_message). Only with SMS consent on record; can't be unsent. Links: send_application / send_consents.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "sms_type": "Template: application_received, documents_needed, welcome, offer_extended, screening_started, screening_completed, mvr_passed, mvr_failed, psp_passed, psp_failed, background_passed, background_failed, clearinghouse_passed, clearinghouse_failed, clearinghouse_consent_needed. Any other value sends custom_message. Not application_link, consent_link, interview_scheduled or stage_update: they need details this call cannot pass.",
+            "custom_message": "The exact text to send. Used only when sms_type is not one of the templates; ignored for a template. Keep it short and plain.",
+        },
+    ),
 )
 async def send_sms(
     db: AsyncSessionDep,
@@ -6658,7 +7397,7 @@ async def send_sms(
     except SmsNotConfiguredError as exc:
         raise HTTPException(
             status_code=503,
-            detail="SMS service is not configured on this server",
+            detail="Text messaging isn't available for this account yet. Contact Fleetmule support.",
         ) from exc
     except SmsInvalidNumberError as exc:
         raise HTTPException(
@@ -6689,7 +7428,16 @@ async def send_sms(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_flag",
-    openapi_extra=agent_action("add_note"),
+    openapi_extra=agent_action(
+        "add_note",
+        brief="Flags a candidate for review (type, severity, message) and notifies the carrier's staff. Does not tell the candidate or move their stage. To-dos are tasks.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "type": "Kind of concern: safety, compliance or manual_review.",
+            "severity": "Severity label, free text, default 'warning' (e.g. warning, critical).",
+            "message": "Why the candidate is flagged; shown to staff in the notification and activity log.",
+        },
+    ),
 )
 async def create_flag(
     db: AsyncSessionDep,
@@ -6736,7 +7484,10 @@ MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
     response_model=CDLScanResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="scan_candidate_cdl",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Reads a CDL photo (front, optional back) with AI and returns licence and address fields, with quality warnings. Saves nothing; feed it to create_candidate.",
+    ),
 )
 async def scan_cdl(
     current_user: CurrentUser,
@@ -6832,6 +7583,12 @@ async def scan_cdl(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="get_cdl_documents",
+    openapi_extra=agent_brief(
+        "Returns 15-minute view links for the candidate's CDL Front and Back images on file. Read-only. AI check of them: ai_cdl_review.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def get_cdl_documents(
     db: AsyncSessionDep,
@@ -6888,7 +7645,13 @@ async def get_cdl_documents(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="ai_cdl_review",
-    openapi_extra=agent_action("spend_credits"),
+    openapi_extra=agent_action(
+        "spend_credits",
+        brief="AI-reviews the candidate's CDL images (uses AI credits) and SAVES the verdict: pass = CDL step verified, flag_for_review = failed. Needs CDL images on file.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+        },
+    ),
 )
 async def ai_cdl_review(
     db: AsyncSessionDep,
@@ -6971,13 +7734,18 @@ async def ai_cdl_review(
     }
 
     try:
-        review_result, input_tokens, output_tokens = await review_cdl(
+        outcome = await review_cdl(
             google_api_key=google_api_key,
             candidate_name=f"{candidate.first_name} {candidate.last_name}",
             cdl_images=cdl_images,
             carrier_requirements=carrier_requirements,
             candidate_info=candidate_info,
         )
+        review_result, input_tokens, output_tokens = outcome
+        # The model that answered, which differs from the profile's primary
+        # after a fallback.
+        answered_by = getattr(outcome, "model_spec", None) or SCREENING_MODEL_NAME
+        review_cost = getattr(outcome, "cost", None)
     except Exception:
         logger.error("ai_cdl_review_failed", exc_info=True)
         raise HTTPException(status_code=503, detail="AI review failed") from None
@@ -6989,7 +7757,7 @@ async def ai_cdl_review(
         "key_findings": review_result.key_findings,
         "risk_factors": review_result.risk_factors,
         "reviewed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "model": SCREENING_MODEL_NAME,
+        "model": answered_by,
     }
     candidate.ai_screening_reviews = reviews
     flag_modified(candidate, "ai_screening_reviews")
@@ -7014,7 +7782,8 @@ async def ai_cdl_review(
         source=SOURCE_SCREENING_REVIEW,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
-        model_spec=SCREENING_MODEL_NAME,
+        model_spec=answered_by,
+        cost_usd=review_cost,
     )
 
     return {
@@ -7054,7 +7823,14 @@ _STEP_DOC_TYPES: dict[str, list[str]] = {
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="ai_review_step",
-    openapi_extra=agent_action("spend_credits"),
+    openapi_extra=agent_action(
+        "spend_credits",
+        brief="Queues an AI review (uses AI credits) of the candidate's MVR, PSP or Clearinghouse result or report; runs in the background. CDL has its own: ai_cdl_review.",
+        params={
+            "candidate_id": "Id of the candidate (a hiring-stage person); find it with list_candidates.",
+            "step_id": "Which screening to review: mvr, psp or clearinghouse. It needs that screening's data or an uploaded report.",
+        },
+    ),
 )
 async def ai_review_step(
     step_id: str,

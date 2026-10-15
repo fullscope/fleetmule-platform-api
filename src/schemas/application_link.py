@@ -3,10 +3,8 @@
 from pydantic import (
     BaseModel,
     ConfigDict,
-    EmailStr,
     Field,
     field_validator,
-    model_validator,
 )
 
 
@@ -55,57 +53,6 @@ class ApplicationLinkUpdate(BaseModel):
             seen.add(name.lower())
             cleaned.append(name)
         return cleaned
-
-
-class UniversalApplicationStart(BaseModel):
-    """Public intake payload — minimal info to create a lead."""
-
-    first_name: str = Field(min_length=1, max_length=100)
-    last_name: str = Field(min_length=1, max_length=100)
-    email: EmailStr | None = Field(default=None, max_length=255)
-    phone: str | None = Field(default=None, max_length=50)
-    sms_consent: bool | None = None
-
-    # What the apply link was tagged with. Optional, and read off the URL by
-    # the caller. Retained alongside the driver portal's own apply flow for
-    # leads created through this endpoint before the portal became the only
-    # application flow — those rows still need to be attributable.
-    utm_source: str | None = Field(default=None, max_length=100)
-    utm_medium: str | None = Field(default=None, max_length=100)
-    utm_campaign: str | None = Field(default=None, max_length=100)
-    #: Referring driver's account uuid, from the ``ref`` query parameter.
-    ref: str | None = Field(default=None, max_length=64)
-
-    def attribution_params(self) -> dict[str, str | None]:
-        """The link tags, shaped for ``referral_service.resolve_attribution``."""
-        return {
-            "utm_source": self.utm_source,
-            "utm_medium": self.utm_medium,
-            "utm_campaign": self.utm_campaign,
-            "ref": self.ref,
-        }
-
-    @field_validator("email", mode="before")
-    @classmethod
-    def blank_email_to_none(cls, v: str | None) -> str | None:
-        """Treat empty/whitespace-only strings as not-provided."""
-        if isinstance(v, str) and not v.strip():
-            return None
-        return v
-
-    @field_validator("phone", mode="before")
-    @classmethod
-    def blank_phone_to_none(cls, v: str | None) -> str | None:
-        """Treat empty/whitespace-only strings as not-provided."""
-        if isinstance(v, str) and not v.strip():
-            return None
-        return v
-
-    @model_validator(mode="after")
-    def require_email_or_phone(self) -> "UniversalApplicationStart":
-        if not self.email and not self.phone:
-            raise ValueError("At least one of email or phone is required.")
-        return self
 
 
 class UniversalLandingInfo(BaseModel):

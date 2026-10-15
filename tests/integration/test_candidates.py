@@ -989,7 +989,10 @@ class TestSendSmsEndpoint:
             )
 
         assert resp.status_code == 503
-        assert "not configured" in resp.json()["detail"].lower()
+        assert (
+            "available for this account yet. Contact Fleetmule support."
+            in (resp.json()["detail"])
+        )
 
     @pytest.mark.asyncio
     async def test_send_sms_invalid_number_returns_422(
@@ -1250,7 +1253,10 @@ class TestClearinghouseCheckEndpoints:
             )
 
         assert resp.status_code == 503
-        assert "not configured" in resp.json()["detail"].lower()
+        assert (
+            "available for this account yet. Contact Fleetmule support."
+            in (resp.json()["detail"])
+        )
 
     @pytest.mark.asyncio
     async def test_clearinghouse_check_dispatch_success(
@@ -1292,6 +1298,166 @@ class TestClearinghouseCheckEndpoints:
         data = resp.json()
         assert data["task_id"] == "test-task-uuid-123"
         assert data["status"] == "dispatched"
+
+    # -----------------------------------------------------------------------
+    # A2. A full query still open at FMCSA (B3-01)
+    #
+    # Production 2026-10: the 7-day sweep marked full queries still waiting on
+    # the driver as error + pending. They could not be cancelled, and a re-run
+    # filed a second query at FMCSA beside the first.
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _configured_clearinghouse():
+        from contextlib import ExitStack
+        from unittest.mock import MagicMock
+
+        stack = ExitStack()
+        mock_settings = stack.enter_context(patch("src.settings.settings.get_settings"))
+        ch_cfg = MagicMock(email="t@t.com", password="pass", totp_secret="TOTP")
+        mock_settings.return_value.fmcsa_clearinghouse = ch_cfg
+        return stack
+
+    async def _open_full_query(self, db, client_id, *, status):
+        from fleetmule_core.models.driver import (
+            ClearinghouseQueryType,
+            ClearinghouseResult,
+            ClearinghouseStatus,
+            ClearinghouseSubmissionStatus,
+        )
+
+        candidate = await _make_clearinghouse_candidate(db, client_id)
+        candidate.clearinghouse_query_type = ClearinghouseQueryType.full
+        candidate.clearinghouse_submission_status = ClearinghouseSubmissionStatus(
+            status
+        )
+        candidate.clearinghouse_status = ClearinghouseStatus(status)
+        candidate.clearinghouse_result = ClearinghouseResult.pending
+        candidate.clearinghouse_query_id = "q-still-open"
+        await candidate.save(db)
+        return candidate
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["consent_requested", "error"])
+    async def test_full_query_refused_while_one_is_open_at_fmcsa(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        status: str,
+    ):
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100101")
+        candidate = await self._open_full_query(db, c.id, status=status)
+
+        with (
+            self._configured_clearinghouse(),
+            patch(
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="should-not-run",
+            ) as mock_enqueue,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                json={"query_type": "full"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 409
+        assert "still open at FMCSA" in resp.json()["detail"]
+        mock_enqueue.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_retry_refused_for_a_query_we_stopped_tracking(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100102")
+        candidate = await self._open_full_query(db, c.id, status="error")
+
+        with (
+            self._configured_clearinghouse(),
+            patch(
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="should-not-run",
+            ) as mock_enqueue,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 409
+        assert "still open at FMCSA" in resp.json()["detail"]
+        mock_enqueue.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cancel_reaches_fmcsa_for_a_query_we_stopped_tracking(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100103")
+        candidate = await self._open_full_query(db, c.id, status="error")
+
+        with patch(
+            "fleetmule_core.workers.dispatch.enqueue_clearinghouse_cancel",
+            return_value="cancel-task",
+        ) as mock_cancel:
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-cancel",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["portal_cancel_pending"] is True
+        assert mock_cancel.call_args.kwargs["query_id"] == "q-still-open"
+
+        detail = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert detail.json()["clearinghouse_status"] == "cancelling"
+
+    @pytest.mark.asyncio
+    async def test_candidate_read_carries_the_stored_reason(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """B3-02: the reason was stored but never serialised, so every error
+        banner fell back to generic driver-data advice."""
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100104")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        candidate.clearinghouse_error_message = "No remaining query tokens."
+        await candidate.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["clearinghouse_error_message"] == (
+            "No remaining query tokens."
+        )
+
+        # The drivers read is the same schema family — 8379 was reported on both.
+        driver_resp = await client.get(
+            f"/api/v1/carriers/{c.id}/drivers/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert driver_resp.status_code == 200
+        assert driver_resp.json()["clearinghouse_error_message"] == (
+            "No remaining query tokens."
+        )
 
     # -----------------------------------------------------------------------
     # B. GET /{candidate_id}/run-clearinghouse-check/{task_id}/status
@@ -1558,7 +1724,10 @@ class TestClearinghouseCheckEndpoints:
             )
 
         assert resp.status_code == 503
-        assert "not configured" in resp.json()["detail"].lower()
+        assert (
+            "available for this account yet. Contact Fleetmule support."
+            in (resp.json()["detail"])
+        )
 
     @pytest.mark.asyncio
     async def test_clearinghouse_retry_error_status_dispatches(
@@ -3081,3 +3250,105 @@ class TestCandidateRouteActsOnItsPathRecord:
 
         assert resp.status_code == 404
         assert resp.json()["detail"] == "Candidate not found"
+
+
+def _bearer_for(user: User) -> dict[str, str]:
+    from datetime import timedelta
+
+    from src.core.security import create_access_token
+
+    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    return {"Authorization": f"Bearer {token}"}
+
+
+class TestApplicationSsnBlankKeepsStored:
+    """A blank or null ssn on the manager edit keeps the one on file."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("blank", ["", None, "   ", " \t\n ", "---", "abc"])
+    async def test_blank_ssn_keeps_stored_value(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        blank,
+    ):
+        import fleetmule_core.db.encryption as _enc_mod
+        from fleetmule_core.db.encryption import EncryptionService
+
+        enc = EncryptionService(_TEST_FERNET_KEY)
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SSNB1001")
+        driver, app = await _make_candidate_with_application(db, c.id)
+        app.ssn_encrypted = enc.encrypt("123-45-6789")
+        await app.save(db)
+
+        _enc_mod._encryption_service = enc
+        try:
+            resp = await client.patch(
+                f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"ssn": blank, "first_name": "Kept"},
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["ssn_last_four"] == "6789"
+            await db.refresh(app)
+            assert app.ssn_decrypted == "123-45-6789"
+        finally:
+            _enc_mod._encryption_service = None
+
+    @pytest.mark.asyncio
+    async def test_real_ssn_updates_stored_value(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        import fleetmule_core.db.encryption as _enc_mod
+        from fleetmule_core.db.encryption import EncryptionService
+
+        enc = EncryptionService(_TEST_FERNET_KEY)
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SSNB3001")
+        driver, app = await _make_candidate_with_application(db, c.id)
+        app.ssn_encrypted = enc.encrypt("123-45-6789")
+        await app.save(db)
+
+        _enc_mod._encryption_service = enc
+        try:
+            resp = await client.patch(
+                f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"ssn": "987-65-4321"},
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["ssn_last_four"] == "4321"
+        finally:
+            _enc_mod._encryption_service = None
+
+
+class TestCandidateReadsNeedHiringView:
+    """list/get candidate sit behind hiring.view; fleet_manager lacks it."""
+
+    @pytest.mark.asyncio
+    async def test_fleet_manager_is_refused_recruiter_is_served(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        c = await _make_client_with_membership_app(db, admin_user, usdot="HV100001")
+        cand = await _make_candidate(db, c.id)
+        fm = await _make_member_user(
+            db, admin_user, c, "hv-fm@example.com", role="fleet_manager"
+        )
+        rec = await _make_member_user(
+            db, admin_user, c, "hv-rec@example.com", role="recruiter"
+        )
+        base = f"/api/v1/carriers/{c.id}/candidates"
+
+        r = await client.get(f"{base}/", headers=_bearer_for(fm))
+        assert r.status_code == 403
+        r = await client.get(f"{base}/{cand.id}", headers=_bearer_for(fm))
+        assert r.status_code == 403
+        r = await client.get(f"{base}/", headers=_bearer_for(rec))
+        assert r.status_code == 200
+        r = await client.get(f"{base}/{cand.id}", headers=_bearer_for(rec))
+        assert r.status_code == 200

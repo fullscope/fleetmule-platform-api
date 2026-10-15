@@ -4,9 +4,16 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier import (
+    CarrierLifecycleStatus,
+    UserClientMembership,
+    carrier_status_clause,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from fleetmule_core.services import audit_service
 from fleetmule_core.services.billing import subscription_service
+from sqlalchemy import case
 from sqlmodel import col, delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
@@ -16,11 +23,13 @@ from src.core.security import (
     get_password_hash,
     validate_password_strength,
 )
+from src.db.crud.user import find_user_by_email
 from src.schemas.admin import (
     PasswordReset,
     UserAdminCreate,
     UserAdminRead,
     UserAdminUpdate,
+    UserCarrierRef,
     UserClientAssign,
     UserClientMembershipRead,
 )
@@ -29,6 +38,61 @@ from src.utils.telegram_link import telegram_link_fields
 log = structlog.get_logger()
 
 router = APIRouter()
+
+# These routes sit outside /api/v1/carriers, so AuditMiddleware never sees them:
+# each write records its own audit entry. ``audit_service.record`` commits, so it
+# is the route's one commit and the entry lands with the change or not at all.
+
+# ``carrier_status`` as SQL, built from core's own predicates, so a carrier can
+# be labelled without loading its whole row.
+_CARRIER_STATUS = case(
+    *(
+        (carrier_status_clause(st), st.value)
+        for st in (CarrierLifecycleStatus.active, CarrierLifecycleStatus.archived)
+    ),
+    else_=CarrierLifecycleStatus.deleted.value,
+)
+
+
+def _live_first(carriers: list[UserCarrierRef]) -> list[UserCarrierRef]:
+    """Live carriers ahead of archived and deleted ones, each group by name."""
+    return sorted(
+        carriers,
+        key=lambda c: (
+            c.status != CarrierLifecycleStatus.active,
+            c.name.casefold(),
+            c.id,
+        ),
+    )
+
+
+async def _carriers_by_user(
+    db: AsyncSessionDep, user_ids: list[int]
+) -> dict[int, list[UserCarrierRef]]:
+    """Each user's carriers, in one query for the whole page.
+
+    Read from ``user_carrier_roles``, the membership every carrier dependency
+    checks; the legacy ``user_client_memberships`` rows can disagree with it.
+    Archived and deleted carriers are kept and say so: archiving a carrier
+    deactivates its members, so they are most of the Inactive list.
+    """
+    if not user_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(UserCarrierRole.user_id, Client.id, Client.name, _CARRIER_STATUS)
+            .join(Client, Client.id == UserCarrierRole.carrier_id)
+            .where(col(UserCarrierRole.user_id).in_(user_ids))
+            # One row per carrier, however many roles the user holds there.
+            .distinct()
+        )
+    ).all()
+    by_user: dict[int, list[UserCarrierRef]] = {}
+    for user_id, carrier_id, name, carrier_state in rows:
+        by_user.setdefault(user_id, []).append(
+            UserCarrierRef(id=carrier_id, name=name, status=carrier_state)
+        )
+    return {user_id: _live_first(refs) for user_id, refs in by_user.items()}
 
 
 @router.get("/users", response_model=FleetPage[UserAdminRead])
@@ -39,6 +103,7 @@ async def list_users(
     search: str | None = Query(None, max_length=200),
     role: list[SystemRoleEnum] | None = Query(None),
     is_active: bool | None = Query(None),
+    carrier_id: int | None = Query(None, ge=1),
 ) -> Any:
     """List all users (admin only).
 
@@ -51,6 +116,12 @@ async def list_users(
 
     ``is_active`` restricts results to active or to deactivated accounts;
     omitted, both are listed.
+
+    ``carrier_id`` restricts results to that carrier's members, whichever role
+    they hold there and whether the carrier is live, archived or deleted. An id
+    no carrier has matches nobody.
+
+    Each user comes with ``carriers``, the carriers they belong to.
     """
     stmt = select(User)
     # Non-super-admins cannot see super_admin users (RBV2.7: filter via users.role column).
@@ -62,6 +133,15 @@ async def list_users(
 
     if is_active is not None:
         stmt = stmt.where(col(User.is_active).is_(is_active))
+
+    if carrier_id is not None:
+        stmt = stmt.where(
+            col(User.id).in_(
+                select(UserCarrierRole.user_id).where(
+                    UserCarrierRole.carrier_id == carrier_id
+                )
+            )
+        )
 
     if search:
         search_term = f"%{escape_ilike(search)}%"
@@ -87,15 +167,46 @@ async def list_users(
 
     async def transform(items: list) -> list:
         # RBV2.7: role is authoritative on users.role (system_role column).
+        carriers = await _carriers_by_user(db, [u.id for u in items])
         ret = []
         for u in items:
             u_dict = u.model_dump()
             u_dict["has_google_login"] = u.google_id is not None
             u_dict.update(telegram_link_fields(u))
+            u_dict["carriers"] = carriers.get(u.id, [])
             ret.append(UserAdminRead(**u_dict))
         return ret
 
     return await paginate(db, stmt, transformer=transform)
+
+
+@router.get("/users/carriers", response_model=list[UserCarrierRef])
+async def list_user_carriers(db: AsyncSessionDep, current_user: AdminUser) -> Any:
+    """Carriers the listed users belong to: the user list's carrier filter options.
+
+    Only carriers with a member the caller can list, so the options name no
+    carrier the list's own ``carriers`` would not. An admin cannot see
+    super_admin users, nor a carrier whose only members they are.
+    """
+    members = select(UserCarrierRole.carrier_id).join(
+        User, User.id == UserCarrierRole.user_id
+    )
+    if current_user.role != SystemRoleEnum.super_admin:
+        members = members.where(User.role != SystemRoleEnum.super_admin)
+
+    rows = (
+        await db.execute(
+            select(Client.id, Client.name, _CARRIER_STATUS).where(
+                col(Client.id).in_(members)
+            )
+        )
+    ).all()
+    return _live_first(
+        [
+            UserCarrierRef(id=carrier_id, name=name, status=carrier_state)
+            for carrier_id, name, carrier_state in rows
+        ]
+    )
 
 
 @router.post("/users", response_model=UserAdminRead)
@@ -107,8 +218,7 @@ async def create_user(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Create a new user account (admin only)."""
-    existing = await db.exec(select(User).where(User.email == user_in.email))
-    if existing.one_or_none():
+    if await find_user_by_email(db, user_in.email):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A user with this email already exists",
@@ -148,7 +258,15 @@ async def create_user(
         hashed_password=hashed_pwd,
     )
     db.add(user)
-    await db.commit()
+    await db.flush()
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="user.created",
+        target_type="user",
+        target_id=user.id,
+        metadata={"email": user.email, "role": user.role},
+    )
     await db.refresh(user)
 
     # An invited "client" (system role ``user``) may carry an optional per-client
@@ -253,6 +371,14 @@ async def update_user(
     if target_user_is_super_admin and user_in.is_active is False:
         raise HTTPException(status_code=403, detail="Cannot deactivate super_admin")
 
+    before = {
+        "role": user.role,
+        "is_active": user.is_active,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "whatsapp_phone": user.whatsapp_phone,
+    }
+
     if user_in.role is not None:
         user.role = user_in.role
 
@@ -265,8 +391,26 @@ async def update_user(
     if "whatsapp_phone" in user_in.model_fields_set:
         user.whatsapp_phone = user_in.whatsapp_phone
 
+    # The form re-sends every field, so only what moved is recorded. Role and
+    # active state carry their values; the rest are named, not copied.
+    changed = sorted(f for f, old in before.items() if getattr(user, f) != old)
     db.add(user)
-    await db.commit()
+    if changed:
+        metadata: dict = {"fields": changed}
+        if "role" in changed:
+            metadata["role"] = {"from": before["role"], "to": user.role}
+        if "is_active" in changed:
+            metadata["is_active"] = {"from": before["is_active"], "to": user.is_active}
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="user.updated",
+            target_type="user",
+            target_id=user.id,
+            metadata=metadata,
+        )
+    else:
+        await db.commit()
     await db.refresh(user)
 
     u_dict = user.model_dump()
@@ -274,6 +418,7 @@ async def update_user(
     u_dict.update(telegram_link_fields(user))
     # RBAC v2: system role is authoritative on users.system_role (user.role attr).
     u_dict["role"] = user.role.value if user.role else None
+    u_dict["carriers"] = (await _carriers_by_user(db, [user.id])).get(user.id, [])
     return UserAdminRead(**u_dict)
 
 
@@ -302,9 +447,19 @@ async def delete_user(
             detail="Admins cannot deactivate admin-level users",
         )
 
+    was_active = user.is_active
     user.is_active = False
     db.add(user)
-    await db.commit()
+    if was_active:
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="user.deactivated",
+            target_type="user",
+            target_id=user.id,
+        )
+    else:
+        await db.commit()
     log.info("user_deactivated", target_user_id=user.id, user_id=current_user.id)
     return {"message": "User deactivated"}
 
@@ -328,13 +483,23 @@ async def hard_delete_user(
     if user.role == SystemRoleEnum.super_admin:
         raise HTTPException(status_code=403, detail="Cannot delete super_admin users")
 
+    # The row is gone afterwards, so the entry names who it was.
+    deleted = {"email": user.email, "role": user.role}
+
     # Delete client memberships manually (FK has no ondelete clause)
     await db.execute(
         delete(UserClientMembership).where(UserClientMembership.user_id == user_id)
     )
     # Hard delete — cascades to notifications, RBAC assignments; SET NULL on tasks, etc.
     await db.delete(user)
-    await db.commit()
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="user.deleted",
+        target_type="user",
+        target_id=user_id,
+        metadata=deleted,
+    )
     return {"message": "User permanently deleted"}
 
 
@@ -371,7 +536,13 @@ async def reset_password(
 
     user.hashed_password = get_password_hash(data.new_password)
     db.add(user)
-    await db.commit()
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="user.password_reset",
+        target_type="user",
+        target_id=user.id,
+    )
     return None
 
 
@@ -441,6 +612,18 @@ async def assign_user_to_clients(
         db.add(membership)
         created.append(membership)
 
+    # The first entry commits every membership with it; one per carrier, so
+    # each carrier's own history shows the change.
+    for m in created:
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="user.carrier_membership_added",
+            target_type="user",
+            target_id=user_id,
+            metadata={"access_scope": m.access_scope},
+            client_id=m.client_id,
+        )
     await db.commit()
     for m in created:
         await db.refresh(m)
@@ -475,5 +658,12 @@ async def remove_user_from_client(
         raise HTTPException(status_code=404, detail="Membership not found")
 
     await db.delete(membership)
-    await db.commit()
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="user.carrier_membership_removed",
+        target_type="user",
+        target_id=user_id,
+        client_id=client_id,
+    )
     return None

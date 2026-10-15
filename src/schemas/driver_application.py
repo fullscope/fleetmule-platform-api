@@ -1,7 +1,14 @@
 from datetime import date, datetime
 from typing import Annotated, Any
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+)
 
 _SIGNATURE_DATA_MAX_LENGTH = 500_000
 _SIGNATURE_DATA_PREFIX = "data:image/"
@@ -308,8 +315,17 @@ class ConsentSubmission(BaseModel):
     sms_consent: bool | None = None
     signature_name: str | None = Field(default=None, max_length=255)
     signature_data: str | None = None
-    send_copy_email: str | None = None
+    #: Where the signed forms are emailed, SSN included — so an address, not
+    #: whatever string arrived.
+    send_copy_email: EmailStr | None = None
     phone: str | None = Field(default=None, max_length=20)
+
+    @field_validator("send_copy_email", mode="before")
+    @classmethod
+    def blank_copy_email_is_none(cls, v: object) -> object:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
     @field_validator("signature_data")
     @classmethod
@@ -1002,137 +1018,402 @@ class DriverApplicationRead(BaseModel):
 
 class DriverApplicationUpdate(BaseModel):
     # Personal
-    first_name: str | None = None
-    middle_name: str | None = None
-    last_name: str | None = None
-    date_of_birth: date | None = None
-    ssn: str | None = None
-    email: str | None = None
-    phone: str | None = None
-    secondary_phone: str | None = None
-    preferred_contact_method: str | None = None
-    best_contact_time: str | None = None
-    date_available: date | None = None
-    legal_right_to_work: bool | None = None
-    emergency_contact_name: str | None = Field(default=None, max_length=100)
-    emergency_contact_info: str | None = None
-    emergency_contact_relationship: str | None = Field(default=None, max_length=50)
+    first_name: str | None = Field(
+        default=None, description="Applicant's legal first name."
+    )
+    middle_name: str | None = Field(
+        default=None, description="Applicant's middle name or initial."
+    )
+    last_name: str | None = Field(
+        default=None, description="Applicant's legal last name."
+    )
+    date_of_birth: date | None = Field(
+        default=None, description="Applicant's date of birth. ISO date (YYYY-MM-DD)."
+    )
+    ssn: str | None = Field(
+        default=None,
+        description="Social Security number, write-only: the number is never shown back, and a blank keeps the one on file. Needs hiring permission.",
+    )
+    email: str | None = Field(
+        default=None,
+        description="Applicant's email address; application and consent links are sent here.",
+    )
+    phone: str | None = Field(
+        default=None, description="Applicant's main phone number, with area code."
+    )
+    secondary_phone: str | None = Field(
+        default=None, description="A second phone number for the applicant."
+    )
+    preferred_contact_method: str | None = Field(
+        default=None,
+        description="How the applicant prefers to be reached, e.g. phone, text or email.",
+    )
+    best_contact_time: str | None = Field(
+        default=None,
+        description="When the applicant is easiest to reach, in their words, e.g. 'after 5pm CT'.",
+    )
+    date_available: date | None = Field(
+        default=None,
+        description="First day the applicant could start work. ISO date (YYYY-MM-DD).",
+    )
+    legal_right_to_work: bool | None = Field(
+        default=None,
+        description="True if the applicant is legally authorized to work in the US.",
+    )
+    emergency_contact_name: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Name of the applicant's emergency contact.",
+    )
+    emergency_contact_info: str | None = Field(
+        default=None,
+        description="Phone number or other contact details of the emergency contact.",
+    )
+    emergency_contact_relationship: str | None = Field(
+        default=None,
+        max_length=50,
+        description="How the emergency contact is related to the applicant, e.g. spouse.",
+    )
 
     # Address
-    street_address: str | None = None
-    city: str | None = None
-    state_province: str | None = None
-    zip_postal: str | None = None
-    country: str | None = None
-    residence_3plus_years: bool | None = None
+    street_address: str | None = Field(
+        default=None,
+        description="Applicant's street address including any unit, on one line. City, state and ZIP go in their own fields.",
+    )
+    city: str | None = Field(default=None, description="City the applicant lives in.")
+    state_province: str | None = Field(
+        default=None,
+        description="State the applicant LIVES in, not the state that issued the licence (that is license_state).",
+    )
+    zip_postal: str | None = Field(
+        default=None, description="ZIP or postal code of the applicant's address."
+    )
+    country: str | None = Field(
+        default=None, description="Country of the applicant's address."
+    )
+    residence_3plus_years: bool | None = Field(
+        default=None,
+        description="True if the applicant has lived at this address for three years or more; false means the address history must be filled in.",
+    )
 
     # Employment — true lets an empty employment history count as complete
-    no_previous_employment: bool | None = None
+    no_previous_employment: bool | None = Field(
+        default=None,
+        description="True if the applicant has no previous employment to list, so an empty employment history counts as complete.",
+    )
 
     # License
-    license_number: str | None = None
-    license_state: str | None = None
-    license_class: str | None = None
-    license_expiration: date | None = None
-    endorsements: str | None = None
-    is_commercial_license: bool | None = None
-    license_country: str | None = None
-    has_twic_card: bool | None = None
-    is_current_license: bool | None = None
-    has_previously_held_license: bool | None = None
-    prev_license_state: str | None = None
-    prev_license_number: str | None = None
-    prev_license_class: str | None = None
-    prev_license_endorsements: str | None = None
-    prev_license_date_from: date | None = None
-    prev_license_date_to: date | None = None
+    license_number: str | None = Field(
+        default=None,
+        description="Driver's licence number exactly as printed on the CDL.",
+    )
+    license_state: str | None = Field(
+        default=None,
+        description="Two-letter code of the state that issued the licence, e.g. TX.",
+    )
+    license_class: str | None = Field(default=None, description="CDL class: A, B or C.")
+    license_expiration: date | None = Field(
+        default=None,
+        description="Expiration date of the driver's LICENCE (CDL), not the DOT medical card (that is dot_medical_expiration). ISO date (YYYY-MM-DD).",
+    )
+    endorsements: str | None = Field(
+        default=None, description="CDL endorsements as letters, e.g. 'H, N, T'."
+    )
+    is_commercial_license: bool | None = Field(
+        default=None,
+        description="True if the licence is a commercial driver's licence.",
+    )
+    license_country: str | None = Field(
+        default=None, description="Country that issued the licence."
+    )
+    has_twic_card: bool | None = Field(
+        default=None, description="True if the applicant holds a TWIC card."
+    )
+    is_current_license: bool | None = Field(
+        default=None,
+        description="True if this is the applicant's current, valid licence.",
+    )
+    has_previously_held_license: bool | None = Field(
+        default=None,
+        description="True if the applicant held another licence in the past; then the prev_license_* fields apply.",
+    )
+    prev_license_state: str | None = Field(
+        default=None, description="State that issued the previous licence."
+    )
+    prev_license_number: str | None = Field(
+        default=None, description="Number of the previous licence."
+    )
+    prev_license_class: str | None = Field(
+        default=None, description="Class of the previous licence."
+    )
+    prev_license_endorsements: str | None = Field(
+        default=None, description="Endorsements on the previous licence."
+    )
+    prev_license_date_from: date | None = Field(
+        default=None,
+        description="When the previous licence was first held. ISO date (YYYY-MM-DD).",
+    )
+    prev_license_date_to: date | None = Field(
+        default=None,
+        description="When the previous licence stopped being held. ISO date (YYYY-MM-DD).",
+    )
 
     # Medical
-    dot_medical_expiration: date | None = None
-    medical_examiner_name: str | None = None
-    medical_examiner_registry_number: str | None = None
+    dot_medical_expiration: date | None = Field(
+        default=None,
+        description="Expiration date of the DOT medical examiner's certificate (medical card), not the licence (that is license_expiration). ISO date (YYYY-MM-DD).",
+    )
+    medical_examiner_name: str | None = Field(
+        default=None,
+        description="Name of the medical examiner on the DOT medical certificate.",
+    )
+    medical_examiner_registry_number: str | None = Field(
+        default=None, description="National Registry number of the medical examiner."
+    )
 
     # FMCSR
-    has_cmv_disqualification: bool | None = None
-    cmv_disqualification_explanation: str | None = None
-    has_license_suspension: bool | None = None
-    license_suspension_details: str | None = None
-    has_license_denial: bool | None = None
-    license_denial_details: str | None = None
-    has_cmv_criminal_conviction: bool | None = None
-    cmv_criminal_conviction_details: str | None = None
-    has_law_violation_conviction: bool | None = None
-    law_violation_conviction_details: str | None = None
-    has_dot_violations: bool | None = None
-    dot_violations_details: str | None = None
-    has_drug_alcohol_program: bool | None = None
-    drug_alcohol_program_details: str | None = None
-    drug_alcohol_program_date: date | None = None
+    has_cmv_disqualification: bool | None = Field(
+        default=None,
+        description="True if the applicant was ever disqualified from driving a commercial motor vehicle; explain in cmv_disqualification_explanation.",
+    )
+    cmv_disqualification_explanation: str | None = Field(
+        default=None, description="Explanation of the CMV disqualification."
+    )
+    has_license_suspension: bool | None = Field(
+        default=None,
+        description="True if any licence of the applicant was ever suspended or revoked; details in license_suspension_details.",
+    )
+    license_suspension_details: str | None = Field(
+        default=None, description="Details of the licence suspension or revocation."
+    )
+    has_license_denial: bool | None = Field(
+        default=None,
+        description="True if the applicant was ever denied a licence or permit; details in license_denial_details.",
+    )
+    license_denial_details: str | None = Field(
+        default=None, description="Details of the licence denial."
+    )
+    has_cmv_criminal_conviction: bool | None = Field(
+        default=None,
+        description="True if the applicant was convicted of a criminal offence while driving a CMV; details in cmv_criminal_conviction_details.",
+    )
+    cmv_criminal_conviction_details: str | None = Field(
+        default=None, description="Details of the CMV criminal conviction."
+    )
+    has_law_violation_conviction: bool | None = Field(
+        default=None,
+        description="True if the applicant was convicted of any law violation (other than parking) in the period asked; details in law_violation_conviction_details.",
+    )
+    law_violation_conviction_details: str | None = Field(
+        default=None, description="Details of the law-violation conviction."
+    )
+    has_dot_violations: bool | None = Field(
+        default=None,
+        description="True if the applicant has DOT violations on record; details in dot_violations_details.",
+    )
+    dot_violations_details: str | None = Field(
+        default=None, description="Details of the DOT violations."
+    )
+    has_drug_alcohol_program: bool | None = Field(
+        default=None,
+        description="True if the applicant was ever in a DOT drug and alcohol rehabilitation program; details below.",
+    )
+    drug_alcohol_program_details: str | None = Field(
+        default=None, description="Details of the drug and alcohol program."
+    )
+    drug_alcohol_program_date: date | None = Field(
+        default=None,
+        description="When the drug and alcohol program took place. ISO date (YYYY-MM-DD).",
+    )
 
     # Military
-    was_in_military: bool | None = None
-    military_country: str | None = None
-    military_branch: str | None = None
-    military_start_date: date | None = None
-    military_end_date: date | None = None
-    military_rank: str | None = None
-    military_mos: str | None = None
-    can_obtain_dd214: bool | None = None
-    dd214_discharge_type: str | None = None
-    dd214_discharge_date: date | None = None
-    is_honorable_discharge: bool | None = None
+    was_in_military: bool | None = Field(
+        default=None,
+        description="True if the applicant served in the military; then the military_* fields apply.",
+    )
+    military_country: str | None = Field(
+        default=None, description="Country whose military the applicant served in."
+    )
+    military_branch: str | None = Field(
+        default=None, description="Branch of service, e.g. Army, Navy."
+    )
+    military_start_date: date | None = Field(
+        default=None, description="Start of military service. ISO date (YYYY-MM-DD)."
+    )
+    military_end_date: date | None = Field(
+        default=None, description="End of military service. ISO date (YYYY-MM-DD)."
+    )
+    military_rank: str | None = Field(default=None, description="Rank at discharge.")
+    military_mos: str | None = Field(
+        default=None, description="Military occupational specialty (MOS) or job code."
+    )
+    can_obtain_dd214: bool | None = Field(
+        default=None,
+        description="True if the applicant can provide a DD-214 discharge document.",
+    )
+    dd214_discharge_type: str | None = Field(
+        default=None, description="Type of discharge on the DD-214."
+    )
+    dd214_discharge_date: date | None = Field(
+        default=None, description="Discharge date on the DD-214. ISO date (YYYY-MM-DD)."
+    )
+    is_honorable_discharge: bool | None = Field(
+        default=None, description="True if the discharge was honorable."
+    )
 
     # Education
-    highest_education: str | None = None
-    attended_other_school: bool | None = None
-    school_name: str | None = None
-    school_start_date: date | None = None
-    school_end_date: date | None = None
-    school_city: str | None = None
-    school_state: str | None = None
-    school_country: str | None = None
-    school_phone: str | None = None
-    school_major: str | None = None
-    graduation_date: date | None = None
+    highest_education: str | None = Field(
+        default=None,
+        description="Highest level of education completed, e.g. 'High school diploma', 'Bachelor's'.",
+    )
+    attended_other_school: bool | None = Field(
+        default=None,
+        description="True if the applicant attended a school other than a driving school; then the school_* fields apply.",
+    )
+    school_name: str | None = Field(default=None, description="Name of the school.")
+    school_start_date: date | None = Field(
+        default=None,
+        description="When the applicant started at the school. ISO date (YYYY-MM-DD).",
+    )
+    school_end_date: date | None = Field(
+        default=None,
+        description="When the applicant left the school. ISO date (YYYY-MM-DD).",
+    )
+    school_city: str | None = Field(default=None, description="City of the school.")
+    school_state: str | None = Field(default=None, description="State of the school.")
+    school_country: str | None = Field(
+        default=None, description="Country of the school."
+    )
+    school_phone: str | None = Field(
+        default=None, description="Phone number of the school."
+    )
+    school_major: str | None = Field(default=None, description="Field of study.")
+    graduation_date: date | None = Field(
+        default=None, description="Graduation date. ISO date (YYYY-MM-DD)."
+    )
 
     # Driving School
-    attended_driving_school: bool | None = None
-    driving_school_name: str | None = None
-    driving_school_address: str | None = None
-    driving_school_start_date: date | None = None
-    driving_school_end_date: date | None = None
-    driving_school_city: str | None = None
-    driving_school_state: str | None = None
-    driving_school_country: str | None = None
-    driving_school_phone: str | None = None
-    driving_school_gpa: str | None = None
-    driving_school_hours: int | None = None
-    driving_school_skills: str | None = None
-    driving_school_instructor: str | None = None
-    driving_school_certificate_number: str | None = None
-    driving_school_graduated: bool | None = None
-    driving_school_expected_graduation: date | None = None
-    driving_school_subject_to_fmcsr: bool | None = None
-    driving_school_safety_sensitive: bool | None = None
+    attended_driving_school: bool | None = Field(
+        default=None,
+        description="True if the applicant attended a truck-driving school; then the driving_school_* fields apply.",
+    )
+    driving_school_name: str | None = Field(
+        default=None, description="Name of the driving school."
+    )
+    driving_school_address: str | None = Field(
+        default=None, description="Street address of the driving school."
+    )
+    driving_school_start_date: date | None = Field(
+        default=None,
+        description="When the applicant started at the driving school. ISO date (YYYY-MM-DD).",
+    )
+    driving_school_end_date: date | None = Field(
+        default=None,
+        description="When the applicant finished at the driving school. ISO date (YYYY-MM-DD).",
+    )
+    driving_school_city: str | None = Field(
+        default=None, description="City of the driving school."
+    )
+    driving_school_state: str | None = Field(
+        default=None, description="State of the driving school."
+    )
+    driving_school_country: str | None = Field(
+        default=None, description="Country of the driving school."
+    )
+    driving_school_phone: str | None = Field(
+        default=None, description="Phone number of the driving school."
+    )
+    driving_school_gpa: str | None = Field(
+        default=None, description="Grade or GPA at the driving school, as stated."
+    )
+    driving_school_hours: int | None = Field(
+        default=None, description="Total training hours completed, a whole number."
+    )
+    driving_school_skills: str | None = Field(
+        default=None,
+        description="Skills or equipment the applicant trained on, free text.",
+    )
+    driving_school_instructor: str | None = Field(
+        default=None, description="Name of the instructor."
+    )
+    driving_school_certificate_number: str | None = Field(
+        default=None, description="Certificate number issued by the driving school."
+    )
+    driving_school_graduated: bool | None = Field(
+        default=None, description="True if the applicant graduated."
+    )
+    driving_school_expected_graduation: date | None = Field(
+        default=None,
+        description="Expected graduation date if still enrolled. ISO date (YYYY-MM-DD).",
+    )
+    driving_school_subject_to_fmcsr: bool | None = Field(
+        default=None,
+        description="True if the applicant was subject to the FMCSRs while at the school.",
+    )
+    driving_school_safety_sensitive: bool | None = Field(
+        default=None,
+        description="True if the applicant performed safety-sensitive functions while at the school.",
+    )
 
     # Previous Orientation
-    had_previous_orientation: bool | None = None
-    previous_orientation_date: date | None = None
-    previous_orientation_location: str | None = None
-    previous_orientation_not_hired_reason: str | None = None
+    had_previous_orientation: bool | None = Field(
+        default=None,
+        description="True if the applicant attended an orientation with this carrier before.",
+    )
+    previous_orientation_date: date | None = Field(
+        default=None,
+        description="When the previous orientation was. ISO date (YYYY-MM-DD).",
+    )
+    previous_orientation_location: str | None = Field(
+        default=None, description="Where the previous orientation was held."
+    )
+    previous_orientation_not_hired_reason: str | None = Field(
+        default=None,
+        description="Why the applicant was not hired after that orientation.",
+    )
 
     # Legal
-    has_felony: bool | None = None
-    felony_explanation: str | None = None
-    has_misdemeanor: bool | None = None
-    misdemeanor_explanation: str | None = None
-    failed_drug_test: bool | None = None
-    moving_violations_count: int | None = None
-    preventable_accidents_count: int | None = None
-    reckless_driving_conviction: bool | None = None
-    conviction_year: int | None = None
-    has_prior_fmcsr_conviction: bool | None = None
-    most_recent_conviction_date: date | None = None
+    has_felony: bool | None = Field(
+        default=None,
+        description="True if the applicant has a felony conviction; explain in felony_explanation.",
+    )
+    felony_explanation: str | None = Field(
+        default=None, description="Explanation of the felony conviction."
+    )
+    has_misdemeanor: bool | None = Field(
+        default=None,
+        description="True if the applicant has a misdemeanor conviction; explain in misdemeanor_explanation.",
+    )
+    misdemeanor_explanation: str | None = Field(
+        default=None, description="Explanation of the misdemeanor conviction."
+    )
+    failed_drug_test: bool | None = Field(
+        default=None,
+        description="True if the applicant ever failed or refused a DOT drug or alcohol test.",
+    )
+    moving_violations_count: int | None = Field(
+        default=None,
+        description="Number of moving violations in the period asked, a whole number.",
+    )
+    preventable_accidents_count: int | None = Field(
+        default=None,
+        description="Number of preventable accidents in the period asked, a whole number.",
+    )
+    reckless_driving_conviction: bool | None = Field(
+        default=None,
+        description="True if the applicant was convicted of reckless driving.",
+    )
+    conviction_year: int | None = Field(
+        default=None, description="Year of the most recent conviction, four digits."
+    )
+    has_prior_fmcsr_conviction: bool | None = Field(
+        default=None,
+        description="True if the applicant has a prior FMCSR violation conviction.",
+    )
+    most_recent_conviction_date: date | None = Field(
+        default=None,
+        description="Date of the most recent conviction. ISO date (YYYY-MM-DD).",
+    )
 
     # Consents
     promotional_communications_consent: bool | None = None

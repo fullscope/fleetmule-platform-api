@@ -18,6 +18,7 @@ from src.api.v1.endpoints import (
     admin_delinquency,
     admin_mcp_usage,
     admin_permit_health,
+    admin_screening,
     admin_stats,
     admin_subscription_tiers,
     admin_subscriptions,
@@ -40,6 +41,7 @@ from src.api.v1.endpoints import (
     compliance,
     compliance_disputes,
     credentials,
+    document_examiner_verification,
     document_exports,
     document_templates,
     documents,
@@ -53,7 +55,9 @@ from src.api.v1.endpoints import (
     integrations_hub,
     lead_prequal,
     mcp_connectors,
+    medical_examiners,
     molly_memories,
+    molly_query,
     motive_oauth,
     notification_automations,
     notification_preferences,
@@ -74,7 +78,6 @@ from src.api.v1.endpoints import (
     subscription,
     tasks,
     telegram,
-    telegram_auth,
     uc_attachments,
     uc_contacts,
     uc_conversations,
@@ -106,6 +109,7 @@ from src.deps.feature_flags import (
     require_subscription_enabled,
     require_unifiedchat_enabled,
 )
+from src.utils.webhook_body import webhook_body_limit
 
 #: Whether the pinned ``fleetmule-core`` carries the autonomy policy.
 #:
@@ -158,6 +162,28 @@ _DRIVER_MERGE_IN_CORE = (
 if _DRIVER_MERGE_IN_CORE:
     from src.api.v1.endpoints import driver_merges  # noqa: E402
 
+#: Same three-merge window, same reasoning, for the Molly connectors directory
+#: (catalog, generic OAuth engine): it needs ``fleetmule_core.connectors`` and
+#: the ``mcp_oauth_clients`` storage from the core release.
+_CONNECTORS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.connectors") is not None
+    and importlib.util.find_spec("fleetmule_core.services.mcp_oauth_client_service")
+    is not None
+)
+if _CONNECTORS_IN_CORE:
+    from src.api.v1.endpoints import connectors  # noqa: E402
+
+#: Same three-merge window, same reasoning, for the live read-only telematics
+#: routes (locations, HOS, DVIRs, fault codes, roster search) Molly reads
+#: through the agent tool manifest. Until the pin carries the service the
+#: router is not mounted, so the committed manifest must not list its tools
+#: either.
+_TELEMATICS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.telematics_service") is not None
+)
+if _TELEMATICS_IN_CORE:
+    from src.api.v1.endpoints import telematics  # noqa: E402
+
 api_router = APIRouter()
 
 # ``agent:*`` tags classify routes for the Telegram bot's per-domain
@@ -170,7 +196,6 @@ api_router = APIRouter()
 
 # Auth & Users — no agent:* tag → excluded from MCP/Tier-2 automatically
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
-api_router.include_router(telegram_auth.router, prefix="/auth", tags=["auth"])
 # users.context_router: GET /me — not needed by sub-agents via MCP/REST.
 api_router.include_router(
     users.context_router,
@@ -206,6 +231,20 @@ api_router.include_router(
     prefix="/connections",
     tags=["user_connections"],
 )
+# Molly connectors directory — user-scoped, no agent:* tags (Molly must never
+# list, connect, sever or read credentials of connectors via the MCP surface).
+# The callback is unauthenticated: identity comes from the signed state token.
+if _CONNECTORS_IN_CORE:
+    api_router.include_router(
+        connectors.router,
+        prefix="/users/me/connectors",
+        tags=["connectors"],
+    )
+    api_router.include_router(
+        connectors.public_router,
+        prefix="/connectors",
+        tags=["connectors"],
+    )
 # Per-user custom MCP servers — same policy as connections: no agent:* tags
 # on ANY of these routes, so Molly can never manage the servers it is later
 # handed tools from.
@@ -249,6 +288,14 @@ api_router.include_router(
 )
 api_router.include_router(
     admin_delinquency.router,
+    prefix="/admin",
+    tags=["admin"],
+)
+# Support actions on a driver's paid screenings (re-open a PSP, with refund).
+# Money-moving and super-admin only — kept off the agent:* surface like the
+# other admin billing routers.
+api_router.include_router(
+    admin_screening.router,
     prefix="/admin",
     tags=["admin"],
 )
@@ -309,12 +356,33 @@ api_router.include_router(
     tags=["carriers"],
 )
 
+# Molly Query: one governed read-only query over a company's data (and across
+# the user's companies). ``agent:query`` is hand-written in the agents repo; the
+# Tier-2 tool generator skips it. Gated per entity inside the engine.
+api_router.include_router(
+    molly_query.carrier_router,
+    prefix="/carriers/{client_id}/query",
+    tags=["molly_query", "agent:query"],
+)
+api_router.include_router(
+    molly_query.router,
+    prefix="/query",
+    tags=["molly_query", "agent:query"],
+)
+
 # Nested under Carrier
 # drivers: hiring converts candidate→driver; driver_ops owns day-to-day
 api_router.include_router(
     drivers.router,
     prefix="/carriers/{client_id}/drivers",
     tags=["drivers", "agent:hiring", "agent:driver_ops"],
+)
+# archive_driver_post: the POST spelling of archive_driver, for the web app only
+# and deliberately NO ``agent:*`` tag (see ``drivers.untagged_router``).
+api_router.include_router(
+    drivers.untagged_router,
+    prefix="/carriers/{client_id}/drivers",
+    tags=["drivers"],
 )
 # Merging a second record into a driver or candidate: same prefixes,
 # deliberately NO ``agent:*`` tag. It archives a record and moves its whole
@@ -331,6 +399,13 @@ if _DRIVER_MERGE_IN_CORE:
         prefix="/carriers/{client_id}/candidates",
         tags=["candidates"],
     )
+# FMCSA National Registry medical-examiner lookup: deliberately NO ``agent:*``
+# tag (unofficial API behind a paid captcha solve; see the endpoint module).
+api_router.include_router(
+    medical_examiners.router,
+    prefix="/carriers/{client_id}/medical-examiners",
+    tags=["medical-examiners"],
+)
 # candidates: pre-driver, owned by hiring
 api_router.include_router(
     candidates.router,
@@ -342,6 +417,13 @@ api_router.include_router(
     candidates.internal_router,
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
+)
+# create_medstop_test_request: legacy alias of order_medstop_drug_test, web app
+# only, deliberately NO ``agent:*`` tag (see ``candidates.legacy_router``).
+api_router.include_router(
+    candidates.legacy_router,
+    prefix="/carriers/{client_id}/candidates",
+    tags=["candidates"],
 )
 # candidate PDF exports: same prefix, deliberately NO ``agent:*`` tag.
 #
@@ -402,6 +484,13 @@ api_router.include_router(
     prefix="/carriers/{client_id}/documents/exports",
     tags=["documents"],
 )
+# document examiner verification: untagged (live, paid registry lookup). Mounted
+# before documents.router, whose /{document_id} routes are a sibling prefix.
+api_router.include_router(
+    document_examiner_verification.router,
+    prefix="/carriers/{client_id}/documents/{document_id}/examiner-verification",
+    tags=["documents"],
+)
 # documents: docs_esign owns workflow; driver_ops attaches/lists CDLs, MVRs
 api_router.include_router(
     documents.router,
@@ -434,7 +523,8 @@ api_router.include_router(
 # Same prefix as esign.router but no agent:* tag. Designer PDF page
 # insert/delete: overlay remapping is browser-only; exposing this as a Molly
 # tool would let a model rewrite s3_key and silently shift every later
-# placement. Package "Download All": a zip, which a tool would read as text.
+# placement. Package "Download All" and the template editor's preview: a zip
+# and a PDF, which a tool would read as text.
 api_router.include_router(
     esign_pages_router,
     prefix="/carriers/{client_id}/esign",
@@ -510,6 +600,13 @@ api_router.include_router(
     prefix="/carriers/{client_id}/compliance",
     tags=["compliance"],
 )
+# Untagged: acknowledging an inspection hides it from the "not yet linked"
+# warning, a person's decision, so it is no agent tool (CRITICAL_OPERATION_IDS).
+api_router.include_router(
+    compliance.inspection_ack_router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["compliance"],
+)
 # compliance: self-evident
 api_router.include_router(
     compliance.router,
@@ -521,6 +618,13 @@ api_router.include_router(
     incidents.router,
     prefix="/carriers/{client_id}/compliance",
     tags=["incidents", "agent:compliance", "agent:driver_ops", "agent:fleet"],
+)
+# presign_incident_attachment_upload: web-app only, deliberately NO ``agent:*``
+# tag (see ``incidents.untagged_router``).
+api_router.include_router(
+    incidents.untagged_router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["incidents"],
 )
 # claim pipeline: events, stakeholders, estimates per claim
 api_router.include_router(
@@ -676,6 +780,14 @@ api_router.include_router(
     prefix="/carriers/{client_id}/safety-events",
     tags=["safety-events", "agent:safety"],
 )
+# Live telematics reads (Samsara / Motive / roster search) - read-only, tagged
+# for Molly like the stored safety events they complement.
+if _TELEMATICS_IN_CORE:
+    api_router.include_router(
+        telematics.router,
+        prefix="/carriers/{client_id}/telematics",
+        tags=["telematics", "agent:safety", "agent:fleet"],
+    )
 # Driver mappings (per-integration)
 api_router.include_router(
     driver_mappings.router,
@@ -916,12 +1028,23 @@ if _PORTAL_LOGIN_IN_CORE:
     api_router.include_router(
         public_portal_login.router, prefix="/public/portal-login", tags=["public"]
     )
-api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
+# Webhook routes read the whole body into memory, so each router caps it
+# (src/utils/webhook_body.py); inbound email carries the message itself.
+_webhook_body = [Depends(webhook_body_limit("WEBHOOK_MAX_BODY_BYTES"))]
+_email_webhook_body = [Depends(webhook_body_limit("WEBHOOK_EMAIL_MAX_BODY_BYTES"))]
+
+api_router.include_router(
+    webhooks.router,
+    prefix="/webhooks",
+    tags=["webhooks"],
+    dependencies=_webhook_body,
+)
 # Motive webhooks — HMAC-SHA1, no agent tag (not an MCP tool).
 api_router.include_router(
     webhook_motive.router,
     prefix="/webhooks/motive",
     tags=["webhooks"],
+    dependencies=_webhook_body,
 )
 api_router.include_router(research.router, prefix="/research", tags=["research"])
 
@@ -984,31 +1107,31 @@ api_router.include_router(
     uc_webhook_telegram.router,
     prefix="/unifiedchat/webhooks/telegram",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 api_router.include_router(
     uc_webhook_agentmail.router,
     prefix="/unifiedchat/webhooks/agentmail",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_email_webhook_body],
 )
 api_router.include_router(
     uc_webhook_resend.router,
     prefix="/unifiedchat/webhooks/resend",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_email_webhook_body],
 )
 api_router.include_router(
     uc_webhook_sms.router,
     prefix="/unifiedchat/webhooks/sms",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 api_router.include_router(
     uc_webhook_calls.router,
     prefix="/unifiedchat/webhooks/calls",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 # RingCentral — single endpoint per inbox handles SMS, telephony, and
 # recording events. Validation handshake is performed on the same path.
@@ -1016,7 +1139,7 @@ api_router.include_router(
     uc_webhook_ringcentral.router,
     prefix="/unifiedchat/webhooks/ringcentral",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 
 # UnifiedChat — Twilio Voice SDK browser access tokens (operator browsers

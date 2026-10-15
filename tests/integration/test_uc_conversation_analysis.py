@@ -1620,6 +1620,45 @@ class TestWarrantedTaskIsRequired:
         roster = sorted(["_list_carrier_drivers", "_list_carrier_candidates"])
         assert self.tools_offered == [roster, [], []]
 
+    async def test_roster_tools_vanish_after_step_one_in_a_two_step_run(self, agent):
+        """Pins the per-tool ``prepare`` contract on the pydantic-ai floor: a
+        ``Tool`` whose ``prepare`` returns ``None`` is hidden from that request
+        (and emits no deprecation warning), so step 2 sees no function tools."""
+        offered: list[list[str]] = []
+        roster_calls: list[str] = []
+
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        def respond(messages, info):
+            offered.append(sorted(t.name for t in info.function_tools))
+            if len(offered) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart(t.name, {}) for t in info.function_tools]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        info.output_tools[0].name,
+                        {**_SUMMARY_ARGS, "task_warranted": False},
+                    )
+                ]
+            )
+
+        async def roster():
+            roster_calls.append("called")
+            return "- id=501, name=Thomas Jhonson"
+
+        with agent.override(model=FunctionModel(respond)):
+            result = await agent.run(
+                "transcript", deps=analysis_mod.AnalysisDeps(roster, roster)
+            )
+
+        both = sorted(["_list_carrier_drivers", "_list_carrier_candidates"])
+        assert offered == [both, []]
+        assert len(roster_calls) == 2
+        assert result.output.task is None
+
 
 # ---------------------------------------------------------------------------
 # Summary-only path (task creation disabled) — the LLM helper itself
@@ -1632,6 +1671,7 @@ class _FakeResult:
     def __init__(self, output):
         self.output = output
 
+    @property
     def usage(self):
         return SimpleNamespace(input_tokens=10, output_tokens=5)
 

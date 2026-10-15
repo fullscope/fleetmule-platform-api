@@ -2,9 +2,10 @@ from typing import Any
 
 import httpx
 import structlog
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Path
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 
+from src.api.agent_action import agent_brief
 from src.api.deps import CurrentUser
 from src.schemas.research import CarrierDossier
 
@@ -45,22 +46,36 @@ def _log_fmcsa_failure(event: str, exc: Exception, **extra: Any) -> None:
     response_model=CarrierDossier,
     tags=["agent:compliance"],
     operation_id="research_carrier_by_dot",
+    openapi_extra=agent_brief(
+        "Looks up any motor carrier in the public FMCSA registry by DOT or MC number: status, fleet, safety stats, contact. Send one. By name: research_carriers_by_name.",
+        params={
+            "dot": "USDOT number, digits only, e.g. '1234567'. Used when both are sent.",
+            "mc": "MC (docket) number, digits only, e.g. '123456'. Used only when dot is omitted.",
+        },
+    ),
 )
 async def get_carrier(
     current_user: CurrentUser, dot: str | None = None, mc: str | None = None
 ) -> Any:
     """
     Look up a motor carrier by DOT number or MC number.
-    Returns carrier dossier with aggregated stats.
+    Returns carrier dossier with aggregated stats, or 404 when the registry
+    has no carrier with that number.
     """
     if not dot and not mc:
         raise HTTPException(
             status_code=400, detail="Must provide either dot or mc query parameter"
         )
+    service = get_fmcsa_service()
+    # Without a web key every lookup comes back empty, which would otherwise
+    # read as "no such carrier" below.
+    if not service.web_key:
+        raise HTTPException(status_code=503, detail="FMCSA lookup is not configured")
     try:
         if dot:
-            return await get_fmcsa_service().get_carrier_by_dot(dot)
-        return await get_fmcsa_service().get_carrier_by_mc(mc)
+            dossier = await service.get_carrier_by_dot(dot)
+        else:
+            dossier = await service.get_carrier_by_mc(mc)
     except HTTPException:
         raise
     except Exception as e:
@@ -68,6 +83,15 @@ async def get_carrier(
         raise HTTPException(
             status_code=502, detail="Failed to fetch data from FMCSA"
         ) from e
+    # QCMobile answers an unknown number with 200 and no content, which
+    # core turns into a dossier holding only the number that was asked
+    # for. Every registered carrier has a legal name.
+    if not dossier.legal_name:
+        raise HTTPException(
+            status_code=404,
+            detail="No carrier with that number in the FMCSA registry",
+        )
+    return dossier
 
 
 @router.get(
@@ -75,8 +99,16 @@ async def get_carrier(
     response_model=list[CarrierDossier],
     tags=["agent:compliance"],
     operation_id="research_carriers_by_name",
+    openapi_extra=agent_brief(
+        "Searches the public FMCSA registry for motor carriers by company name; returns possible matches with DOT numbers. To pin one down use research_carrier_by_dot.",
+        params={
+            "name": "Company name or part of it, e.g. 'Acme Trucking'.",
+        },
+    ),
 )
-async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
+async def get_carriers_by_name(
+    current_user: CurrentUser, name: str = Path(max_length=120)
+) -> Any:
     """
     Search for carriers by name.
     """
@@ -91,40 +123,17 @@ async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
         ) from e
 
 
-# No agent:* tag on the two routes below, unlike their siblings: QCMobile
-# serves neither dataset, so both are stubs that answer with an empty list for
-# every carrier. A tag would give an agent a tool named for inspection or
-# crash history that reports "none on record" about carriers that have both,
-# and an empty list carries nothing to mark it as a stub — the caller cannot
-# tell a clean record from an unimplemented one. Tag them when a real source
-# is wired up, not before.
-@router.get(
-    "/carrier/{dot}/inspections",
-    response_model=list[Any],
-)
-async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
-    """
-    Get carrier inspection history. (Not supported directly by FMCSA public QCMobile API)
-    """
-    return []
-
-
-@router.get(
-    "/carrier/{dot}/crashes",
-    response_model=list[Any],
-)
-async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
-    """
-    Get carrier crash records. (Not supported directly by FMCSA public QCMobile API)
-    """
-    return []
-
-
 @router.get(
     "/carrier/{dot}/basics",
     response_model=Any,
     tags=["agent:compliance"],
     operation_id="research_carrier_basics",
+    openapi_extra=agent_brief(
+        "Public FMCSA SMS BASIC scores for ANY carrier by DOT number. For this carrier's own scores and totals use get_basic_scores.",
+        params={
+            "dot": "USDOT number of the carrier to look up, digits only, e.g. '1234567'.",
+        },
+    ),
 )
 async def get_carrier_basics(current_user: CurrentUser, dot: str) -> Any:
     """

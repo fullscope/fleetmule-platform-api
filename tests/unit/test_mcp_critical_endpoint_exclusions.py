@@ -22,6 +22,17 @@ from fastapi.routing import APIRoute
 
 CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
     {
+        # archive_driver_post — the POST twin of archive_driver (DELETE). It is
+        # the same action under a second name, so an agent holding both has two
+        # spellings of "archive" to choose between (CA-02).
+        "archive_driver_post",
+        # create_medstop_test_request — legacy alias of order_medstop_drug_test:
+        # a second PAID order tool for one action (CA-01).
+        "create_medstop_test_request",
+        # presign_incident_attachment_upload — a browser-direct S3 upload form
+        # for the web app. A model cannot POST to S3; it attaches a file with
+        # upload_incident_attachment (CA-01).
+        "presign_incident_attachment_upload",
         # credentials — reads leak MFA-bypassing secrets; writes plant them.
         "get_credential_totp",
         "get_credential",
@@ -122,6 +133,13 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         # banner; nothing about it is a step a model should take unasked.
         "merge_driver_records",
         "merge_candidate_records",
+        # connectors directory — connect/disconnect and the route that serves
+        # connector credentials. Molly must never manage or read them.
+        "authorize_connector",
+        "complete_connector",
+        "put_api_key",
+        "disconnect_connector",
+        "get_connector_credentials",
         # CDL licence correction — rewrites the number fm-core's licence
         # check compares every paid MVR/PSP order against (ENG-952). That
         # check refuses a mismatch so a person decides which number is right;
@@ -129,6 +147,11 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         # order, silently and for every order after. ``confirm_license_number``
         # is the agent's door: it waives one order, visibly, on that order.
         "correct_cdl_license_number",
+        # Inspection link acknowledgement — takes an inspection out of the
+        # "not yet linked" warning for good. Accepting that a compliance
+        # warning no longer applies is a person's decision, not a tool call.
+        "acknowledge_inspection_links",
+        "clear_inspection_link_acknowledgements",
     }
 )
 
@@ -158,6 +181,11 @@ _PIN_WINDOW_OPERATION_IDS: dict[str, str] = {
     ),
     "merge_driver_records": "fleetmule_core.services.driver_merge_service",
     "merge_candidate_records": "fleetmule_core.services.driver_merge_service",
+    "authorize_connector": "fleetmule_core.connectors",
+    "complete_connector": "fleetmule_core.connectors",
+    "put_api_key": "fleetmule_core.connectors",
+    "disconnect_connector": "fleetmule_core.connectors",
+    "get_connector_credentials": "fleetmule_core.connectors",
 }
 
 

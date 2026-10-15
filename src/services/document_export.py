@@ -16,9 +16,9 @@ only receive a streamed response as an in-memory blob, and a whole carrier's
 files are exactly the size at which that tab dies. The worker spools each file
 to disk, and the browser downloads the finished object from a presigned URL.
 
-Job state is Redis-only, like ``services.chat.background_tasks`` and for the
-same reasons: it is small, short-lived and sits beside the broker carrying the
-work. The zip itself is removed by ``sweep_document_exports``.
+Job state is Redis-only: it is small, short-lived and sits beside the broker
+carrying the work (``make_redis`` below is the client both the API and the
+worker use). The zip itself is removed by ``sweep_document_exports``.
 """
 
 from __future__ import annotations
@@ -70,9 +70,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from src.services.document_names import entity_names
+from src.settings import get_settings
 from src.utils.filenames import sanitize_s3_segment
+from src.utils.spreadsheet import neutralize_formula
 
 logger = structlog.get_logger(__name__)
+
+
+def make_redis() -> Redis:
+    """Fresh async Redis client for job state. Caller must ``aclose()`` it."""
+    url = get_settings().REDIS_URL
+    if not url:
+        # Both the submitting API and the worker reach this; failing with the
+        # actual cause beats an opaque error from deep inside the URL parser.
+        raise RuntimeError("REDIS_URL is not configured — document export needs it.")
+    return Redis.from_url(
+        url,
+        decode_responses=True,
+        socket_connect_timeout=5,
+        socket_timeout=5,
+    )
 
 
 class ExportCategory(StrEnum):
@@ -765,9 +782,8 @@ def _is_missing(exc: ClientError) -> bool:
 
 
 def _cell(value: str) -> str:
-    # Filenames, names and document types are whatever somebody typed, and a
-    # spreadsheet runs a cell starting with one of these as a formula.
-    return f"'{value}" if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+    # Filenames, names and document types are whatever somebody typed.
+    return neutralize_formula(value)
 
 
 def _iso(value: date | None) -> str:

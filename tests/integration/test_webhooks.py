@@ -2086,6 +2086,220 @@ class TestAccusourceWebhook:
         await db.refresh(driver)
         assert driver.mvr_status == "pending"
 
+    async def _post_status_event(self, client: AsyncClient, db, payload: dict):
+        mock_client = MagicMock()
+        mock_client.get_service_ids = AsyncMock(return_value={})
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
+                return_value=mock_client,
+            ),
+        ):
+            return await client.post(
+                _ACCUSOURCE_URL,
+                json={
+                    "type": "order_status_change",
+                    "payload": {"profile_id": int(_AS_PROFILE_ID), **payload},
+                },
+            )
+
+    @pytest.mark.asyncio
+    async def test_order_status_change_drug_stores_status_and_schedules(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        """ENG-1171: order_status_change used to be dropped as unhandled."""
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Pierre",
+            last_name="Order",
+            email="pierre@accusource.test",
+            drug_test_status="pending",
+            drug_test_notes={"provider": "accusource", "profile_id": _AS_PROFILE_ID},
+            status=DriverStatus.background_check,
+        )
+        await driver.save(db)
+
+        resp = await self._post_status_event(
+            client, db, {"status": "Collection Scheduled", "status_id": 7}
+        )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.drug_test_status == "scheduled"
+        assert driver.drug_test_notes["accusource_status"] == "Collection Scheduled"
+        assert driver.drug_test_notes["accusource_status_id"] == 7
+
+    @pytest.mark.asyncio
+    async def test_order_status_change_reads_order_status_key(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Key",
+            last_name="Variant",
+            email="keyvariant@accusource.test",
+            drug_test_status="pending",
+            drug_test_notes={"provider": "accusource", "profile_id": _AS_PROFILE_ID},
+            status=DriverStatus.background_check,
+        )
+        await driver.save(db)
+
+        resp = await self._post_status_event(client, db, {"orderStatus": "In Progress"})
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.drug_test_status == "pending"
+        assert driver.drug_test_notes["accusource_status"] == "In Progress"
+
+    @pytest.mark.asyncio
+    async def test_order_status_change_does_not_overwrite_drug_results(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Late",
+            last_name="Event",
+            email="late@accusource.test",
+            drug_test_status="results_ready",
+            drug_test_notes={
+                "provider": "accusource",
+                "profile_id": _AS_PROFILE_ID,
+                "accusource_status": "Completed",
+            },
+            status=DriverStatus.background_check,
+        )
+        await driver.save(db)
+
+        resp = await self._post_status_event(client, db, {"status": "In Progress"})
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.drug_test_status == "results_ready"
+        assert driver.drug_test_notes["accusource_status"] == "Completed"
+
+    @pytest.mark.asyncio
+    async def test_order_status_change_does_not_regress_mvr_report_ready(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Mvr",
+            last_name="Ready",
+            email="mvrready@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="report_ready",
+            status=DriverStatus.background_check,
+        )
+        await driver.save(db)
+
+        resp = await self._post_status_event(client, db, {"status": "In Progress"})
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.mvr_status == "report_ready"
+
+    @pytest.mark.asyncio
+    async def test_order_status_change_completed_advances_mvr(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Mvr",
+            last_name="Forward",
+            email="mvrforward@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="pending",
+            status=DriverStatus.background_check,
+        )
+        await driver.save(db)
+
+        resp = await self._post_status_event(client, db, {"status": "Completed"})
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.mvr_status == "report_ready"
+
+    @pytest.mark.asyncio
+    async def test_order_status_change_without_status_text_changes_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        """Numeric ids and envelope values are not lifecycle text."""
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="No",
+            last_name="Text",
+            email="notext@accusource.test",
+            drug_test_status="pending",
+            drug_test_notes={"provider": "accusource", "profile_id": _AS_PROFILE_ID},
+            status=DriverStatus.background_check,
+        )
+        await driver.save(db)
+
+        resp = await self._post_status_event(
+            client, db, {"status": "ok", "status_id": "12"}
+        )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.drug_test_status == "pending"
+        assert "accusource_status" not in driver.drug_test_notes
+
+    @pytest.mark.asyncio
+    async def test_order_status_change_reads_text_status_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Text",
+            last_name="StatusId",
+            email="textstatusid@accusource.test",
+            drug_test_status="pending",
+            drug_test_notes={"provider": "accusource", "profile_id": _AS_PROFILE_ID},
+            status=DriverStatus.background_check,
+        )
+        await driver.save(db)
+
+        resp = await self._post_status_event(
+            client, db, {"statusId": "Specimen at lab"}
+        )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.drug_test_status == "scheduled"
+        assert driver.drug_test_notes["accusource_status"] == "Specimen at lab"
+
     @pytest.mark.asyncio
     async def test_service_status_change_mvr_completed_sets_report_ready(
         self,

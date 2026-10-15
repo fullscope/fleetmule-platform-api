@@ -32,8 +32,9 @@ from fleetmule_core.services.agent_actions import service
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.agent_action import APPROVAL_SURFACES_IN_CORE
+from src.api.agent_action import APPROVAL_SURFACES_IN_CORE, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.api.errors import MAX_RECORD_ID
 from src.deps.rbac import require_carrier_permission
 from src.events.types import AgentEventType
 from src.schemas.agent_actions import (
@@ -61,17 +62,16 @@ me_router = APIRouter()
 
 _VIEW = Depends(require_carrier_permission("agent.view"))
 
-#: The largest id PostgreSQL's INTEGER columns hold. An id past it is refused up
-#: front: bound as a parameter it would fail the request with a 500, where the
-#: caller needs to hear the id is wrong.
-MAX_RECORD_ID = 2**31 - 1
-
 #: How a record's type is spelled: a snake_case name, as the policy middleware
 #: records one from a route's ``*_id`` path parameter. Anything else names no
 #: record, and a NUL in it would fail the listing on PostgreSQL with a 500.
 ENTITY_TYPE_PATTERN = r"^[a-z][a-z0-9_]*$"
 
-#: An agent action's id in a path, refused where no row can have it.
+#: An agent action's id in a path, refused where no row can have it: an id past
+#: ``MAX_RECORD_ID``, bound as a parameter, would fail the request with a 500
+#: where the caller needs to hear the id is wrong. Path ids are also bounded
+#: app-wide (``src/api/errors.py``); the ``entity_id`` query parameters are not,
+#: so they carry the same bound themselves.
 ActionId = Annotated[int, Path(ge=1, le=MAX_RECORD_ID)]
 
 
@@ -137,6 +137,17 @@ async def _read(db: AsyncSession, action: AgentAction, user: User) -> AgentActio
     response_model=AgentActionPage,
     dependencies=[_VIEW],
     operation_id="list_agent_actions",
+    openapi_extra=agent_brief(
+        "Lists what Molly did or proposed for this carrier, newest first. status=proposed waits for a person and has NOT run. Approving/undoing is done in the web app.",
+        params={
+            "status": "Only actions in this state: proposed (waiting for a person), approved, executing, executed, rejected, expired, failed, undone or shadowed (recorded, never run).",
+            "source_kind": "Only actions from this source: chat, cron_agent, background_agent, event_agent, autopilot or digest.",
+            "entity_type": "Only actions on this kind of record, lowercase, e.g. 'driver'. Use with entity_id.",
+            "entity_id": "Only actions on this record id (with entity_type).",
+            "limit": "Page size, 1-200 (default 50).",
+            "offset": "Number of rows to skip, for paging (default 0).",
+        },
+    ),
 )
 async def list_agent_actions(
     db: AsyncSessionDep,
@@ -185,6 +196,12 @@ async def list_agent_actions(
     response_model=AgentActionRead,
     dependencies=[_VIEW],
     operation_id="get_agent_action",
+    openapi_extra=agent_brief(
+        "One Molly action in full: the request it holds, who decided it, the outcome and what the caller may do. Deciding or undoing is done by a person in the web app.",
+        params={
+            "action_id": "Id of the action; find it with list_agent_actions.",
+        },
+    ),
 )
 async def get_agent_action(
     action_id: ActionId,

@@ -9,6 +9,8 @@ from typing import Any
 import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.exceptions import NotFound as DomainNotFound
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.fmcsa import (
     INSPECTION_FACILITY_MAP,
     decode_crash_condition,
@@ -27,7 +29,7 @@ from fleetmule_core.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
-from fleetmule_core.services import compliance_service
+from fleetmule_core.services import compliance_service, fleet_service
 from fleetmule_core.services.basic_measure_service import (
     compute_inspection_total_severity_weight,
 )
@@ -49,7 +51,7 @@ from fleetmule_core.services.sms_clean_rate import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
-from src.api.agent_action import NO_SIDE_EFFECT, agent_action
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -58,6 +60,7 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.compliance import (
+    ACK_RULES_IN_CORE,
     AlertAcknowledge,
     AlertAcknowledgmentRead,
     AlertBulkAcknowledge,
@@ -65,6 +68,7 @@ from src.schemas.compliance import (
     AlertComment,
     AlertGenerateResponse,
     AlertRead,
+    AlertReopen,
     AlertSummary,
     BasicCsaTrend,
     BasicMeasureHistoryPoint,
@@ -88,6 +92,8 @@ from src.schemas.compliance import (
     InspectionCsaImpact,
     InspectionDriverAssign,
     InspectionKpiStats,
+    InspectionLinkAcknowledgement,
+    InspectionLinkAcknowledgementResult,
     InspectionRead,
     InspectionUpdate,
     InspectionVehicleAssign,
@@ -114,6 +120,17 @@ LIST_LIMIT_MAX = 2000
 
 router = APIRouter()
 alerts_router = APIRouter()
+#: Mounted without an ``agent:*`` tag (``api.py``): acknowledging an inspection
+#: takes it out of the "not yet linked" warning, which is a person's call.
+inspection_ack_router = APIRouter()
+
+#: Whether the ``fleetmule-core`` pin carries the acknowledgement columns and
+#: service. Until it does, the acknowledgement routes answer 503 and every
+#: inspection reads as not acknowledged. Delete with the pin bump past the
+#: release carrying ``set_inspection_link_acknowledgement``.
+INSPECTION_LINK_ACK_IN_CORE = hasattr(
+    fleet_service, "set_inspection_link_acknowledgement"
+)
 
 
 # ---------- FMCSA basics TTL cache ----------
@@ -462,6 +479,42 @@ async def _get_alert_or_404(db: AsyncSession, alert_id: int, client_id: int) -> 
     return alert
 
 
+async def _alert_reads(
+    db: AsyncSession, client_id: int, alerts: list[Alert]
+) -> list[AlertRead]:
+    """``AlertRead`` for each alert, carrying its newest noted acknowledgment.
+
+    One query for the whole list: a returning alert shows that acknowledgment
+    and offers its note back (``reacknowledge_alert``).
+    """
+    last = (
+        await compliance_service.latest_acknowledgments(
+            db, client_id=client_id, alert_ids=[a.id for a in alerts]
+        )
+        if ACK_RULES_IN_CORE
+        else {}
+    )
+    reads = []
+    for alert in alerts:
+        read = AlertRead.model_validate(alert, from_attributes=True)
+        entry = last.get(alert.id)
+        if entry is not None:
+            read.last_acknowledgment = AlertAcknowledgmentRead.model_validate(
+                entry, from_attributes=True
+            )
+        reads.append(read)
+    return reads
+
+
+async def _alert_read(db: AsyncSession, alert: Alert) -> AlertRead:
+    return (await _alert_reads(db, alert.client_id, [alert]))[0]
+
+
+# list_alerts has no operation_id and no ``agent:*`` tag on purpose: the
+# compliance specialist already has a direct (Tier-1) ``list_alerts`` /
+# ``get_alert`` tool that returns the alert ids the write operations below
+# need (``reopen_alert``, ``acknowledge_alerts_bulk``, ``add_alert_comment``).
+# A manifest operation of the same name would shadow it (CA-01).
 @alerts_router.get(
     "/alerts",
     response_model=FleetPage[AlertRead],
@@ -537,7 +590,10 @@ async def list_alerts(
         # then newest first within each severity band.
         stmt = stmt.order_by(_SEVERITY_RANK.asc(), Alert.created_at.desc())
 
-    return await paginate(db, stmt)
+    async def transform(items: list[Alert]) -> list[AlertRead]:
+        return await _alert_reads(db, client.id, items)
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @alerts_router.get(
@@ -546,6 +602,12 @@ async def list_alerts(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="list_alert_categories",
+    openapi_extra=agent_brief(
+        "Lists the distinct compliance alert categories in use (e.g. 'doc:<Document Type>') for one status. Categories only, not alerts; counts: get_alerts_summary.",
+        params={
+            "status_filter": "Alert status to take categories from: active (default), acknowledged, resolved or dismissed.",
+        },
+    ),
 )
 async def list_alert_categories(
     db: AsyncSessionDep,
@@ -588,6 +650,9 @@ async def trigger_alert_generation(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_alerts_summary",
+    openapi_extra=agent_brief(
+        "Counts the carrier's ACTIVE compliance alerts by severity and by driver/vehicle/carrier, plus how many are acknowledged. Counts only, not the alerts themselves.",
+    ),
 )
 async def alerts_summary(
     db: AsyncSessionDep,
@@ -681,11 +746,15 @@ async def document_status_summary(
 
 # ---------- Alert acknowledgment ----------
 #
-# Acknowledging moves an alert out of `active` without claiming the underlying
-# condition is fixed. Every active-alert surface already filters on
-# `status == active`, so an acknowledged alert drops out of the alerts list,
-# the "needs attention" card, the severity summary and the scheduled
-# compliance report without those call sites changing.
+# Acknowledging records who saw an alert and why — a note is required — without
+# claiming the underlying condition is fixed. It moves the alert out of
+# `active` for seven days (fm-core's `ACKNOWLEDGMENT_HIDE_DAYS`), or until the
+# scan finds it got worse; every active-alert surface already filters on
+# `status == active`, so the alert drops out of the alerts list, the "needs
+# attention" card, the severity summary and the scheduled compliance report
+# without those call sites changing. An expired dispatch-blocking item is the
+# exception: acknowledging records that the fleet manager was informed and the
+# alert stays active (`AlertRead.dispatch_blocking`).
 #
 # Gated on `compliance.alerts.acknowledge` rather than `compliance.manage`:
 # driver_ops and fleet_manager own the driver and vehicle alerts respectively
@@ -706,7 +775,12 @@ async def acknowledge_alert(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """Acknowledge an active alert, optionally recording why."""
+    """Acknowledge an active alert with the reason in ``note``.
+
+    Hides it for seven days, unless it is an expired dispatch-blocking item:
+    that stays active, with the acknowledgment recorded as the fleet manager
+    informed.
+    """
     alert = await _get_alert_or_404(db, alert_id, client.id)
     try:
         alert = await compliance_service.acknowledge_alert(
@@ -718,7 +792,47 @@ async def acknowledge_alert(
         ) from exc
     await db.commit()
     await db.refresh(alert)
-    return alert
+    return await _alert_read(db, alert)
+
+
+# Untagged, like `acknowledge_alert`: the one click copies a note somebody else
+# wrote under the clicker's name, which is a person's call on a note they can
+# see. Molly acknowledges with the user's own words through her own tool.
+@alerts_router.post(
+    "/alerts/{alert_id}/reacknowledge",
+    response_model=AlertRead,
+    dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
+    operation_id="reacknowledge_alert",
+)
+async def reacknowledge_alert(
+    alert_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Acknowledge an alert again with its last acknowledgment's note.
+
+    The acknowledgment is the caller's and dated now; the note keeps the date
+    it was first written. 409 when the alert is already acknowledged, resolved,
+    or has no earlier note to reuse.
+    """
+    if not ACK_RULES_IN_CORE:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Re-acknowledging is not available yet",
+        )
+    alert = await _get_alert_or_404(db, alert_id, client.id)
+    try:
+        alert = await compliance_service.reacknowledge_alert(
+            db, alert=alert, actor=current_user
+        )
+    except AlertAcknowledgmentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
+    await db.commit()
+    await db.refresh(alert)
+    return await _alert_read(db, alert)
 
 
 @alerts_router.post(
@@ -727,7 +841,14 @@ async def acknowledge_alert(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="reopen_alert",
-    openapi_extra=agent_action("acknowledge_alert"),
+    openapi_extra=agent_action(
+        "acknowledge_alert",
+        brief="Undoes an acknowledgment: returns the alert to the active list with an optional note; only for acknowledged alerts. Sends nothing. Not for resolved alerts.",
+        params={
+            "alert_id": "Id of the acknowledged compliance alert to reopen.",
+            "note": "Optional reason for reopening, max 2000 chars.",
+        },
+    ),
 )
 async def reopen_alert(
     alert_id: int,
@@ -736,7 +857,7 @@ async def reopen_alert(
     client: ClientDep,
     # Defaulted because every field is optional, so a bare call is a valid
     # one; required, a bare call was a 422 naming only the body.
-    body: AlertAcknowledge = AlertAcknowledge(),
+    body: AlertReopen = AlertReopen(),
 ) -> Any:
     """Undo an acknowledgment, returning the alert to the active list."""
     alert = await _get_alert_or_404(db, alert_id, client.id)
@@ -750,7 +871,7 @@ async def reopen_alert(
         ) from exc
     await db.commit()
     await db.refresh(alert)
-    return alert
+    return await _alert_read(db, alert)
 
 
 @alerts_router.post(
@@ -759,7 +880,14 @@ async def reopen_alert(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="acknowledge_alerts_bulk",
-    openapi_extra=agent_action("acknowledge_alert"),
+    openapi_extra=agent_action(
+        "acknowledge_alert",
+        brief="Acknowledges up to 200 active compliance alerts at once with one shared note (required); no messages. Skipped ones are reported back. reopen_alert undoes one.",
+        params={
+            "alert_ids": "Ids of the alerts to acknowledge, 1-200 integers. Alerts already acknowledged, resolved or unknown are skipped and listed in the result.",
+            "note": "Required reason shared by every alert, e.g. 'Reviewed with driver, renewal in progress'. Max 2000 chars.",
+        },
+    ),
 )
 async def acknowledge_alerts_bulk(
     body: AlertBulkAcknowledge,
@@ -772,7 +900,10 @@ async def acknowledge_alerts_bulk(
     Alerts that are not in an acknowledgeable state (already acknowledged, or
     resolved by a scan that ran since the list was fetched) are reported in
     ``skipped`` instead of failing the whole batch. IDs belonging to another
-    carrier are skipped the same way — they are never touched.
+    carrier are skipped the same way — they are never touched. Each
+    acknowledged alert's ``status`` says whether it was hidden: one still
+    ``active`` was recorded without being hidden, because it is expired and
+    blocks dispatch.
     """
     result = await db.exec(
         select(Alert).where(
@@ -794,9 +925,7 @@ async def acknowledge_alerts_bulk(
     await db.commit()
 
     return AlertBulkAcknowledgeResponse(
-        acknowledged=[
-            AlertRead.model_validate(a, from_attributes=True) for a in acknowledged
-        ],
+        acknowledged=await _alert_reads(db, client.id, acknowledged),
         skipped=skipped,
     )
 
@@ -807,6 +936,12 @@ async def acknowledge_alerts_bulk(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_alert_acknowledgments",
+    openapi_extra=agent_brief(
+        "Shows the history of one compliance alert: acknowledgments, reopens and comments, oldest first, with who and when. Alert counts: get_alerts_summary.",
+        params={
+            "alert_id": "Id of the compliance alert.",
+        },
+    ),
 )
 async def get_alert_acknowledgments(
     alert_id: int,
@@ -826,7 +961,14 @@ async def get_alert_acknowledgments(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="add_alert_comment",
-    openapi_extra=agent_action("add_note"),
+    openapi_extra=agent_action(
+        "add_note",
+        brief="Adds a note to one compliance alert's history without changing its status; sends nothing. Not for clearing it: acknowledge. A comment cannot be edited.",
+        params={
+            "alert_id": "Id of the compliance alert to comment on.",
+            "note": "Comment text, 1-2000 chars.",
+        },
+    ),
 )
 async def add_alert_comment(
     alert_id: int,
@@ -853,6 +995,9 @@ async def add_alert_comment(
     response_model=ComplianceBasicsResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_basic_scores",
+    openapi_extra=agent_brief(
+        "Carrier's current FMCSA SMS BASIC scores plus inspection, OOS and crash totals (cached 30 min). Percentiles: get_basic_percentiles. Needs a DOT number.",
+    ),
 )
 async def get_basic_scores(
     current_user: CurrentUser,
@@ -1056,6 +1201,9 @@ async def get_basic_scores(
     response_model=ComplianceBasicsPercentilesResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_basic_percentiles",
+    openapi_extra=agent_brief(
+        "Current SMS BASIC percentiles with FMCSA intervention thresholds and whether each is exceeded. Percentiles only; measures over time: get_basics_measure_history.",
+    ),
 )
 async def get_basic_percentiles(
     current_user: CurrentUser,
@@ -1136,7 +1284,13 @@ async def get_basic_percentiles(
     response_model=BasicPredictionResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="predict_basic_scores",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="DEPRECATED: projects BASIC measures N months ahead assuming one clean inspection a month. Prefer get_basics_trajectory. Computes only; saves nothing.",
+        params={
+            "months_ahead": "Months to project, 0-24 (default 12).",
+        },
+    ),
     deprecated=True,
 )
 async def predict_basic_scores(
@@ -1243,6 +1397,9 @@ async def predict_basic_scores(
     response_model=BasicsTrajectoryResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_basics_trajectory",
+    openapi_extra=agent_brief(
+        "Projects the SMS BASIC measures for the next 12 monthly releases assuming no new inspections or crashes. Measures, not percentiles. May be unavailable (503).",
+    ),
 )
 async def get_basics_trajectory(
     current_user: CurrentUser,
@@ -1312,6 +1469,9 @@ async def get_basics_trajectory(
     response_model=BasicsByVinResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_basics_by_vin",
+    openapi_extra=agent_brief(
+        "Each VIN's contribution (severity points per BASIC) to the carrier's current 24-month BASIC measures. Shows which trucks hurt the score, not the score itself.",
+    ),
 )
 async def get_basics_by_vin(
     current_user: CurrentUser,
@@ -1368,6 +1528,12 @@ async def get_basics_by_vin(
     response_model=BasicsMeasureHistoryResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_basics_measure_history",
+    openapi_extra=agent_brief(
+        "Monthly SMS BASIC measures (not percentiles), oldest first, for trend charts. Future projection: get_basics_trajectory. Current scores: get_basic_scores.",
+        params={
+            "months": "Calendar months of history to return, ending at the newest month available.",
+        },
+    ),
 )
 async def get_basics_measure_history(
     current_user: CurrentUser,
@@ -1641,6 +1807,14 @@ def _enrich_inspection(
     response_model=InspectionKpiStats,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_inspection_kpi_stats",
+    openapi_extra=agent_brief(
+        "Inspection KPIs for a trailing window (default 2 years): inspection count, clean count and rate, out-of-service count. Optionally for one driver or vehicle.",
+        params={
+            "driver_id": "Only this Fleetmule driver's inspections; find the id with list_drivers.",
+            "vehicle_id": "Only this Fleetmule vehicle's inspections; find the id with list_vehicles.",
+            "window_days": "Trailing window in days, 1-3650 (default 730 = 2 years).",
+        },
+    ),
 )
 async def get_inspection_kpi_stats(
     db: AsyncSessionDep,
@@ -1716,6 +1890,15 @@ async def get_inspection_kpi_stats(
     response_model=list[InspectionRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_inspections",
+    openapi_extra=agent_brief(
+        "Lists FMCSA inspections, newest first, with linked driver/vehicle, OOS flags, violation counts; filter by driver or vehicle. Totals: get_inspection_kpi_stats.",
+        params={
+            "driver_id": "Only inspections linked to this Fleetmule driver; find the id with list_drivers.",
+            "vehicle_id": "Only inspections linked to this Fleetmule vehicle; find the id with list_vehicles.",
+            "limit": "Page size, 1-2000 (default 500).",
+            "offset": "Number of rows to skip, for paging (default 0).",
+        },
+    ),
 )
 async def get_inspections(
     db: AsyncSessionDep,
@@ -1809,7 +1992,27 @@ async def get_inspections(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="create_manual_inspection",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Records a roadside inspection by hand (e.g. a paper report) with its violations; no messages. Refuses a duplicate report_number. No delete tool: confirm first.",
+        params={
+            "report_number": "The inspection report number from the paper or portal report. Must be new for this carrier; a duplicate (even from an FMCSA sync) is refused with 409.",
+            "inspection_date": "Date of the inspection, ISO format YYYY-MM-DD.",
+            "state": "Two-letter US state where the inspection happened, e.g. 'TX'.",
+            "level": "FMCSA inspection level, integer 1-6 (1 = full driver and vehicle, 2 = walk-around, 3 = driver only).",
+            "level_description": "Name of the level, e.g. 'Level 1 - Full'. Optional.",
+            "vin": "VIN of the inspected power unit.",
+            "vehicle_make": "Make of the inspected power unit, e.g. 'Freightliner'.",
+            "vehicle_type": "Type of the inspected unit, e.g. 'Truck Tractor'.",
+            "oos_vehicle": "True if the vehicle was placed out of service (default false).",
+            "oos_driver": "True if the driver was placed out of service (default false).",
+            "hazmat": "True if the inspection involved hazardous materials (default false).",
+            "driver_id": "Fleetmule driver to link the inspection to; find it with list_drivers. Optional; linking triggers a driver score recompute.",
+            "vehicle_id": "Fleetmule vehicle to link the inspection to; find it with list_vehicles. Optional.",
+            "notes": "Free-text notes about the inspection.",
+            "violations": "List of violations found. Each item: violation_code (required, e.g. '393.9'), violation_type ('driver' or 'vehicle', default vehicle), violation_description, oos_status (true if out of service), basic_category, severity (integer weight), citation_number, unit_number.",
+        },
+    ),
 )
 async def create_manual_inspection(
     body: ManualInspectionCreate,
@@ -1932,9 +2135,12 @@ async def create_manual_inspection(
     # creation, mirroring link_driver_to_inspection.
     if body.driver_id is not None:
         try:
+            from src.utils.broker_dispatch import dispatch_off_request
             from src.workers.tasks.driver_scoring_sync import recompute_driver_score
 
-            recompute_driver_score.delay(body.driver_id)
+            dispatch_off_request(
+                "driver_score_recompute", recompute_driver_score.delay, body.driver_id
+            )
         except Exception:
             logger.warning(
                 "composite_score_recompute_dispatch_failed_after_manual_inspection",
@@ -1956,6 +2162,12 @@ async def create_manual_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_inspection_detail",
+    openapi_extra=agent_brief(
+        "One inspection in full: date, state, level, OOS flags, linked driver/vehicle, violation counts, documents and dispute status. Many at once: get_inspections.",
+        params={
+            "inspection_id": "Id of the FMCSA inspection record; find it with get_inspections.",
+        },
+    ),
 )
 async def get_inspection_detail(
     inspection_id: int,
@@ -2014,7 +2226,14 @@ async def get_inspection_detail(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="update_inspection",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Changes the notes on an inspection record (replaces the whole text); nothing else is editable. Linking: link_driver_to_inspection. No messages.",
+        params={
+            "inspection_id": "Id of the FMCSA inspection record; find it with get_inspections.",
+            "notes": "New notes text. Replaces the existing notes; send null to clear.",
+        },
+    ),
 )
 async def update_inspection(
     inspection_id: int,
@@ -2064,7 +2283,14 @@ async def update_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="link_driver_to_inspection",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Links a driver to an inspection by hand (auto-linking never overwrites it) and recomputes the driver's score. unlink_driver_from_inspection undoes it.",
+        params={
+            "inspection_id": "Id of the FMCSA inspection record; find it with get_inspections.",
+            "driver_id": "Fleetmule driver who was inspected; find the id with list_drivers.",
+        },
+    ),
 )
 async def link_driver_to_inspection(
     inspection_id: int,
@@ -2106,9 +2332,12 @@ async def link_driver_to_inspection(
 
     # Opportunistic composite score recompute after inspection linked to a driver
     try:
+        from src.utils.broker_dispatch import dispatch_off_request
         from src.workers.tasks.driver_scoring_sync import recompute_driver_score
 
-        recompute_driver_score.delay(body.driver_id)
+        dispatch_off_request(
+            "driver_score_recompute", recompute_driver_score.delay, body.driver_id
+        )
     except Exception:
         logger.warning(
             "composite_score_recompute_dispatch_failed_after_inspection_link",
@@ -2129,7 +2358,13 @@ async def link_driver_to_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="unlink_driver_from_inspection",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Removes the driver link from an inspection (it stays) and recomputes that driver's score. link_driver_to_inspection re-links; relink_inspection auto-matches.",
+        params={
+            "inspection_id": "Id of the FMCSA inspection record; find it with get_inspections.",
+        },
+    ),
 )
 async def unlink_driver_from_inspection(
     inspection_id: int,
@@ -2164,9 +2399,14 @@ async def unlink_driver_from_inspection(
     # that is no longer attributed to them (SUP-119).
     if previously_linked_driver_id is not None:
         try:
+            from src.utils.broker_dispatch import dispatch_off_request
             from src.workers.tasks.driver_scoring_sync import recompute_driver_score
 
-            recompute_driver_score.delay(previously_linked_driver_id)
+            dispatch_off_request(
+                "driver_score_recompute",
+                recompute_driver_score.delay,
+                previously_linked_driver_id,
+            )
         except Exception:
             logger.warning(
                 "composite_score_recompute_dispatch_failed_after_inspection_unlink",
@@ -2183,7 +2423,14 @@ async def unlink_driver_from_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="link_vehicle_to_inspection",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Links a vehicle to an inspection by hand (auto-linking never overwrites it). unlink_vehicle_from_inspection undoes it. Not for editing the inspection.",
+        params={
+            "inspection_id": "Id of the FMCSA inspection record; find it with get_inspections.",
+            "vehicle_id": "Fleetmule vehicle that was inspected; find the id with list_vehicles.",
+        },
+    ),
 )
 async def link_vehicle_to_inspection(
     inspection_id: int,
@@ -2234,7 +2481,13 @@ async def link_vehicle_to_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="unlink_vehicle_from_inspection",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Removes the vehicle link from an inspection (the inspection stays). link_vehicle_to_inspection re-links; relink_inspection auto-matches.",
+        params={
+            "inspection_id": "Id of the FMCSA inspection record; find it with get_inspections.",
+        },
+    ),
 )
 async def unlink_vehicle_from_inspection(
     inspection_id: int,
@@ -2270,7 +2523,13 @@ async def unlink_vehicle_from_inspection(
     response_model=LinkingResultRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="relink_inspection",
-    openapi_extra=agent_action("link_record"),
+    openapi_extra=agent_action(
+        "link_record",
+        brief="Re-runs auto-matching of one inspection to a driver and vehicle (VIN, CDL, employment dates); manual links are kept. Manual link: link_driver_to_inspection.",
+        params={
+            "inspection_id": "Id of the FMCSA inspection record; find it with get_inspections.",
+        },
+    ),
 )
 async def relink_inspection(
     inspection_id: int,
@@ -2294,8 +2553,93 @@ async def relink_inspection(
 
     from fleetmule_core.services import fleet_service
 
-    return await fleet_service.link_inspections_for_client(
+    result = await fleet_service.link_inspections_for_client(
         db, client_id=client.id, inspection_ids=[inspection_id]
+    )
+    # The linker only flushes and get_db never commits.
+    await db.commit()
+    return result
+
+
+async def _set_link_acknowledgement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    body: InspectionLinkAcknowledgement,
+    *,
+    acknowledged: bool,
+) -> InspectionLinkAcknowledgementResult:
+    if not INSPECTION_LINK_ACK_IN_CORE:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Acknowledging inspections is not available yet.",
+        )
+    try:
+        inspections = await fleet_service.set_inspection_link_acknowledgement(
+            db,
+            client_id=client.id,
+            inspection_ids=body.inspection_ids,
+            acknowledged=acknowledged,
+            actor=current_user,
+        )
+    except DomainNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        ) from None
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from None
+    # fleet_service leaves the commit to its caller and get_db never commits.
+    # Today the service's audit write commits anyway; this does not rely on it.
+    await db.commit()
+    return InspectionLinkAcknowledgementResult(
+        inspection_ids=[insp.id for insp in inspections],
+        acknowledged=acknowledged,
+    )
+
+
+@inspection_ack_router.post(
+    "/inspections/link-acknowledgements",
+    response_model=InspectionLinkAcknowledgementResult,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="acknowledge_inspection_links",
+)
+async def acknowledge_inspection_links(
+    body: InspectionLinkAcknowledgement,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Accept that these inspections will stay unlinked.
+
+    The "not yet linked" warning stops counting them; they stay listed, and a
+    driver or vehicle can still be linked to them. All-or-nothing: an id that
+    is not one of this carrier's inspections is a 404 and nothing changes. An
+    inspection already acknowledged keeps its first who and when.
+    """
+    return await _set_link_acknowledgement(
+        db, current_user, client, body, acknowledged=True
+    )
+
+
+@inspection_ack_router.post(
+    "/inspections/link-acknowledgements/clear",
+    response_model=InspectionLinkAcknowledgementResult,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="clear_inspection_link_acknowledgements",
+)
+async def clear_inspection_link_acknowledgements(
+    body: InspectionLinkAcknowledgement,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Undo an acknowledgement, so the warning counts these inspections again
+    while they have no driver or vehicle. All-or-nothing, as acknowledging is.
+    """
+    return await _set_link_acknowledgement(
+        db, current_user, client, body, acknowledged=False
     )
 
 
@@ -2304,6 +2648,14 @@ async def relink_inspection(
     response_model=list[ViolationRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_inspection_violations",
+    openapi_extra=agent_brief(
+        "Lists the violations of ONE inspection (code, description, type, OOS, BASIC, severity). All violations across inspections: get_violations.",
+        params={
+            "inspection_id": "Id of the FMCSA inspection record; find it with get_inspections.",
+            "limit": "Page size, 1-2000 (default 500).",
+            "offset": "Number of rows to skip, for paging (default 0).",
+        },
+    ),
 )
 async def get_inspection_violations(
     inspection_id: int,
@@ -2340,6 +2692,12 @@ async def get_inspection_violations(
     response_model=InspectionCsaImpact,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_inspection_csa_impact",
+    openapi_extra=agent_brief(
+        "For one inspection: its violations with BASIC category and out-of-service flag, the BASICs it affects, and the linked driver and vehicle.",
+        params={
+            "inspection_id": "Id of the FMCSA inspection record; find it with get_inspections.",
+        },
+    ),
 )
 async def get_inspection_csa_impact(
     inspection_id: int,
@@ -2428,6 +2786,13 @@ async def get_inspection_csa_impact(
     response_model=list[CrashRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_crashes",
+    openapi_extra=agent_brief(
+        "Lists the carrier's FMCSA crash records, newest first: date, state, fatalities, injuries, tow-away, hazmat, VIN. Not inspections (get_inspections).",
+        params={
+            "limit": "Page size, 1-2000 (default 500).",
+            "offset": "Number of rows to skip, for paging (default 0).",
+        },
+    ),
 )
 async def get_crashes(
     db: AsyncSessionDep,
@@ -2520,6 +2885,14 @@ async def get_crashes(
     response_model=list[ViolationRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_violations",
+    openapi_extra=agent_brief(
+        "Lists the carrier's FMCSA violations across all inspections, newest first. Optional single-inspection filter. Source of the violation_id open_dispute needs.",
+        params={
+            "inspection_id": "Only violations of this inspection; find the id with get_inspections.",
+            "limit": "Page size, 1-2000 (default 500).",
+            "offset": "Number of rows to skip, for paging (default 0).",
+        },
+    ),
 )
 async def get_violations(
     db: AsyncSessionDep,
@@ -2627,6 +3000,9 @@ def _compute_basic_trend(
     response_model=CsaTrendResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_csa_trend",
+    openapi_extra=agent_brief(
+        "Per-BASIC violation trend over 6, 9 and 12 months (improving/stable/worsening, projected score) from stored violations. Not official SMS scores.",
+    ),
 )
 async def get_csa_trend(
     db: AsyncSessionDep,
@@ -2679,6 +3055,9 @@ async def get_csa_trend(
     response_model=CarrierProfileRead | None,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_carrier_profile",
+    openapi_extra=agent_brief(
+        "Carrier's cached FMCSA profile: legal/DBA name, officers, address, contacts. Empty if never synced. Another carrier: research_carrier_by_dot.",
+    ),
 )
 async def get_carrier_profile(
     db: AsyncSessionDep,
@@ -2697,6 +3076,9 @@ async def get_carrier_profile(
     response_model=list[InsuranceRecordRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_insurance_records",
+    openapi_extra=agent_brief(
+        "Lists the carrier's FMCSA insurance filings (BIPD, cargo, bond): insurer, policy no., coverage dates, amount. Cached FMCSA data, not policies on file.",
+    ),
 )
 async def get_insurance_records(
     db: AsyncSessionDep,
@@ -2717,6 +3099,9 @@ async def get_insurance_records(
     response_model=list[SyncStatusRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_sync_status",
+    openapi_extra=agent_brief(
+        "Shows when each FMCSA data type (inspections, violations, crashes, profile, insurance) last synced, with counts and errors. To refresh: sync_compliance_data.",
+    ),
 )
 async def get_sync_status(
     db: AsyncSessionDep,
@@ -2740,7 +3125,13 @@ async def get_sync_status(
     response_model=SyncResponse,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="sync_compliance_data",
-    openapi_extra=agent_action("other"),
+    openapi_extra=agent_action(
+        "other",
+        brief="Pulls fresh FMCSA inspections, violations, crashes, profile and insurance for the carrier's DOT; notifies fleet roles of new ones. Skips if synced <1h ago.",
+        params={
+            "refresh": "True to sync even when the last sync was under an hour ago (default false).",
+        },
+    ),
 )
 async def sync_compliance_data(
     db: AsyncSessionDep,
@@ -2802,6 +3193,11 @@ async def sync_compliance_data(
             detail="FMCSA sync service encountered an error",
         ) from None
 
+    # sync_all's last step links drivers and vehicles to inspections and only
+    # flushes; get_db never commits, so without this the links are rolled
+    # back when the request ends.
+    await db.commit()
+
     # Notify fleet roles about newly-found inspections. Mirrors the same call
     # in the scheduled fmcsa_auto_sync task (automation_runner._handle_fmcsa_auto_sync)
     # so a manually-triggered sync notifies identically. Never fails the sync.
@@ -2818,6 +3214,7 @@ async def sync_compliance_data(
                 db=db,
                 inspection_ids=result.get("inspections", {}).get("created_ids", []),
             )
+            await db.commit()
         except Exception as exc:
             logger.error(
                 "fmcsa_inspections_synced_notify_failed",

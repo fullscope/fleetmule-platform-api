@@ -499,17 +499,23 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
         ai_summary = payload.get("ai_summary")
         base_url = settings.FRONTEND_BASE_URL.rstrip("/")
 
-        # Build Telegram Markdown message
-        text = f"*{title}*\n\n{message}"
-        if ai_summary:
-            text += f"\n\n🤖 *Molly Summary:*\n{ai_summary}"
-
         reply_markup = _inline_keyboard(payload.get("telegram_buttons"), base_url)
-        # The bare link is the fallback for a notification with no buttons. When
-        # there are buttons they carry the same destination, so repeating it in
-        # the body is noise.
-        if action_url and reply_markup is None:
-            text += f"\n\n{base_url}{action_url}"
+        # The title, message and summary carry names, notes and model text, so
+        # they are sent as text: legacy-Markdown control characters are escaped
+        # (an unescaped ``[label](url)`` became a link). The bare link is the
+        # fallback for a notification with no buttons; with buttons they carry
+        # the same destination, so repeating it in the body is noise.
+        from fleetmule_core.services.notification_telegram_text import (  # noqa: PLC0415
+            build_notification_telegram_text,
+        )
+
+        text, plain_text = build_notification_telegram_text(
+            title=title,
+            message=message,
+            ai_summary=ai_summary,
+            action_url=action_url if reply_markup is None else None,
+            frontend_base_url=base_url,
+        )
         # Approve and Reject decide the action rather than open it, so a proposal
         # keeps its link above and gains these buttons below.
         if reply_markup is None:
@@ -519,6 +525,7 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
         outcome = await service.send_message(
             chat_id=chat_id,
             text=text,
+            fallback_text=plain_text,
             reply_markup=reply_markup,
             return_outcome=True,
         )

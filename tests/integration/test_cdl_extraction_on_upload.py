@@ -62,6 +62,7 @@ async def _upload(client, token, carrier, candidate, *, document_type, use_ai):
 
 class TestUploadQueuesCdlRead:
     # The second spelling is the slot under another casing and spacing.
+    @pytest.mark.usefixtures("broker_dispatch_inline")
     @pytest.mark.parametrize("document_type", ["CDL Front", "cdl  back"])
     @pytest.mark.asyncio
     async def test_cdl_without_use_ai_is_queued(

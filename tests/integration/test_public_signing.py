@@ -2398,8 +2398,86 @@ class TestLinkDocumentOnSigning:
         assert call_kwargs.kwargs["client_id"] == test_client.id
         assert call_kwargs.kwargs["entity_id"] == driver.id
         assert call_kwargs.kwargs["document_type"] == "Pre-employment verification"
-        assert call_kwargs.kwargs["filename"] == "PEV_ACME_Trucking.pdf"
+        assert call_kwargs.kwargs["filename"] == f"PEV_ACME_Trucking_{agreement.id}.pdf"
         assert "entity_type" in call_kwargs.kwargs
+
+    @pytest.mark.asyncio
+    async def test_two_forms_from_one_employer_get_their_own_files(
+        self, client: AsyncClient, db
+    ):
+        """The S3 key is built from the filename, so it must differ per form.
+
+        A driver who worked for the same company twice has two PEVs to one
+        employer name. Named after the employer alone, both signed PDFs landed
+        on one key and the second overwrote the first (B5-14).
+        """
+        (
+            test_client,
+            driver,
+            template,
+            agreement,
+            signer,
+        ) = await self._create_signing_fixtures(db)
+        second_agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=driver.id,
+            status="pending",
+        )
+        await second_agreement.save(db)
+        second_signer = EsignSigner(
+            agreement_id=second_agreement.id,
+            name="Jane Doe",
+            email="jane@example.com",
+            status="pending",
+            order=1,
+        )
+        await second_signer.save(db)
+        for linked in (agreement, second_agreement):
+            await PevRequest(
+                driver_id=driver.id,
+                client_id=test_client.id,
+                esign_agreement_id=linked.id,
+                employer_name="ACME Trucking",
+                status="sent",
+            ).save(db)
+
+        payload = {
+            "signer_name": "Jane Doe",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+        mock_upload = MagicMock(return_value=None)
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "fleetmule_core.services.docs.documents.upload_system_document",
+                new=mock_upload,
+            ),
+        ):
+            for linked, linked_signer in (
+                (agreement, signer),
+                (second_agreement, second_signer),
+            ):
+                response = await client.post(
+                    f"/api/v1/public/sign/{linked.uuid}/{linked_signer.token}",
+                    json=payload,
+                )
+                assert response.status_code == 200
+
+        filenames = [c.kwargs["filename"] for c in mock_upload.call_args_list]
+        assert filenames == [
+            f"PEV_ACME_Trucking_{agreement.id}.pdf",
+            f"PEV_ACME_Trucking_{second_agreement.id}.pdf",
+        ]
 
     @pytest.mark.asyncio
     async def test_no_pev_request_skips_document_upload(self, client: AsyncClient, db):
@@ -3274,7 +3352,7 @@ class TestDateSignedAutofillScope:
             client_id=test_client.id,
             name="Overlay Date Template",
             category=EsignCategory.contract,
-            s3_key="docs/overlay-date-test.pdf",
+            s3_key=f"clients/{test_client.id}/overlay-date-test.pdf",
             renderer_type=RendererType.pdf_overlay,
             overlay_config=overlay_config,
             fields_definition={

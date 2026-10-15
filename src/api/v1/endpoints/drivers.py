@@ -16,14 +16,21 @@ from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, DriverType, DrivingMode
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
+from fleetmule_core.schemas.candidate import CandidateActivityRead
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
-from fleetmule_core.services import driver_archive, driver_service, fleet_service
+from fleetmule_core.services import (
+    driver_archive,
+    driver_service,
+    fleet_service,
+    hiring_service,
+    medical_examiner_verification_service,
+)
 from sqlalchemy import func
 from sqlmodel import select
 
-from src.api.agent_action import NO_SIDE_EFFECT, agent_action
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -31,6 +38,7 @@ from src.api.deps import (
     DriverDep,
     get_uc_dispatcher,
 )
+from src.api.v1.agent_person_fields import person_params, person_server_owned
 from src.api.v1.pagination import (
     FleetPage,
     apply_sorting,
@@ -62,11 +70,19 @@ from src.services.archive_fields import fill_archive_fields
 from src.services.termination_followup_service import (
     create_termination_followup_tasks,
 )
+from src.utils.person_name import user_display_name
 from src.utils.recruiter import resolve_recruiter_assignment
 
 logger = structlog.get_logger()
 
 router = APIRouter()
+
+#: ``POST /{driver_id}/archive``, kept for the web app and mounted with no
+#: ``agent:*`` tag. It does exactly what ``archive_driver`` (DELETE) does, so
+#: tagged it was a second tool for one action, and a model choosing between
+#: two spellings of "archive" is one more place to mix it up with terminate
+#: (CA-02). A tag is per router, hence a router of its own.
+untagged_router = APIRouter()
 
 MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
@@ -74,8 +90,9 @@ MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 # what its description tells a caller it accepts.
 _DRIVER_SORT_COLUMNS: dict[str, Any] = {
     "created_at": Driver.created_at,
-    # Name as displayed ("First Last"), case-insensitive; id keeps
-    # drivers sharing a name in a stable order across pages.
+    # First name, then last name, case-insensitive — the list shows a middle
+    # name between them but does not sort on it. id keeps drivers sharing a
+    # name in a stable order across pages.
     "name": (
         func.lower(Driver.first_name),
         func.lower(Driver.last_name),
@@ -98,6 +115,9 @@ _DRIVER_SORT_COLUMNS: dict[str, Any] = {
     "date_of_hire": Driver.date_of_hire,
     "archived_at": driver_archive.latest_archive_at(),
 }
+# CDL slots as core names them (``CDL_DOC_TYPES``) plus the bare "CDL" some
+# uploads carry, in the lower(trim()) spelling the query compares against.
+_CDL_DOCUMENT_TYPE_KEYS = ("cdl", "cdl front", "cdl back")
 _DRIVER_DATE_SORTS = frozenset(
     {"license_expiry", "license_issue_date", "date_of_birth", "date_of_hire"}
 )
@@ -108,6 +128,18 @@ DriverSortParams = sort_params_for(_DRIVER_SORT_COLUMNS)
     "/",
     response_model=FleetPage[DriverListItemExtended],
     operation_id="list_drivers",
+    openapi_extra=agent_brief(
+        "Lists employed drivers (active, inactive, terminated), paged, with medical-card, drug-test, MVR and Clearinghouse status. Hiring pipeline: list_candidates.",
+        params={
+            "archived_only": "True lists only drivers archived as drivers, instead of the live roster.",
+            "driver_type": "Only drivers of this type: company, owner_operator, lease or lease_to_own.",
+            "driving_mode": "Only solo or only team drivers. A driver with neither recorded is left out of both.",
+            "include_archived": "True adds drivers archived as drivers to the live roster. Ignored with archived_only.",
+            "recruiter_user_id": "Only drivers assigned to this recruiter (a user id).",
+            "size": "Rows per page, 1-100 (default 50). Ask for the next page with page.",
+            "status": "Exact status to list: lead, screening, background_check, offer, onboarding, active, inactive, terminated or archived. Omit for active, inactive and terminated.",
+        },
+    ),
 )
 async def list_drivers(
     db: AsyncSessionDep,
@@ -123,7 +155,8 @@ async def list_drivers(
     driver_status: str | None = Query(None, alias="status"),
     include_archived: bool = False,
     archived_only: bool = False,
-    driver_type: str | None = None,
+    driver_type: DriverType | None = None,
+    driving_mode: DrivingMode | None = None,
     recruiter_user_id: int | None = None,
 ) -> Any:
     """List drivers for this client with pagination and sorting.
@@ -132,11 +165,16 @@ async def list_drivers(
     Pass ``archived_only=true`` to return only archived drivers, or
     ``include_archived=true`` to return all drivers regardless of archive status.
     Pass ``recruiter_user_id`` to filter to drivers assigned to that recruiter.
+    ``driving_mode`` matches only drivers with solo or team on file; one with
+    none recorded is left out of either.
 
     Response items include:
     - ``dot_medical_expiration`` — DOT medical card expiry, from the driver's
       uploaded Medical-card document and nowhere else
     - ``medical_card_status`` — ``valid`` / ``expiring_soon`` / ``expired`` / null
+    - ``medical_examiner_status`` — outcome of the latest National Registry
+      examiner check: ``verified`` / ``not_found`` / ``removed`` /
+      ``not_certified_on_exam_date`` / null (never checked)
     - ``drug_test_status`` — pre-employment drug test status
     - ``clearinghouse_status`` — FMCSA Clearinghouse query status
     - ``mvr_status`` — provider-agnostic MVR screening status
@@ -154,6 +192,7 @@ async def list_drivers(
         include_archived=include_archived,
         archived_only=archived_only,
         driver_type=driver_type,
+        driving_mode=driving_mode,
         recruiter_user_id=recruiter_user_id,
         **date_filters,
     )
@@ -204,6 +243,46 @@ async def list_drivers(
                 raw = row.max_expiry
                 medical_map[row.entity_id] = raw.date() if hasattr(raw, "date") else raw
 
+        # A driver whose own license_expiry was never filled in (the scan only
+        # writes it when the card is confirmed) can still have a CDL document
+        # carrying the date. Same one-query-per-page shape as the medical card;
+        # the record's own value always wins.
+        cdl_ids = [d["id"] for d in enriched if d.get("license_expiry") is None]
+        cdl_map: dict[int, datetime] = {}
+        if cdl_ids:
+            cdl_stmt = (
+                select(
+                    EntityDocument.entity_id,
+                    func.max(EntityDocument.expiry_date).label("max_expiry"),
+                )
+                .where(
+                    EntityDocument.entity_type == EntityType.driver,
+                    EntityDocument.entity_id.in_(cdl_ids),  # type: ignore[union-attr]
+                    func.lower(func.trim(EntityDocument.document_type)).in_(
+                        _CDL_DOCUMENT_TYPE_KEYS
+                    ),
+                    EntityDocument.status != DocumentStatus.rejected,
+                    EntityDocument.expiry_date.isnot(None),  # type: ignore[union-attr]
+                )
+                .group_by(EntityDocument.entity_id)
+            )
+            for row in (await db.exec(cdl_stmt)).all():
+                cdl_map[row.entity_id] = row.max_expiry
+        for d in enriched:
+            if d.get("license_expiry") is None and d["id"] in cdl_map:
+                d["license_expiry"] = cdl_map[d["id"]]
+
+        # Latest examiner verification per driver: one batched query, none for
+        # an empty page. The service skips checks of rejected cards.
+        examiner_latest = (
+            await medical_examiner_verification_service.latest_for_driver_ids(
+                db, client_id=client.id, driver_ids=driver_ids
+            )
+        )
+        for d in enriched:
+            record = examiner_latest.get(d["id"])
+            d["medical_examiner_status"] = record.outcome if record else None
+
         for d in enriched:
             # Only the Medical-card document decides this. There is a
             # dot_medical_expiration on driver_applications too, and falling
@@ -241,7 +320,12 @@ async def list_drivers(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("drivers.create"))],
     operation_id="create_driver",
-    openapi_extra=agent_action("create_candidate"),
+    openapi_extra=agent_action(
+        "create_candidate",
+        brief="Adds a driver who already works for the carrier. Sends and orders nothing. Check for a duplicate first. New applicants: create_candidate.",
+        params=person_params(creating=True),
+        server_owned=person_server_owned(creating=True, record="driver"),
+    ),
 )
 # ``driver_service.create_driver`` takes the application-backed keys out of the
 # payload before building the ``Driver`` row — see
@@ -288,7 +372,21 @@ async def create_driver(
         ) from exc
 
 
-@router.get("/{driver_id}", response_model=DriverDetailRead, operation_id="get_driver")
+#: Newest activity entries ``get_driver`` returns.
+DRIVER_ACTIVITY_LIMIT = 30
+
+
+@router.get(
+    "/{driver_id}",
+    response_model=DriverDetailRead,
+    operation_id="get_driver",
+    openapi_extra=agent_brief(
+        "Returns one driver's profile: status, CDL and contact, current truck, screening statuses, hire date, recent activity, SSN on file. Candidates: get_candidate.",
+        params={
+            "driver_id": "Id of the driver; find it with list_drivers.",
+        },
+    ),
+)
 async def get_driver(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -310,6 +408,14 @@ async def get_driver(
     detail.question_answers = await attribution_read.load_question_answers(db, driver)
     detail.referral = await attribution_read.build_referral_read(db, driver)
     detail.ssn_on_file = await driver_service.ssn_on_file(db, driver.id)
+    # The hiring activity log carries application diffs and rejection reasons;
+    # it stays behind the same ``hiring.view`` gate as the candidate routes.
+    if await has_carrier_permission(db, current_user, driver.client_id, "hiring.view"):
+        activities = await hiring_service.get_candidate_activities(db, driver.id)
+        detail.activities = [
+            CandidateActivityRead.model_validate(a)
+            for a in activities[:DRIVER_ACTIVITY_LIMIT]
+        ]
     return detail
 
 
@@ -318,6 +424,12 @@ async def get_driver(
     response_model=list[PossibleDuplicateRead],
     dependencies=[Depends(require_carrier_permission("drivers.view"))],
     operation_id="list_driver_possible_duplicates",
+    openapi_extra=agent_brief(
+        "Other live records here that look like the same person as this driver. Usually empty. Read-only; merges nothing. Candidates: list_candidate_possible_duplicates.",
+        params={
+            "driver_id": "Id of the driver; find it with list_drivers.",
+        },
+    ),
 )
 async def list_driver_possible_duplicates(
     db: AsyncSessionDep,
@@ -339,6 +451,12 @@ async def list_driver_possible_duplicates(
     response_model=list[VehicleAssignmentRead],
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
     operation_id="list_driver_vehicle_assignments",
+    openapi_extra=agent_brief(
+        "Lists every truck assignment this driver has had, current and ended, with role and dates. Read-only. The truck itself: get_vehicle.",
+        params={
+            "driver_id": "Id of the driver; find it with list_drivers.",
+        },
+    ),
 )
 async def list_driver_vehicle_assignments(
     driver: DriverDep,
@@ -355,6 +473,13 @@ async def list_driver_vehicle_assignments(
     response_model=list[EvaluationResetRead],
     dependencies=[Depends(require_carrier_permission("safety.view"))],
     operation_id="list_driver_evaluation_resets",
+    openapi_extra=agent_brief(
+        "Lists a driver's safety-evaluation resets (coaching window starts), newest first. Separate from Samsara/Motive coaching. Create: create_driver_evaluation_reset",
+        params={
+            "driver_id": "Id of the driver; find it with list_drivers.",
+            "limit": "Maximum resets returned, 1-200 (default 50).",
+        },
+    ),
 )
 async def list_driver_evaluation_resets(
     driver: DriverDep,
@@ -380,7 +505,14 @@ async def list_driver_evaluation_resets(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
     operation_id="create_driver_evaluation_reset",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Starts a new safety-score window for a driver after coaching or training; past events stay for comparison. Sends nothing. No undo tool.",
+        params={
+            "driver_id": "Id of the driver; find it with list_drivers.",
+            "body": "Optional. {reason: coaching (default), training, manual or other; note: text up to 2000 chars; reset_at: ISO 8601 date-time with timezone, not in the future, default now}.",
+        },
+    ),
 )
 async def create_driver_evaluation_reset(
     driver: DriverDep,
@@ -423,7 +555,14 @@ async def create_driver_evaluation_reset(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
     operation_id="update_driver",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Edits a driver's profile (contact, CDL, address, hire date, recruiter). Sends nothing. Not terminate_driver, archive_driver or hiring-step results.",
+        params=person_params(
+            creating=False, driver_id="Id of the driver; find it with list_drivers."
+        ),
+        server_owned=person_server_owned(creating=False, record="driver"),
+    ),
 )
 async def update_driver(
     db: AsyncSessionDep,
@@ -500,11 +639,25 @@ async def update_driver(
         # Wrapped in try/except so a Redis outage doesn't turn a successful
         # driver save into a 500 — the scheduled compliance beat task will
         # catch up on the next run.
+        #
+        # Enqueued off the request path (``dispatch_off_request``): with Redis
+        # down ``.delay`` retries for ~30s, which used to hold this PATCH — and
+        # Molly's tool call on it — until it timed out.
         try:
+            from src.utils.broker_dispatch import dispatch_off_request
+
             if compliance_changed:
-                run_compliance_scan.delay(driver.client_id)
+                dispatch_off_request(
+                    "driver_compliance_scan",
+                    run_compliance_scan.delay,
+                    driver.client_id,
+                )
             if cdl_changed:
-                relink_fmcsa_inspections.delay(driver.client_id)
+                dispatch_off_request(
+                    "driver_relink_fmcsa",
+                    relink_fmcsa_inspections.delay,
+                    driver.client_id,
+                )
             # Any edit can clear or create a blockage — a licence number filled in
             # unblocks the MVR, a consent withdrawn blocks it again — so this is
             # not gated on the compliance/CDL field sets above. It is a no-op for
@@ -515,7 +668,12 @@ async def update_driver(
             # every candidate on the carrier, on every PATCH — so a bulk import
             # queues one full-carrier pass per updated row, each under a 120s
             # limit, for an edit that can only have changed one person's blockage.
-            sync_carrier_agent_work.delay(driver.client_id, driver_id=driver.id)
+            dispatch_off_request(
+                "driver_agent_work_sync",
+                sync_carrier_agent_work.delay,
+                driver.client_id,
+                driver_id=driver.id,
+            )
         except Exception:
             logger.warning(
                 "driver_post_save_dispatch_failed",
@@ -562,7 +720,18 @@ async def update_driver(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
     operation_id="annual_review_driver",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Records the annual driving-record review (49 CFR 391.25): files a PDF, marks the driver reviewed, sets next review date. Sends nothing. Use the user's answers",
+        params={
+            "driver_id": "Id of the driver; find it with list_drivers.",
+            "mvr_reviewed": "Whether the driver's MVR was reviewed: yes, no or missing_record (none could be obtained).",
+            "driver_qualification": "Outcome: meets_requirements, disqualified or needs_review (adds a manual-review flag to the PDF).",
+            "corrective_action": "Action taken: no_action, coaching, suspension or other.",
+            "corrective_action_details": "Details of the corrective action, up to 2000 chars; optional.",
+            "review_frequency": "How often the driver is reviewed: 12_months or 6_months. Sets the next review date that far ahead.",
+        },
+    ),
 )
 async def annual_review_driver(
     db: AsyncSessionDep,
@@ -641,7 +810,7 @@ async def annual_review_driver(
         actions_taken=actions_text,
         carrier_name=client.name,
         carrier_address=carrier_address,
-        reviewer_name=f"{current_user.first_name} {current_user.last_name}",
+        reviewer_name=user_display_name(current_user),
         review_date=now.strftime("%m/%d/%Y"),
     )
 
@@ -668,12 +837,11 @@ async def annual_review_driver(
     return driver
 
 
-@router.post(
+@untagged_router.post(
     "/{driver_id}/archive",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
     operation_id="archive_driver_post",
-    openapi_extra=agent_action("update_driver"),
 )
 async def archive_driver_post(
     db: AsyncSessionDep,
@@ -689,7 +857,11 @@ async def archive_driver_post(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
     operation_id="archive_driver",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Archives a driver record (hidden, history kept; restore_driver undoes it). Does NOT end employment: use terminate_driver. Candidates: archive_candidate.",
+        params={"driver_id": "Id of the driver; find it with list_drivers."},
+    ),
 )
 async def archive_driver(
     db: AsyncSessionDep,
@@ -705,7 +877,13 @@ async def archive_driver(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
     operation_id="restore_driver",
-    openapi_extra=agent_action("update_driver"),
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Restores an archived driver: back to inactive, or terminated if they were. Does not reactivate them; set status afterwards. Candidates: restore_candidate.",
+        params={
+            "driver_id": "Id of the ARCHIVED driver; find it with list_drivers (archived_only=true)."
+        },
+    ),
 )
 async def restore_driver(
     db: AsyncSessionDep,
@@ -734,7 +912,17 @@ async def restore_driver(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
     operation_id="terminate_driver",
-    openapi_extra=agent_action("terminate_driver"),
+    openapi_extra=agent_action(
+        "terminate_driver",
+        brief="Ends employment: status terminated, truck assignments ended, closeout tasks opened. Can email insurance/driver. Not archiving. Confirm first; no undo tool.",
+        params={
+            "driver_id": "Id of the driver; find it with list_drivers.",
+            "termination_date": "Last day of employment, ISO date (YYYY-MM-DD). Required; ask the user if they did not give it.",
+            "reason": "Why employment ended, in the user's words. Kept on the activity log; optional.",
+            "send_insurance_email": "True emails the carrier's insurance contacts that the driver was removed. Default false; set only if the user asks.",
+            "send_driver_email": "True emails the driver a termination notice (skipped if they have no email). Default false; set only if the user asks.",
+        },
+    ),
 )
 async def terminate_driver(
     db: AsyncSessionDep,
@@ -792,7 +980,10 @@ async def terminate_driver(
     response_model=CDLScanResult,
     dependencies=[Depends(require_carrier_permission("drivers.create"))],
     operation_id="scan_cdl",
-    openapi_extra=agent_action(NO_SIDE_EFFECT),
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Reads a CDL photo (front, optional back) with AI and returns licence and address fields, with quality warnings. Saves nothing; feed it to create_driver.",
+    ),
 )
 async def scan_cdl(
     current_user: CurrentUser,

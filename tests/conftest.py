@@ -16,9 +16,11 @@ import authlib.deprecate  # noqa: F401
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
+import faulthandler  # noqa: E402
 import importlib.util  # noqa: E402
 import inspect  # noqa: E402
 import os  # noqa: E402
+import sys  # noqa: E402
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
@@ -67,6 +69,14 @@ from src.db.models import (  # noqa: F401 — registers UC tables with SQLModel.
 )
 from src.main import app
 from src.settings import Settings, get_settings
+
+# A hung CI job is cancelled at its timeout and GitHub then returns no log for
+# it, so the cause is never visible. faulthandler's watchdog runs in a C thread
+# (it needs neither the GIL nor a live event loop), so it still fires when a
+# test, a lingering thread or interpreter shutdown is stuck: every thread's
+# stack goes to the job log well before the step's own timeout.
+if os.environ.get("GITHUB_ACTIONS") == "true":
+    faulthandler.dump_traceback_later(660, repeat=True, file=sys.__stderr__)
 
 #: Whether the pinned ``fleetmule-core`` carries Molly's service identity and the
 #: agent autonomy policy. ``users.is_service``, the identity service and the
@@ -249,6 +259,21 @@ requires_screening_accounts_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the screening-account vault",
 )
 
+#: Whether the installed ``fleetmule-core`` carries ENG-776's acknowledgment
+#: rules (dispatch-blocking alerts, the 7-day hide window, re-acknowledging with
+#: the last note). Derived here rather than imported from
+#: ``src.schemas.compliance`` (``ACK_RULES_IN_CORE``, the identical check) for
+#: the same import-order reason as ``ENG809_IN_CORE`` above. Delete both with
+#: the pin bump past that release.
+ENG776_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.compliance_service"),
+    "reacknowledge_alert",
+)
+requires_eng776_core = pytest.mark.skipif(
+    not ENG776_IN_CORE,
+    reason="fleetmule-core pin predates ENG-776's acknowledgment rules",
+)
+
 #: Whether the installed ``fleetmule-core`` carries the driver record merge
 #: (``driver_merge_service`` — the duplicate banner's merge button).
 #: ``src/api/v1/api.py`` mounts the merge routes on the identical check.
@@ -259,6 +284,20 @@ DRIVER_MERGE_IN_CORE = (
 requires_driver_merge_core = pytest.mark.skipif(
     not DRIVER_MERGE_IN_CORE,
     reason="fleetmule-core pin predates the driver record merge",
+)
+
+#: Whether the installed ``fleetmule-core`` carries inspection link
+#: acknowledgement. It adds no module, so this is keyed on the function, as
+#: ``INSPECTION_LINK_ACK_IN_CORE`` in ``endpoints/compliance.py`` is (derived
+#: here rather than imported, for the import-order reason above). Delete both
+#: with the pin bump past that release.
+INSPECTION_LINK_ACK_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.fleet_service"),
+    "set_inspection_link_acknowledgement",
+)
+requires_inspection_link_ack_core = pytest.mark.skipif(
+    not INSPECTION_LINK_ACK_IN_CORE,
+    reason="fleetmule-core pin predates inspection link acknowledgement",
 )
 
 
@@ -372,6 +411,44 @@ def _mock_celery_send_task(monkeypatch):
 
 
 @pytest.fixture
+def broker_dispatch_inline(monkeypatch):
+    """Run ``dispatch_off_request`` jobs on the calling thread.
+
+    Production hands the enqueue to a background pool so a slow broker never
+    holds the response; a test that patches the task and asserts ``.delay``
+    right after the request would race that pool (and the patch is gone by
+    the time the worker thread runs). Opt in with
+    ``@pytest.mark.usefixtures("broker_dispatch_inline")`` and only where the
+    task is patched: an unpatched ``.delay`` would reach for Redis inline.
+    """
+    from src.utils import broker_dispatch
+
+    class _InlineExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+
+    monkeypatch.setattr(broker_dispatch, "_executor", _InlineExecutor())
+
+
+@pytest.fixture(autouse=True)
+def broker_dispatch_noop(monkeypatch):
+    """Keep post-save dispatches off the broker unless a test opts in.
+
+    An unpatched ``.delay`` behind ``dispatch_off_request`` opens a real Redis
+    connection from a background thread, and the suite has no broker. Tests
+    that assert on the enqueue request ``broker_dispatch_inline`` (which
+    replaces this after it, as it is requested explicitly).
+    """
+    from src.utils import broker_dispatch
+
+    class _NoopExecutor:
+        def submit(self, fn, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(broker_dispatch, "_executor", _NoopExecutor())
+
+
+@pytest.fixture
 def google_email_oauth_app(monkeypatch, test_settings):
     """Register a platform Google OAuth app for the duration of one test.
 
@@ -479,6 +556,35 @@ async def db(engine: AsyncEngine):
         await transaction.rollback()
 
 
+class _InMemoryReplayRedis:
+    """Just enough Redis for ``src.utils.webhook_replay``: SET NX and DELETE."""
+
+    def __init__(self) -> None:
+        self.keys: set[str] = set()
+
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.keys:
+            return None
+        self.keys.add(key)
+        return True
+
+    async def delete(self, key):
+        self.keys.discard(key)
+
+
+@pytest.fixture(autouse=True)
+def webhook_replay_store():
+    """Keep webhook delivery claims off any Redis the developer has running.
+
+    A claim lives a week, so a real key would make the next run's identical
+    test delivery a "repeat" and process nothing. Yields the store so a test
+    can read the claims.
+    """
+    store = _InMemoryReplayRedis()
+    with patch("src.utils.webhook_replay._redis", return_value=store):
+        yield store
+
+
 @pytest.fixture(autouse=True)
 def _no_real_portal_claims():
     """Keep the permit portal claims off any Redis the developer has running.
@@ -524,6 +630,24 @@ def _no_real_portal_claims():
         ),
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_medstop_session_cache(monkeypatch):
+    """Keep MedStop session-cache eviction off the network.
+
+    ``REDIS_URL`` defaults to ``redis://localhost:6379/0``, so saving MedStop
+    credentials built a real Redis client and awaited ``DELETE`` against it.
+    With no Redis that is redis-py's connect-retry loop (~20 s per request
+    here), and across the screening suite it pushed the ``integration-q-z`` CI
+    shard past its timeout. No cache is the production fallback when Redis is
+    not configured. Tests about eviction patch ``_invalidate_medstop_session``
+    themselves.
+    """
+    monkeypatch.setattr(
+        "src.api.medstop.helpers.medstop_session_cache_from_settings",
+        lambda settings: None,
+    )
 
 
 @pytest_asyncio.fixture(scope="function")
@@ -763,3 +887,15 @@ requires_domain_events = pytest.mark.skipif(
     not _core_has("fleetmule_core.models.domain_event"),
     reason="fleetmule-core pin predates the domain-event outbox",
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_telemetry_state():
+    """init_telemetry records the process service name globally (a worker
+    signal handler under test would otherwise leak ``fm-worker`` into later
+    configure_agents assertions)."""
+    import src.telemetry as telemetry
+
+    telemetry._reset_for_tests()
+    yield
+    telemetry._reset_for_tests()

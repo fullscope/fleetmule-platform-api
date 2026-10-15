@@ -546,11 +546,17 @@ class _FakeStripeNotConfigured(_FakeStripe):
     configured = False
 
 
+class _FakeStripeRefusing(_FakeStripe):
+    def cancel_subscription(self, subscription_id, *, at_period_end=True):
+        raise RuntimeError("stripe is down")
+
+
 class TestCarrierSoftDeleteBillingTeardown:
     """DELETE /carriers/{id} tears down the owner's billing (full teardown).
 
     - The orphaned permit-card assignment is removed.
-    - Deleting the owner's LAST active carrier cancels their subscription.
+    - Deleting the owner's LAST active carrier cancels their subscription,
+      before anything is closed: when Stripe refuses, nothing is (ENG-1148).
     - Deleting one of several carriers leaves the subscription intact.
     """
 
@@ -616,6 +622,43 @@ class TestCarrierSoftDeleteBillingTeardown:
             .one()
         )
         assert row.cancel_at_period_end is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("close", ["delete", "archive"])
+    async def test_stripe_refusal_closes_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+        monkeypatch,
+        close: str,
+    ):
+        monkeypatch.setattr(
+            core_stripe, "get_stripe_service", lambda: _FakeStripeRefusing()
+        )
+        carrier, sub = await self._owned_carrier_with_sub(
+            db, super_admin_user, name=f"Refused {close}"
+        )
+        carrier_id, sub_id = carrier.id, sub.id
+        await db.commit()
+
+        headers = {"Authorization": f"Bearer {super_admin_token}"}
+        if close == "delete":
+            resp = await client.delete(
+                f"/api/v1/carriers/{carrier_id}", headers=headers
+            )
+        else:
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier_id}/archive", headers=headers
+            )
+
+        assert resp.status_code == 502, resp.text
+        db.expire_all()
+        row = await db.get(Client, carrier_id)
+        assert row.deleted_at is None and row.archived_at is None
+        kept = await db.get(CarrierSubscription, sub_id)
+        assert kept.cancel_at_period_end is False
 
     @pytest.mark.asyncio
     async def test_delete_with_another_carrier_keeps_subscription(

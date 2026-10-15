@@ -32,8 +32,9 @@ from fleetmule_core.services.agent_digest import service as digest_service
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.agent_action import agent_action
+from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, CurrentUser
+from src.api.errors import MAX_RECORD_ID
 from src.schemas.agent_digest import (
     AgentDigestRead,
     DigestPreferenceRead,
@@ -45,10 +46,6 @@ logger = structlog.get_logger(__name__)
 
 preferences_router = APIRouter()
 me_router = APIRouter()
-
-#: The largest id the digest route accepts: past INTEGER, PostgreSQL fails the
-#: query rather than finding nothing.
-_MAX_DIGEST_ID = 2**31 - 1
 
 
 def _preference_read(preference: UserDigestPreference | None) -> DigestPreferenceRead:
@@ -69,6 +66,9 @@ def _preference_read(preference: UserDigestPreference | None) -> DigestPreferenc
     "",
     response_model=DigestPreferenceRead,
     operation_id="get_digest_preferences",
+    openapi_extra=agent_brief(
+        "Your OWN Molly digest preference (frequency, hour, timezone), not a carrier-wide setting. Null frequency means the default. Says if digests are enabled.",
+    ),
 )
 async def get_digest_preferences(db: AsyncSessionDep, current_user: CurrentUser) -> Any:
     """The caller's Molly digest settings. A null ``frequency`` is the default:
@@ -82,7 +82,15 @@ async def get_digest_preferences(db: AsyncSessionDep, current_user: CurrentUser)
     "",
     response_model=DigestPreferenceRead,
     operation_id="update_digest_preferences",
-    openapi_extra=agent_action("update_settings"),
+    openapi_extra=agent_action(
+        "update_settings",
+        brief="Changes YOUR OWN Molly digest schedule (frequency off/daily/weekly, hour, timezone); not carrier-wide. Sends no digest now. Send only what changes.",
+        params={
+            "frequency": "How often your digest arrives: off, daily or weekly (Mondays). Null returns to the default.",
+            "hour": "Hour of day to send it, 0-23, in your timezone. Null returns to the default (7).",
+            "timezone": "Your IANA timezone name, e.g. 'America/Chicago'. Null returns to the default.",
+        },
+    ),
 )
 async def update_digest_preferences(
     *,
@@ -147,7 +155,7 @@ async def _still_at_the_carrier(db: AsyncSession, user: User, carrier_id: int) -
 async def get_agent_digest(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    digest_id: int = Path(..., ge=1, le=_MAX_DIGEST_ID),
+    digest_id: int = Path(..., ge=1, le=MAX_RECORD_ID),
 ) -> Any:
     """One of the caller's own Molly digests, each item linking to its record.
 
