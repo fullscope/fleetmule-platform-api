@@ -19,9 +19,7 @@ from fleetmule_agents.rest.shaping import PROJECTIONS
 
 # Fields a row sends once the fleetmule-core release carrying them is pinned.
 # The schema is core's, so nothing in this repo can add them sooner.
-_AWAITING_CORE_RELEASE: dict[str, frozenset[str]] = {
-    "list_candidates": frozenset({"middle_name"}),
-}
+_AWAITING_CORE_RELEASE: dict[str, frozenset[str]] = {}
 
 
 @pytest.fixture(scope="module")
