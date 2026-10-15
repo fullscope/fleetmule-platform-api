@@ -732,20 +732,20 @@ async def get_vehicle(
 VehicleDep = Annotated[Vehicle, Depends(get_vehicle)]
 
 
-async def get_vehicle_any(
+async def get_carrier_vehicle(
     client: ClientDep,
     db: AsyncSessionDep,
     vehicle_id: int,
 ) -> Vehicle:
-    """The ``{vehicle_id}`` unit of the carrier, archived or not.
-
-    ``VehicleDep`` without its archived refusal, for a clean-up that must still
-    reach an archived unit (ending a driver's assignment on it).
-    """
+    """Dependency for a vehicle of the client's, archived or not."""
     return await _carrier_vehicle(db, client, vehicle_id)
 
 
-AnyVehicleDep = Annotated[Vehicle, Depends(get_vehicle_any)]
+#: ``VehicleDep`` without its archived refusal: for reads, which an archived
+#: vehicle's page makes (the Archived tab and a driver's assignment history
+#: link to it), and for ending an assignment, which is how a driver is taken
+#: off an archived unit.
+CarrierVehicleDep = Annotated[Vehicle, Depends(get_carrier_vehicle)]
 
 
 async def _carrier_vehicle(
@@ -753,8 +753,8 @@ async def _carrier_vehicle(
 ) -> Vehicle:
     """The vehicle ``vehicle_id`` names, if it belongs to ``client``; else 404.
 
-    ``VehicleDep`` without its archived refusal, for a route that must still
-    reach an archived vehicle's records.
+    Shared by ``VehicleDep``, which then refuses an archived vehicle, and
+    ``CarrierVehicleDep``, which does not.
     """
     vehicle = await Vehicle.find(db, vehicle_id)
     if vehicle is None or vehicle.client_id != client.id:

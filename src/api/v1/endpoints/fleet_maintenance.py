@@ -31,6 +31,7 @@ from sqlmodel import func, select
 from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
     AsyncSessionDep,
+    CarrierVehicleDep,
     ClientDep,
     CurrentUser,
     DVIRReportDep,
@@ -174,7 +175,7 @@ async def record_odometer(
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_odometer_events(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
 ):
     stmt = (
@@ -271,7 +272,7 @@ async def create_service_type(
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_pm_schedules(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
 ):
     rows = await fleet_service.list_pm_schedules_for_vehicle(db, vehicle)
@@ -439,7 +440,7 @@ async def delete_pm_schedule(
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_maintenance_records(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
 ):
     rows = await fleet_service.list_maintenance_records_for_vehicle(db, vehicle)
@@ -590,7 +591,7 @@ async def list_work_orders(
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_work_orders(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
     status: WorkOrderStatus | None = None,
 ):
@@ -1133,7 +1134,7 @@ async def list_dvir_reports(
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_dvir_reports(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
 ):
     stmt = (
@@ -1532,7 +1533,7 @@ async def create_work_order_from_defect(
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_dvir_defects(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
     limit: int = 5,
 ):
