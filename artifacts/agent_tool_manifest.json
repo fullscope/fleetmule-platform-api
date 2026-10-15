@@ -1799,7 +1799,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/clearinghouse-cancel",
       "risk_tier": "b",
-      "summary": "Cancel an in-flight Clearinghouse check."
+      "summary": "Cancel an in-flight Clearinghouse check or a full query open at FMCSA."
     },
     {
       "action_type": "other",
@@ -30532,7 +30532,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/clearinghouse-retry",
       "risk_tier": "b",
-      "summary": "Retry a failed or stale Clearinghouse check. Returns 202 Accepted."
+      "summary": "Retry a failed or stuck Clearinghouse check. Returns 202 Accepted."
     },
     {
       "action_type": "other",

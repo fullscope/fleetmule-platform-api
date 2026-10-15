@@ -70,6 +70,7 @@ from src.services.archive_fields import fill_archive_fields
 from src.services.termination_followup_service import (
     create_termination_followup_tasks,
 )
+from src.utils.person_name import user_display_name
 from src.utils.recruiter import resolve_recruiter_assignment
 
 logger = structlog.get_logger()
@@ -809,7 +810,7 @@ async def annual_review_driver(
         actions_taken=actions_text,
         carrier_name=client.name,
         carrier_address=carrier_address,
-        reviewer_name=f"{current_user.first_name} {current_user.last_name}",
+        reviewer_name=user_display_name(current_user),
         review_date=now.strftime("%m/%d/%Y"),
     )
 

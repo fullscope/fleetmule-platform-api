@@ -25,6 +25,7 @@ from fleetmule_core.constants.required_documents import (
 )
 from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
+from fleetmule_core.exceptions import Conflict as DomainConflict
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -218,6 +219,7 @@ from src.services.archive_fields import fill_archive_fields, fill_archive_fields
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
+from src.utils.person_name import user_display_name
 from src.utils.recruiter import resolve_recruiter_assignment
 
 # Pin-window guard (see api.py's _SCREENING_ACCOUNTS_IN_CORE): the StarPoint
@@ -2031,7 +2033,7 @@ async def add_psp_pev_employer(
         type="application_entry_added",
         description=(
             f"PSP employer {ref.carrier_name} (DOT {ref.dot}) added to "
-            f"employment by {current_user.first_name} {current_user.last_name}"
+            f"employment by {user_display_name(current_user)}"
         ),
         metadata_={
             "collection": "employment",
@@ -2165,7 +2167,7 @@ async def update_candidate_application(
         activity = CandidateActivity(
             driver_id=candidate.id,
             type="application_edited",
-            description=f"Application edited by {current_user.first_name} {current_user.last_name} ({len(changes)} field(s) changed)",
+            description=f"Application edited by {user_display_name(current_user)} ({len(changes)} field(s) changed)",
             metadata_={"changes": changes},
             actor_id=str(current_user.id),
         )
@@ -2222,7 +2224,7 @@ async def add_application_entry(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_entry_added",
-        description=f"{collection.value} entry added by {current_user.first_name} {current_user.last_name}",
+        description=f"{collection.value} entry added by {user_display_name(current_user)}",
         metadata_={"collection": collection.value, "entry_id": entry.id},
         actor_id=str(current_user.id),
     )
@@ -2327,7 +2329,7 @@ async def update_application_entry(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_entry_updated",
-        description=f"{collection.value} entry updated by {current_user.first_name} {current_user.last_name}",
+        description=f"{collection.value} entry updated by {user_display_name(current_user)}",
         metadata_={"collection": collection.value, "entry_id": entry_id},
         actor_id=str(current_user.id),
     )
@@ -2440,7 +2442,7 @@ async def delete_application_entry(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_entry_deleted",
-        description=f"{collection.value} entry deleted by {current_user.first_name} {current_user.last_name}",
+        description=f"{collection.value} entry deleted by {user_display_name(current_user)}",
         metadata_={"collection": collection.value, "entry_id": entry_id},
         actor_id=str(current_user.id),
     )
@@ -3139,7 +3141,7 @@ async def run_background_check(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="background_check_initiated",
-        description=f"Background check initiated by {current_user.first_name} {current_user.last_name}",
+        description=f"Background check initiated by {user_display_name(current_user)}",
         metadata_={"report_id": result.get("report_id"), "status": "pending"},
         actor_id=str(current_user.id),
     )
@@ -3168,6 +3170,10 @@ async def query_clearinghouse_check(
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Run an FMCSA Clearinghouse check for this candidate.
+
+    Answers 409 for a full query while an earlier full query is still open at
+    FMCSA (waiting on driver consent): a second one sends the driver a second
+    consent request. Cancel it with cancel_clearinghouse_check first.
 
     Runs as a background job on a dedicated queue. Returns 202 Accepted with
     a task ID that can be polled for status.
@@ -3241,14 +3247,18 @@ async def query_clearinghouse_check(
         )
 
     # Core sets DB status AND enqueues the Celery task in one call.
-    candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
-        db,
-        actor=current_user,
-        client_id=candidate.client_id,
-        candidate=candidate,
-        query_type=query_type,
-        employer_usdot=employer_usdot,
-    )
+    try:
+        candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type,
+            employer_usdot=employer_usdot,
+        )
+    except DomainConflict as exc:
+        # A full query is still open at FMCSA — nothing was written or queued.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if task_id is None:
         raise HTTPException(
@@ -3346,7 +3356,12 @@ async def retry_clearinghouse_check(
     candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
-    """Retry a failed or stale Clearinghouse check. Returns 202 Accepted."""
+    """Retry a failed or stuck Clearinghouse check. Returns 202 Accepted.
+
+    Answers 409 when the check is not retryable, including a full query still
+    open at FMCSA (waiting on driver consent, however long): cancel it with
+    cancel_clearinghouse_check first.
+    """
     # --- Pre-checks (mirror the primary dispatch endpoint's order) ---
 
     # 1. Missing driver fields check (cheapest, no external deps)
@@ -3404,9 +3419,10 @@ async def retry_clearinghouse_check(
             candidate=candidate,
             query_type=query_type_override,
         )
-    except DomainValidationError as exc:
+    except (DomainValidationError, DomainConflict) as exc:
         # Core raises ValidationError for non-retryable state (not missing
-        # fields -- those are now caught by the pre-check above with 400).
+        # fields -- those are now caught by the pre-check above with 400) and
+        # Conflict for a full query still open at FMCSA.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if task_id is None:
@@ -3452,7 +3468,10 @@ async def cancel_clearinghouse_check(
     candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
-    """Cancel an in-flight Clearinghouse check.
+    """Cancel an in-flight Clearinghouse check or a full query open at FMCSA.
+
+    "Open at FMCSA" includes a full query whose tracking stopped (status error,
+    result pending): it is still waiting on the driver there.
 
     Cancels the running background job (best-effort) and resets the
     cancelled query type so it can be re-run. When the query was already
@@ -4698,7 +4717,7 @@ async def _create_medstop_test_request_impl(
             actor_id=current_user.id,
         )
 
-    actor_name = f"{current_user.first_name} {current_user.last_name}".strip()
+    actor_name = user_display_name(current_user)
     result = await create_test_request_for_candidate(
         db,
         client.id,
@@ -5953,7 +5972,7 @@ async def cancel_medstop_test_request(
         candidate,
         comment=(body.comment or "").strip(),
         session_cache=medstop_session_cache_from_settings(settings),
-        actor_name=f"{current_user.first_name} {current_user.last_name}".strip(),
+        actor_name=user_display_name(current_user),
         actor_id=str(current_user.id) if current_user.id is not None else None,
     )
     logger.info(
@@ -6393,7 +6412,7 @@ async def run_psp(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="psp_check_initiated",
-        description=f"PSP check initiated by {current_user.first_name} {current_user.last_name}",
+        description=f"PSP check initiated by {user_display_name(current_user)}",
         metadata_={
             "order_id": order.order_id,
             "status": order.status,
@@ -6577,9 +6596,7 @@ async def regenerate_psp_pdf(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="psp_pdf_regenerated",
-        description=(
-            f"PSP PDF regenerated by {current_user.first_name} {current_user.last_name}"
-        ),
+        description=f"PSP PDF regenerated by {user_display_name(current_user)}",
         metadata_={
             "order_id": candidate.psp_order_id,
             "document_id": doc_id,
@@ -6754,9 +6771,7 @@ async def backfill_mvr_pdf(
         activity = CandidateActivity(
             driver_id=candidate.id,
             type="mvr_pdf_backfilled",
-            description=(
-                f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
-            ),
+            description=f"MVR PDF backfilled by {user_display_name(current_user)}",
             metadata_={
                 "order_guid": candidate.mvr_order_id,
                 "document_id": doc_id,
@@ -6876,10 +6891,7 @@ async def backfill_drug_pdf(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="drug_pdf_backfilled",
-        description=(
-            f"Drug test PDF backfilled by "
-            f"{current_user.first_name} {current_user.last_name}"
-        ),
+        description=f"Drug test PDF backfilled by {user_display_name(current_user)}",
         metadata_={
             "profile_id": profile_id,
             "document_id": doc_id,
