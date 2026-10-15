@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
 from pypdf import PdfReader
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas as rl_canvas
@@ -103,7 +103,9 @@ def _rbac_patches(carrier: MagicMock):
 
 
 def _build_global_app() -> FastAPI:
+    # Global-template writes are platform admins' alone.
     user = _make_mock_user()
+    user.role = SystemRoleEnum.admin
     app = FastAPI()
     app.include_router(esign_global_router, prefix="/esign")
 

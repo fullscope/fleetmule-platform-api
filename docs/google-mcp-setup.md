@@ -2,7 +2,7 @@
 
 How to make **Settings → Integrations → Google Workspace** work in an
 environment. Users connect their own Google account per product; Molly then
-reads from it (read-only) in web chat and Telegram DMs.
+works with it in web chat and Telegram DMs.
 
 Everything here is Google Cloud console configuration plus two env vars.
 There is no per-environment code change.
@@ -108,8 +108,7 @@ and is what Google verifies against when you publish.
 
 Declare exactly these 15 — the full set the code requests across all eight
 products. Declaring **more** than this increases verification burden for no
-benefit, since the code never requests them and the agent's tool allowlist
-blocks write tools regardless.
+benefit, since the code never requests them.
 
 ```
 https://www.googleapis.com/auth/calendar.calendarlist.readonly
@@ -224,9 +223,9 @@ refused by design.
 
 ## Design notes
 
-- **Read-only end to end.** Only read scopes are requested, and the agent layer
-  filters each server's tool list to a read-only allowlist. A compromise of
-  either layer alone still cannot write to a user's account.
+- **Scopes bound access.** Only the read scopes above are requested, so Molly
+  cannot write to a user's Google account whatever tools the servers expose;
+  the agent layer no longer filters the tool list.
 - **Per-user, not per-carrier.** The linked account belongs to the person, so
   nothing is shared across a carrier and no admin can use someone else's
   connection.

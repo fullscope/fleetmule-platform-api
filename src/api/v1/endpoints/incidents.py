@@ -85,6 +85,7 @@ from src.utils.filenames import (
     storable_mime_type,
     storage_headers,
 )
+from src.utils.spreadsheet import neutralize_formula
 from src.utils.uploads import read_upload
 
 logger = structlog.get_logger()
@@ -888,9 +889,11 @@ def _format_export_value_csv(value: Any) -> str:
         return value.isoformat()
     if isinstance(value, Decimal):
         return f"{value:.2f}"
+    # Text from here on: descriptions, locations and names are free text, and a
+    # spreadsheet runs one starting with ``=`` as a formula.
     if isinstance(value, (list, tuple)):
-        return "; ".join(str(_enum_value(v)) for v in value)
-    return str(_enum_value(value))
+        return neutralize_formula("; ".join(str(_enum_value(v)) for v in value))
+    return neutralize_formula(str(_enum_value(value)))
 
 
 def _format_export_value_pdf(value: Any) -> str:

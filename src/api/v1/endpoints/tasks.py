@@ -59,6 +59,7 @@ from src.utils.filenames import (
     sanitize_filename,
     storage_headers,
 )
+from src.utils.person_name import user_display_name
 from src.utils.uploads import read_upload
 
 logger = structlog.get_logger(__name__)
@@ -473,7 +474,7 @@ async def create_task(
 
         # Notify each assignee (except the creator self-assigning).
         # Wrapped in try/except: notification is a side-effect and must not abort task creation.
-        assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
+        assigner_name = user_display_name(current_user)
         for assignee_id in task.assignee_ids:
             if assignee_id == current_user.id:
                 continue
@@ -680,7 +681,7 @@ async def update_task(
     # Wrapped in try/except: notification is a side-effect and must not abort task update.
     if "assignee_ids" in changes:
         newly_assigned = set(task.assignee_ids or []) - prior_assignee_ids
-        assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
+        assigner_name = user_display_name(current_user)
         for assignee_id in newly_assigned:
             if assignee_id == current_user.id:
                 continue
@@ -707,10 +708,7 @@ async def update_task(
                 notify_task_completed,
             )
 
-            _completer_name = (
-                f"{current_user.first_name} {current_user.last_name or ''}".strip()
-                or current_user.email
-            )
+            _completer_name = user_display_name(current_user)
             await notify_task_completed(
                 client_id=task.client_id,
                 task_id=task.id,
@@ -850,10 +848,7 @@ async def complete_task(
                 notify_task_completed,
             )
 
-            _completer_name = (
-                f"{current_user.first_name} {current_user.last_name or ''}".strip()
-                or current_user.email
-            )
+            _completer_name = user_display_name(current_user)
             await notify_task_completed(
                 client_id=task.client_id,
                 task_id=task.id,
@@ -1391,10 +1386,7 @@ async def _notify_subtask_assignee(
     if assignee_id is None or assignee_id == current_user.id:
         return
 
-    assigner_name = (
-        f"{current_user.first_name} {current_user.last_name or ''}".strip()
-        or current_user.email
-    )
+    assigner_name = user_display_name(current_user)
     # Both titles allow 500 chars but land in a VARCHAR(255) ``entity_name``,
     # so cap the composed label before it reaches the insert.
     label = f"{subtask.title} ({task.title})"[:255]

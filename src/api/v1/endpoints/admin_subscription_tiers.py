@@ -54,10 +54,13 @@ async def update_subscription_tiers(
     current_user: SuperAdminUser,
     body: SubscriptionTiersUpdate,
 ) -> Any:
-    """Replace the entire tier catalog (super_admin only).
+    """Save the tier catalog (super_admin only).
 
-    Positions are assigned from list order.  Subscriptions pointing at removed
-    tiers fall back to no tier and are re-resolved on the next evaluation.
+    The list is the whole catalog in display order; positions follow it.  Tiers
+    are edited in place: an entry carrying an ``id`` (or, without one, the name
+    of an existing tier) updates that tier, so the subscriptions on it stay on
+    it.  A tier left out of the list is deleted unless a subscription still
+    refers to it, in which case it is kept and switched off.
     """
     tiers = await subscription_service.replace_tiers(
         db, [t.model_dump() for t in body.tiers]

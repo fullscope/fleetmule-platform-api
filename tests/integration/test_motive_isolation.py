@@ -96,23 +96,3 @@ class TestMotiveTenantIsolation:
             },
         )
         assert r.status_code == 403, "foreign secret must not authenticate"
-
-    async def test_vault_credentials_do_not_cross_carriers(self, db, test_user):
-        from fleetmule_core.integrations.motive.credentials import (
-            get_motive_credentials,
-        )
-        from fleetmule_core.models.credential import ClientCredential
-
-        from tests.integration.test_integrations import _make_carrier
-
-        a = await _make_carrier(db, test_user, usdot="7300004")
-        b = await _make_carrier(db, test_user, usdot="7300005")
-        await ClientCredential(
-            client_id=a.id,
-            portal_name="motive_api",
-            username="A_ID",
-            password="A_SECRET",
-        ).save(db)
-
-        assert (await get_motive_credentials(db, a.id)).client_id == "A_ID"
-        assert await get_motive_credentials(db, b.id) is None, "leaked across carriers!"

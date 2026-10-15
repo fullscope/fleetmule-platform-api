@@ -15,6 +15,7 @@ from fleetmule_core.utils.html_documents import (
 
 __all__ = [
     "HTML_CONTENT_TYPE",
+    "content_disposition_filename",
     "detect_content_type",
     "is_inline_unsafe",
     "is_markup_content_type",
@@ -182,3 +183,46 @@ def storable_mime_type(content_type: str | None) -> str:
     if content_type and len(content_type) <= MAX_MIME_TYPE_LENGTH:
         return content_type
     return "application/octet-stream"
+
+
+# Typographic punctuation NFKD leaves alone, mapped to its ASCII look-alike so
+# "Contract — Solo" downloads as "Contract - Solo" rather than "Contract  Solo".
+_ASCII_PUNCTUATION = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201a": "'",
+        "\u201b": "'",
+        "\u201c": "'",
+        "\u201d": "'",
+        "\u201e": "'",
+        "\u2026": "...",
+    }
+)
+
+
+def content_disposition_filename(filename: str, *, fallback: str) -> str:
+    """An ASCII-only filename safe for a presigned URL's Content-Disposition.
+
+    The filename becomes S3's ``response-content-disposition`` parameter, and S3
+    rejects the GET with a 400 ("Header value cannot be represented using
+    ISO-8859-1") when it holds a character outside Latin-1, such as the em dash
+    in a template named "FM Contract — Owner-Operator [Solo]". The browser then
+    shows "Unable to display PDF" / "Download failed" although the object is
+    there. Quotes and backslashes are dropped too: they would end the quoted
+    ``filename="..."`` value early.
+    """
+    value = unicodedata.normalize("NFKD", filename.translate(_ASCII_PUNCTUATION))
+    value = value.encode("ascii", "ignore").decode()
+    value = re.sub(r'["\\\x00-\x1f\x7f]', "", value)
+    value = re.sub(r"\s+", " ", value).strip().rstrip(".")
+    # A name made only of dropped characters leaves just ".pdf" behind.
+    stem = value.rsplit(".", 1)[0]
+    return value if stem.strip(". _-") else fallback
