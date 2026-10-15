@@ -140,6 +140,23 @@ class TestSingleCompanyQuery:
         assert r.json()["total"] == 2
         assert r.json()["truncated"] is False
 
+    async def test_a_page_of_200_rows_is_accepted_and_201_is_not(
+        self, client, world, test_token
+    ):
+        ok = await client.post(
+            _url(world["a"]),
+            json={"entity": "drivers", "select": ["first_name"], "limit": 200},
+            headers=_auth(test_token),
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["total"] == 2 and ok.json()["truncated"] is False
+        too_many = await client.post(
+            _url(world["a"]),
+            json={"entity": "drivers", "limit": 201},
+            headers=_auth(test_token),
+        )
+        assert too_many.status_code == 422
+
     async def test_via_scoped_entity_never_leaks_other_tenants(
         self, client, world, test_token
     ):
