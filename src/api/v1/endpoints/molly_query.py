@@ -55,7 +55,7 @@ def _unprocessable(exc: QueryError) -> HTTPException:
             "group_by": "Field names or {field, bucket: day|week|month|quarter|year}.",
             "aggregates": "List of {fn, field, alias}. fn: count, count_distinct, sum, avg, min, max, median, percentile (with p).",
             "order_by": "List of {field, dir}. When grouping, only group fields and aggregate aliases.",
-            "limit": "Rows per page, 1-50 (default 50). Page on with offset or next_offset.",
+            "limit": "Rows per page, 1-200 (default 50). `total` is the true count whatever the page. For more rows, page on with next_offset, or use export.",
             "offset": "Rows to skip, for the next page: use next_offset from the previous response.",
             "export": "true to get up to 10000 rows for a spreadsheet instead of a page (limit and offset are ignored). Hand the rows to the surface's file export; do not read them out.",
         },
@@ -91,7 +91,7 @@ async def query_data(
         NO_SIDE_EFFECT,
         brief="Read-only query run in each of the user's companies at once, one result per company. For all-company questions; query_data is one company.",
         params={
-            "companies": "Company ids to include. Omit for every company the user belongs to (at most 50).",
+            "companies": "Company ids to include. Omit for every company the user belongs to (up to 50 per call; `skipped` counts the rest).",
             "query": "The same query body as query_data.",
         },
     ),

@@ -108,10 +108,12 @@ async def _poll_due_tasks_async():
     async with get_async_db() as db:
         # Joined against Client and filtered on deleted_at so a soft-deleted
         # carrier's automations stop firing at the source, instead of relying
-        # on every downstream handler to re-check carrier status.
+        # on every downstream handler to re-check carrier status. An outer
+        # join: a personal schedule has no carrier (client_id NULL), and the
+        # NULL deleted_at it then gets lets it through the same filter.
         stmt = (
             select(ScheduledTask)
-            .join(Client, Client.id == ScheduledTask.client_id)
+            .outerjoin(Client, Client.id == ScheduledTask.client_id)
             .where(
                 ScheduledTask.status == ScheduledTaskStatus.active,
                 ScheduledTask.next_run_at <= now,
@@ -134,7 +136,10 @@ async def _poll_due_tasks_async():
             {
                 task.client_id
                 for task in due_tasks
+                # A personal schedule has no carrier, so no carrier pause
+                # applies to it.
                 if task.task_type == ScheduledTaskType.cron_agent
+                and task.client_id is not None
             },
         )
         runnable = [

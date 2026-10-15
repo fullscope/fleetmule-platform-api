@@ -66,6 +66,7 @@ from src.api.v1.endpoints import (
     permit_cards,
     permit_portal,
     permits,
+    personal_schedules,
     pev,
     public,
     public_binder,
@@ -819,6 +820,14 @@ api_router.include_router(
     telegram.router,
     prefix="/carriers/{client_id}/telegram",
     tags=["telegram"],
+)
+# Personal schedules: a user's own Molly runs, owner-only, not carrier-nested.
+# No ``agent:*`` tag: Molly manages them through hand-written orchestrator tools
+# (agents D3), never through generated REST tools.
+api_router.include_router(
+    personal_schedules.router,
+    prefix="/users/me/schedules",
+    tags=["personal-schedules"],
 )
 # scheduled_tasks: self-evident
 api_router.include_router(
