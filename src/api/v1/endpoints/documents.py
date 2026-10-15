@@ -92,6 +92,7 @@ from src.services.document_names import entity_names
 from src.services.examiner_verification import attach_examiner_verification
 from src.settings import get_settings
 from src.utils.filenames import (
+    content_disposition_filename,
     is_inline_unsafe,
     sanitize_filename,
     sanitize_s3_segment,
@@ -1700,7 +1701,13 @@ async def download_document_file(
 
     download_url = s3_service.get_presigned_download_url(
         file_record.s3_key,
-        filename=file_record.filename,
+        # Linked e-sign PDFs keep the template name, em dashes and all; S3
+        # rejects a non-Latin-1 Content-Disposition (ENG-1170).
+        filename=content_disposition_filename(
+            file_record.filename, fallback=f"document-{file_record.id}"
+        )
+        if file_record.filename
+        else None,
         content_type=file_record.mime_type,
         disposition=disposition,
     )

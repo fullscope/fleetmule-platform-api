@@ -1805,6 +1805,67 @@ class TestPevDownloadEndpoint:
         mock_s3.get_presigned_download_url.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_download_non_ascii_filename_is_ascii_safe(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """An em dash in the artifact filename never reaches Content-Disposition (ENG-1170)."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        template = await _make_pev_esign_template(db)
+        agreement = await _make_esign_agreement(
+            db,
+            carrier.id,
+            driver.id,
+            template.id,
+            status=EsignAgreementStatus.completed,
+        )
+        artifact = await _make_esign_artifact(
+            db,
+            agreement.id,
+            s3_key="pev/test/final.pdf",
+            filename="PEV_\u2014_Old_Trucking_signed.pdf",
+        )
+        pev = PevRequest(
+            driver_id=driver.id,
+            client_id=carrier.id,
+            employment_history_id=entry.id,
+            employer_name="Old Trucking Co",
+            employer_email="hr@oldtrucking.example.com",
+            status=PevRequestStatus.completed,
+            esign_agreement_id=agreement.id,
+        )
+        await pev.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = True
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://s3.example.com/pev/test/final.pdf?X-Amz-Signature=abc123"
+        )
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=mock_s3,
+        ):
+            resp = await client.get(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/download",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "url" in data
+        assert "s3.example.com" in data["url"]
+        mock_s3.object_exists.assert_called_once_with(artifact.s3_key)
+        mock_s3.get_presigned_download_url.assert_called_once()
+        filename = mock_s3.get_presigned_download_url.call_args.kwargs["filename"]
+        assert filename == "PEV_-_Old_Trucking_signed.pdf"
+
+    @pytest.mark.asyncio
     async def test_download_incomplete_pev_returns_400(
         self,
         client: AsyncClient,
