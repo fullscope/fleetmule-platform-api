@@ -251,7 +251,8 @@ class TestSchedulerPicksUpPersonalTasks:
         ).all()
         assert len(runs) == 1
         assert runs[0].client_id is None
-        await db.refresh(task)
+        # The scheduler expunges what it loaded, this test's instance included.
+        task = await db.get(ScheduledTask, task.id)
         assert task.next_run_at is not None  # a daily task is re-armed
 
     async def test_paused_personal_task_is_not_dispatched(
@@ -272,5 +273,5 @@ class TestSchedulerPicksUpPersonalTasks:
         await task.save(db)
         runner = await self._poll(db)
         runner.delay.assert_called_once()
-        await db.refresh(task)
+        task = await db.get(ScheduledTask, task.id)
         assert task.status == ScheduledTaskStatus.completed
