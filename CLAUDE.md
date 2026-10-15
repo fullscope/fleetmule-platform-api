@@ -1109,7 +1109,8 @@ follow, and both fail silently when broken:
   for an inbound message or call; for a browser-SDK leg (`From` =
   `client:operator-{user}-{inbox}-{hex}`) the transport inbox of the inbox the
   identity names; for a recording callback, which carries no phone fields, the
-  inbox of the call's message. Choosing from any number in the payload let a
+  inbox of the call's message; for an outbound SMS's delivery report, the inbox
+  owning `From`, the number it was sent from. Choosing from any number in the payload let a
   carrier sign with its own token an event addressed to the primary inbox
   (ENG-1043).
 - **A browser leg's `MessageId` is the browser's word**: it is believed only

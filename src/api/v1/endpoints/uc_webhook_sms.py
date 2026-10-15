@@ -104,7 +104,9 @@ async def sms_status(
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    inbox_token = await resolve_inbox_auth_token(db, payload)
+    # An outbound message's report: ``From`` is the number it was sent from,
+    # so its inbox's account is the one Twilio signs with.
+    inbox_token = await resolve_inbox_auth_token(db, payload, number_field="From")
     if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_sms_status_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")

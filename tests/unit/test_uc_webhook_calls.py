@@ -25,7 +25,9 @@ def _no_inbox_token_lookup():
     with patch.object(
         uc_webhook_calls,
         "resolve_inbox_auth_token",
-        new=AsyncMock(return_value=None),
+        # The real signature, so a call missing ``number_field`` fails here.
+        autospec=True,
+        return_value=None,
     ):
         yield
 

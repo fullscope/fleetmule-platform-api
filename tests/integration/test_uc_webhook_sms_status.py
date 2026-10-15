@@ -229,6 +229,23 @@ class TestTheReportMustComeFromTheSendersAccount:
         assert message.status == "sent"
         dispatcher.dispatch.assert_not_awaited()
 
+    async def test_the_token_is_chosen_by_from_not_to(self, db, status_client):
+        # Carrier B puts its own number in ``To`` and signs with its token: the
+        # report is checked against the account of ``From``, which sent it.
+        ac, dispatcher = status_client
+        message = await _sent_message(db, carrier_id=1, phone=A_PHONE)
+        await UcInbox(carrier_id=2, name="B", phone_number=B_PHONE).save(db)
+
+        with _own_tokens(**{A_PHONE: "a-secret", B_PHONE: "b-secret"}):
+            response = await _report(
+                ac, token="b-secret", From=A_PHONE, To=B_PHONE, MessageStatus="failed"
+            )
+
+        assert response.status_code == 403
+        await db.refresh(message)
+        assert message.status == "sent"
+        dispatcher.dispatch.assert_not_awaited()
+
     async def test_the_senders_own_account_changes_the_status(self, db, status_client):
         ac, _ = status_client
         message = await _sent_message(db, carrier_id=1, phone=A_PHONE)
