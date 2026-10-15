@@ -78,6 +78,7 @@ from src.api.deps import (
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
+from src.db.crud.user import find_user_by_email
 from src.deps.rbac import (
     MOLLY_SERVICE_ROLE,
     require_carrier_permission,
@@ -1414,8 +1415,7 @@ async def invite_member(
         )
 
     # Resolve or create the user.
-    result = await db.exec(select(User).where(User.email == data.email))
-    existing_user = result.one_or_none()
+    existing_user = await find_user_by_email(db, data.email)
 
     # A service account is never a member anyone invites. Its address is a
     # fixed internal one, so refusing it by name leaks nothing — and letting

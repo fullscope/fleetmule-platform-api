@@ -23,6 +23,7 @@ from src.core.security import (
     get_password_hash,
     validate_password_strength,
 )
+from src.db.crud.user import find_user_by_email
 from src.schemas.admin import (
     PasswordReset,
     UserAdminCreate,
@@ -217,8 +218,7 @@ async def create_user(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Create a new user account (admin only)."""
-    existing = await db.exec(select(User).where(User.email == user_in.email))
-    if existing.one_or_none():
+    if await find_user_by_email(db, user_in.email):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A user with this email already exists",

@@ -483,22 +483,20 @@ from "set up and broken". `notifications.send_telegram` spends its three
 Celery retries on a 5xx only: a dead chat is unlinked and any other 4xx is
 recorded and dropped.
 
-`PATCH /users/me` is this repo's other writer of `telegram_chat_id`, so it
-clears the marker too — **only when the id actually differs from the one the
-row held**. `model_dump(exclude_unset=True)` drops the keys a client never
-sent, not the ones it re-sent unchanged, and a partial-update client has no
-single request shape: a form that reloads the profile and PUTs it back
-re-sends the same dead id. Clearing on that revives a chat Telegram has
-already refused, and notifications fire at it until the next failure re-marks
-it.
-
-**`fleetmule-agent-tgbot` needs that same core release**, not just this repo:
-it is the only service that runs `consume_telegram_link_token`, which is what
-clears the marker when somebody re-links. Marking links dead here while the
-bot runs an older core means the deep link sets a chat id and leaves them
-disconnected. The usual rule that both consumers move together is what covers
-this; if they do diverge, Settings ▸ Integrations still offers "Remove
-connection", and disconnect-then-connect clears the marker from this side.
+`PATCH /users/me` writes neither `telegram_chat_id` nor `email`: a request
+naming a different value is refused with 400, and one repeating the stored
+value (an email in any spelling) is a no-op, since a form that reloads the
+profile and sends it back re-sends both; `telegram_chat_id: null`
+disconnects, as `DELETE /users/me/telegram` does. A chat id is set only by
+fleetmule-core's `consume_telegram_link_token`, run by
+`fleetmule-agent-tgbot` — the token is what proves the Telegram account opened
+the link, and the same call moves the id off any other holder and clears the
+dead-link marker (ENG-1016). Once a link commits, core queues
+`tasks/account_notices.send_telegram_linked_notice` by name, which emails the
+owner who linked and how to disconnect; it sends nothing for a link that has
+changed since (ENG-1031). No route changes an address — the admin update
+takes none — so it is a support change, since nothing on this route proves
+the new one is the caller's (ENG-1017).
 
 The vehicle list's `search` reaches a unit's notes and its `has_notes` filter
 selects the units carrying one, both from fleetmule-core. At a pin that
@@ -1032,8 +1030,8 @@ the agent policy above; `tests/conftest.py` carries `requires_portal_login_core`
 
 Service accounts (`users.is_service`, today only Molly) are refused at **every
 route that issues a credential** — password login and its 2FA step, the Google
-callback, forgot-password and the reset link, the admin password reset, the
-Telegram token exchange and 2FA setup — and answered like an unknown account
+callback, forgot-password and the reset link, the admin password reset and 2FA
+setup — and answered like an unknown account
 wherever a distinct response would confirm one exists. They are **not** refused
 in JWT resolution (`get_current_user`, `authenticate_request`): Molly's runs
 authenticate through a token minted for her id, so a refusal there switches off

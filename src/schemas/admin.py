@@ -6,6 +6,8 @@ from fleetmule_core.utils.phone import normalize_e164
 from pydantic import ConfigDict, field_validator
 from sqlmodel import Field, SQLModel
 
+from src.utils.email_address import normalize_email_field
+
 
 class UserCarrierRef(SQLModel):
     """A carrier a user belongs to, as the admin user table names it."""
@@ -52,6 +54,12 @@ class UserAdminCreate(SQLModel):
     custom_price_cents: int | None = None
     custom_quarterly_price_cents: int | None = None
     custom_annual_price_cents: int | None = None
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, v: object) -> object:
+        # Stored and matched trimmed and lowercased (ENG-1023).
+        return normalize_email_field(v)
 
 
 class UserAdminUpdate(SQLModel):
