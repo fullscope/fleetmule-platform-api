@@ -9,6 +9,8 @@ from typing import Any
 import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.exceptions import NotFound as DomainNotFound
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.fmcsa import (
     INSPECTION_FACILITY_MAP,
     decode_crash_condition,
@@ -27,7 +29,7 @@ from fleetmule_core.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
-from fleetmule_core.services import compliance_service
+from fleetmule_core.services import compliance_service, fleet_service
 from fleetmule_core.services.basic_measure_service import (
     compute_inspection_total_severity_weight,
 )
@@ -88,6 +90,8 @@ from src.schemas.compliance import (
     InspectionCsaImpact,
     InspectionDriverAssign,
     InspectionKpiStats,
+    InspectionLinkAcknowledgement,
+    InspectionLinkAcknowledgementResult,
     InspectionRead,
     InspectionUpdate,
     InspectionVehicleAssign,
@@ -114,6 +118,17 @@ LIST_LIMIT_MAX = 2000
 
 router = APIRouter()
 alerts_router = APIRouter()
+#: Mounted without an ``agent:*`` tag (``api.py``): acknowledging an inspection
+#: takes it out of the "not yet linked" warning, which is a person's call.
+inspection_ack_router = APIRouter()
+
+#: Whether the ``fleetmule-core`` pin carries the acknowledgement columns and
+#: service. Until it does, the acknowledgement routes answer 503 and every
+#: inspection reads as not acknowledged. Delete with the pin bump past the
+#: release carrying ``set_inspection_link_acknowledgement``.
+INSPECTION_LINK_ACK_IN_CORE = hasattr(
+    fleet_service, "set_inspection_link_acknowledgement"
+)
 
 
 # ---------- FMCSA basics TTL cache ----------
@@ -2454,6 +2469,88 @@ async def relink_inspection(
 
     return await fleet_service.link_inspections_for_client(
         db, client_id=client.id, inspection_ids=[inspection_id]
+    )
+
+
+async def _set_link_acknowledgement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    body: InspectionLinkAcknowledgement,
+    *,
+    acknowledged: bool,
+) -> InspectionLinkAcknowledgementResult:
+    if not INSPECTION_LINK_ACK_IN_CORE:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Acknowledging inspections is not available yet.",
+        )
+    try:
+        inspections = await fleet_service.set_inspection_link_acknowledgement(
+            db,
+            client_id=client.id,
+            inspection_ids=body.inspection_ids,
+            acknowledged=acknowledged,
+            actor=current_user,
+        )
+    except DomainNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        ) from None
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from None
+    # fleet_service leaves the commit to its caller and get_db never commits.
+    # Today the service's audit write commits anyway; this does not rely on it.
+    await db.commit()
+    return InspectionLinkAcknowledgementResult(
+        inspection_ids=[insp.id for insp in inspections],
+        acknowledged=acknowledged,
+    )
+
+
+@inspection_ack_router.post(
+    "/inspections/link-acknowledgements",
+    response_model=InspectionLinkAcknowledgementResult,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="acknowledge_inspection_links",
+)
+async def acknowledge_inspection_links(
+    body: InspectionLinkAcknowledgement,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Accept that these inspections will stay unlinked.
+
+    The "not yet linked" warning stops counting them; they stay listed, and a
+    driver or vehicle can still be linked to them. All-or-nothing: an id that
+    is not one of this carrier's inspections is a 404 and nothing changes. An
+    inspection already acknowledged keeps its first who and when.
+    """
+    return await _set_link_acknowledgement(
+        db, current_user, client, body, acknowledged=True
+    )
+
+
+@inspection_ack_router.post(
+    "/inspections/link-acknowledgements/clear",
+    response_model=InspectionLinkAcknowledgementResult,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="clear_inspection_link_acknowledgements",
+)
+async def clear_inspection_link_acknowledgements(
+    body: InspectionLinkAcknowledgement,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Undo an acknowledgement, so the warning counts these inspections again
+    while they have no driver or vehicle. All-or-nothing, as acknowledging is.
+    """
+    return await _set_link_acknowledgement(
+        db, current_user, client, body, acknowledged=False
     )
 
 

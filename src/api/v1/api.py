@@ -600,6 +600,13 @@ api_router.include_router(
     prefix="/carriers/{client_id}/compliance",
     tags=["compliance"],
 )
+# Untagged: acknowledging an inspection hides it from the "not yet linked"
+# warning, a person's decision, so it is no agent tool (CRITICAL_OPERATION_IDS).
+api_router.include_router(
+    compliance.inspection_ack_router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["compliance"],
+)
 # compliance: self-evident
 api_router.include_router(
     compliance.router,

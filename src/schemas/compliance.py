@@ -285,6 +285,10 @@ class InspectionRead(SQLModel):
     link_method: str | None = None
     linked_at: datetime | None = None
     notes: str | None = None
+    # When a person accepted that this inspection stays unlinked; the "not yet
+    # linked" warning leaves it out. Null also at a fleetmule-core pin that
+    # predates the column, which reads as "not acknowledged" — the old count.
+    link_acknowledged_at: datetime | None = None
     # Denormalized display fields (populated via JOIN)
     driver_name: str | None = None
     vehicle_unit_number: str | None = None
@@ -341,6 +345,25 @@ class InspectionVehicleAssign(SQLModel):
     """Assign/unassign a vehicle to an inspection."""
 
     vehicle_id: int  # The vehicle ID to link
+
+
+class InspectionLinkAcknowledgement(BaseModel):
+    """Inspections to acknowledge as staying unlinked, or to clear.
+
+    At most 2000, the inspections list's own row cap, so everything one page
+    lists fits in one call.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    inspection_ids: list[int] = Field(min_length=1, max_length=2000)
+
+
+class InspectionLinkAcknowledgementResult(BaseModel):
+    """The requested inspections and their acknowledgement afterwards."""
+
+    inspection_ids: list[int]
+    acknowledged: bool
 
 
 class LinkingResultRead(SQLModel):

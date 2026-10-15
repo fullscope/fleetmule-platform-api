@@ -271,6 +271,20 @@ requires_driver_merge_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the driver record merge",
 )
 
+#: Whether the installed ``fleetmule-core`` carries inspection link
+#: acknowledgement. It adds no module, so this is keyed on the function, as
+#: ``INSPECTION_LINK_ACK_IN_CORE`` in ``endpoints/compliance.py`` is (derived
+#: here rather than imported, for the import-order reason above). Delete both
+#: with the pin bump past that release.
+INSPECTION_LINK_ACK_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.fleet_service"),
+    "set_inspection_link_acknowledgement",
+)
+requires_inspection_link_ack_core = pytest.mark.skipif(
+    not INSPECTION_LINK_ACK_IN_CORE,
+    reason="fleetmule-core pin predates inspection link acknowledgement",
+)
+
 
 def telegram_send_outcome(
     *, delivered: bool = True, status_code: int | None = None, kind=None, reason=None
