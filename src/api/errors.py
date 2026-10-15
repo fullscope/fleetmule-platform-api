@@ -29,6 +29,7 @@ import structlog
 from asyncpg.exceptions._base import DataError as AsyncpgArgumentError
 from fastapi import Request, status
 from fastapi.exceptions import RequestValidationError
+from fastapi.requests import HTTPConnection
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from sqlalchemy.exc import DataError, DBAPIError
@@ -80,7 +81,7 @@ def _int_path_params(route: APIRoute) -> frozenset[str]:
     return result
 
 
-async def bounded_path_ids(request: Request) -> None:
+async def bounded_path_ids(request: HTTPConnection) -> None:
     """422 for an integer path parameter no row can have.
 
     App-level, so it runs before every route's own dependencies, the carrier
