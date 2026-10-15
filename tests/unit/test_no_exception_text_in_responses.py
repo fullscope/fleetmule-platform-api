@@ -23,6 +23,10 @@ ALLOWED = {
     # Already passed through _validation_error_text, which keeps only the
     # vendor's own, credential-free message.
     ("screening_integrations.py", "validate_screening_integration"),
+    # Only a ValueError's text goes back, and core's order_psp raises those
+    # with messages written for the user (missing fields, FMCSA statusDetail
+    # mapped to a fix); the handler is broad only to give the claim back.
+    ("candidates.py", "run_psp"),
 }
 
 _BROAD = {"Exception", "BaseException"}

@@ -73,6 +73,7 @@ from src.services.document_names import entity_names
 from src.settings import get_settings
 from src.utils.filenames import sanitize_s3_segment
 from src.utils.s3_keys import is_carrier_key, names_other_carrier
+from src.utils.spreadsheet import neutralize_formula
 
 logger = structlog.get_logger(__name__)
 
@@ -795,9 +796,8 @@ def _is_missing(exc: ClientError) -> bool:
 
 
 def _cell(value: str) -> str:
-    # Filenames, names and document types are whatever somebody typed, and a
-    # spreadsheet runs a cell starting with one of these as a formula.
-    return f"'{value}" if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+    # Filenames, names and document types are whatever somebody typed.
+    return neutralize_formula(value)
 
 
 def _iso(value: date | None) -> str:

@@ -86,9 +86,10 @@ class RingCentralSendSmsService:
                 f"Invalid or unreachable phone number '{to_phone}'",
             ) from exc
         except RingCentralDeliveryError as exc:
+            logger.warning("ringcentral_delivery_failed", exc_info=True)
             raise HTTPException(
                 status.HTTP_502_BAD_GATEWAY,
-                f"RingCentral delivery error: {exc}",
+                "The text message could not be delivered",
             ) from exc
 
         source_id = str(rc_msg.get("id") or "")
@@ -200,9 +201,10 @@ class RingCentralSendSmsService:
                 f"Invalid or unreachable phone number '{to_phone}'",
             ) from exc
         except RingCentralDeliveryError as exc:
+            logger.warning("ringcentral_delivery_failed", exc_info=True)
             raise HTTPException(
                 status.HTTP_502_BAD_GATEWAY,
-                f"RingCentral delivery error: {exc}",
+                "The text message could not be delivered",
             ) from exc
 
         source_id = str(rc_msg.get("id") or "")

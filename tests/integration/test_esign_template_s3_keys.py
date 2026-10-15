@@ -303,6 +303,33 @@ class TestDownloadRechecksKey:
         assert resp.status_code == 200
         assert resp.json() == {"url": "https://signed/"}
 
+    @pytest.mark.asyncio
+    async def test_download_non_ascii_name_is_ascii_safe(
+        self, client: AsyncClient, db, two_carriers, admin_token
+    ):
+        mine, _ = two_carriers
+        t = EsignTemplate(
+            client_id=mine.id,
+            name="FM Contract \u2014 Owner-Operator [Solo]",
+            category="contract",
+            s3_key=f"esign/attachments/{mine.id}/u/ok.pdf",
+            fields_definition={},
+            status=EsignStatus.active,
+        )
+        await t.save(db)
+        s3 = MagicMock()
+        s3.object_exists.return_value = True
+        s3.get_presigned_download_url.return_value = "https://signed"
+        with patch(_S3, return_value=s3):
+            resp = await client.get(
+                f"/api/v1/carriers/{mine.id}/esign/templates/{t.id}/download",
+                headers=_auth(admin_token),
+            )
+        assert resp.status_code == 200
+        assert resp.json() == {"url": "https://signed/"}
+        filename = s3.get_presigned_download_url.call_args.kwargs["filename"]
+        assert filename == "FM Contract - Owner-Operator [Solo].pdf"
+
 
 async def _carrier_driver(db, carrier: Client) -> Driver:
     """A driver of *carrier*: an agreement names one the carrier holds."""
