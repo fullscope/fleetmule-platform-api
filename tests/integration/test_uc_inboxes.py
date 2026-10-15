@@ -6,11 +6,13 @@ Endpoints tested:
   POST   /api/v1/unifiedchat/inboxes/
   GET    /api/v1/unifiedchat/inboxes/{id}
   PATCH  /api/v1/unifiedchat/inboxes/{id}
+  GET    /api/v1/unifiedchat/inboxes/{id}/channels/phone/ringcentral/status
 """
 
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 import pytest_asyncio
 from fleetmule_core.models.carrier import Carrier as Client
@@ -26,6 +28,11 @@ from src.api.deps import UcScope, get_carrier_ids, get_uc_carrier_scope, get_uc_
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.main import app
+from src.services.unifiedchat_service.inbox_channels import (
+    CHANNEL_PHONE,
+    set_channel_config,
+    update_ringcentral_subscription_id,
+)
 
 BASE = "/api/v1/unifiedchat/inboxes"
 
@@ -811,3 +818,113 @@ class TestDeleteInbox:
         )
         assert response.status_code == 400
         assert await UcInbox.find(db, primary.id) is not None
+
+
+# ---------------------------------------------------------------------------
+# TestRingCentralConnectionStatus
+# ---------------------------------------------------------------------------
+
+_RC_PROVIDER = "src.services.unifiedchat_service.providers.ringcentral_provider"
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+
+def _ringcentral_answers(request: httpx.Request) -> httpx.Response:
+    """RingCentral accepting the credentials and holding an active webhook."""
+    if request.url.path == "/restapi/oauth/token":
+        return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+    return httpx.Response(
+        200,
+        json={
+            "id": "sub-1",
+            "status": "Active",
+            "expirationTime": "2026-10-20T12:00:00.000Z",
+        },
+    )
+
+
+class TestRingCentralConnectionStatus:
+    async def _get_status(self, db: AsyncSession, user: User, inbox_id: int):
+        async def override_get_db():
+            yield db
+
+        async def override_get_uc_db(request=None):
+            yield db
+
+        app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[get_uc_db] = override_get_uc_db
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            with patch(
+                f"{_RC_PROVIDER}.httpx.AsyncClient",
+                lambda **_: _REAL_ASYNC_CLIENT(
+                    transport=httpx.MockTransport(_ringcentral_answers)
+                ),
+            ):
+                response = await ac.get(
+                    BASE + f"/{inbox_id}/channels/phone/ringcentral/status",
+                    headers={"Authorization": f"Bearer {_token_for(user)}"},
+                )
+        app.dependency_overrides.clear()
+        return response
+
+    async def test_status_as_owner_reports_a_live_connection(self, db: AsyncSession):
+        """carrier_owner (holds inboxes.manage) sees what RingCentral answers."""
+        carrier = await _make_carrier(db, usdot="9990041")
+        owner = await _make_user(db, email="rc-owner@example.com")
+        await _assign_carrier_role(db, owner, carrier, "carrier_owner")
+        inbox = await _make_inbox(db, name="Dispatch", carrier_id=carrier.id)
+        set_channel_config(
+            inbox,
+            CHANNEL_PHONE,
+            {
+                "provider": "ringcentral",
+                "ringcentral_server_url": "https://rc.test",
+                "ringcentral_client_id": "client-id",
+                "ringcentral_client_secret": "client-secret",
+                "ringcentral_jwt": "stored-jwt",
+            },
+        )
+        update_ringcentral_subscription_id(inbox, "sub-1")
+        await inbox.save(db)
+
+        response = await self._get_status(db, owner, inbox.id)
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "connected"
+        assert data["subscription_id"] == "sub-1"
+        assert data["subscription_expires_at"] == "2026-10-20T12:00:00Z"
+        assert data["checked_at"]
+
+    async def test_status_without_ringcentral_settings_is_not_configured(
+        self, db: AsyncSession
+    ):
+        carrier = await _make_carrier(db, usdot="9990042")
+        owner = await _make_user(db, email="rc-empty@example.com")
+        await _assign_carrier_role(db, owner, carrier, "carrier_owner")
+        inbox = await _make_inbox(db, name="No phone", carrier_id=carrier.id)
+
+        response = await self._get_status(db, owner, inbox.id)
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "not_configured"
+
+    async def test_status_without_permission_returns_403(self, db: AsyncSession):
+        """A viewer (no inboxes.manage) cannot probe a carrier's connection."""
+        carrier = await _make_carrier(db, usdot="9990043")
+        viewer = await _make_user(db, email="rc-viewer@example.com")
+        await _assign_carrier_role(db, viewer, carrier, "viewer")
+        inbox = await _make_inbox(db, name="Protected", carrier_id=carrier.id)
+
+        response = await self._get_status(db, viewer, inbox.id)
+
+        assert response.status_code == 403
+
+    async def test_status_not_found_returns_404(self, db: AsyncSession):
+        user = await _make_user(db, email="rc-nobody@example.com")
+
+        response = await self._get_status(db, user, 999999)
+
+        assert response.status_code == 404
