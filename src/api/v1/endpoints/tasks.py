@@ -1102,9 +1102,10 @@ async def bulk_update_task_status(
         )
         updated_ids.append(task_id)
 
-    # One commit for the batch, then the email replies behind any reply tasks
-    # it completed: those helpers commit, so run inside the loop they would
-    # split the batch and release its row locks.
+    # Not one commit for the batch: ``audit_service.record`` above commits each
+    # task as it goes, so each row lock ends with its own iteration. The email
+    # replies behind any reply tasks it completed run last, once every
+    # completion they act on is committed.
     await db.commit()
     for reply in replies:
         await _apply_reply_task_completion(db, reply, current_user.id)
