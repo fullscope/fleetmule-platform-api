@@ -161,9 +161,10 @@ class RingCentralInitiateCallService:
                 f"Invalid or unreachable phone number '{to_phone}'",
             ) from exc
         except RingCentralDeliveryError as exc:
+            logger.warning("ringcentral_delivery_failed", exc_info=True)
             raise HTTPException(
                 status.HTTP_502_BAD_GATEWAY,
-                f"RingCentral delivery error: {exc}",
+                "The call could not be placed",
             ) from exc
 
         source_id = str(ringout.get("id") or "")

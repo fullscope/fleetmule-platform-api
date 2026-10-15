@@ -9,8 +9,40 @@ from fleetmule_core.models.carrier import (
 )
 from fleetmule_core.models.dispute import DisputeStatus
 from fleetmule_core.schemas.compliance import BasicScoreItem
+from fleetmule_core.services import compliance_service
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlmodel import SQLModel
+
+#: Whether the installed ``fleetmule-core`` carries ENG-776's acknowledgment
+#: rules: dispatch-blocking alerts that acknowledging never hides, the 7-day
+#: hide window, and one-click re-acknowledgment with the last note. Before it,
+#: ``AlertRead`` reports every alert as hideable with no hide date and no last
+#: acknowledgment, and the re-acknowledge route answers 503. Delete it, and
+#: ``requires_eng776_core`` in ``tests/conftest.py``, with the pin bump past
+#: that release — the same commit regenerates
+#: ``docs/molly-query/COLUMN-REVIEW.md``, which gains the two note-date columns.
+ACK_RULES_IN_CORE = hasattr(compliance_service, "reacknowledge_alert")
+
+
+def _clean_note(value: str | None) -> str | None:
+    """Strip a note, so whitespace alone counts as no note."""
+    return value.strip() if isinstance(value, str) else value
+
+
+class AlertAcknowledgmentRead(SQLModel):
+    id: int
+    alert_id: int
+    action: AlertAcknowledgmentAction
+    note: str | None = None
+    # On an acknowledgment, when the note was first written; earlier than
+    # ``created_at`` on a one-click re-acknowledgment that reused it. Null on
+    # reopens, comments and rows from before the date was kept — read
+    # ``created_at`` there.
+    note_written_at: datetime | None = None
+    actor_user_id: int | None = None
+    actor_name: str | None = None
+    severity_at_action: AlertSeverity | None = None
+    created_at: datetime | None = None
 
 
 class AlertRead(SQLModel):
@@ -31,10 +63,23 @@ class AlertRead(SQLModel):
     acknowledged_by_user_id: int | None = None
     acknowledged_by_name: str | None = None
     acknowledgment_note: str | None = None
+    acknowledgment_note_written_at: datetime | None = None
     acknowledged_severity: AlertSeverity | None = None
     metadata_: dict | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # Derived from the fields above on every response, never read from input.
+    # True for an unresolved expired dispatch-blocking item: acknowledging
+    # records that the fleet manager was informed and leaves it active. A
+    # resolved alert blocks nothing, so clients need no status guard of their own.
+    dispatch_blocking: bool = False
+    # When the scan next reopens a hidden alert unless it gets worse first;
+    # null unless ``status`` is acknowledged.
+    hidden_until: datetime | None = None
+    # The newest acknowledgment with a note, from the history. Filled by the
+    # routes that load it (the list, and every acknowledge / reopen response);
+    # what a returning alert shows, and the note re-acknowledging reuses.
+    last_acknowledgment: AlertAcknowledgmentRead | None = None
 
     @field_validator("severity", mode="before")
     @classmethod
@@ -47,6 +92,18 @@ class AlertRead(SQLModel):
     def _coerce_status(cls, v: AlertStatus | str | None) -> AlertStatus:
         # DB column has a server default (active); coerce NULL legacy rows.
         return AlertStatus.active if v is None else v
+
+    @model_validator(mode="after")
+    def _derive_acknowledgment_state(self) -> Self:
+        # fm-core's rules read only category, severity, due date, status and
+        # acknowledged_at, which this schema carries under the same names.
+        if ACK_RULES_IN_CORE:
+            self.dispatch_blocking = (
+                self.status != AlertStatus.resolved
+                and compliance_service.is_dispatch_blocking(self)
+            )
+            self.hidden_until = compliance_service.acknowledgment_hidden_until(self)
+        return self
 
 
 class AlertSummary(SQLModel):
@@ -74,7 +131,18 @@ class AlertGenerateResponse(SQLModel):
 
 
 class AlertAcknowledge(BaseModel):
-    """Body for acknowledging or reopening a single alert."""
+    """Body for acknowledging a single alert. Every acknowledgment keeps a
+    reason, so the note is required and whitespace alone is refused."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    note: str = Field(min_length=1, max_length=2000)
+
+    _strip_note = field_validator("note", mode="before")(_clean_note)
+
+
+class AlertReopen(BaseModel):
+    """Body for reopening an acknowledged alert; the reason is optional."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -82,17 +150,15 @@ class AlertAcknowledge(BaseModel):
 
 
 class AlertBulkAcknowledge(BaseModel):
-    """Body for acknowledging many alerts at once.
-
-    ``note`` is required here (unlike the single-alert case): a bulk action
-    sweeps away a screenful of alerts at once, and without a stated reason the
-    resulting history is unreadable.
-    """
+    """Body for acknowledging many alerts at once with one shared, required
+    note."""
 
     model_config = ConfigDict(extra="ignore")
 
     alert_ids: list[int] = Field(min_length=1, max_length=200)
     note: str = Field(min_length=1, max_length=2000)
+
+    _strip_note = field_validator("note", mode="before")(_clean_note)
 
 
 class AlertComment(BaseModel):
@@ -101,17 +167,6 @@ class AlertComment(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     note: str = Field(min_length=1, max_length=2000)
-
-
-class AlertAcknowledgmentRead(SQLModel):
-    id: int
-    alert_id: int
-    action: AlertAcknowledgmentAction
-    note: str | None = None
-    actor_user_id: int | None = None
-    actor_name: str | None = None
-    severity_at_action: AlertSeverity | None = None
-    created_at: datetime | None = None
 
 
 class AlertBulkAcknowledgeResponse(SQLModel):
@@ -285,6 +340,10 @@ class InspectionRead(SQLModel):
     link_method: str | None = None
     linked_at: datetime | None = None
     notes: str | None = None
+    # When a person accepted that this inspection stays unlinked; the "not yet
+    # linked" warning leaves it out. Null also at a fleetmule-core pin that
+    # predates the column, which reads as "not acknowledged" — the old count.
+    link_acknowledged_at: datetime | None = None
     # Denormalized display fields (populated via JOIN)
     driver_name: str | None = None
     vehicle_unit_number: str | None = None
@@ -341,6 +400,25 @@ class InspectionVehicleAssign(SQLModel):
     """Assign/unassign a vehicle to an inspection."""
 
     vehicle_id: int  # The vehicle ID to link
+
+
+class InspectionLinkAcknowledgement(BaseModel):
+    """Inspections to acknowledge as staying unlinked, or to clear.
+
+    At most 2000, the inspections list's own row cap, so everything one page
+    lists fits in one call.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    inspection_ids: list[int] = Field(min_length=1, max_length=2000)
+
+
+class InspectionLinkAcknowledgementResult(BaseModel):
+    """The requested inspections and their acknowledgement afterwards."""
+
+    inspection_ids: list[int]
+    acknowledged: bool
 
 
 class LinkingResultRead(SQLModel):

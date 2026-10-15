@@ -43,6 +43,7 @@ from src.services.unifiedchat_service.ringcentral_sms.incoming import (
     RingCentralSmsIncomingService,
 )
 from src.utils.secret_compare import secrets_equal
+from src.utils.webhook_body import as_dict, json_object
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -104,14 +105,15 @@ async def receive_ringcentral_event(
         logger.info("rc_webhook_unverified", inbox_id=inbox.id)
 
     try:
-        payload: dict[str, Any] = await request.json()
+        raw_body = await request.body()
     except ClientDisconnect:
         # RC occasionally tears down the connection before we read the body
         # (its retry/dedup logic). Nothing to process — ack so RC doesn't flag
         # the delivery as failed and back off the subscription.
         logger.info("rc_webhook_client_disconnect", inbox_id=inbox.id)
         return {"ok": True}
-    event = (payload.get("event") or "").lower()
+    payload: dict[str, Any] = json_object(raw_body)
+    event = str(payload.get("event") or "").lower()
     kind = _classify_event(event)
     logger.info(
         "rc_webhook_received",
@@ -129,8 +131,10 @@ async def receive_ringcentral_event(
         )
         await service.process(payload)
     elif kind == "call_status":
-        body = payload.get("body") or {}
+        body = as_dict(payload.get("body"))
         parties = body.get("parties") or []
+        if not isinstance(parties, list):
+            parties = []
         # Setup/Proceeding from inbound leg → create new incoming-call message;
         # everything else → patch an existing message.
         is_initial_inbound = any(
