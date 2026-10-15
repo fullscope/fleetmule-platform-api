@@ -310,7 +310,8 @@ class ScheduledTaskRead(SQLModel):
 class ScheduledTaskRunRead(SQLModel):
     id: int
     scheduled_task_id: int
-    client_id: int
+    #: NULL for the runs of a personal schedule.
+    client_id: int | None
     status: str
     started_at: datetime | None
     finished_at: datetime | None
