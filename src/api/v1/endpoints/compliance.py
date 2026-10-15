@@ -2467,9 +2467,12 @@ async def relink_inspection(
 
     from fleetmule_core.services import fleet_service
 
-    return await fleet_service.link_inspections_for_client(
+    result = await fleet_service.link_inspections_for_client(
         db, client_id=client.id, inspection_ids=[inspection_id]
     )
+    # The linker only flushes and get_db never commits.
+    await db.commit()
+    return result
 
 
 async def _set_link_acknowledgement(
@@ -3104,6 +3107,11 @@ async def sync_compliance_data(
             detail="FMCSA sync service encountered an error",
         ) from None
 
+    # sync_all's last step links drivers and vehicles to inspections and only
+    # flushes; get_db never commits, so without this the links are rolled
+    # back when the request ends.
+    await db.commit()
+
     # Notify fleet roles about newly-found inspections. Mirrors the same call
     # in the scheduled fmcsa_auto_sync task (automation_runner._handle_fmcsa_auto_sync)
     # so a manually-triggered sync notifies identically. Never fails the sync.
@@ -3120,6 +3128,7 @@ async def sync_compliance_data(
                 db=db,
                 inspection_ids=result.get("inspections", {}).get("created_ids", []),
             )
+            await db.commit()
         except Exception as exc:
             logger.error(
                 "fmcsa_inspections_synced_notify_failed",

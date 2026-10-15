@@ -39,7 +39,11 @@ from fleetmule_core.models.fmcsa import (
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlmodel import SQLModel
+from sqlmodel.ext.asyncio.session import AsyncSession as SQLModelSession
+
+from src.api.v1.endpoints import compliance as compliance_endpoints
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -2269,6 +2273,99 @@ class TestUnlinkVehicleFromInspection:
         assert response.status_code == 200
         data = response.json()
         assert data["vehicle_id"] is None
+
+
+# ---------------------------------------------------------------------------
+# Auto-links made inside a request are committed
+# ---------------------------------------------------------------------------
+
+
+class TestAutoLinksSurviveTheRequest:
+    """``link_inspections_for_client`` only flushes and ``get_db`` never
+    commits, so a route that links without committing loses the links when
+    the request ends.
+
+    The shared ``db`` fixture cannot show that: the route and the test read
+    the same session, where flushed rows look saved. These tests give each
+    step its own session on their own engine — seed and commit, run the route
+    on a session closed without commit exactly as ``get_db`` closes it, then
+    read back from a fresh one.
+    """
+
+    @pytest.fixture
+    async def engine(self, tmp_path):
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'links.db'}")
+        async with engine.begin() as conn:
+            await conn.run_sync(SQLModel.metadata.create_all)
+        yield engine
+        await engine.dispose()
+
+    @staticmethod
+    async def _seed(engine) -> tuple[int, int, int]:
+        """A carrier whose one driver was employed on the inspection date, so
+        the employment tier links the inspection to them."""
+        async with SQLModelSession(engine, expire_on_commit=False) as db:
+            carrier = await _make_client_with_dot(db)
+            driver = await _make_driver(
+                db, carrier.id, date_of_hire=datetime(2020, 1, 1, tzinfo=UTC)
+            )
+            insp = await _make_inspection(db, carrier.id)
+            await db.commit()
+            return carrier.id, driver.id, insp.id
+
+    @staticmethod
+    async def _driver_id(engine, inspection_id: int) -> int | None:
+        async with SQLModelSession(engine) as db:
+            return (await db.get(FmcsaInspection, inspection_id)).driver_id
+
+    @pytest.mark.asyncio
+    async def test_relink_commits_the_link(self, engine):
+        client_id, driver_id, insp_id = await self._seed(engine)
+
+        async with SQLModelSession(engine, expire_on_commit=False) as db:
+            carrier = await db.get(Client, client_id)
+            result = await compliance_endpoints.relink_inspection(
+                inspection_id=insp_id, db=db, current_user=None, client=carrier
+            )
+
+        assert result["driver_linked"] == 1
+        assert await self._driver_id(engine, insp_id) == driver_id
+
+    @pytest.mark.asyncio
+    async def test_sync_commits_the_links_without_a_carrierok_refresh(self, engine):
+        """CarrierOk's refresh bookkeeping commits the session, which used to
+        save the links by accident; with it off nothing else did."""
+        client_id, driver_id, insp_id = await self._seed(engine)
+
+        async def sync_all(client_id, usdot_number, db, link_fn=None):
+            # sync_all's own last step, minus the FMCSA fetches before it.
+            return {"linking": await link_fn(client_id=client_id, db=db)}
+
+        service = MagicMock()
+        service.sync_all = sync_all
+        service.get_sync_status = AsyncMock(return_value=[])
+
+        with (
+            patch(
+                "src.api.v1.endpoints.compliance.get_socrata_service",
+                return_value=service,
+            ),
+            patch(
+                "src.api.v1.endpoints.compliance.get_fmcsa_service",
+                side_effect=RuntimeError("no FMCSA in tests"),
+            ),
+            patch(
+                "fleetmule_core.services.carrierok_sms_service.is_carrierok_enabled",
+                return_value=False,
+            ),
+        ):
+            async with SQLModelSession(engine, expire_on_commit=False) as db:
+                carrier = await db.get(Client, client_id)
+                await compliance_endpoints.sync_compliance_data(
+                    db=db, current_user=None, client=carrier, refresh=True
+                )
+
+        assert await self._driver_id(engine, insp_id) == driver_id
 
 
 # ---------------------------------------------------------------------------
