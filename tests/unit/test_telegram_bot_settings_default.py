@@ -88,3 +88,37 @@ class TestResolveTelegramBotShim:
             {"telegram_bot": {"read_all_messages": False}}
         )
         assert resolved["read_all_messages"] is False
+
+
+class TestEngagementLevel:
+    """``engagement_level`` reads alike on either side of the core bump (ENG-1160).
+
+    At the current pin core's resolver drops the key and the shim derives it;
+    after the bump core returns it. Both are asserted through the endpoint
+    helper, so these hold through the window and after it.
+    """
+
+    @pytest.mark.parametrize(
+        ("block", "level"),
+        [
+            (None, 5),
+            ({}, 5),
+            ({"read_all_messages": True}, 5),
+            ({"read_all_messages": False}, 0),
+            ({"engagement_level": 3}, 3),
+            ({"engagement_level": 0, "read_all_messages": True}, 0),
+            ({"engagement_level": 9, "read_all_messages": False}, 0),
+            ({"engagement_level": True}, 5),
+        ],
+    )
+    def test_resolved_level(self, block, level):
+        from src.api.v1.endpoints.carriers import _resolve_telegram_bot_settings
+
+        raw = {} if block is None else {"telegram_bot": block}
+        resolved = _resolve_telegram_bot_settings(raw)
+        assert resolved["engagement_level"] == level
+        assert resolved["read_all_messages"] is (level > 0)
+
+    def test_api_default_matches_core(self):
+        core_level = getattr(core_telegram_bot_settings, "DEFAULT_ENGAGEMENT_LEVEL", 5)
+        assert TelegramBotSettings().engagement_level == core_level == 5
