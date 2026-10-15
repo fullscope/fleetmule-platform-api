@@ -50,6 +50,8 @@ from fleetmule_core.models.driver import (
     ClearinghouseSubmissionStatus,
     Driver,
     DriverStatus,
+    DriverType,
+    DrivingMode,
 )
 from fleetmule_core.models.driver_application import (
     Accident,
@@ -755,6 +757,8 @@ CandidateSortParams = sort_params_for(_CANDIDATE_SORT_COLUMNS)
         "Lists hiring candidates (lead to onboarding), newest first, paged. Hired drivers: list_drivers. Who is stuck and why: list_candidate_readiness.",
         params={
             "archived_only": "True lists only archived candidates (every stage) instead of the live pipeline.",
+            "driver_type": "Only candidates of this type: company, owner_operator, lease or lease_to_own.",
+            "driving_mode": "Only solo or only team candidates. A candidate with neither recorded is left out of both.",
             "recruiter_user_id": "Only candidates assigned to this recruiter (a user id; the user must be a member of the carrier).",
             "size": "Rows per page, 1-100 (default 50). Ask for the next page with page.",
             "stage": "Only one pipeline stage: lead, screening, background_check, offer or onboarding. Ignored with archived_only.",
@@ -773,12 +777,16 @@ async def list_candidates(
     ),
     archived_only: bool = False,
     recruiter_user_id: int | None = None,
+    driver_type: DriverType | None = None,
+    driving_mode: DrivingMode | None = None,
 ) -> Any:
     """List candidates for a client with pagination and sorting.
 
     By default only non-archived candidates in hiring statuses are returned.
     Pass ``archived_only=true`` to return only archived candidates (all stages).
     Pass ``recruiter_user_id`` to filter to candidates assigned to that recruiter.
+    ``driving_mode`` matches only candidates with solo or team on file; one
+    with none recorded is left out of either.
     """
     stmt = await hiring_service.list_for_client(
         db,
@@ -787,6 +795,8 @@ async def list_candidates(
         search=search,
         archived_only=archived_only,
         recruiter_user_id=recruiter_user_id,
+        driver_type=driver_type,
+        driving_mode=driving_mode,
         **dates.service_kwargs(),
     )
     stmt = apply_sorting(

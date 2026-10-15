@@ -16,7 +16,7 @@ from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, DriverType, DrivingMode
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.candidate import CandidateActivityRead
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
@@ -131,7 +131,8 @@ DriverSortParams = sort_params_for(_DRIVER_SORT_COLUMNS)
         "Lists employed drivers (active, inactive, terminated), paged, with medical-card, drug-test, MVR and Clearinghouse status. Hiring pipeline: list_candidates.",
         params={
             "archived_only": "True lists only drivers archived as drivers, instead of the live roster.",
-            "driver_type": "Only drivers of this type: company, owner_operator or lease.",
+            "driver_type": "Only drivers of this type: company, owner_operator, lease or lease_to_own.",
+            "driving_mode": "Only solo or only team drivers. A driver with neither recorded is left out of both.",
             "include_archived": "True adds drivers archived as drivers to the live roster. Ignored with archived_only.",
             "recruiter_user_id": "Only drivers assigned to this recruiter (a user id).",
             "size": "Rows per page, 1-100 (default 50). Ask for the next page with page.",
@@ -153,7 +154,8 @@ async def list_drivers(
     driver_status: str | None = Query(None, alias="status"),
     include_archived: bool = False,
     archived_only: bool = False,
-    driver_type: str | None = None,
+    driver_type: DriverType | None = None,
+    driving_mode: DrivingMode | None = None,
     recruiter_user_id: int | None = None,
 ) -> Any:
     """List drivers for this client with pagination and sorting.
@@ -162,6 +164,8 @@ async def list_drivers(
     Pass ``archived_only=true`` to return only archived drivers, or
     ``include_archived=true`` to return all drivers regardless of archive status.
     Pass ``recruiter_user_id`` to filter to drivers assigned to that recruiter.
+    ``driving_mode`` matches only drivers with solo or team on file; one with
+    none recorded is left out of either.
 
     Response items include:
     - ``dot_medical_expiration`` — DOT medical card expiry, from the driver's
@@ -187,6 +191,7 @@ async def list_drivers(
         include_archived=include_archived,
         archived_only=archived_only,
         driver_type=driver_type,
+        driving_mode=driving_mode,
         recruiter_user_id=recruiter_user_id,
         **date_filters,
     )
