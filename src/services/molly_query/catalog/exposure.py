@@ -26,6 +26,7 @@ Permission keys are carrier-tier keys from ``fleetmule_core.rbac.seed``.
 
 from __future__ import annotations
 
+import importlib
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -962,6 +963,19 @@ _exclude(
     "not reviewed for querying yet (carrier tags on drivers and units, core ENG-818)",
     "resource_tags",
 )
+# Arrives with the core release carrying suggested drivers for inspections.
+# Excluded only once the pin carries the model, because naming a table the
+# registry lacks is a CatalogError of its own; make it unconditional at the pin
+# bump past that release.
+if hasattr(
+    importlib.import_module("fleetmule_core.models.fmcsa"),
+    "FmcsaInspectionDriverSuggestion",
+):
+    _exclude(
+        "not reviewed for querying yet (suggested drivers for inspections, "
+        "core inspsugg001); the inspection reads carry the pending ones",
+        "fmcsa_inspection_driver_suggestions",
+    )
 
 
 def entity_defs_by_name() -> dict[str, EntityDef]:
