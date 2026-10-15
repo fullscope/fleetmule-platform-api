@@ -215,6 +215,7 @@ from src.schemas.driver_application import (
     ViolationCreate,
 )
 from src.services import attribution_read, duplicate_read
+from src.services.application_progress import persist_progress as _persist_progress
 from src.services.archive_fields import fill_archive_fields, fill_archive_fields_on
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
@@ -340,6 +341,20 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     if "not configured" in msg:
         raise HTTPException(status_code=503, detail=msg) from exc
     raise HTTPException(status_code=400, detail=msg) from exc
+
+
+def _invalid_sms_number(candidate: Driver, exc: Exception) -> HTTPException:
+    """The 422 for a text the provider refused to send to this number."""
+    phone = candidate.phone or "unknown"
+    error = HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=(
+            f"SMS could not be sent — the phone number {phone} appears to be "
+            "invalid. Please update the candidate's phone number."
+        ),
+    )
+    error.__cause__ = exc
+    return error
 
 
 # What a carrier is told to do about a ``geo_blocked`` failure. Core's own
@@ -646,21 +661,6 @@ async def _get_active_datatruck_integration(
         )
     )
     return result.one_or_none()
-
-
-async def _persist_progress(candidate, app, db: AsyncSession) -> None:
-    """Recalculate application progress and persist it on the candidate.
-
-    While the driver is still filling in their application on the driver
-    portal, the portal's number is how close they are to applying, and an
-    edit made here must not knock it back to what the carrier's own copy
-    holds — so the higher of the two stands until the portal reports again.
-    """
-    progress, _, _ = app.get_progress()
-    if candidate.portal_progress:
-        progress = max(progress, candidate.portal_progress.get("progress") or 0)
-    candidate.application_progress = progress
-    await candidate.save(db)
 
 
 class ConsentType(StrEnum):
@@ -1660,8 +1660,13 @@ async def send_application(
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
+    except SmsInvalidNumberError as exc:
+        # Core sends the text itself and raises this before it writes
+        # anything, so a refused number is not counted as a send.
+        raise _invalid_sms_number(candidate, exc) from exc
 
-    # Send SMS inline so delivery errors surface as actionable 4xx responses
+    # A core that predates that reports "sms_pending" and leaves the text to
+    # this layer; without this it would be counted and never sent.
     if send_sms and "sms_pending" in result.get("channels", []):
         application_link = apply_url
         sms_service = get_sms_service()
@@ -1677,14 +1682,7 @@ async def send_application(
                     },
                 )
             except SmsInvalidNumberError as exc:
-                phone = candidate.phone or "unknown"
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"SMS could not be sent — the phone number {phone} appears to be "
-                        "invalid. Please update the candidate's phone number."
-                    ),
-                ) from exc
+                raise _invalid_sms_number(candidate, exc) from exc
 
     warnings = result.get("warnings", [])
     return SendApplicationResponse(candidate=candidate, warnings=warnings)
@@ -1731,8 +1729,10 @@ async def send_consents(
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
+    except SmsInvalidNumberError as exc:
+        raise _invalid_sms_number(candidate, exc) from exc
 
-    # Send SMS inline so delivery errors surface as actionable 4xx responses
+    # For a core that still reports "sms_pending" (see send-application).
     if send_sms and "sms_pending" in result.get("channels", []):
         consent_url = result.get("consent_url", "")
         sms_service = get_sms_service()
@@ -1748,14 +1748,7 @@ async def send_consents(
                     },
                 )
             except SmsInvalidNumberError as exc:
-                phone = candidate.phone or "unknown"
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"SMS could not be sent — the phone number {phone} appears to be "
-                        "invalid. Please update the candidate's phone number."
-                    ),
-                ) from exc
+                raise _invalid_sms_number(candidate, exc) from exc
 
     warnings = result.get("warnings", [])
     return SendConsentsResponse(candidate=candidate, warnings=warnings)
