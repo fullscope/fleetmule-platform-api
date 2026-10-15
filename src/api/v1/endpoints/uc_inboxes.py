@@ -774,8 +774,14 @@ async def start_email_oauth(
             provider_key=body.provider, state=state
         )
     except email_oauth.EmailOAuthError as exc:
+        logger.warning(
+            "email_oauth_authorize_unavailable",
+            provider=body.provider,
+            reason=str(exc),
+        )
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="This mail provider is not available on this environment",
         ) from exc
 
     logger.info(

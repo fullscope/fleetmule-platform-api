@@ -674,6 +674,12 @@ async def trigger_sync(
     CORS'd response.
     """
     integration = await _get_integration(db, client, integration_id)
+    # Read before the sync: it commits, which expires the instance, and the
+    # sync raises ValueError for this one case the carrier can correct.
+    datatruck_missing_company = (
+        integration.provider == TelematicsProvider.datatruck
+        and not (integration.settings or {}).get("company_name")
+    )
 
     try:
         encryption_svc = get_encryption_service()
@@ -837,9 +843,17 @@ async def trigger_sync(
             error=str(exc),
             exc_info=True,
         )
+        if datatruck_missing_company and isinstance(exc, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    "This integration has no company name set. "
+                    "Add it in the integration settings, then sync again."
+                ),
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Sync failed: {exc}",
+            detail="Sync failed",
         ) from exc
 
 

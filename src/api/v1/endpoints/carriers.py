@@ -480,7 +480,7 @@ async def list_carriers(
         log.exception("list_carriers_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load carriers: {exc}",
+            detail="Failed to load carriers",
         ) from exc
 
 
@@ -682,7 +682,7 @@ async def get_carrier(
         log.exception("get_carrier_failed", carrier_id=carrier.id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load carrier: {exc}",
+            detail="Failed to load carrier",
         ) from exc
 
 

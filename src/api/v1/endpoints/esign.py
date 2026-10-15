@@ -1322,7 +1322,7 @@ async def upload_esign_attachment(
         logger.exception("upload_esign_attachment_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to upload esign attachment: {exc}",
+            detail="Failed to upload esign attachment",
         ) from exc
 
 
@@ -1392,7 +1392,7 @@ async def list_templates(
         logger.exception("list_templates_failed", client_id=client.id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load templates: {exc}",
+            detail="Failed to load templates",
         ) from exc
 
 
@@ -1523,7 +1523,7 @@ async def get_template(
         logger.exception("get_template_failed", template_id=template_id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load template: {exc}",
+            detail="Failed to load template",
         ) from exc
 
 
@@ -1590,7 +1590,7 @@ async def create_template(
         logger.exception("create_template_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create template: {exc}",
+            detail="Failed to create template",
         ) from exc
 
 
@@ -1661,7 +1661,7 @@ async def update_template(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update template: {exc}",
+            detail="Failed to update template",
         ) from exc
 
 
@@ -1795,7 +1795,7 @@ async def preview_template(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to preview template: {exc}",
+            detail="Failed to preview template",
         ) from exc
 
 
@@ -1836,7 +1836,7 @@ async def delete_template(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete template: {exc}",
+            detail="Failed to delete template",
         ) from exc
 
 
@@ -1884,7 +1884,7 @@ async def lock_template(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to lock template: {exc}",
+            detail="Failed to lock template",
         ) from exc
 
 
@@ -1979,7 +1979,7 @@ async def copy_template(
         logger.exception("copy_template_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to copy template: {exc}",
+            detail="Failed to copy template",
         ) from exc
 
 
@@ -2201,7 +2201,7 @@ async def import_global_template(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to import global template: {exc}",
+            detail="Failed to import global template",
         ) from exc
 
 
@@ -2380,7 +2380,7 @@ async def create_template_package(
         logger.exception("create_template_package_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create template package: {exc}",
+            detail="Failed to create template package",
         ) from exc
 
 
@@ -2449,7 +2449,7 @@ async def list_template_packages(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load template packages: {exc}",
+            detail="Failed to load template packages",
         ) from exc
 
 
@@ -2560,7 +2560,7 @@ async def update_template_package(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update template package: {exc}",
+            detail="Failed to update template package",
         ) from exc
 
 
@@ -2613,7 +2613,7 @@ async def archive_template_package(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete template package: {exc}",
+            detail="Failed to delete template package",
         ) from exc
 
 
@@ -3052,7 +3052,7 @@ async def create_agreement(
         logger.exception("create_agreement_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create agreement: {exc}",
+            detail="Failed to create agreement",
         ) from exc
 
 
@@ -3104,7 +3104,7 @@ async def get_agreement(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load agreement: {exc}",
+            detail="Failed to load agreement",
         ) from exc
 
 
@@ -3170,7 +3170,7 @@ async def void_agreement(
         logger.exception("void_agreement_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to void agreement: {exc}",
+            detail="Failed to void agreement",
         ) from exc
 
 
@@ -3332,7 +3332,7 @@ async def notify_esign_agreement(
         logger.exception("notify_agreement_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to notify agreement: {exc}",
+            detail="Failed to notify agreement",
         ) from exc
 
 
@@ -3752,7 +3752,7 @@ async def link_agreement_to_entity(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to link agreement to entity: {exc}",
+            detail="Failed to link agreement to entity",
         ) from exc
 
 
@@ -3864,7 +3864,7 @@ async def link_package_to_entity(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to link package to entity: {exc}",
+            detail="Failed to link package to entity",
         ) from exc
 
 
@@ -3904,7 +3904,7 @@ async def delete_agreement(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete agreement: {exc}",
+            detail="Failed to delete agreement",
         ) from exc
 
 
@@ -3951,7 +3951,7 @@ async def archive_agreement(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to archive agreement: {exc}",
+            detail="Failed to archive agreement",
         ) from exc
 
 
@@ -3998,7 +3998,7 @@ async def restore_agreement(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to restore agreement: {exc}",
+            detail="Failed to restore agreement",
         ) from exc
 
 
@@ -4060,7 +4060,7 @@ async def update_agreement(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update agreement: {exc}",
+            detail="Failed to update agreement",
         ) from exc
 
 
@@ -4536,7 +4536,7 @@ async def create_package(
         logger.exception("create_package_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create package: {exc}",
+            detail="Failed to create package",
         ) from exc
 
 
@@ -4606,7 +4606,7 @@ async def list_packages(
         logger.exception("list_packages_failed", client_id=client.id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load packages: {exc}",
+            detail="Failed to load packages",
         ) from exc
 
 
@@ -4937,7 +4937,7 @@ async def notify_esign_package(
         logger.exception("notify_package_failed", package_id=package_id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to notify package: {exc}",
+            detail="Failed to notify package",
         ) from exc
 
 
@@ -5000,7 +5000,7 @@ async def void_package(
         logger.exception("void_package_failed", package_id=package_id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to void package: {exc}",
+            detail="Failed to void package",
         ) from exc
 
 
@@ -5043,7 +5043,7 @@ async def delete_package(
         logger.exception("delete_package_failed", package_id=package_id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete package: {exc}",
+            detail="Failed to delete package",
         ) from exc
 
 
@@ -5103,7 +5103,7 @@ async def archive_package(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to archive package: {exc}",
+            detail="Failed to archive package",
         ) from exc
 
 
@@ -5162,7 +5162,7 @@ async def restore_package(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to restore package: {exc}",
+            detail="Failed to restore package",
         ) from exc
 
 
@@ -5224,7 +5224,7 @@ async def ai_detect_overlay_fields(
         logger.exception("ai_detect_overlay_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to detect overlay fields: {exc}",
+            detail="Failed to detect overlay fields",
         ) from exc
     return OverlayAIDetectJobStatus.model_validate(public_job(job))
 
