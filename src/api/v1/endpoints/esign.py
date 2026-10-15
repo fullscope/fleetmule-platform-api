@@ -43,6 +43,8 @@ from fleetmule_core.models.esign import (
     EsignTemplatePackageItem,
     RendererType,
 )
+from fleetmule_core.models.user import User
+from fleetmule_core.services import audit_service
 from fleetmule_core.services.docs.esign import (
     build_sample_values,
     compile_esign_html,
@@ -55,6 +57,7 @@ from fleetmule_core.services.docs.pdf.utils import format_field_label
 from PIL import Image
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
 from starlette.responses import StreamingResponse
@@ -477,10 +480,40 @@ class EsignTemplatePreviewResponse(SQLModel):
 router = APIRouter()
 
 
+# Global templates are the platform's library carriers import from. Their
+# reads stay on ``system.audit.view``; every write is ``admin``/``super_admin``
+# only, as the admin pages are. ``system.audit.view`` is also held by
+# ``manager``, so as a write gate it let a retired staff role rewrite the
+# library.
+#
+# /esign is outside /api/v1/carriers, so AuditMiddleware never sees these
+# writes: each records its own entry, which commits the change with it.
+
+
+async def _audit_global_template(
+    db: AsyncSession,
+    actor: User,
+    template: EsignTemplate,
+    action: str,
+    metadata: dict | None = None,
+) -> None:
+    db.add(template)
+    await db.flush()
+    await audit_service.record(
+        db,
+        actor=actor,
+        action=f"esign_global_template.{action}",
+        target_type="esign_template",
+        target_id=template.id,
+        metadata={"name": template.name, **(metadata or {})},
+    )
+    await db.refresh(template)
+
+
 @global_router.post(
     "/global-templates/upload",
     operation_id="upload_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def upload_global_template_pdf(
     current_user: CurrentUser,
@@ -549,7 +582,7 @@ async def get_global_template(
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="create_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def create_global_template(
     db: AsyncSessionDep,
@@ -571,7 +604,7 @@ async def create_global_template(
         is_global=True,
         **template_in.model_dump(exclude={"is_global"}),
     )
-    await template.save(db)
+    await _audit_global_template(db, current_user, template, "created")
     return template
 
 
@@ -579,7 +612,7 @@ async def create_global_template(
     "/global-templates/{template_id}",
     response_model=EsignTemplateRead,
     operation_id="update_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def update_global_template(
     db: AsyncSessionDep,
@@ -598,9 +631,17 @@ async def update_global_template(
             status_code=status.HTTP_409_CONFLICT,
             detail="Template is locked and cannot be modified. Copy it first to make changes.",
         )
+    changed = []
     for key, value in template_in.model_dump(exclude_unset=True).items():
+        if getattr(template, key) != value:
+            changed.append(key)
         setattr(template, key, value)
-    await template.save(db)
+    if changed:
+        await _audit_global_template(
+            db, current_user, template, "updated", {"fields": sorted(changed)}
+        )
+    else:
+        await template.save(db)
     return template
 
 
@@ -608,7 +649,7 @@ async def update_global_template(
     "/global-templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     operation_id="delete_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def delete_global_template(
     db: AsyncSessionDep,
@@ -621,8 +662,9 @@ async def delete_global_template(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Global template not found"
         )
-    template.status = EsignStatus.archived
-    await template.save(db)
+    if template.status != EsignStatus.archived:
+        template.status = EsignStatus.archived
+        await _audit_global_template(db, current_user, template, "archived")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -630,7 +672,7 @@ async def delete_global_template(
     "/global-templates/{template_id}/lock",
     response_model=EsignTemplateRead,
     operation_id="lock_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def lock_global_template(
     db: AsyncSessionDep,
@@ -646,7 +688,7 @@ async def lock_global_template(
     if template.locked_at is None:
         template.locked_at = datetime.now(UTC)
         template.locked_by_id = current_user.id
-        await template.save(db)
+        await _audit_global_template(db, current_user, template, "locked")
     return template
 
 
@@ -655,7 +697,7 @@ async def lock_global_template(
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="copy_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def copy_global_template(
     db: AsyncSessionDep,
@@ -685,7 +727,9 @@ async def copy_global_template(
         locked_at=None,
         locked_by_id=None,
     )
-    await new_template.save(db)
+    await _audit_global_template(
+        db, current_user, new_template, "copied", {"source_template_id": template.id}
+    )
     return new_template
 
 
@@ -805,7 +849,7 @@ async def global_get_overlay_ai_config() -> OverlayAIConfigResponse:
     "/global-templates/pdf-pages",
     response_model=TemplatePdfPagesResponse,
     operation_id="mutate_global_esign_template_pdf_pages",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def mutate_global_template_pdf_pages(
     request: TemplatePdfPagesRequest,
@@ -837,7 +881,7 @@ async def mutate_global_template_pdf_pages(
             "fields_definition": "Optional hint: the template's fields_definition (signer roles, sections with field ids and labels) so detected boxes are matched to those fields. Omit to let the AI name them.",
         },
     ),
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
     tags=["agent:esign"],
 )
 async def global_ai_detect_overlay_fields(

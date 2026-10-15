@@ -1,8 +1,11 @@
 """ASGI middleware that auto-logs carrier-scoped mutations to the audit trail.
 
-Intercepts successful (2xx) POST/PATCH/PUT/DELETE requests on carrier-nested
-routes (/api/v1/carriers/{client_id}/...) and writes an AuditLog entry in a
-fire-and-forget background task.  Zero code changes needed in endpoints.
+Intercepts successful (2xx) POST/PATCH/PUT/DELETE requests on carrier routes
+(/api/v1/carriers, /api/v1/carriers/{client_id} and everything nested under it)
+and writes an AuditLog entry in a fire-and-forget background task.  Zero code
+changes needed in endpoints.  Routes outside /api/v1/carriers (the admin
+console, /users) are not seen here and must call ``audit_service.record``
+themselves.
 
 Placement in middleware chain: after AccessLogMiddleware (needs structlog
 contextvars to be bound by auth), before CORS.
@@ -22,6 +25,9 @@ logger = structlog.get_logger(__name__)
 
 MUTATION_METHODS: frozenset[str] = frozenset({"POST", "PATCH", "PUT", "DELETE"})
 CARRIER_ROUTE_RE = re.compile(r"^/api/v1/carriers/(\d+)/(.+)$")
+# The carrier itself: create, and edit or delete by id. No sub-path, so
+# CARRIER_ROUTE_RE never matched them and they left no entry.
+CARRIER_ROOT_RE = re.compile(r"^/api/v1/carriers(?:/(\d+))?/?$")
 
 _SPECIAL_ACTIONS: list[tuple[re.Pattern[str], str, str]] = [
     # (pattern matching the REST path after /carriers/{id}/, action_string, target_type)
@@ -44,6 +50,11 @@ _SPECIAL_ACTIONS: list[tuple[re.Pattern[str], str, str]] = [
         "scheduled_task.resumed",
         "scheduled_task",
     ),
+    # Read generically these were "role.created" (indistinguishable from a
+    # custom role being created) and "<role_name>.deleted". The role name is
+    # in the path, which the entry's metadata keeps.
+    (re.compile(r"^members/(\d+)/roles$"), "member.role_assigned", "user"),
+    (re.compile(r"^members/(\d+)/roles/[^/]+$"), "member.role_revoked", "user"),
 ]
 
 _SKIP_SUFFIXES = frozenset(
@@ -97,6 +108,31 @@ def _should_skip(rest_path: str) -> bool:
         if rest_path.endswith(suffix):
             return True
     return False
+
+
+def _match_carrier_route(path: str) -> tuple[str | None, str] | None:
+    """Return (carrier_id, rest_path) for a carrier route, else None.
+
+    ``rest_path`` is empty for the carrier itself; ``carrier_id`` is None only
+    for the collection (``POST /api/v1/carriers``).
+    """
+    m = CARRIER_ROUTE_RE.match(path)
+    if m:
+        return m.group(1), m.group(2)
+    m = CARRIER_ROOT_RE.match(path)
+    if m:
+        return m.group(1), ""
+    return None
+
+
+def _infer_carrier_action(
+    method: str, carrier_id: str | None
+) -> tuple[str, str, str | None] | None:
+    """Derive (action, target_type, target_id) for a write to the carrier itself."""
+    if carrier_id is None:
+        return ("carrier.created", "carrier", None) if method == "POST" else None
+    verb = {"PATCH": "updated", "PUT": "updated", "DELETE": "deleted"}.get(method)
+    return (f"carrier.{verb}", "carrier", carrier_id) if verb else None
 
 
 def _infer_action(method: str, rest_path: str) -> tuple[str, str, str | None] | None:
@@ -166,7 +202,7 @@ _background_tasks: set[asyncio.Task] = set()  # type: ignore[type-arg]
 
 async def _write_audit_entry(
     *,
-    client_id: int,
+    client_id: int | None,
     actor_user_id: int | None,
     actor_name: str,
     action: str,
@@ -217,8 +253,9 @@ class AuditMiddleware:
     """Fire-and-forget audit logging for carrier-scoped mutation endpoints.
 
     Intercepts successful (2xx) POST/PATCH/PUT/DELETE requests on
-    /api/v1/carriers/{client_id}/... routes and writes an AuditLog entry as a
-    background task.  No endpoint code changes required.
+    /api/v1/carriers, /api/v1/carriers/{client_id} and the routes nested under
+    it, and writes an AuditLog entry as a background task.  No endpoint code
+    changes required.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -237,15 +274,15 @@ class AuditMiddleware:
             await self.app(scope, receive, send)
             return
 
-        carrier_match = CARRIER_ROUTE_RE.match(path)
-        if not carrier_match:
+        carrier_route = _match_carrier_route(path)
+        if carrier_route is None:
             await self.app(scope, receive, send)
             return
 
-        rest_path = carrier_match.group(2)
+        carrier_id, rest_path = carrier_route
 
         # Skip non-mutation POSTs
-        if _should_skip(rest_path):
+        if rest_path and _should_skip(rest_path):
             await self.app(scope, receive, send)
             return
 
@@ -278,7 +315,10 @@ class AuditMiddleware:
             return
 
         # Infer the action
-        result = _infer_action(method, rest_path)
+        if rest_path:
+            result = _infer_action(method, rest_path)
+        else:
+            result = _infer_carrier_action(method, carrier_id)
         if result is None:
             return
 
@@ -292,7 +332,10 @@ class AuditMiddleware:
         if target_id is None and response_id is not None:
             target_id = response_id
 
-        client_id_str = carrier_match.group(1)
+        # A new carrier's id exists only in the response.
+        if carrier_id is None and target_type == "carrier":
+            carrier_id = target_id
+        client_id = int(carrier_id) if carrier_id and carrier_id.isdigit() else None
 
         raw_uid = ctx.get("user_id")
         user_id = int(raw_uid) if isinstance(raw_uid, int) else None
@@ -303,7 +346,7 @@ class AuditMiddleware:
         # prevent garbage-collection before completion)
         task = asyncio.create_task(
             _write_audit_entry(
-                client_id=int(client_id_str),
+                client_id=client_id,
                 actor_user_id=user_id,
                 actor_name=str(user_email) if user_email else "system",
                 action=action,
