@@ -3,6 +3,7 @@
 import pytest
 
 from src.utils.filenames import (
+    content_disposition_filename,
     detect_content_type,
     is_inline_unsafe,
     resolve_content_type,
@@ -222,3 +223,46 @@ class TestIsInlineUnsafe:
 
     def test_pdf_is_safe(self):
         assert not is_inline_unsafe("application/pdf")
+
+
+class TestContentDispositionFilename:
+    def test_em_dash_becomes_hyphen(self):
+        assert (
+            content_disposition_filename(
+                "FM_Contract_\u2014_Owner-Operator_[Solo]_signed.pdf", fallback="x.pdf"
+            )
+            == "FM_Contract_-_Owner-Operator_[Solo]_signed.pdf"
+        )
+
+    def test_curly_quotes_and_accents_become_ascii(self):
+        assert (
+            content_disposition_filename(
+                "Driver\u2019s Caf\u00e9 \u201cLease\u201d.pdf", fallback="x.pdf"
+            )
+            == "Driver's Cafe 'Lease'.pdf"
+        )
+
+    def test_result_is_ascii(self):
+        name = content_disposition_filename(
+            "Contrat \u2013 \u00e9t\u00e9 \u2603.pdf", fallback="x.pdf"
+        )
+        assert name.isascii()
+
+    def test_drops_quotes_backslashes_and_control_chars(self):
+        assert (
+            content_disposition_filename('a"b\\c\r\nd.pdf', fallback="x.pdf")
+            == "abcd.pdf"
+        )
+
+    def test_plain_ascii_unchanged(self):
+        assert (
+            content_disposition_filename("signed_contract.pdf", fallback="x.pdf")
+            == "signed_contract.pdf"
+        )
+
+    @pytest.mark.parametrize("name", ["", "\u5951\u7d04.pdf", "\u2603"])
+    def test_falls_back_when_nothing_ascii_survives(self, name):
+        assert (
+            content_disposition_filename(name, fallback="agreement-1.pdf")
+            == "agreement-1.pdf"
+        )

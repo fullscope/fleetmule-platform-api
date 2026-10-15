@@ -24,19 +24,17 @@ _PATH_PARAMETER = re.compile(r"\{[^}:]+(?::[^}]*)?\}")
 #: session, which is the checkable form of "has no stored record to disclose":
 #:
 #: - ``apply/config`` returns the driver portal's base URL out of settings.
-#: - ``process-media`` transcribes or extracts the caller's own upload; both
-#:   helpers it calls take bytes and nothing else.
 #:
-#: This list is about disclosure only.  ``process-media`` spends model tokens
-#: for an unauthenticated caller, which is a real cost and a different
-#: question, answered by the rate limit and the size cap on the route rather
-#: than here.  A new entry is a claim that the route cannot leak a record, and
-#: wants a reviewer who agrees; anything that reads one belongs behind a
+#: ``process-media`` used to be here: it transcribed or extracted the caller's
+#: own upload, so it could disclose nothing, but it spent model tokens for
+#: anyone who could reach the API and nothing in any client called it. It was
+#: removed (ENG-1108) rather than left as the one AI endpoint with no
+#: credential.  A new entry is a claim that the route cannot leak a record,
+#: and wants a reviewer who agrees; anything that reads one belongs behind a
 #: credential.
 _KEYED_ON_NOTHING = frozenset(
     {
         "/api/v1/public/apply/config",
-        "/api/v1/public/process-media",
     }
 )
 
@@ -162,3 +160,7 @@ class TestEveryPublicRouteIsKeyedOnACredential:
             f"no public route classified as keyed — the predicate is broken "
             f"or _SECRET_PATH_SEGMENTS is empty; found {sorted(paths)}"
         )
+
+    def test_the_open_media_endpoint_stays_gone(self):
+        """ENG-1108: document extraction and transcription need a credential."""
+        assert "/api/v1/public/process-media" not in _public_route_paths()

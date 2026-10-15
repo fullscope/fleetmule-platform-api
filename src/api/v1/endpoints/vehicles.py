@@ -21,8 +21,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
-    AnyVehicleDep,
     AsyncSessionDep,
+    CarrierVehicleDep,
     ClientDep,
     CurrentUser,
     VehicleDep,
@@ -442,15 +442,16 @@ async def _attach_equipment_types(
         params={
             "type": "tractor (power unit) or trailer.",
             "status": "active, inactive, maintenance or out_of_service.",
-            "archived_only": "true lists only archived units (the ones restore_vehicle can bring back); default false hides archived units.",
             "size": "Page size, 1 to 100. Default 50.",
         },
     ),
 )
 # The docstring is this route's MCP tool description, so it stays true at every
-# pin: only the response fields, which are unconditional. Which filters reach
-# the notes belongs on ``search`` and ``has_notes``, which vanish with the
-# parameters where core cannot honour them, as a docstring cannot.
+# pin: only the archived default and the response fields, which are
+# unconditional. Its lead says archived units are left out because without it
+# the model reported an archived unit as never added (ENG-891). Which filters
+# reach the notes belongs on ``search`` and ``has_notes``, which vanish with
+# the parameters where core cannot honour them, as a docstring cannot.
 async def list_vehicles(
     client: ClientDep,
     db: AsyncSessionDep,
@@ -460,14 +461,22 @@ async def list_vehicles(
     search: str | None = Query(
         None, max_length=200, description=VEHICLE_SEARCH_DESCRIPTION
     ),
-    archived_only: bool = False,
+    archived_only: bool = Query(
+        False,
+        description=(
+            "true lists only archived units (the ones restore_vehicle can bring "
+            "back); default false hides archived units."
+        ),
+    ),
     has_chains: bool | None = Query(
         None, description="Filter by winter-chain tag (true = tagged)."
     ),
     notes: VehicleNotesParams = Depends(),
     exclusion: VehicleStatusExclusionParams = Depends(),
 ):
-    """List all vehicles for a carrier.
+    """List a carrier's vehicles. Archived units are left out unless
+    ``archived_only=true``, which lists only them: a unit missing from the
+    default list may be archived rather than absent.
 
     Each row carries the unit's ``notes`` — where a carrier records an
     owner-operator leaving and coming back — and ``moved_to_active_at``, which
@@ -718,7 +727,7 @@ async def set_chains_tag(
     ),
 )
 async def get_vehicle_detail(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
 ):
     """Get detailed information for a specific vehicle."""
@@ -963,7 +972,7 @@ async def update_odometer(
     ),
 )
 async def list_assignments(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
 ):
     """List driver assignments for a vehicle."""
@@ -1042,7 +1051,7 @@ async def assign_driver(
     ),
 )
 async def unassign_driver(
-    vehicle: AnyVehicleDep,
+    vehicle: CarrierVehicleDep,
     current_user: CurrentUser,
     db: AsyncSessionDep,
     data: UnassignDriver,

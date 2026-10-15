@@ -158,7 +158,14 @@ PERSON_PARAMS: dict[str, str] = {
         "The date the driver started with this carrier, ISO date. Leave empty for "
         "a candidate who has not been hired."
     ),
-    "driver_type": "How the driver works for the carrier: company, owner_operator or lease.",
+    "driver_type": (
+        "How the driver works for the carrier: company, owner_operator, lease or "
+        "lease_to_own (lease-purchase)."
+    ),
+    "driving_mode": (
+        'solo or team. Separate from driver_type: "Owner/O TEAM" is '
+        "owner_operator plus team. Leave it out when nobody said."
+    ),
     "notes": "Free-text recruiter notes. Replaces the existing notes on an update.",
     "emergency_contact": "Name and phone of the driver's emergency contact, one line.",
     "recruiter_assigned": (

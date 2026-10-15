@@ -49,7 +49,7 @@ from fleetmule_core.models.document_request import (
     DocumentRequest,
     DocumentRequestStatus,
 )
-from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
 from fleetmule_core.services.telegram_share_service import TelegramShareService
 from sqlalchemy import distinct, func
@@ -92,6 +92,7 @@ from src.services.document_names import entity_names
 from src.services.examiner_verification import attach_examiner_verification
 from src.settings import get_settings
 from src.utils.filenames import (
+    content_disposition_filename,
     is_inline_unsafe,
     sanitize_filename,
     sanitize_s3_segment,
@@ -1274,6 +1275,31 @@ async def request_documents_from_driver(
             detail="Driver not found",
         )
 
+    # The upload link is the record's own, which the public pages refuse for
+    # a record that is closed — and sending used to re-open it for thirty
+    # days, on a merged-away duplicate too.
+    if driver.merged_into_driver_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "This record was merged into record "
+                f"#{driver.merged_into_driver_id}; request the documents from "
+                "that record"
+            ),
+        )
+    if driver.status in (
+        DriverStatus.archived,
+        DriverStatus.terminated,
+        DriverStatus.inactive,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"This driver is {driver.status.value}; documents cannot be "
+                "requested through a link"
+            ),
+        )
+
     settings = get_settings()
     now = datetime.now(UTC)
 
@@ -1675,7 +1701,13 @@ async def download_document_file(
 
     download_url = s3_service.get_presigned_download_url(
         file_record.s3_key,
-        filename=file_record.filename,
+        # Linked e-sign PDFs keep the template name, em dashes and all; S3
+        # rejects a non-Latin-1 Content-Disposition (ENG-1170).
+        filename=content_disposition_filename(
+            file_record.filename, fallback=f"document-{file_record.id}"
+        )
+        if file_record.filename
+        else None,
         content_type=file_record.mime_type,
         disposition=disposition,
     )

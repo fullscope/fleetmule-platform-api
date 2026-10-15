@@ -11,6 +11,7 @@ from fleetmule_core.models.carrier import (
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from fleetmule_core.services import audit_service
 from fleetmule_core.services.billing import balance_service, subscription_service
 from sqlalchemy import case
 from sqlmodel import col, delete, select
@@ -22,6 +23,7 @@ from src.core.security import (
     get_password_hash,
     validate_password_strength,
 )
+from src.db.crud.user import find_user_by_email
 from src.schemas.admin import (
     PasswordReset,
     UserAdminCreate,
@@ -36,6 +38,10 @@ from src.utils.telegram_link import telegram_link_fields
 log = structlog.get_logger()
 
 router = APIRouter()
+
+# These routes sit outside /api/v1/carriers, so AuditMiddleware never sees them:
+# each write records its own audit entry. ``audit_service.record`` commits, so it
+# is the route's one commit and the entry lands with the change or not at all.
 
 # ``carrier_status`` as SQL, built from core's own predicates, so a carrier can
 # be labelled without loading its whole row.
@@ -212,8 +218,7 @@ async def create_user(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Create a new user account (admin only)."""
-    existing = await db.exec(select(User).where(User.email == user_in.email))
-    if existing.one_or_none():
+    if await find_user_by_email(db, user_in.email):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A user with this email already exists",
@@ -253,7 +258,15 @@ async def create_user(
         hashed_password=hashed_pwd,
     )
     db.add(user)
-    await db.commit()
+    await db.flush()
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="user.created",
+        target_type="user",
+        target_id=user.id,
+        metadata={"email": user.email, "role": user.role},
+    )
     await db.refresh(user)
 
     # An invited "client" (system role ``user``) may carry an optional per-client
@@ -385,6 +398,14 @@ async def update_user(
     if user_in.is_active is False and user.is_active:
         await _refuse_carrier_owner(db, user.id)
 
+    before = {
+        "role": user.role,
+        "is_active": user.is_active,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "whatsapp_phone": user.whatsapp_phone,
+    }
+
     if user_in.role is not None:
         user.role = user_in.role
 
@@ -397,8 +418,26 @@ async def update_user(
     if "whatsapp_phone" in user_in.model_fields_set:
         user.whatsapp_phone = user_in.whatsapp_phone
 
+    # The form re-sends every field, so only what moved is recorded. Role and
+    # active state carry their values; the rest are named, not copied.
+    changed = sorted(f for f, old in before.items() if getattr(user, f) != old)
     db.add(user)
-    await db.commit()
+    if changed:
+        metadata: dict = {"fields": changed}
+        if "role" in changed:
+            metadata["role"] = {"from": before["role"], "to": user.role}
+        if "is_active" in changed:
+            metadata["is_active"] = {"from": before["is_active"], "to": user.is_active}
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="user.updated",
+            target_type="user",
+            target_id=user.id,
+            metadata=metadata,
+        )
+    else:
+        await db.commit()
     await db.refresh(user)
 
     u_dict = user.model_dump()
@@ -437,9 +476,19 @@ async def delete_user(
 
     await _refuse_carrier_owner(db, user.id)
 
+    was_active = user.is_active
     user.is_active = False
     db.add(user)
-    await db.commit()
+    if was_active:
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="user.deactivated",
+            target_type="user",
+            target_id=user.id,
+        )
+    else:
+        await db.commit()
     log.info("user_deactivated", target_user_id=user.id, user_id=current_user.id)
     return {"message": "User deactivated"}
 
@@ -465,13 +514,23 @@ async def hard_delete_user(
 
     await _refuse_carrier_owner(db, user_id)
 
+    # The row is gone afterwards, so the entry names who it was.
+    deleted = {"email": user.email, "role": user.role}
+
     # Delete client memberships manually (FK has no ondelete clause)
     await db.execute(
         delete(UserClientMembership).where(UserClientMembership.user_id == user_id)
     )
     # Hard delete — cascades to notifications, RBAC assignments; SET NULL on tasks, etc.
     await db.delete(user)
-    await db.commit()
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="user.deleted",
+        target_type="user",
+        target_id=user_id,
+        metadata=deleted,
+    )
     return {"message": "User permanently deleted"}
 
 
@@ -508,7 +567,13 @@ async def reset_password(
 
     user.hashed_password = get_password_hash(data.new_password)
     db.add(user)
-    await db.commit()
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="user.password_reset",
+        target_type="user",
+        target_id=user.id,
+    )
     return None
 
 
@@ -578,6 +643,18 @@ async def assign_user_to_clients(
         db.add(membership)
         created.append(membership)
 
+    # The first entry commits every membership with it; one per carrier, so
+    # each carrier's own history shows the change.
+    for m in created:
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="user.carrier_membership_added",
+            target_type="user",
+            target_id=user_id,
+            metadata={"access_scope": m.access_scope},
+            client_id=m.client_id,
+        )
     await db.commit()
     for m in created:
         await db.refresh(m)
@@ -612,5 +689,12 @@ async def remove_user_from_client(
         raise HTTPException(status_code=404, detail="Membership not found")
 
     await db.delete(membership)
-    await db.commit()
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="user.carrier_membership_removed",
+        target_type="user",
+        target_id=user_id,
+        client_id=client_id,
+    )
     return None
