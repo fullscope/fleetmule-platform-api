@@ -45,6 +45,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession as SQLModelSession
 
 from src.api.v1.endpoints import compliance as compliance_endpoints
 
+from tests.conftest import ENG776_IN_CORE, requires_eng776_core
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -2887,8 +2889,9 @@ class TestAlertAcknowledgeEndpoints:
         headers = {"Authorization": f"Bearer {admin_token}"}
         url = f"/api/v1/carriers/{carrier.id}/compliance/alerts/{alert.id}/acknowledge"
 
-        assert (await client.post(url, headers=headers, json={})).status_code == 200
-        assert (await client.post(url, headers=headers, json={})).status_code == 409
+        body = {"note": "Seen"}
+        assert (await client.post(url, headers=headers, json=body)).status_code == 200
+        assert (await client.post(url, headers=headers, json=body)).status_code == 409
 
     @pytest.mark.asyncio
     async def test_reopen_returns_alert_to_active(
@@ -2906,7 +2909,7 @@ class TestAlertAcknowledgeEndpoints:
         headers = {"Authorization": f"Bearer {admin_token}"}
         base = f"/api/v1/carriers/{carrier.id}/compliance/alerts/{alert.id}"
 
-        await client.post(f"{base}/acknowledge", headers=headers, json={})
+        await client.post(f"{base}/acknowledge", headers=headers, json={"note": "Seen"})
         reopened = await client.post(f"{base}/reopen", headers=headers, json={})
 
         assert reopened.status_code == 200
@@ -2930,7 +2933,7 @@ class TestAlertAcknowledgeEndpoints:
         headers = {"Authorization": f"Bearer {admin_token}"}
         base = f"/api/v1/carriers/{carrier.id}/compliance/alerts/{alert.id}"
 
-        await client.post(f"{base}/acknowledge", headers=headers, json={})
+        await client.post(f"{base}/acknowledge", headers=headers, json={"note": "Seen"})
         reopened = await client.post(f"{base}/reopen", headers=headers)
 
         assert reopened.status_code == 200, reopened.text
@@ -3037,10 +3040,341 @@ class TestAlertAcknowledgeEndpoints:
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/compliance/alerts/{foreign.id}/acknowledge",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={},
+            json={"note": "Seen"},
         )
 
         assert response.status_code == 404
+
+
+class TestAlertAcknowledgeNote:
+    """Every acknowledgment keeps a reason (ENG-776)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [{}, {"note": ""}, {"note": "   "}])
+    async def test_acknowledge_without_a_note_is_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        body: dict,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7740001")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        alert = await _make_alert_row(
+            db, carrier, category="cdl", entity_type="driver", entity_id=1
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts/{alert.id}/acknowledge",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json=body,
+        )
+
+        assert response.status_code == 422
+        await db.refresh(alert)
+        assert alert.status == AlertStatus.active
+
+    @pytest.mark.asyncio
+    async def test_bulk_whitespace_note_is_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7740002")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        alert = await _make_alert_row(
+            db, carrier, category="cdl", entity_type="driver", entity_id=1
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts/acknowledge-bulk",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"alert_ids": [alert.id], "note": "  \n "},
+        )
+
+        assert response.status_code == 422
+
+
+async def _expired_cdl_alert(db: AsyncSession, carrier: Client) -> Alert:
+    alert = await _make_alert_row(
+        db,
+        carrier,
+        category="cdl",
+        entity_type="driver",
+        entity_id=1,
+        severity=AlertSeverity.critical,
+    )
+    alert.due_date = datetime.now(UTC) - timedelta(days=3)
+    await alert.save(db)
+    return alert
+
+
+@requires_eng776_core
+class TestAlertAcknowledgeRules:
+    @pytest.mark.asyncio
+    async def test_expired_blocking_alert_is_acknowledged_but_stays_active(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7750001")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        alert = await _expired_cdl_alert(db, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        base = f"/api/v1/carriers/{carrier.id}/compliance/alerts"
+
+        before = await client.get(f"{base}?status_filter=active", headers=headers)
+        assert before.json()["items"][0]["dispatch_blocking"] is True
+
+        ack = await client.post(
+            f"{base}/{alert.id}/acknowledge",
+            headers=headers,
+            json={"note": "Fleet manager informed"},
+        )
+
+        assert ack.status_code == 200, ack.text
+        body = ack.json()
+        assert body["status"] == "active"
+        assert body["dispatch_blocking"] is True
+        assert body["hidden_until"] is None
+        assert body["acknowledgment_note"] == "Fleet manager informed"
+        active = await client.get(f"{base}?status_filter=active", headers=headers)
+        assert [a["id"] for a in active.json()["items"]] == [alert.id]
+        summary = await client.get(f"{base}/summary", headers=headers)
+        assert summary.json()["critical"] == 1
+
+    @pytest.mark.asyncio
+    async def test_bulk_acknowledge_leaves_a_blocking_alert_active(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7750011")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        blocking = await _expired_cdl_alert(db, carrier)
+        other = await _make_alert_row(
+            db, carrier, category="doc:Registration", entity_type="vehicle", entity_id=2
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts/acknowledge-bulk",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"alert_ids": [blocking.id, other.id], "note": "Quarterly sweep"},
+        )
+
+        assert response.status_code == 200, response.text
+        states = {
+            a["id"]: (a["status"], a["dispatch_blocking"])
+            for a in response.json()["acknowledged"]
+        }
+        assert states == {
+            blocking.id: ("active", True),
+            other.id: ("acknowledged", False),
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_resolved_expired_alert_does_not_report_blocking(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7750012")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        alert = await _expired_cdl_alert(db, carrier)
+        alert.status = AlertStatus.resolved
+        alert.resolved_at = datetime.now(UTC)
+        await alert.save(db)
+
+        listed = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts?status_filter=resolved",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert [(a["id"], a["dispatch_blocking"]) for a in listed.json()["items"]] == [
+            (alert.id, False)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_other_alerts_are_hidden_for_seven_days(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7750002")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        alert = await _make_alert_row(
+            db, carrier, category="cdl", entity_type="driver", entity_id=1
+        )
+
+        ack = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts/{alert.id}/acknowledge",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"note": "Renewal booked"},
+        )
+
+        body = ack.json()
+        assert body["status"] == "acknowledged"
+        assert body["dispatch_blocking"] is False
+        acked_at = datetime.fromisoformat(body["acknowledged_at"])
+        hidden_until = datetime.fromisoformat(body["hidden_until"])
+        assert hidden_until - acked_at.replace(tzinfo=hidden_until.tzinfo) == timedelta(
+            days=7
+        )
+
+    @pytest.mark.asyncio
+    async def test_returning_alert_offers_and_reuses_its_last_note(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7750003")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        alert = await _make_alert_row(
+            db, carrier, category="cdl", entity_type="driver", entity_id=1
+        )
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        base = f"/api/v1/carriers/{carrier.id}/compliance/alerts"
+
+        first = await client.post(
+            f"{base}/{alert.id}/acknowledge",
+            headers=headers,
+            json={"note": "Renewal booked for the 30th"},
+        )
+        written_at = first.json()["acknowledgment_note_written_at"]
+        await client.post(f"{base}/{alert.id}/reopen", headers=headers)
+
+        listed = await client.get(f"{base}?status_filter=active", headers=headers)
+        last = listed.json()["items"][0]["last_acknowledgment"]
+        assert last["note"] == "Renewal booked for the 30th"
+        assert last["actor_name"] == admin_user.email
+        assert last["note_written_at"] == written_at
+
+        again = await client.post(f"{base}/{alert.id}/reacknowledge", headers=headers)
+
+        assert again.status_code == 200, again.text
+        body = again.json()
+        assert body["status"] == "acknowledged"
+        assert body["acknowledgment_note"] == "Renewal booked for the 30th"
+        assert body["acknowledgment_note_written_at"] == written_at
+        assert body["acknowledged_at"] != written_at
+        history = await client.get(
+            f"{base}/{alert.id}/acknowledgments", headers=headers
+        )
+        assert [e["action"] for e in history.json()] == [
+            "acknowledged",
+            "reopened",
+            "acknowledged",
+        ]
+        assert history.json()[-1]["note_written_at"] == written_at
+
+    @pytest.mark.asyncio
+    async def test_reacknowledge_without_an_earlier_note_is_409(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7750004")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        alert = await _make_alert_row(
+            db, carrier, category="cdl", entity_type="driver", entity_id=1
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts/{alert.id}/reacknowledge",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_reacknowledge_cross_carrier_alert_is_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7750005")
+        other = await _make_client_with_dot(db, usdot="7750006")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        foreign = await _make_alert_row(
+            db, other, category="cdl", entity_type="driver", entity_id=1
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts/{foreign.id}/reacknowledge",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_viewer_cannot_reacknowledge(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        super_admin_user: User,
+    ):
+        from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
+
+        carrier = await _make_client_with_dot(db, usdot="7750view")
+        await _add_membership(db, test_user, carrier)
+        await assign_carrier_role(
+            db,
+            user=test_user,
+            carrier_id=carrier.id,
+            role_name="viewer",
+            actor=super_admin_user,
+        )
+        alert = await _make_alert_row(
+            db, carrier, category="cdl", entity_type="driver", entity_id=1
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts/{alert.id}/reacknowledge",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 403
+
+
+@pytest.mark.skipif(ENG776_IN_CORE, reason="pin window only")
+@pytest.mark.asyncio
+async def test_reacknowledge_is_503_on_a_core_without_it(
+    client: AsyncClient,
+    db: AsyncSession,
+    admin_user: User,
+    admin_token: str,
+):
+    carrier = await _make_client_with_dot(db, usdot="7750007")
+    await _add_carrier_owner_access(db, admin_user, carrier)
+    alert = await _make_alert_row(
+        db, carrier, category="cdl", entity_type="driver", entity_id=1
+    )
+
+    response = await client.post(
+        f"/api/v1/carriers/{carrier.id}/compliance/alerts/{alert.id}/reacknowledge",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 503
 
 
 class TestAlertAcknowledgePermissions:

@@ -259,6 +259,21 @@ requires_screening_accounts_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the screening-account vault",
 )
 
+#: Whether the installed ``fleetmule-core`` carries ENG-776's acknowledgment
+#: rules (dispatch-blocking alerts, the 7-day hide window, re-acknowledging with
+#: the last note). Derived here rather than imported from
+#: ``src.schemas.compliance`` (``ACK_RULES_IN_CORE``, the identical check) for
+#: the same import-order reason as ``ENG809_IN_CORE`` above. Delete both with
+#: the pin bump past that release.
+ENG776_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.compliance_service"),
+    "reacknowledge_alert",
+)
+requires_eng776_core = pytest.mark.skipif(
+    not ENG776_IN_CORE,
+    reason="fleetmule-core pin predates ENG-776's acknowledgment rules",
+)
+
 #: Whether the installed ``fleetmule-core`` carries the driver record merge
 #: (``driver_merge_service`` — the duplicate banner's merge button).
 #: ``src/api/v1/api.py`` mounts the merge routes on the identical check.

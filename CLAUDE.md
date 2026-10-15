@@ -553,6 +553,19 @@ the core service. The router is mounted only when the pin carries the service
 (`_TELEMATICS_IN_CORE` in `api.py`), so its tools stay out of the committed manifest
 until the pin bump; the tests `importorskip` the service.
 
+Compliance alert acknowledgments (ENG-776) need a note on every route
+(`AlertAcknowledge` refuses a blank one; reopening keeps an optional one in
+`AlertReopen`). The rules are fleetmule-core's — an expired dispatch-blocking
+alert stays active when acknowledged, anything else is hidden for seven days or
+until it gets worse — and `AlertRead` reports them per row as
+`dispatch_blocking` and `hidden_until`, derived on every response, plus
+`last_acknowledgment` (the newest noted one, loaded by `_alert_reads` for the
+list and every acknowledge response). `POST /alerts/{id}/reacknowledge` is the
+one-click re-acknowledgment with that note, untagged like the single
+acknowledge: it copies somebody's note under the clicker's name. All of it is
+behind `ACK_RULES_IN_CORE` until the pin carries the release; at the pin bump,
+regenerate `docs/molly-query/COLUMN-REVIEW.md` (two new columns).
+
 Pre-qualification questions (`/carriers/{client_id}/lead-prequal`) are
 untagged: the wording every applicant is asked is a recruiter's call, and Molly
 reads the answers on the candidate reads. `POST /public/apply/start` announces
