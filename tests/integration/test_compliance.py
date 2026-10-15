@@ -44,7 +44,6 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession as SQLModelSession
 
 from src.api.v1.endpoints import compliance as compliance_endpoints
-
 from tests.conftest import ENG776_IN_CORE, requires_eng776_core
 
 # ---------------------------------------------------------------------------
