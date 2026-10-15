@@ -411,9 +411,18 @@ class TestOperatorsAndValues:
 
 
 class TestCaps:
-    def test_limit_above_the_inline_cap_is_rejected(self):
+    def test_limit_above_the_inline_maximum_is_rejected(self):
         with pytest.raises(ValidationError):
-            QueryRequest.model_validate({"entity": "drivers", "limit": 51})
+            QueryRequest.model_validate({"entity": "drivers", "limit": 201})
+
+    def test_a_page_of_200_rows_is_accepted_and_applied(self):
+        request = QueryRequest.model_validate({"entity": "drivers", "limit": 200})
+        assert request.limit == 200
+        _, params = _pg(_compile({"entity": "drivers", "limit": 200}).rows)
+        assert 200 in params.values()
+
+    def test_the_default_page_stays_50(self):
+        assert QueryRequest.model_validate({"entity": "drivers"}).limit == 50
 
     def test_limit_and_offset_are_applied(self):
         sql, _ = _pg(_compile({"entity": "drivers", "limit": 10, "offset": 20}).rows)
