@@ -77,6 +77,17 @@ def get_password_hash(password: str) -> str:
     return password_hash.hash(password)
 
 
+def unusable_password_hash() -> str:
+    """A hash no password anyone knows signs in with.
+
+    For an account whose owner has not chosen a password: the bootstrap admin,
+    or one an admin has reset. Unlike NULL, which marks a Google-only account,
+    it keeps forgot-password open to the account and gives a reset link's
+    ``pwh`` fingerprint something to rotate away from.
+    """
+    return password_hash.hash(secrets.token_urlsafe(48))
+
+
 def generate_password(length: int = 16) -> str:
     """Generate a random password guaranteed to meet complexity requirements.
 

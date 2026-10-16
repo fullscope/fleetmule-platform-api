@@ -434,34 +434,3 @@ class TestPasswordComplexity:
         )
         assert response.status_code == 400
         assert "digit" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_admin_reset_password_weak_rejected(
-        self,
-        client: AsyncClient,
-        test_user: User,
-        admin_token: str,
-    ):
-        """POST /admin/users/{id}/reset-password with weak password → 400."""
-        response = await client.post(
-            f"/api/v1/admin/users/{test_user.id}/reset-password",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": "short"},
-        )
-        assert response.status_code == 400
-        assert "8 characters" in response.json()["detail"]
-
-    @pytest.mark.asyncio
-    async def test_admin_reset_password_strong_accepted(
-        self,
-        client: AsyncClient,
-        test_user: User,
-        admin_token: str,
-    ):
-        """POST /admin/users/{id}/reset-password with strong password → 200/204."""
-        response = await client.post(
-            f"/api/v1/admin/users/{test_user.id}/reset-password",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": "StrongP@ss1"},
-        )
-        assert response.status_code in (200, 204)

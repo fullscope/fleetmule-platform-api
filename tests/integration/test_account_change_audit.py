@@ -239,9 +239,8 @@ class TestAdminUserWritesAreAudited:
         resp = await client.post(
             f"/api/v1/admin/users/{target.id}/reset-password",
             headers=_auth(admin_token),
-            json={"new_password": "Brand-new-pass-9!"},
         )
-        assert resp.status_code == 204
+        assert resp.status_code == 200
 
         [entry] = await _entries(db, "user.password_reset", target.id)
         assert entry.actor_user_id == admin_user.id
@@ -292,7 +291,6 @@ class TestAdminUserWritesAreAudited:
         await client.post(
             f"/api/v1/admin/users/{target.id}/reset-password",
             headers=_auth(super_admin_token),
-            json={"new_password": "Viewer-pass-77!"},
         )
 
         resp = await client.get(

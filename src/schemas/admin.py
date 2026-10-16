@@ -82,8 +82,8 @@ class UserAdminUpdate(SQLModel):
             raise ValueError(str(exc)) from exc
 
 
-class PasswordReset(SQLModel):
-    new_password: str
+class AdminPasswordResetResponse(SQLModel):
+    detail: str
 
 
 class UserClientAssign(SQLModel):

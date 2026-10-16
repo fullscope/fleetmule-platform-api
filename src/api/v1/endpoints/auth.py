@@ -1,7 +1,4 @@
-import hashlib
-import html
 import math
-import urllib.parse
 from typing import Annotated
 
 import jwt
@@ -32,6 +29,7 @@ from src.schemas.password_reset import (
 )
 from src.schemas.two_factor import LoginVerifyRequest
 from src.services import login_throttle
+from src.services.password_reset_email import send_password_reset_email
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -286,76 +284,11 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
     return RedirectResponse(url=frontend_url)
 
 
-# Self-service password reset.  Distinct from POST /admin/users/{id}/reset-password,
-# which is an admin-initiated forced reset requiring an authenticated session.
+# Password reset by emailed link.  /forgot-password sends one to whoever asks;
+# POST /admin/users/{id}/reset-password sends the same link to someone an admin
+# reset.  /reset-password completes either.
 _BAD_RESET_LINK = "Invalid or expired reset link. Please request a new one."
 _FORGOT_ACK = "If that email is registered, a password reset link has been sent."
-
-
-def _password_reset_email_html(first_name: str | None, reset_url: str) -> str:
-    safe_first_name = html.escape(first_name or "there")
-    safe_url = html.escape(reset_url)
-    minutes = settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES
-    return f"""<!DOCTYPE html>
-<html>
-<head><meta charset="UTF-8"></head>
-<body style="font-family:Arial,sans-serif;color:#333;max-width:600px;margin:0 auto;">
-  <div style="padding:32px 24px;">
-    <p style="margin:0 0 16px;">Hello {safe_first_name},</p>
-    <p style="margin:0 0 16px;">
-      We received a request to reset the password on your Fleetmule account.
-      Click the button below to choose a new password. This link is valid for
-      {minutes} minutes and can only be used once.
-    </p>
-    <div style="text-align:center;margin:32px 0;">
-      <a href="{safe_url}"
-         style="display:inline-block;background:#2563eb;color:#ffffff;
-                text-decoration:none;padding:14px 28px;border-radius:8px;
-                font-size:15px;font-weight:600;">
-        Reset your password
-      </a>
-    </div>
-    <p style="margin:0 0 16px;color:#4a5568;font-size:13px;">
-      If you did not request a password reset you can safely ignore this
-      email — your password will not change.
-    </p>
-    <p style="margin:0 0 4px;">Best,</p>
-    <p style="margin:0;font-weight:600;">The Fleetmule Team</p>
-  </div>
-</body>
-</html>"""
-
-
-def _send_password_reset_email(
-    *, user_id: int, to: str, first_name: str | None, token: str, reset_url: str
-) -> None:
-    """Send the reset email. Runs as a background task, so takes plain values."""
-    from fleetmule_core.integrations.email import get_email_service
-
-    try:
-        # Each call mints a brand-new token (embeds its own `exp`), so this
-        # key is effectively unique per request — it exists to stop
-        # `resend_send_missing_idempotency_key` from firing here, not to
-        # dedupe retries (there is nothing stable to dedupe on: a resend on
-        # retry is the intended behavior for "forgot password").
-        token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
-        get_email_service().send_notification_email(
-            to=to,
-            subject="Reset your Fleetmule password",
-            html=_password_reset_email_html(first_name, reset_url),
-            idempotency_key=f"pwreset:{user_id}:{token_fingerprint}",
-            # Account-recovery mail never carries List-Unsubscribe.
-            unsubscribable=False,
-        )
-        logger.info("password_reset_email_sent", user_id=user_id)
-    except Exception as exc:
-        # The caller already has its generic 202. The type only: provider
-        # errors quote the recipient.
-        logger.error(
-            "password_reset_email_failed",
-            user_id=user_id,
-            error_type=type(exc).__name__,
-        )
 
 
 @router.post(
@@ -399,20 +332,16 @@ async def forgot_password(
     token = security.create_password_reset_token(
         user_id=user.id, hashed_password=user.hashed_password
     )
-    reset_url = (
-        f"{settings.FRONTEND_BASE_URL}/reset-password"
-        f"?token={urllib.parse.quote(token, safe='')}"
-    )
     # Sent after the response, never inside it: a real account would otherwise
     # answer only once the provider call returned, and that difference in
     # timing says which addresses are registered.
     background_tasks.add_task(
-        _send_password_reset_email,
+        send_password_reset_email,
         user_id=user.id,
         to=user.email,
         first_name=user.first_name,
         token=token,
-        reset_url=reset_url,
+        by_admin=False,
     )
 
     return ForgotPasswordResponse(detail=_FORGOT_ACK)
@@ -429,7 +358,7 @@ async def reset_password(
     db: AsyncSessionDep,
     body: ResetPasswordRequest,
 ) -> ResetPasswordResponse:
-    """Complete a password reset using the token emailed by ``/forgot-password``."""
+    """Complete a password reset using an emailed reset link's token."""
     try:
         user_id, pwh_claim = security.decode_password_reset_token(body.token)
     except jwt.InvalidTokenError:

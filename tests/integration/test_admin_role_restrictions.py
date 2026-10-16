@@ -472,7 +472,6 @@ class TestAdminResetPasswordRoleRestrictions:
         response = await client.post(
             f"/api/v1/admin/users/{other_admin.id}/reset-password",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": "NewPassword123!"},
         )
 
         assert response.status_code == 403
@@ -490,7 +489,6 @@ class TestAdminResetPasswordRoleRestrictions:
         response = await client.post(
             f"/api/v1/admin/users/{super_admin_user.id}/reset-password",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": "NewPassword123!"},
         )
 
         assert response.status_code == 403
@@ -517,10 +515,9 @@ class TestAdminResetPasswordRoleRestrictions:
         response = await client.post(
             f"/api/v1/admin/users/{manager.id}/reset-password",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": "NewPassword123!"},
         )
 
-        assert response.status_code == 204
+        assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_super_admin_can_reset_admin_password(
@@ -534,10 +531,9 @@ class TestAdminResetPasswordRoleRestrictions:
         response = await client.post(
             f"/api/v1/admin/users/{admin_user.id}/reset-password",
             headers={"Authorization": f"Bearer {super_admin_token}"},
-            json={"new_password": "NewPassword123!"},
         )
 
-        assert response.status_code == 204
+        assert response.status_code == 200
 
 
 class TestAdminDeleteUserRoleRestrictions:

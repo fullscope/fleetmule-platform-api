@@ -79,7 +79,7 @@ class TestForgotPassword:
         answer measurably slower than an unknown one."""
         from fastapi import BackgroundTasks
 
-        from src.api.v1.endpoints import auth
+        from src.services import password_reset_email
 
         with (
             patch.object(BackgroundTasks, "add_task", autospec=True) as add_task,
@@ -91,7 +91,7 @@ class TestForgotPassword:
         scheduled = [
             c
             for c in add_task.call_args_list
-            if c.args[1] is auth._send_password_reset_email
+            if c.args[1] is password_reset_email.send_password_reset_email
         ]
         assert len(scheduled) == 1
         assert scheduled[0].kwargs["user_id"] == test_user.id

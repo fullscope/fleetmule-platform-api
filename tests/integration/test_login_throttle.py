@@ -37,6 +37,21 @@ async def _login(client: AsyncClient, email: str, password: str):
     return await client.post(LOGIN_URL, data={"username": email, "password": password})
 
 
+async def _admin_reset_link_token(
+    client: AsyncClient, user_id: int, admin_token: str
+) -> str:
+    """Reset *user_id* as an admin and return the emailed link's token."""
+    with patch(
+        "src.api.v1.endpoints.admin.send_password_reset_email", autospec=True
+    ) as send:
+        response = await client.post(
+            f"/api/v1/admin/users/{user_id}/reset-password",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+    assert response.status_code == 200, response.text
+    return send.call_args.kwargs["token"]
+
+
 class TestPasswordLock:
     async def test_locked_address_refuses_even_the_right_password(
         self, client: AsyncClient, test_user: User, test_settings
@@ -151,14 +166,14 @@ class TestPasswordResetLiftsTheLock:
         self, client: AsyncClient, test_user: User, admin_token: str, test_settings
     ):
         await self._lock_out(client, test_user, test_settings.LOGIN_FAILURE_LIMIT)
+        token = await _admin_reset_link_token(client, test_user.id, admin_token)
 
         reset = await client.post(
-            f"/api/v1/admin/users/{test_user.id}/reset-password",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": self.NEW_PASSWORD},
+            "/api/v1/auth/reset-password",
+            json={"token": token, "new_password": self.NEW_PASSWORD},
         )
 
-        assert reset.status_code == 204
+        assert reset.status_code == 200
         assert (
             await _login(client, test_user.email, self.NEW_PASSWORD)
         ).status_code == 200
@@ -232,14 +247,14 @@ class TestPasswordResetLiftsTheMfaLock:
         user = locked_mfa_user
         await self._lock_code_step(client, user, test_settings.LOGIN_FAILURE_LIMIT)
         assert await self._right_code_status(client, user) == 429
+        token = await _admin_reset_link_token(client, user.id, admin_token)
 
         reset = await client.post(
-            f"/api/v1/admin/users/{user.id}/reset-password",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": self.NEW_PASSWORD},
+            "/api/v1/auth/reset-password",
+            json={"token": token, "new_password": self.NEW_PASSWORD},
         )
 
-        assert reset.status_code == 204
+        assert reset.status_code == 200
         login = await _login(client, user.email, self.NEW_PASSWORD)
         verify = await client.post(
             VERIFY_URL,
@@ -254,7 +269,6 @@ class TestPasswordResetLiftsTheMfaLock:
         self,
         client: AsyncClient,
         locked_mfa_user: User,
-        admin_token: str,
         login_throttle_store,
     ):
         other_mfa = login_throttle.mfa_key(locked_mfa_user.id + 1000)
@@ -262,12 +276,16 @@ class TestPasswordResetLiftsTheMfaLock:
         await login_throttle.admit(other_mfa)
         await login_throttle.admit(other_pw)
         await login_throttle.admit(login_throttle.mfa_key(locked_mfa_user.id))
-
-        await client.post(
-            f"/api/v1/admin/users/{locked_mfa_user.id}/reset-password",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": self.NEW_PASSWORD},
+        token = security.create_password_reset_token(
+            user_id=locked_mfa_user.id, hashed_password=locked_mfa_user.hashed_password
         )
+
+        reset = await client.post(
+            "/api/v1/auth/reset-password",
+            json={"token": token, "new_password": self.NEW_PASSWORD},
+        )
+
+        assert reset.status_code == 200
 
         assert login_throttle.mfa_key(locked_mfa_user.id) not in (
             login_throttle_store.counts

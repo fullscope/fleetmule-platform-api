@@ -209,15 +209,15 @@ class TestPasswordReset:
     ):
         """The hole this whole file exists for.
 
-        A password set here would make the ordinary login route accept Molly,
-        so this is the refusal that actually keeps her from being signed in as.
+        The link sent here leads to a password, which would make the ordinary
+        login route accept Molly, so this is the refusal that actually keeps her
+        from being signed in as.
         """
         molly = await _service_user(db)
 
         response = await client.post(
             f"/api/v1/admin/users/{molly.id}/reset-password",
             headers=_auth(admin_token),
-            json={"new_password": "Brand-New-Pass-9"},
         )
 
         assert response.status_code == 403

@@ -1,7 +1,15 @@
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    status,
+)
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import (
@@ -19,13 +27,15 @@ from sqlmodel import col, delete, select
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import (
+    create_password_reset_token,
     generate_password,
     get_password_hash,
+    unusable_password_hash,
     validate_password_strength,
 )
 from src.db.crud.user import find_user_by_email
 from src.schemas.admin import (
-    PasswordReset,
+    AdminPasswordResetResponse,
     UserAdminCreate,
     UserAdminRead,
     UserAdminUpdate,
@@ -33,7 +43,8 @@ from src.schemas.admin import (
     UserClientAssign,
     UserClientMembershipRead,
 )
-from src.services import login_throttle
+from src.services.password_reset_email import send_password_reset_email
+from src.settings import get_settings
 from src.utils.telegram_link import telegram_link_fields
 
 log = structlog.get_logger()
@@ -517,18 +528,50 @@ async def hard_delete_user(
     return {"message": "User permanently deleted"}
 
 
-@router.post("/users/{user_id}/reset-password", status_code=status.HTTP_204_NO_CONTENT)
+@router.post(
+    "/users/{user_id}/reset-password", response_model=AdminPasswordResetResponse
+)
 async def reset_password(
-    *, db: AsyncSessionDep, current_user: AdminUser, user_id: int, data: PasswordReset
-) -> None:
-    """Reset a user's password (admin only)."""
+    *,
+    request: Request,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    user_id: int,
+    background_tasks: BackgroundTasks,
+) -> AdminPasswordResetResponse:
+    """Email a user a single-use link to choose a new password (admin only).
+
+    Their current password stops working at once. The admin never chooses or
+    sees the new one.
+    """
+    # CASA 1.1.2 (ENG-1069): this route used to take ``new_password`` and set
+    # it, leaving a long-lived password the admin knew. A client still sending
+    # one is told, rather than answered 200 over a password nobody set.
+    if await request.body():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Admins no longer set passwords: this emails the user a reset "
+                "link. Reload the page and send the link instead."
+            ),
+        )
+    settings = get_settings()
+    # The link opens /auth/reset-password, which this switch turns off too: a
+    # reset sent anyway would lock the user out with a link that cannot work.
+    if not settings.PASSWORD_RESET_ENABLED:
+        raise HTTPException(
+            status_code=409,
+            detail="Password reset links are switched off on this deployment.",
+        )
+
     user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    # Setting a password is the one step that would let a service account sign
-    # in through the ordinary login route. Refused here explicitly — this is an
-    # admin surface, so naming the reason leaks nothing the caller lacks.
+    # A reset link is the first step to a password, and a password is what
+    # would let a service account sign in through the ordinary login route.
+    # Refused here explicitly — this is an admin surface, so naming the reason
+    # leaks nothing the caller lacks.
     if getattr(user, "is_service", False):
         raise HTTPException(
             status_code=403,
@@ -543,13 +586,22 @@ async def reset_password(
             detail="Admins cannot reset admin-level passwords",
         )
 
-    try:
-        validate_password_strength(data.new_password)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # /auth/reset-password refuses a deactivated account, so its link would
+    # not open.
+    if not user.is_active:
+        raise HTTPException(
+            status_code=409,
+            detail="This account is deactivated. Reactivate it before resetting "
+            "its password.",
+        )
 
-    user.hashed_password = get_password_hash(data.new_password)
+    user.hashed_password = unusable_password_hash()
     db.add(user)
+    # Minted from the new hash, so it stops working once a password is set.
+    token = create_password_reset_token(
+        user_id=user.id, hashed_password=user.hashed_password
+    )
+    email, first_name = user.email, user.first_name
     await audit_service.record(
         db,
         actor=current_user,
@@ -557,9 +609,21 @@ async def reset_password(
         target_type="user",
         target_id=user.id,
     )
-    # The new password must work now, not once a lock from failed sign-ins ends.
-    await login_throttle.clear_account(user.id, user.email)
-    return None
+    background_tasks.add_task(
+        send_password_reset_email,
+        user_id=user_id,
+        to=email,
+        first_name=first_name,
+        token=token,
+        by_admin=True,
+    )
+    return AdminPasswordResetResponse(
+        detail=(
+            f"Their old password no longer works. A reset link is on its way to "
+            f"{email}; it works once and expires in "
+            f"{settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES} minutes."
+        )
+    )
 
 
 # ---------- User-Client Membership ----------

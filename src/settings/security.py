@@ -88,7 +88,8 @@ class SecuritySettings(BaseSettings):
     # ── Password reset (self-service "Forgot password" flow) ─────────────────
     # Gates POST /auth/forgot-password and POST /auth/reset-password.  When
     # False both endpoints return 404 so the feature appears absent, mirroring
-    # ``require_unifiedchat_enabled`` / ``require_chat_enabled``.
+    # ``require_unifiedchat_enabled`` / ``require_chat_enabled``. The admin
+    # reset emails the same link, so it refuses while this is False.
     #
     # Enabled by default; set APP_PASSWORD_RESET_ENABLED=false to hide the flow.
     PASSWORD_RESET_ENABLED: bool = True

@@ -10,6 +10,10 @@ this file focuses on the happy-path flows and the access-control boundaries
 that are not already covered there.
 """
 
+import re
+import urllib.parse
+from unittest.mock import MagicMock, patch
+
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -17,6 +21,7 @@ from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.v1.endpoints.auth import limiter as _auth_limiter
 from src.core.security import get_password_hash
 
 # ---------------------------------------------------------------------------
@@ -43,6 +48,18 @@ async def _make_user(
     )
     await user.save(db)
     return user
+
+
+async def _login(client: AsyncClient, email: str, password: str):
+    return await client.post(
+        "/api/v1/auth/login", data={"username": email, "password": password}
+    )
+
+
+def _reset_token_in(html: str) -> str:
+    """The token in the reset link an email carries."""
+    [quoted] = re.findall(r"/reset-password\?token=([^\"&<\s]+)", html)
+    return urllib.parse.unquote(quoted)
 
 
 async def _make_client(db: AsyncSession, name: str = "Test Carrier") -> Client:
@@ -768,26 +785,152 @@ class TestAdminHardDelete:
 
 
 class TestAdminResetPassword:
-    """POST /api/v1/admin/users/{user_id}/reset-password"""
+    """POST /api/v1/admin/users/{user_id}/reset-password
+
+    Emails a single-use link; the admin never sets or learns a password
+    (CASA 1.1.2, ENG-1069).
+    """
+
+    @pytest.fixture(autouse=True)
+    def _reset_auth_rate_limiter(self):
+        # The auth router's limiter is module-level; these tests sign in.
+        _auth_limiter.reset()
+        yield
+        _auth_limiter.reset()
 
     @pytest.mark.asyncio
-    async def test_reset_password_as_admin_returns_204(
+    async def test_reset_emails_a_single_use_link_and_ends_the_old_password(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_settings,
+    ):
+        target = await _make_user(db, "resetpwd@example.com")
+        email_service = MagicMock()
+
+        with patch(
+            "fleetmule_core.integrations.email.get_email_service",
+            return_value=email_service,
+        ):
+            response = await client.post(
+                f"/api/v1/admin/users/{target.id}/reset-password",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        detail = response.json()["detail"]
+        assert "resetpwd@example.com" in detail
+        assert f"{test_settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES} minutes" in detail
+
+        # The old password stopped working with the reset, not with the link.
+        assert (await _login(client, target.email, "password123")).status_code == 401
+
+        email_service.send_notification_email.assert_called_once()
+        sent = email_service.send_notification_email.call_args.kwargs
+        assert sent["to"] == "resetpwd@example.com"
+        assert sent["unsubscribable"] is False
+        assert "administrator reset the password" in sent["html"]
+        assert "password123" not in sent["html"]
+        token = _reset_token_in(sent["html"])
+
+        chosen = await client.post(
+            "/api/v1/auth/reset-password",
+            json={"token": token, "new_password": "Chosen-by-them-7"},
+        )
+        assert chosen.status_code == 200
+        login = await _login(client, target.email, "Chosen-by-them-7")
+        assert login.status_code == 200
+
+        again = await client.post(
+            "/api/v1/auth/reset-password",
+            json={"token": token, "new_password": "Second-try-pass-8"},
+        )
+        assert again.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_a_password_sent_with_the_reset_is_refused(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Admin can reset a non-admin user's password."""
-        target = await _make_user(db, "resetpwd@example.com")
+        """The old contract took ``new_password``; a client still sending one
+        is told, not answered 200 over a password nobody set."""
+        target = await _make_user(db, "resetpwd-legacy@example.com")
+        before = target.hashed_password
 
-        response = await client.post(
-            f"/api/v1/admin/users/{target.id}/reset-password",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": "NewSecurePassword123!"},
-        )
-        assert response.status_code == 204
-        assert response.content == b""
+        with patch(
+            "src.api.v1.endpoints.admin.send_password_reset_email", autospec=True
+        ) as send_email:
+            response = await client.post(
+                f"/api/v1/admin/users/{target.id}/reset-password",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"new_password": "NewSecurePassword123!"},
+            )
+
+        assert response.status_code == 400
+        assert "reset link" in response.json()["detail"]
+        await db.refresh(target)
+        assert target.hashed_password == before
+        send_email.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_reset_is_refused_while_reset_links_are_switched_off(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """/auth/reset-password is off too, so the link could not be opened."""
+        from src.settings import get_settings
+
+        monkeypatch.setattr(get_settings(), "PASSWORD_RESET_ENABLED", False)
+        target = await _make_user(db, "resetpwd-off@example.com")
+        before = target.hashed_password
+
+        with patch(
+            "src.api.v1.endpoints.admin.send_password_reset_email", autospec=True
+        ) as send_email:
+            response = await client.post(
+                f"/api/v1/admin/users/{target.id}/reset-password",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 409
+        await db.refresh(target)
+        assert target.hashed_password == before
+        send_email.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_reset_is_refused_for_a_deactivated_account(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """/auth/reset-password refuses a deactivated account, so the link
+        would not open; the account keeps its password."""
+        target = await _make_user(db, "resetpwd-inactive@example.com", is_active=False)
+        before = target.hashed_password
+
+        with patch(
+            "src.api.v1.endpoints.admin.send_password_reset_email", autospec=True
+        ) as send_email:
+            response = await client.post(
+                f"/api/v1/admin/users/{target.id}/reset-password",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 409
+        await db.refresh(target)
+        assert target.hashed_password == before
+        send_email.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_admin_cannot_reset_admin_password_returns_403(
@@ -805,7 +948,6 @@ class TestAdminResetPassword:
         response = await client.post(
             f"/api/v1/admin/users/{other_admin.id}/reset-password",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": "NewSecurePassword123!"},
         )
         assert response.status_code == 403
         assert "admin-level" in response.json()["detail"]
@@ -822,9 +964,8 @@ class TestAdminResetPassword:
         response = await client.post(
             f"/api/v1/admin/users/{admin_user.id}/reset-password",
             headers={"Authorization": f"Bearer {super_admin_token}"},
-            json={"new_password": "NewSecurePassword123!"},
         )
-        assert response.status_code == 204
+        assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_reset_password_nonexistent_user_returns_404(
@@ -837,7 +978,6 @@ class TestAdminResetPassword:
         response = await client.post(
             "/api/v1/admin/users/999999/reset-password",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"new_password": "NewSecurePassword123!"},
         )
         assert response.status_code == 404
 
