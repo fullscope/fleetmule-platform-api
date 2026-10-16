@@ -10,6 +10,7 @@ from __future__ import annotations
 import sys
 from unittest.mock import MagicMock, patch
 
+import structlog
 from pydantic import SecretStr
 from structlog.testing import capture_logs
 
@@ -429,7 +430,12 @@ class TestManagedVariables:
 
         telemetry._managed_pin_warned = False
         s = _build_settings_stub(managed_enabled=True, variables_api_key="lf-secret")
-        with capture_logs() as logs:
+        # A fresh logger: setup_logging caches each logger on first use, so the
+        # module's own one, used by an earlier test, never reaches capture_logs.
+        with (
+            capture_logs() as logs,
+            patch.object(telemetry, "logger", structlog.get_logger(telemetry.__name__)),
+        ):
             first = _run_configure(s, {"google_api_key"})
             second = _run_configure(s, {"google_api_key"})
         for kwargs in (first, second):
