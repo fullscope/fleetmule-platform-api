@@ -72,6 +72,7 @@ from src.api.v1.endpoints import (
     public_binder,
     public_uploads,
     research,
+    resource_tags,
     safety_events,
     scheduled_tasks,
     screening_integrations,
@@ -561,6 +562,20 @@ api_router.include_router(
     prefix="/carriers/{client_id}/vehicles",
     tags=["vehicles", "agent:fleet", "agent:driver_ops"],
 )
+# Tags (ENG-818): human-only, so no ``agent:*`` tag on any of them — see
+# ``endpoints/resource_tags.py``. Each sits under the prefix of the record it
+# tags, behind that record's own edit permission.
+for _tag_router, _prefix, _tag in (
+    (resource_tags.driver_router, "/carriers/{client_id}/drivers", "drivers"),
+    (
+        resource_tags.candidate_router,
+        "/carriers/{client_id}/candidates",
+        "candidates",
+    ),
+    (resource_tags.vehicle_router, "/carriers/{client_id}/vehicles", "vehicles"),
+    (resource_tags.catalog_router, "/carriers/{client_id}/tags", "tags"),
+):
+    api_router.include_router(_tag_router, prefix=_prefix, tags=[_tag])
 # vehicle equipment: a truck's tablets and toll transponders. ``agent:fleet``
 # only, like the binder: fleet already owns the vehicle, and driver_ops reaches
 # vehicles for assignments, which devices have nothing to do with.

@@ -157,6 +157,11 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     # the client is the address the ALB saw. Env var: APP_PROXY_TRUSTED_HOSTS
     PROXY_TRUSTED_HOSTS: str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1,::1"
 
+    # Largest request body the API accepts, in bytes. Above every route's own
+    # limit (incident attachments take 100 MB) plus multipart overhead; routes
+    # keep their smaller limits. Env var: APP_MAX_REQUEST_BODY_BYTES
+    MAX_REQUEST_BODY_BYTES: int = 110 * 1024 * 1024
+
     @field_validator("PROXY_TRUSTED_HOSTS")
     @classmethod
     def _proxy_trusted_hosts_not_blank(cls, v: str) -> str:

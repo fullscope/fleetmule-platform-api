@@ -32,11 +32,16 @@ from src.api.deps import (
     get_uc_dispatcher,
 )
 from src.events.types import UcEventType
-from src.schemas.uc_message import MessageCreate, MessageRead
+from src.schemas.uc_message import (
+    _SIGNATURE_FIELD_MAX_LEN,
+    MessageCreate,
+    MessageRead,
+)
 from src.services.unifiedchat_service.channel_permissions import (
     allowed_channel_types,
-    assert_can_send_channel,
-    get_allowed_channels,
+    assert_can_send_on_conversation,
+    conversation_channels,
+    conversation_visible_to,
     is_unrestricted,
 )
 from src.services.unifiedchat_service.email.send import SendEmailService
@@ -88,6 +93,33 @@ def _resolve_sender_info(user: Any) -> tuple[str | None, str | None]:
     return name, email
 
 
+def _refuse_another_sender(body: MessageCreate, user: Any) -> None:
+    """400 when the body names a sender other than the signed-in user.
+
+    The message is filed as the caller's whatever the body says, so a
+    different name or address would make the record — and the signature the
+    recipient reads — claim someone else sent it. Refused rather than
+    ignored: the agent can call this route, and a value quietly replaced
+    reads to it as one that was used.
+    """
+    name, email = _resolve_sender_info(user)
+    if (
+        body.sender_name is not None
+        and body.sender_name != ((name or "").strip()[:_SIGNATURE_FIELD_MAX_LEN])
+    ):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "sender_name must be your own name; omit it to use it",
+        )
+    if body.sender_email is not None and (
+        body.sender_email.strip().lower() != (email or "").strip().lower()
+    ):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "sender_email must be your own email; omit it to use it",
+        )
+
+
 @router.get(
     "/",
     response_model=list[MessageRead],
@@ -121,19 +153,23 @@ async def list_messages(
 
     # Per-role channel access: a restricted role only sees messages on the
     # channels it may view (activity / NULL-channel entries always show).
-    # Owner/admin and platform-inbox callers are unrestricted — no filter.
+    # Owner/admin and platform-conversation callers are unrestricted.
     stmt = select(UcMessage).where(UcMessage.conversation_id == conversation_id)
-    inbox = await UcInbox.find(db, conversation.inbox_id)
-    if inbox is not None:
-        allowed = await get_allowed_channels(db, current_user, inbox)
-        if not is_unrestricted(allowed):
-            types = allowed_channel_types(allowed)
-            stmt = stmt.where(
-                sa.or_(
-                    UcMessage.channel_type.is_(None),
-                    UcMessage.channel_type.in_(types),
-                )
+    # A conversation the list hides from the caller reads as missing here too.
+    if not await conversation_visible_to(db, current_user, conversation):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    allowed = await conversation_channels(db, current_user, conversation)
+    if not is_unrestricted(allowed):
+        types = allowed_channel_types(allowed)
+        stmt = stmt.where(
+            sa.or_(
+                UcMessage.channel_type.is_(None),
+                UcMessage.channel_type.in_(types),
             )
+        )
 
     result = await db.exec(
         stmt.order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
@@ -171,8 +207,8 @@ async def list_messages(
             "message_type": "Must be 'outgoing' (the default).",
             "private": "Stored flag only; it does NOT keep the message internal, it is still delivered to the contact. Leave false.",
             "include_sender_name": "true appends your name (and sender_role) as a signature to what the contact receives; the stored text stays unsigned.",
-            "sender_name": "Name for the signature and the record; defaults to the signed-in user's name.",
-            "sender_email": "Sender email recorded on the message; defaults to the signed-in user's email.",
+            "sender_name": "Leave it out: the signature and the record use the signed-in user's name, and any other name is refused.",
+            "sender_email": "Leave it out: the message records the signed-in user's email, and any other address is refused.",
             "sender_role": "Role or title printed under the name when include_sender_name is true, e.g. 'Safety Manager'.",
         },
     ),
@@ -190,6 +226,7 @@ async def create_message(
 
     The message is sent synchronously through the channel-specific service.
     """
+    _refuse_another_sender(body, current_user)
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
@@ -200,7 +237,7 @@ async def create_message(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
     channel_type = _resolve_channel_type(inbox, body.channel_type)
-    await assert_can_send_channel(db, current_user, inbox, channel_type)
+    await assert_can_send_on_conversation(db, current_user, conversation, channel_type)
 
     # The composer posts its editor markup on every channel. Email carries it
     # as the message body; SMS and Telegram are plain text, so the markup is
@@ -420,7 +457,7 @@ async def create_file_message(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
     channel_type = _resolve_channel_type(inbox, channel_type)
-    await assert_can_send_channel(db, current_user, inbox, channel_type)
+    await assert_can_send_on_conversation(db, current_user, conversation, channel_type)
     # The caption is composer markup too; see ``create_message``.
     if channel_type in PLAIN_TEXT_CHANNELS:
         caption = to_plain_text(caption)
@@ -556,8 +593,10 @@ async def _dispatch_message_events(dispatcher, conversation, message):
         UcEventType.MESSAGE_CREATED,
         {
             "carrier_id": conversation.carrier_id,
+            "inbox_id": conversation.inbox_id,
             "conversation_id": conversation.id,
             "message_id": message.id,
+            "channel_type": message.channel_type,
             "event": UcEventType.MESSAGE_CREATED.value,
         },
     )

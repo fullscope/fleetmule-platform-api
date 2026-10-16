@@ -17,7 +17,8 @@ of parallel guesses all pass the "locked?" read before any of them was
 recorded; one ``INCR`` per attempt serialises them in Redis. A refused attempt
 is never checked, so a lock is not an oracle for the right password. It lifts
 when the window that started at the first attempt ends, or when the password
-is reset — which is what a locked-out person does next.
+is reset — which is what a locked-out person does next — and a reset lifts the
+2FA lock too (``clear_account``).
 
 The price of a lock that does not depend on the caller's IP is that anyone can
 lock an address for one window by guessing at it. A window is minutes, a
@@ -136,3 +137,14 @@ async def clear(key: str) -> None:
         await redis.delete(key)
     except _REDIS_ERRORS:
         logger.warning("login_throttle_unavailable", op="clear")
+
+
+async def clear_account(user_id: int, email: str) -> None:
+    """Lift both locks on one account — every password reset calls this.
+
+    The password lock is keyed on the address and the 2FA lock on the user id,
+    so a reset that cleared only one would leave a locked-out 2FA user locked
+    out after setting a new password.
+    """
+    await clear(password_key(email))
+    await clear(mfa_key(user_id))

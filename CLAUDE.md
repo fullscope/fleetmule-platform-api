@@ -198,6 +198,12 @@ All resources are scoped to a `client_id` (carrier/company). `ClientDep` depende
 
 UnifiedChat scoping (`get_uc_carrier_scope()`) returns a `UcScope(carrier_ids, include_null)` tuple. `carrier_ids` is the explicit `user_carrier_roles` membership list (same as every other carrier dep — no admin bypass). `include_null` is `True` only for `super_admin`/`admin`, granting them visibility of `carrier_id IS NULL` rows in `uc_contacts`, `uc_conversations`, `uc_inboxes`, `uc_messages`, and `uc_attachments` (the platform primary inbox). Non-admins never see NULL-carrier rows.
 
+Within that scope, per-role channel toggles (`services/unifiedchat_service/channel_permissions.py`) decide which messages a user may read and act on; send and view are one toggle. Three things every new UnifiedChat path has to keep:
+
+- **Reads go through the shared helpers**: conversation lists and counts filter with `visible_conversations_clause`, message reads with `viewable_messages_clause`, single records with `conversation_visible_to` / `message_viewable_by` (the attachment and call routes' only access check); a send on a conversation checks `assert_can_send_on_conversation`. Filtering after a `LIMIT` returns short pages. All of them judge a conversation at its own carrier (`UcConversation.carrier_id`, not the message's or the inbox's): by its inbox's toggles when that carrier owns the inbox, otherwise by the toggles of every inbox the carrier owns combined — the case is a carrier conversation on the primary inbox, where contact merge leaves a claimed guest's thread. `get_allowed_channels` / `assert_can_send_channel` are for actions on an inbox itself.
+- **Every `MESSAGE_CREATED` / `MESSAGE_UPDATED` / `CONVERSATION_CREATED` / `CALL_STATUS_UPDATED` payload carries `inbox_id` and the message's `channel_type`** (a call status event may omit the latter). The socket (`ws_channel_visibility.py`) drops an event without its inbox for anyone short of `inboxes.manage`, and judges a shared-number call (platform inbox plus `audience_carrier_ids`) on the audience carriers' inboxes. Calls need the phone channel on both providers: the Twilio and RingCentral token mints leave out an inbox without it (the RingCentral refresh 404s), the Twilio fan-out rings only operators holding it, the switch routes 404 a call without it and `answered` ignores it. A RingCentral call rings every softphone registered on the inbox's extension, so the token is the only gate there.
+- **Every writer of `UcInbox.email` / `phone_number` / `telegram_id` checks that no other inbox holds the value**: the inbox create/update routes call `inbox_identifiers.assert_identifiers_available` (409), the email OAuth callback refuses a newly granted mailbox with `identifier_held_elsewhere`, and the primary inbox's startup bootstrap only logs a conflict. Inbound routing resolves by those identifiers through `first_inbox_where`.
+
 Resource-specific dependencies (`DriverDep`, `CandidateDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s. `DriverDep` and `CandidateDep` load the same `drivers` row but each names only its own path id — `{driver_id}` or `{candidate_id}` — because a dependency declaring both publishes the other as a query parameter on every route, and the agent tool manifest then offers the model two ids for one record.
 
 `VehicleDep` refuses an archived vehicle with a 400, which suits a write. Reads take `CarrierVehicleDep`, the same tenant check without that refusal: the vehicle page and its history lists, which the Archived tab and a driver's assignment history link to, and unassign, which is how a driver comes off an archived unit. On `VehicleDep` the page answered "Vehicle not found" for every archived unit (ENG-891).
@@ -518,6 +524,19 @@ A truck's ELD tablets and toll transponders are `/carriers/{client_id}/equipment
 up. Every id a handler takes — the body's `vehicle_id`, a move's target, the
 path's `equipment_id` — is checked against the carrier, and the create and move
 targets against the unit being archived.
+
+Tags (ENG-818) are a carrier's own AWS-style key/value labels on drivers,
+candidates and units, stored by fleetmule-core's `resource_tag_service`.
+`endpoints/resource_tags.py` adds (`POST …/{id}/tags`, value replaced for a key
+already carried) and removes (`DELETE …/{id}/tags?key=…`) under each record's
+own prefix and behind its own edit permission — `drivers.edit`,
+`hiring.manage`, `fleet.manage` — so a person reached as a driver and as a
+candidate has one set of tags and two doors to it. `…/tags/{drivers,vehicles}`
+lists the keys and values in use. None of those routes carries an `agent:*`
+tag. `list_drivers`, `list_candidates` and `list_vehicles` take a repeatable
+`tag` (`key`, `key=value`, or `key=` for no value; all must match) and every
+row and single read carries `tags`, null where a route did not look them up.
+Molly Query's catalog excludes `resource_tags` until it is reviewed.
 
 The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
 ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
@@ -1049,8 +1068,9 @@ counted by one atomic `INCR` *before* it is checked, so a parallel burst cannot
 slip past the limit. After `LOGIN_FAILURE_LIMIT` attempts without a success
 inside `LOGIN_FAILURE_WINDOW_SECONDS`, `/auth/login` and `/auth/login/verify`
 answer 429 with `Retry-After` without checking anything. A success clears the
-count, and so does either password reset (self-service or admin): a locked-out
-person resets and must be able to sign in at once. Anyone can lock an address
+count, and so does either password reset (self-service or admin), for both the
+password and the 2FA lock (`clear_account`): a locked-out person resets and must
+be able to sign in at once. Anyone can lock an address
 for a window by guessing at it; that is the price of a lock that ignores the
 caller's IP. The slowapi limit beside it is per IP, counted in the shared store
 (see "Rate limits and the client address"). The same lock also counts reset
@@ -1265,6 +1285,27 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - **Bound every free-text query or path parameter and every `limit`**
   (`max_length`, `ge`/`le`) — an unbounded one reaches an `ILIKE` or a provider
   call at whatever size the caller sends.
+
+- **An upload route reads its file through `src/utils/uploads.read_upload`**,
+  never `await file.read()`: it refuses on the declared size before reading,
+  reads one byte past the limit and no further, and refuses an empty file. The
+  vision model 500s on bytes that are not an image or PDF, so a scan route
+  either checks them first (the CDL and applicant scans through
+  `require_scannable`, the registration scan with its own allowlist) or maps
+  the model's failure to a 502 (the incident scan). Every request body is
+  capped at `APP_MAX_REQUEST_BODY_BYTES` (110 MiB) by
+  `middleware/body_size.py`; routes keep their own smaller limits (ENG-1041).
+- **A stored file's key carries a `uuid` segment**, so a second upload with the
+  same name cannot overwrite the object an earlier row points at, and its name
+  and type go through `sanitize_filename` / `storable_mime_type`, which fit the
+  `filename` (255) and `mime_type` (100) columns. **An `s3_key` taken from a
+  request is checked before it is stored and again before it is presigned** —
+  `is_carrier_s3_key` (`src/utils/s3_keys.py`) for carrier files,
+  `services/esign_storage_keys.py` for eSign templates and their attachments. A document file's
+  download also admits what the server itself files: `documents/generated/{id}/`,
+  `permits/{id}/` and `esign/agreements/{uuid}/…` (owned by the agreement's
+  `client_id`); a new server-side writer of `EntityDocumentFile` under another
+  prefix must be added to `may_download_document_key`.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`

@@ -60,6 +60,7 @@ from src.utils.filenames import (
     storage_headers,
 )
 from src.utils.person_name import user_display_name
+from src.utils.uploads import read_upload
 
 logger = structlog.get_logger(__name__)
 
@@ -1023,20 +1024,9 @@ async def upload_task_attachment(
 ) -> Any:
     """Upload a file attachment to a task (server-side, max 25MB)."""
     await _ensure_task_visible(db, task, current_user, client.id)
-    if file.size and file.size > 25 * 1024 * 1024:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="File too large (max 25MB)",
-        )
-
-    content = await file.read()
-
-    # Size check using actual content (file.size may be absent)
-    if len(content) > 25 * 1024 * 1024:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="File too large (max 25MB)",
-        )
+    content = await read_upload(
+        file, max_bytes=25 * 1024 * 1024, too_large_detail="File too large (max 25MB)"
+    )
 
     # Type the upload from its bytes rather than the client's header, the same
     # way dispute documents do.  Trusting the header let an .html attachment in

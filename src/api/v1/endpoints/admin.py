@@ -558,7 +558,7 @@ async def reset_password(
         target_id=user.id,
     )
     # The new password must work now, not once a lock from failed sign-ins ends.
-    await login_throttle.clear(login_throttle.password_key(user.email))
+    await login_throttle.clear_account(user.id, user.email)
     return None
 
 

@@ -109,6 +109,7 @@ from src.api.v1.person_date_params import (
     LICENSE_ISSUE_DATE_COLUMN,
     PersonDateRangeParams,
 )
+from src.api.v1.resource_tag_params import TagFilterParams, attach_tags
 from src.deps.rbac import require_carrier_permission
 from src.schemas.application_link import ApplicationLinkRead, ApplicationLinkUpdate
 from src.schemas.billing import BalanceAlert
@@ -222,6 +223,7 @@ from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
 from src.utils.person_name import user_display_name
 from src.utils.recruiter import resolve_recruiter_assignment
+from src.utils.uploads import read_upload, require_scannable
 
 # Pin-window guard (see api.py's _SCREENING_ACCOUNTS_IN_CORE): the StarPoint
 # package arrives with a later fleetmule-core release. Importing it
@@ -781,6 +783,7 @@ async def list_candidates(
     recruiter_user_id: int | None = None,
     driver_type: DriverType | None = None,
     driving_mode: DrivingMode | None = None,
+    tag_filter: TagFilterParams = Depends(),
 ) -> Any:
     """List candidates for a client with pagination and sorting.
 
@@ -801,6 +804,9 @@ async def list_candidates(
         driving_mode=driving_mode,
         **dates.service_kwargs(),
     )
+    tag_clause = tag_filter.clause("driver")
+    if tag_clause is not None:
+        stmt = stmt.where(tag_clause)
     stmt = apply_sorting(
         stmt,
         sort,
@@ -812,7 +818,9 @@ async def list_candidates(
     async def transform(items: list) -> list:
         rows = [d.model_dump() for d in items]
         await fill_archive_fields(db, rows)
-        return [CandidateListItem.model_validate(r) for r in rows]
+        out = [CandidateListItem.model_validate(r) for r in rows]
+        await attach_tags(db, client_id=client.id, target="driver", items=out)
+        return out
 
     return await paginate(db, stmt, transformer=transform)
 
@@ -1267,6 +1275,9 @@ async def get_candidate(
     )
     detail.referral = await attribution_read.build_referral_read(db, candidate)
     detail.ssn_on_file = await driver_service.ssn_on_file(db, candidate.id)
+    await attach_tags(
+        db, client_id=candidate.client_id, target="driver", items=[detail]
+    )
     return detail
 
 
@@ -7502,11 +7513,12 @@ async def scan_cdl(
         preprocess_image,
     )
 
-    front_bytes = await front.read()
-    if len(front_bytes) > MAX_CDL_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
-    if not front_bytes:
-        raise HTTPException(status_code=400, detail="Front image file is empty")
+    front_bytes = await read_upload(
+        front,
+        max_bytes=MAX_CDL_FILE_SIZE,
+        too_large_detail="File too large (max 10 MB)",
+    )
+    require_scannable(front_bytes, front.content_type)
 
     processed_front = preprocess_image(front_bytes)
 
@@ -7516,10 +7528,14 @@ async def scan_cdl(
     cdl_data = await extract_cdl_data(processed_front)
 
     if back:
-        back_bytes = await back.read()
-        if len(back_bytes) > MAX_CDL_FILE_SIZE:
-            raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+        back_bytes = await read_upload(
+            back,
+            max_bytes=MAX_CDL_FILE_SIZE,
+            too_large_detail="File too large (max 10 MB)",
+            allow_empty=True,
+        )
         if back_bytes:
+            require_scannable(back_bytes, back.content_type)
             processed_back = preprocess_image(back_bytes)
             back_validation = await detect_document_type(processed_back)
             quality_issues.extend(back_validation.quality_issues)

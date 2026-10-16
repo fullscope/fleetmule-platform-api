@@ -45,6 +45,9 @@ def fake_redis():
     # The mint budget's per-minute counter; 1 = first mint of the minute.
     redis.incr = AsyncMock(return_value=1)
     redis.expire = AsyncMock(return_value=True)
+    # The per-user record of minted identities the heartbeat checks against.
+    redis.smembers = AsyncMock(return_value=set())
+    redis.sadd = AsyncMock(return_value=1)
 
     async def _override():
         return redis
@@ -257,7 +260,7 @@ class TestMintVoiceTokensRateLimit:
         # minute sets the counter's expiry.
         key = fake_redis.incr.await_args.args[0]
         assert key.startswith(f"uc:voice:mints:{admin_user.id}:")
-        fake_redis.expire.assert_not_awaited()
+        assert key not in [c.args[0] for c in fake_redis.expire.await_args_list]
 
     async def test_first_mint_of_the_minute_sets_the_counter_expiry(
         self,
@@ -280,7 +283,9 @@ class TestMintVoiceTokensRateLimit:
 
         assert resp.status_code == 200
         key = fake_redis.incr.await_args.args[0]
-        fake_redis.expire.assert_awaited_once_with(key, 120)
+        assert [
+            c.args for c in fake_redis.expire.await_args_list if c.args[0] == key
+        ] == [(key, 120)]
 
     async def test_mint_past_the_limit_is_refused_before_any_db_work(
         self,
@@ -362,9 +367,11 @@ class TestMintVoiceTokensRateLimit:
         from src.api.v1.endpoints.uc_twilio_voice import VOICE_TOKEN_MINTS_PER_MINUTE
 
         fake_redis.incr.return_value = VOICE_TOKEN_MINTS_PER_MINUTE + 50
+        identity = f"operator-{admin_user.id}-1-deadbeef"
+        fake_redis.smembers.return_value = {identity}
         resp = await client.post(
             HEARTBEAT_URL,
-            json={"identities": [f"operator-{admin_user.id}-1-deadbeef"]},
+            json={"identities": [identity]},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -453,6 +460,7 @@ class TestVoicePresence:
         """The batched body (one request per tick for all the browser's
         Devices) lands as a single multi-member ZADD."""
         idents = [f"operator-{admin_user.id}-{i}-aabb" for i in (1, 2, 3)]
+        fake_redis.smembers.return_value = set(idents)
         resp = await client.post(
             HEARTBEAT_URL,
             json={"identities": idents},
