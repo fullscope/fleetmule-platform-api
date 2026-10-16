@@ -26,10 +26,12 @@ from src.deps.rbac import _resolve_billing_actor_owner
 from src.schemas.two_factor import (
     TwoFactorBackupCodesResponse,
     TwoFactorCodeRequest,
+    TwoFactorEnabled,
     TwoFactorSetupResponse,
     TwoFactorStatus,
+    TwoFactorStatusChanged,
 )
-from src.schemas.user import UserPublic, UserUpdate
+from src.schemas.user import UserPublic, UserPublicUpdated, UserUpdate
 from src.settings import get_settings
 
 router = APIRouter()  # Self-management (write) — UNTAGGED for agents
@@ -148,14 +150,22 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
     return await _build_user_response(current_user, db)
 
 
-@router.patch("/me", response_model=UserPublic)
+@router.patch("/me", response_model=UserPublicUpdated)
 async def update_user_me(
     *, db: AsyncSessionDep, user_in: UserUpdate, current_user: CurrentUser
 ) -> Any:
     """
     Update own user profile.
+
+    A new password or email ends every session the account has, this one
+    included, and the response carries this device's new ``access_token``.
     """
     update_data = user_in.model_dump(exclude_unset=True)
+    # A client re-sending the profile it loaded sends the same address back,
+    # so only a different one counts; sign-in matches it regardless of case.
+    email_changed = "email" in update_data and not _same_email(
+        update_data["email"], current_user.email
+    )
 
     if "password" in update_data:
         if not update_data.get("current_password"):
@@ -178,9 +188,6 @@ async def update_user_me(
                 detail=str(exc),
             ) from exc
         current_user.hashed_password = get_password_hash(update_data["password"])
-        # Every session ends with the old password, this one included: the
-        # client signs in again with the new one (ENG-1020).
-        await sessions.revoke_sessions(db, current_user)
 
     previous_telegram_chat_id = current_user.telegram_chat_id
 
@@ -206,9 +213,22 @@ async def update_user_me(
         current_user.telegram_disconnected_at = None
         current_user.telegram_disconnected_reason = None
 
+    # A new password or sign-in address is a credential change: every other
+    # session ends, and this device carries on with the token returned
+    # (CASA 2.2.2, ENG-1070).
+    access_token = None
+    if "password" in update_data or email_changed:
+        access_token = await sessions.end_sessions_keeping_this_one(db, current_user)
+
     await current_user.save(db)
 
-    return await _build_user_response(current_user, db)
+    response = await _build_user_response(current_user, db)
+    response["access_token"] = access_token
+    return response
+
+
+def _same_email(new: str | None, old: str | None) -> bool:
+    return (new or "").strip().lower() == (old or "").strip().lower()
 
 
 class TelegramLinkResponse(BaseModel):
@@ -298,14 +318,16 @@ async def setup_2fa(
     )
 
 
-@router.post("/me/2fa/enable", response_model=TwoFactorBackupCodesResponse)
+@router.post("/me/2fa/enable", response_model=TwoFactorEnabled)
 async def enable_2fa(
     *, db: AsyncSessionDep, body: TwoFactorCodeRequest, current_user: CurrentUser
-) -> TwoFactorBackupCodesResponse:
+) -> TwoFactorEnabled:
     """Verify a code against the pending secret and turn 2FA on.
 
     Backup codes are minted on the first activation and returned exactly once;
-    re-enabling later keeps the existing codes (empty list returned).
+    re-enabling later keeps the existing codes (empty list returned). Every
+    session the account has ends — none of them passed the second factor —
+    and the response carries this device's new ``access_token``.
     """
     if not current_user.totp_secret:
         raise HTTPException(
@@ -323,19 +345,21 @@ async def enable_2fa(
     if not current_user.totp_backup_codes:
         new_codes = two_factor.generate_backup_codes()
         current_user.totp_backup_codes = two_factor.hash_backup_codes(new_codes)
+    access_token = await sessions.end_sessions_keeping_this_one(db, current_user)
     await current_user.save(db)
 
-    return TwoFactorBackupCodesResponse(backup_codes=new_codes)
+    return TwoFactorEnabled(backup_codes=new_codes, access_token=access_token)
 
 
-@router.post("/me/2fa/disable", response_model=TwoFactorStatus)
+@router.post("/me/2fa/disable", response_model=TwoFactorStatusChanged)
 async def disable_2fa(
     *, db: AsyncSessionDep, body: TwoFactorCodeRequest, current_user: CurrentUser
-) -> TwoFactorStatus:
+) -> TwoFactorStatusChanged:
     """Turn 2FA off for login while keeping the secret so it can be re-enabled.
 
     Requires a valid current code (or backup code) so a hijacked session can't
-    silently weaken the account.
+    silently weaken the account. Every session the account has ends, and the
+    response carries this device's new ``access_token``.
     """
     if not current_user.totp_enabled:
         raise HTTPException(
@@ -358,13 +382,15 @@ async def disable_2fa(
         )
 
     current_user.totp_enabled = False
+    access_token = await sessions.end_sessions_keeping_this_one(db, current_user)
     await current_user.save(db)
-    return TwoFactorStatus(
+    return TwoFactorStatusChanged(
         enabled=False,
         configured=bool(current_user.totp_secret),
         backup_codes_remaining=two_factor.backup_codes_remaining(
             current_user.totp_backup_codes
         ),
+        access_token=access_token,
     )
 
 
@@ -390,13 +416,15 @@ async def regenerate_backup_codes(
     return TwoFactorBackupCodesResponse(backup_codes=codes)
 
 
-@router.delete("/me/2fa", response_model=TwoFactorStatus)
+@router.delete("/me/2fa", response_model=TwoFactorStatusChanged)
 async def remove_2fa(
     *, db: AsyncSessionDep, body: TwoFactorCodeRequest, current_user: CurrentUser
-) -> TwoFactorStatus:
+) -> TwoFactorStatusChanged:
     """Fully remove 2FA — clears the secret and backup codes.
 
-    Requires a valid current code (or backup code) to confirm ownership.
+    Requires a valid current code (or backup code) to confirm ownership. Every
+    session the account has ends, and the response carries this device's new
+    ``access_token``.
     """
     if not current_user.totp_secret:
         raise HTTPException(
@@ -419,5 +447,11 @@ async def remove_2fa(
     current_user.totp_secret = None
     current_user.totp_enabled = False
     current_user.totp_backup_codes = None
+    access_token = await sessions.end_sessions_keeping_this_one(db, current_user)
     await current_user.save(db)
-    return TwoFactorStatus(enabled=False, configured=False, backup_codes_remaining=0)
+    return TwoFactorStatusChanged(
+        enabled=False,
+        configured=False,
+        backup_codes_remaining=0,
+        access_token=access_token,
+    )

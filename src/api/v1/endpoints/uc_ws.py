@@ -10,6 +10,7 @@ from redis.asyncio import Redis
 from sqlmodel import select
 
 from src.core import sessions
+from src.core.security import ACCESS_TOKEN_DECODE_OPTIONS
 from src.events.types import AgentEventType, UcEventType
 from src.settings import get_settings
 
@@ -48,7 +49,12 @@ async def _resolve_ws_user(
         secret = secret.get_secret_value()
 
     try:
-        payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
+        payload = jwt.decode(
+            token,
+            secret,
+            algorithms=[settings.ALGORITHM],
+            options=ACCESS_TOKEN_DECODE_OPTIONS,
+        )
         user_id = int(payload["sub"])
     except Exception:
         logger.debug("ws_auth_failed", exc_info=True)

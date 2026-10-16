@@ -16,8 +16,14 @@ def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-async def _setup_and_enable(client: AsyncClient, token: str) -> tuple[str, list[str]]:
-    """Run setup + enable for the test user, returning (secret, backup_codes)."""
+async def _setup_and_enable(
+    client: AsyncClient, token: str
+) -> tuple[str, list[str], str]:
+    """Run setup + enable for the test user.
+
+    Returns (secret, backup_codes, token): enabling ends every session, so the
+    test carries on with the token the enable call returned.
+    """
     setup = await client.post("/api/v1/users/me/2fa/setup", headers=_auth(token))
     assert setup.status_code == 200
     secret = setup.json()["secret"]
@@ -27,7 +33,7 @@ async def _setup_and_enable(client: AsyncClient, token: str) -> tuple[str, list[
         "/api/v1/users/me/2fa/enable", json={"code": code}, headers=_auth(token)
     )
     assert enable.status_code == 200
-    return secret, enable.json()["backup_codes"]
+    return secret, enable.json()["backup_codes"], enable.json()["access_token"]
 
 
 class TestTwoFactorSetup:
@@ -55,10 +61,8 @@ class TestTwoFactorSetup:
     async def test_setup_conflicts_when_already_enabled(
         self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
     ):
-        await _setup_and_enable(client, test_token)
-        response = await client.post(
-            "/api/v1/users/me/2fa/setup", headers=_auth(test_token)
-        )
+        _, _, token = await _setup_and_enable(client, test_token)
+        response = await client.post("/api/v1/users/me/2fa/setup", headers=_auth(token))
         assert response.status_code == 409
 
 
@@ -67,10 +71,10 @@ class TestTwoFactorEnable:
     async def test_enable_with_valid_code_returns_backup_codes(
         self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
     ):
-        _, codes = await _setup_and_enable(client, test_token)
+        _, codes, token = await _setup_and_enable(client, test_token)
         assert len(codes) == two_factor.BACKUP_CODE_COUNT
 
-        status = await client.get("/api/v1/users/me/2fa", headers=_auth(test_token))
+        status = await client.get("/api/v1/users/me/2fa", headers=_auth(token))
         body = status.json()
         assert body["enabled"] is True
         assert body["backup_codes_remaining"] == two_factor.BACKUP_CODE_COUNT
@@ -104,11 +108,11 @@ class TestTwoFactorDisableAndRemove:
     async def test_disable_keeps_secret_but_stops_enforcing(
         self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
     ):
-        secret, _ = await _setup_and_enable(client, test_token)
+        secret, _, token = await _setup_and_enable(client, test_token)
         response = await client.post(
             "/api/v1/users/me/2fa/disable",
             json={"code": pyotp.TOTP(secret).now()},
-            headers=_auth(test_token),
+            headers=_auth(token),
         )
         assert response.status_code == 200
         # Disabled but still configured (re-enable without rescanning).
@@ -119,11 +123,11 @@ class TestTwoFactorDisableAndRemove:
     async def test_disable_requires_valid_code(
         self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
     ):
-        await _setup_and_enable(client, test_token)
+        _, _, token = await _setup_and_enable(client, test_token)
         response = await client.post(
             "/api/v1/users/me/2fa/disable",
             json={"code": "000000"},
-            headers=_auth(test_token),
+            headers=_auth(token),
         )
         assert response.status_code == 400
 
@@ -131,15 +135,17 @@ class TestTwoFactorDisableAndRemove:
     async def test_remove_clears_everything(
         self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
     ):
-        secret, _ = await _setup_and_enable(client, test_token)
+        secret, _, token = await _setup_and_enable(client, test_token)
         response = await client.request(
             "DELETE",
             "/api/v1/users/me/2fa",
             json={"code": pyotp.TOTP(secret).now()},
-            headers=_auth(test_token),
+            headers=_auth(token),
         )
         assert response.status_code == 200
-        assert response.json() == {
+        body = response.json()
+        assert body.pop("access_token")
+        assert body == {
             "enabled": False,
             "configured": False,
             "backup_codes_remaining": 0,
@@ -163,7 +169,7 @@ class TestTwoFactorLoginFlow:
     async def test_login_with_2fa_requires_second_step(
         self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
     ):
-        secret, _ = await _setup_and_enable(client, test_token)
+        secret, _, _ = await _setup_and_enable(client, test_token)
 
         first = await client.post(
             "/api/v1/auth/login",
@@ -185,7 +191,7 @@ class TestTwoFactorLoginFlow:
     async def test_login_verify_accepts_and_consumes_backup_code(
         self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
     ):
-        _, codes = await _setup_and_enable(client, test_token)
+        _, codes, token = await _setup_and_enable(client, test_token)
 
         first = await client.post(
             "/api/v1/auth/login",
@@ -201,7 +207,7 @@ class TestTwoFactorLoginFlow:
         assert "access_token" in verify.json()
 
         # One code consumed.
-        status = await client.get("/api/v1/users/me/2fa", headers=_auth(test_token))
+        status = await client.get("/api/v1/users/me/2fa", headers=_auth(token))
         assert status.json()["backup_codes_remaining"] == len(codes) - 1
 
     @pytest.mark.asyncio
@@ -223,11 +229,11 @@ class TestTwoFactorLoginFlow:
     async def test_disabled_2fa_skips_second_step(
         self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
     ):
-        secret, _ = await _setup_and_enable(client, test_token)
+        secret, _, token = await _setup_and_enable(client, test_token)
         await client.post(
             "/api/v1/users/me/2fa/disable",
             json={"code": pyotp.TOTP(secret).now()},
-            headers=_auth(test_token),
+            headers=_auth(token),
         )
 
         # Configured but disabled → login returns a token with no 2FA prompt.

@@ -26,6 +26,7 @@ from sqlalchemy import distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core import sessions
+from src.core.security import ACCESS_TOKEN_DECODE_OPTIONS
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
 from src.utils.secret_compare import secrets_equal
@@ -166,7 +167,12 @@ async def get_current_user(
             if hasattr(secret, "get_secret_value"):
                 secret = secret.get_secret_value()
 
-            payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
+            payload = jwt.decode(
+                token,
+                secret,
+                algorithms=[settings.ALGORITHM],
+                options=ACCESS_TOKEN_DECODE_OPTIONS,
+            )
 
             # Reject tokens that are not access tokens (e.g. MFA step-up tokens
             # with type="mfa").  Without this check an MFA token — which proves
@@ -409,10 +415,11 @@ async def get_current_user_id(token: TokenDep, settings: SettingsDep) -> int:
     Same JWT validation as ``get_current_user`` Path 1, but never opens a
     pooled DB connection. Trade-off: no ``is_active`` re-check and no
     ``token_version`` check — a deactivated user, or a session ended by logout
-    or a password change, is cut off by any other endpoint's 401 but keeps
-    passing here until the token expires. Only use this where that window is
-    acceptable: today the voice presence heartbeat and offline calls, and the
-    mint limiter that runs ahead of ``CurrentUser`` on the same route.
+    or a password, email or 2FA change, is cut off by any other endpoint's 401
+    but keeps passing here until the token expires (at most a day: the lifetime
+    check needs no DB, so it runs here too). Only use this where that window
+    is acceptable: today the voice presence heartbeat and offline calls, and
+    the mint limiter that runs ahead of ``CurrentUser`` on the same route.
     """
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -427,7 +434,12 @@ async def get_current_user_id(token: TokenDep, settings: SettingsDep) -> int:
         if hasattr(secret, "get_secret_value"):
             secret = secret.get_secret_value()
 
-        payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
+        payload = jwt.decode(
+            token,
+            secret,
+            algorithms=[settings.ALGORITHM],
+            options=ACCESS_TOKEN_DECODE_OPTIONS,
+        )
 
         # Same guard as get_current_user: reject non-access tokens (e.g.
         # MFA step-up tokens) so this path can't bypass the second factor.
@@ -435,7 +447,7 @@ async def get_current_user_id(token: TokenDep, settings: SettingsDep) -> int:
             raise credentials_exception
 
         sub = payload.get("sub")
-        if sub is None:
+        if sub is None or not sessions.lifetime_ok(payload):
             raise credentials_exception
         user_id = int(sub)
     except HTTPException:

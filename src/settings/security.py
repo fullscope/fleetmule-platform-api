@@ -11,6 +11,12 @@ _MIN_BOT_API_KEY_LENGTH = 32
 # developers can run the server locally without generating a full-length key.
 _STRICT_ENVS = {"prod", "staging"}
 
+#: The longest a sign-in may last where it is enforced (prod, staging): CASA
+#: 2.2.3 caps a token nothing can revoke at 24 hours. A token here can be
+#: revoked (core/sessions.py), but one copied off a device must still stop
+#: working by tomorrow without anybody acting on it.
+MAX_ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24
+
 
 class SecuritySettings(BaseSettings):
     SECRET_KEY: SecretStr = ""
@@ -19,9 +25,10 @@ class SecuritySettings(BaseSettings):
     # One day (ENG-1020). There is no refresh token, so this is how long a
     # sign-in lasts: long enough that nobody signs in more than daily, short
     # enough that a token copied off a device stops working by tomorrow.
-    # Logout and password changes end a session sooner (core/sessions.py).
-    # Override via APP_ACCESS_TOKEN_EXPIRE_MINUTES.
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24
+    # Logout, password, email and 2FA changes end a session sooner
+    # (core/sessions.py). Override via APP_ACCESS_TOKEN_EXPIRE_MINUTES; prod and
+    # staging refuse to boot above MAX_ACCESS_TOKEN_EXPIRE_MINUTES.
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=60 * 24, gt=0)
 
     CORS_ORIGINS: str = ""
 
@@ -265,6 +272,26 @@ class SecuritySettings(BaseSettings):
     #
     # Env var: APP_MCP_USAGE_TRACKING=enforce
     MCP_USAGE_TRACKING: Literal["off", "log_only", "enforce"] = "log_only"
+
+    @model_validator(mode="after")
+    def _validate_token_lifetime(self) -> "SecuritySettings":
+        """Refuse to boot in prod/staging with sign-ins longer than a day.
+
+        The deploy sets ``APP_ACCESS_TOKEN_EXPIRE_MINUTES`` or leaves it unset,
+        and an explicit value outranks the default — so a stale one in the
+        container config would quietly restore week-long sessions.
+        """
+        env = os.environ.get("APP_ENV", "dev").lower()
+        if (
+            env in _STRICT_ENVS
+            and self.ACCESS_TOKEN_EXPIRE_MINUTES > MAX_ACCESS_TOKEN_EXPIRE_MINUTES
+        ):
+            raise ValueError(
+                f"ACCESS_TOKEN_EXPIRE_MINUTES must be at most "
+                f"{MAX_ACCESS_TOKEN_EXPIRE_MINUTES} in {env}. "
+                f"Current value: {self.ACCESS_TOKEN_EXPIRE_MINUTES}."
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_secrets(self) -> "SecuritySettings":

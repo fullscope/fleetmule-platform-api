@@ -79,6 +79,14 @@ def generate_password(length: int = 16) -> str:
     return "".join(combined)
 
 
+#: ``jwt.decode`` options for an access token. PyJWT refuses a token whose
+#: ``iat`` is ahead of the checking task's clock, so a token minted on a task a
+#: second ahead of this one would 401 the moment it was issued. The ``iat`` is
+#: read for the token's lifetime instead (``exp - iat``), which compares two
+#: values one clock wrote.
+ACCESS_TOKEN_DECODE_OPTIONS = {"verify_iat": False}
+
+
 def create_access_token(
     subject: str | Any,
     *,
@@ -91,9 +99,9 @@ def create_access_token(
     the moment the account's version moves (``core/sessions.py``), so every
     caller passes ``sessions.token_version(user)`` for the user it signs in.
 
-    No ``iat``: nothing reads it, and PyJWT refuses a token whose ``iat`` is
-    ahead of the checking server's clock, so on a clock-skewed task a fresh
-    token could 401 with no benefit.
+    ``iat`` lets every check see how long the token was minted to live
+    (``sessions.lifetime_ok``), whatever path minted it. Decode with
+    :data:`ACCESS_TOKEN_DECODE_OPTIONS`.
     """
     s = get_settings()
     now = datetime.now(UTC)
@@ -106,6 +114,7 @@ def create_access_token(
         "sub": str(subject),
         "type": "access",
         "ver": token_version,
+        "iat": int(now.timestamp()),
     }
     secret = s.SECRET_KEY
     if hasattr(secret, "get_secret_value"):

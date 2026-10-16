@@ -1,8 +1,10 @@
-"""Ending sessions: logout and password events sign an account out (ENG-1020).
+"""Ending sessions: logout, password, email and 2FA changes sign an account out
+(ENG-1020, ENG-1070).
 
 An access token carried only ``sub``, ``exp`` and ``type``, so nothing could end
 one before it expired. Each token now carries its account's ``token_version``
-(``ver``) and is refused once the version has moved.
+(``ver``) and is refused once the version has moved, and its ``iat``, so one
+minted to live longer than a sign-in may is refused too.
 
 The rule and the token's shape are tested at any fleetmule-core; what ends a
 session needs ``users.token_version`` and carries
@@ -13,11 +15,14 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import jwt
+import pyotp
 import pytest
+from fastapi import HTTPException
 from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.deps import get_current_user_id
 from src.api.v1.endpoints.auth import limiter
 from src.core import security, sessions
 from src.core.security import create_access_token, get_password_hash
@@ -92,9 +97,25 @@ class TestTheRule:
     def test_an_account_on_a_core_without_versions_reads_as_zero(self):
         assert sessions.token_version(SimpleNamespace()) == 0
 
+    @pytest.mark.parametrize(
+        ("claims", "ok"),
+        [
+            ({"exp": 2_000_086_400}, True),
+            ({"iat": 2_000_000_000, "exp": 2_000_086_400}, True),
+            ({"iat": 2_000_000_000, "exp": 2_000_086_401}, False),
+            ({"iat": True, "exp": 2_000_086_400}, False),
+            ({"iat": "2000000000", "exp": 2_000_086_400}, False),
+        ],
+        ids=["legacy-no-iat", "a-day", "a-day-and-a-second", "bool", "string"],
+    )
+    def test_no_token_outlives_a_sign_in(self, claims, ok):
+        assert sessions.lifetime_ok(claims) is ok
+        assert sessions.token_is_current(claims, SimpleNamespace(token_version=0)) is ok
+
 
 class TestTheToken:
-    def test_it_carries_the_version_and_an_expiry_but_no_iat(self):
+    def test_it_carries_the_version_and_lives_a_day(self):
+        """CASA 2.2.3: what an assessor decodes shows ``exp - iat`` of a day."""
         settings = get_settings()
         token = create_access_token(subject=7, token_version=4)
 
@@ -106,8 +127,8 @@ class TestTheToken:
 
         assert claims["ver"] == 4
         assert claims["type"] == "access"
-        assert "iat" not in claims
-        assert claims["exp"] > datetime.now(UTC).timestamp()
+        assert claims["exp"] - claims["iat"] == 86400
+        assert claims["iat"] <= datetime.now(UTC).timestamp()
 
     def test_the_version_has_no_default(self):
         """A forgotten version would mint tokens refused once the account's moves."""
@@ -118,6 +139,80 @@ class TestTheToken:
         assert (
             SecuritySettings.model_fields["ACCESS_TOKEN_EXPIRE_MINUTES"].default == 1440
         )
+
+
+def _signed(claims: dict) -> str:
+    settings = get_settings()
+    return jwt.encode(
+        claims, settings.SECRET_KEY.get_secret_value(), algorithm=settings.ALGORITHM
+    )
+
+
+class TestTheLifetimeCheck:
+    async def test_a_token_minted_to_live_two_days_is_refused(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        user = await _user(db, "two-days@example.com")
+        now = int(datetime.now(UTC).timestamp())
+        claims = {"sub": str(user.id), "type": "access", "ver": 0, "iat": now}
+        a_day = {"Authorization": f"Bearer {_signed({**claims, 'exp': now + 86400})}"}
+        two_days = {
+            "Authorization": f"Bearer {_signed({**claims, 'exp': now + 2 * 86400})}"
+        }
+
+        assert await _signed_in(client, a_day)
+        assert not await _signed_in(client, two_days)
+
+    async def test_the_db_free_check_refuses_it_too(self):
+        now = int(datetime.now(UTC).timestamp())
+        claims = {"sub": "7", "type": "access", "iat": now}
+
+        assert (
+            await get_current_user_id(
+                _signed({**claims, "exp": now + 60}), get_settings()
+            )
+            == 7
+        )
+        with pytest.raises(HTTPException) as refused:
+            await get_current_user_id(
+                _signed({**claims, "exp": now + 2 * 86400}), get_settings()
+            )
+        assert refused.value.status_code == 401
+
+    async def test_an_iat_ahead_of_this_clock_is_accepted(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """Minted on a task whose clock runs ahead: PyJWT's own iat check would
+        401 a token the moment it was issued."""
+        user = await _user(db, "skewed-clock@example.com")
+        ahead = int(datetime.now(UTC).timestamp()) + 30
+        token = _signed(
+            {
+                "sub": str(user.id),
+                "type": "access",
+                "ver": 0,
+                "iat": ahead,
+                "exp": ahead + 3600,
+            }
+        )
+
+        assert await _signed_in(client, {"Authorization": f"Bearer {token}"})
+
+
+class TestTheStartupCheck:
+    @pytest.mark.parametrize("env", ["prod", "staging"])
+    def test_more_than_a_day_refuses_to_boot_where_enforced(self, monkeypatch, env):
+        monkeypatch.setenv("APP_ENV", env)
+        with pytest.raises(ValueError, match="ACCESS_TOKEN_EXPIRE_MINUTES"):
+            SecuritySettings._validate_token_lifetime(
+                SecuritySettings.model_construct(ACCESS_TOKEN_EXPIRE_MINUTES=1441)
+            )
+
+    @pytest.mark.parametrize(("env", "minutes"), [("prod", 1440), ("dev", 10080)])
+    def test_a_day_or_a_dev_box_boots(self, monkeypatch, env, minutes):
+        monkeypatch.setenv("APP_ENV", env)
+        settings = SecuritySettings.model_construct(ACCESS_TOKEN_EXPIRE_MINUTES=minutes)
+        assert SecuritySettings._validate_token_lifetime(settings) is settings
 
 
 class TestLogout:
@@ -199,6 +294,8 @@ class TestWhatEndsASession:
         assert response.status_code == 200, response.text
         assert not await _signed_in(client, other_device)
         assert not await _signed_in(client, this_tab)
+        fresh = {"Authorization": f"Bearer {response.json()['access_token']}"}
+        assert await _signed_in(client, fresh)
 
     async def test_a_refused_password_change_ends_nothing(
         self, client: AsyncClient, db: AsyncSession
@@ -221,10 +318,90 @@ class TestWhatEndsASession:
         user = await _user(db, "profile-edit@example.com")
         headers = _bearer(user)
 
-        await client.patch(
+        response = await client.patch(
             "/api/v1/users/me", json={"first_name": "Renamed"}, headers=headers
         )
 
+        assert response.json()["access_token"] is None
+        assert await _signed_in(client, headers)
+
+    async def test_changing_the_email_ends_every_session(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        user = await _user(db, "change-email@example.com")
+        this_tab, other_device = _bearer(user), _bearer(user)
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"email": "changed-email@example.com"},
+            headers=this_tab,
+        )
+
+        assert response.status_code == 200, response.text
+        assert not await _signed_in(client, other_device)
+        assert not await _signed_in(client, this_tab)
+        fresh = {"Authorization": f"Bearer {response.json()['access_token']}"}
+        assert await _signed_in(client, fresh)
+
+    async def test_the_form_resending_the_same_email_ends_nothing(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A client re-sending the profile it loaded sends the address back."""
+        user = await _user(db, "same-email@example.com")
+        headers = _bearer(user)
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"email": " Same-Email@example.com", "first_name": "Kept"},
+            headers=headers,
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["access_token"] is None
+        assert await _signed_in(client, headers)
+
+    async def test_each_2fa_change_ends_every_session(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        user = await _user(db, "two-factor-change@example.com")
+        this_tab = _bearer(user)
+        secret = (
+            await client.post("/api/v1/users/me/2fa/setup", headers=this_tab)
+        ).json()["secret"]
+        assert await _signed_in(client, this_tab), "setup alone ends nothing"
+
+        for method, path in (
+            ("POST", "/api/v1/users/me/2fa/enable"),
+            ("POST", "/api/v1/users/me/2fa/disable"),
+            ("POST", "/api/v1/users/me/2fa/enable"),
+            ("DELETE", "/api/v1/users/me/2fa"),
+        ):
+            other_device = _bearer(await db.get(User, user.id))
+            response = await client.request(
+                method,
+                path,
+                json={"code": pyotp.TOTP(secret).now()},
+                headers=this_tab,
+            )
+
+            assert response.status_code == 200, (path, response.text)
+            assert not await _signed_in(client, other_device), path
+            assert not await _signed_in(client, this_tab), path
+            this_tab = {"Authorization": f"Bearer {response.json()['access_token']}"}
+            assert await _signed_in(client, this_tab), path
+
+    async def test_a_refused_2fa_change_ends_nothing(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        user = await _user(db, "two-factor-refused@example.com")
+        headers = _bearer(user)
+        await client.post("/api/v1/users/me/2fa/setup", headers=headers)
+
+        response = await client.post(
+            "/api/v1/users/me/2fa/enable", json={"code": "000000"}, headers=headers
+        )
+
+        assert response.status_code == 400
         assert await _signed_in(client, headers)
 
     async def test_a_password_reset_ends_every_session(

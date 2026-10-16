@@ -92,6 +92,21 @@ class UserPublic(UserBase):
     free_use: FreeUseStatus = Field(default_factory=FreeUseStatus)
 
 
+class UserPublicUpdated(UserPublic):
+    """The profile after an update, with a new session when the update ended
+    every one the account had."""
+
+    access_token: str | None = Field(
+        default=None,
+        description=(
+            "Set when the password or email changed: the change ended every "
+            "session the account had, this one included, and this is this "
+            "device's new access token. Null when nothing ended; the current "
+            "token still works."
+        ),
+    )
+
+
 class UserUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 

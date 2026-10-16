@@ -1018,16 +1018,24 @@ the agent policy above; `tests/conftest.py` carries `requires_portal_login_core`
 **A session ends when its account's `token_version` moves** (ENG-1020).
 Every access token carries the version it was minted at (`ver`), and
 `core/sessions.py::token_is_current` refuses an older one in `get_current_user`
-and the inbox socket. `POST /auth/logout`, a password change, a reset and an
-admin's password reset call `sessions.revoke_sessions`, which ends every
-session the account has, on every device — logout is "sign out everywhere";
-there are no per-device sessions without refresh tokens. A new route that sets
-a password calls it too. `create_access_token` takes `token_version` with no
+and the inbox socket (at connect). `POST /auth/logout`, a reset and an admin's
+password reset call `sessions.revoke_sessions`, which ends every session the
+account has, on every device — logout is "sign out everywhere"; there are no
+per-device sessions without refresh tokens. A change the user makes while signed
+in — a new password or email, 2FA turned on, off or removed — calls
+`sessions.end_sessions_keeping_this_one` instead and returns the new token as
+`access_token`, so the device that made it stays in (ENG-1070). A new route
+that changes a credential does one or the other. `create_access_token` takes `token_version` with no
 default, from `sessions.token_version(user)`, because a token minted at the
 wrong version is refused the moment the account's moves.
 `get_current_user_id` cannot check it — it reads no row — so the voice
 heartbeat and offline calls keep passing a revoked token until it expires.
-Tokens last a day (`ACCESS_TOKEN_EXPIRE_MINUTES`). **None of the revocation is
+Tokens last a day (`ACCESS_TOKEN_EXPIRE_MINUTES`); prod and staging refuse to
+boot above `MAX_ACCESS_TOKEN_EXPIRE_MINUTES` (1440, CASA 2.2.3). Tokens carry
+`iat`, and `sessions.lifetime_ok` refuses one minted to live longer than that
+setting, on every check including `get_current_user_id`. Decode access tokens
+with `security.ACCESS_TOKEN_DECODE_OPTIONS`: PyJWT's own `iat` check would 401
+a token minted on a task whose clock runs ahead. **None of the revocation is
 live at a `fleetmule-core` pin without `users.token_version`**: every account
 reads as version 0 and `revoke_sessions` does nothing, so sign-in behaves as
 before; `SESSIONS_REVOCABLE` says which, and the tests carry
