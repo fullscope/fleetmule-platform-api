@@ -120,6 +120,7 @@ from src.schemas.candidate import (
     AccuSourceMvrOrderBody,
     AccuSourceMvrOrderResponse,
     AccuSourceMvrPrefillResponse,
+    AccuSourceTrackingResponse,
     AdvanceResult,
     AiReviewAcceptedResponse,
     CandidateDetailRead,
@@ -3691,9 +3692,23 @@ async def refresh_mvr_status(
     if provider == "accusource":
         from fleetmule_core.integrations.accusource.client import AccuSourceClient
 
+        from src.services.accusource_drug_tracking import (
+            mvr_orders_from_profile,
+            orders_verdict,
+        )
+
         normalized, report_url = AccuSourceClient.normalize_mvr_status(
             status_data if isinstance(status_data, dict) else {}
         )
+        # The profile's status says it finished, not how: a profile whose MVR
+        # order was cancelled completes too, and its report is empty. The
+        # order's own status decides.
+        mvr_orders = mvr_orders_from_profile(status_data)
+        verdict = orders_verdict(mvr_orders) if mvr_orders else None
+        if verdict == "cancelled":
+            normalized = "cancelled"
+        elif verdict == "completed" and normalized == "pending":
+            normalized = "report_ready"
         # report_ready = processing finished (PDF may be available); clear =
         # adjudicated pass. Both warrant PDF attach attempts.
         is_complete = normalized in ("clear", "report_ready")
@@ -6093,6 +6108,101 @@ async def get_medstop_test_tracking(
             for e in snap.timeline
         ],
     )
+
+
+def _has_accusource_drug_order(candidate) -> bool:
+    notes = candidate.drug_test_notes or {}
+    provider = str(notes.get("provider") or "").strip().lower()
+    return provider == "accusource" and bool(notes.get("profile_id"))
+
+
+_NO_ACCUSOURCE_DRUG_ORDER = "This candidate has no AccuSource drug test order."
+
+
+@router.get(
+    "/{candidate_id}/drug-test/accusource/tracking",
+    response_model=AccuSourceTrackingResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_accusource_drug_test_tracking",
+    openapi_extra=agent_brief(
+        brief="Where this candidate's AccuSource drug test stands: order status, collection, lab and MRO progress, and its history. Read-only.",
+        params={
+            "candidate_id": "Id of the candidate whose drug test to check; find it with list_candidates.",
+        },
+    ),
+)
+async def get_accusource_drug_test_tracking(
+    candidate: CandidateDep,
+) -> AccuSourceTrackingResponse:
+    """Where the candidate's AccuSource drug test stands, as last reported.
+
+    Built from what AccuSource has sent (order statuses, the drug vendor's
+    collection, lab and MRO events, the report) and the hourly poll. Calls
+    nothing; ``refresh_accusource_drug_test`` reads AccuSource now.
+    """
+    from src.services import accusource_drug_tracking as drug_tracking
+
+    if not _has_accusource_drug_order(candidate):
+        return AccuSourceTrackingResponse(
+            success=False, message=_NO_ACCUSOURCE_DRUG_ORDER
+        )
+    return AccuSourceTrackingResponse(**drug_tracking.build_snapshot(candidate))
+
+
+@router.post(
+    "/{candidate_id}/drug-test/accusource/refresh",
+    response_model=AccuSourceTrackingResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="refresh_accusource_drug_test",
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Reads the AccuSource drug order's status now and saves it; attaches the report if the result is in. Orders nothing, costs nothing.",
+        params={
+            "candidate_id": "Id of the candidate whose drug test to refresh; find it with list_candidates.",
+        },
+    ),
+)
+async def refresh_accusource_drug_test(
+    db: AsyncSessionDep,
+    candidate: CandidateDep,
+) -> AccuSourceTrackingResponse:
+    """Read the AccuSource drug order now, and finish the test if it is done.
+
+    The same step the webhooks and the hourly poll take, so a refresh can move
+    the test to results ready (report attached) or record it as cancelled.
+    When AccuSource cannot be read the answer is still 200, with
+    ``refreshed=false``, a message, and the state as last known.
+    """
+    from fleetmule_core.integrations.accusource import (
+        AccuSourceCredentialsError,
+        build_accusource_client,
+    )
+
+    from src.services import accusource_drug_tracking as drug_tracking
+
+    if not _has_accusource_drug_order(candidate):
+        return AccuSourceTrackingResponse(
+            success=False, message=_NO_ACCUSOURCE_DRUG_ORDER
+        )
+
+    pid = str(candidate.drug_test_notes["profile_id"])
+    try:
+        as_client = await build_accusource_client(db, candidate.client_id)
+    except AccuSourceCredentialsError as exc:
+        return AccuSourceTrackingResponse(
+            **{
+                **drug_tracking.build_snapshot(candidate),
+                "refreshed": False,
+                "message": str(exc),
+            }
+        )
+
+    live = await drug_tracking.fetch_drug_orders(as_client, pid)
+    await drug_tracking.reconcile(db, candidate, as_client, source="refresh", live=live)
+    snapshot = drug_tracking.build_snapshot(candidate)
+    snapshot["refreshed"] = live.error is None
+    snapshot["message"] = live.error or ""
+    return AccuSourceTrackingResponse(**snapshot)
 
 
 @router.post(

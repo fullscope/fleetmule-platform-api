@@ -298,6 +298,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.starpoint_mvr_poll.poll_starpoint_mvr_orders",
         "schedule": 600.0,
     },
+    # AccuSource drug tests finish by webhook; this catches the ones whose
+    # final webhook never landed. Each order is read at most hourly (the
+    # task's own spacing), so a pass every 30 minutes is cheap.
+    "poll-accusource-drug-orders": {
+        "task": "src.workers.tasks.accusource_drug_poll.poll_accusource_drug_orders",
+        "schedule": 1800.0,
+    },
 }
 
 # The Clearinghouse consent poll drives a Login.gov browser login every run.
@@ -445,6 +452,8 @@ app.conf.include = [
     # StarPoint MVR polling — pure httpx, no browser, so it stays on the
     # default queue (never permits/clearinghouse — see the module docstring).
     "src.workers.tasks.starpoint_mvr_poll",
+    # AccuSource drug-test backstop for missed webhooks — httpx + DB only.
+    "src.workers.tasks.accusource_drug_poll",
 ]
 
 # Task-name globs whose work runs the agent stack. Kept as a named tuple rather
