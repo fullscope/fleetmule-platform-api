@@ -33,6 +33,7 @@ from src.schemas.admin import (
     UserClientAssign,
     UserClientMembershipRead,
 )
+from src.services import login_throttle
 from src.utils.telegram_link import telegram_link_fields
 
 log = structlog.get_logger()
@@ -556,6 +557,8 @@ async def reset_password(
         target_type="user",
         target_id=user.id,
     )
+    # The new password must work now, not once a lock from failed sign-ins ends.
+    await login_throttle.clear_account(user.id, user.email)
     return None
 
 

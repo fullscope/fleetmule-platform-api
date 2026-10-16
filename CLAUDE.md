@@ -1055,6 +1055,23 @@ because the pinned core may predate the column;
 `test_service_account_credentials.py` covers both sides and skips until it
 exists.
 
+Sign-in attempts are counted per account in Redis (`services/login_throttle.py`,
+ENG-1021): passwords per typed address — registered or not, so the lock says
+nothing about which addresses exist — and 2FA codes per user. Each attempt is
+counted by one atomic `INCR` *before* it is checked, so a parallel burst cannot
+slip past the limit. After `LOGIN_FAILURE_LIMIT` attempts without a success
+inside `LOGIN_FAILURE_WINDOW_SECONDS`, `/auth/login` and `/auth/login/verify`
+answer 429 with `Retry-After` without checking anything. A success clears the
+count, and so does either password reset (self-service or admin), for both the
+password and the 2FA lock (`clear_account`): a locked-out person resets and must
+be able to sign in at once. Anyone can lock an address
+for a window by guessing at it; that is the price of a lock that ignores the
+caller's IP. The slowapi limit beside it is per IP and per process, and the IP
+is only as good as `X-Forwarded-For`, which a client controls while
+`PROXY_TRUSTED_HOSTS` is `"*"`; production should set it to the load balancer's
+subnets. Redis down lets sign-in through. The suite never reaches a real Redis:
+the autouse `login_throttle_store` fixture replaces it.
+
 People *counted* rather than authenticated need the same care: the members
 list, the usage page's team-members seat count, and the admin carrier and
 hierarchy views each join `users` and filter with `not_service_account()` from
@@ -1062,6 +1079,23 @@ hierarchy views each join `users` and filter with `not_service_account()` from
 spends a seat. A new query over `user_carrier_roles` that means "people" does
 the same. Nor is she invited like one: both invite routes refuse her address,
 and they and the member-role route refuse to give a person `molly_agent`.
+
+Sign-in must not say which addresses are registered by *timing* either
+(ENG-1029): every `/auth/login` branch with no hash to check — unknown address,
+service account, Google-only account — spends one through
+`security.spend_password_check`, and `/auth/forgot-password` sends its email as a
+background task after the 202. A new branch on either route keeps that.
+
+Google sign-in matches an account by email only when Google says
+`email_verified` is `true`, and once an account carries a `google_id` only that
+Google identity (`sub`) signs in to it (`db/crud/user.py::sync_user_with_db`,
+ENG-1022). Nothing in the app clears a stored `google_id`, so someone who
+replaces their Google account signs in with a password or a reset link.
+
+`/auth/login/verify` refuses with `detail: {"code", "message"}`, and fm-web's 2FA
+step branches on the code: `invalid_code` keeps the user on the step,
+`mfa_session_expired` sends them back to the password. Renaming either moves
+that user to the wrong step.
 
 ### A sent message's attributes are its sender's
 
@@ -1273,7 +1307,8 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 ### Logging
 - Use `structlog.get_logger()` throughout — JSON in prod, colored console in dev
 - User context auto-bound via `structlog.contextvars.bind_contextvars()` in auth dependencies
-- A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
+- The auth routes log what was *typed* as `email_hash=security.email_fingerprint(...)`, never the raw value — it is sometimes a password pasted into the wrong box — and a failed send logs `error_type`, not the provider's text, which quotes the recipient.
+- A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. Logfire does not catch what this misses: `telemetry.logfire_defaults` exempts `path` from its scrubber in the API process (ENG-1034), so sign-in routes are readable there, and a bare path reaches it exactly as redacted here. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
 - That list has a second reader. `tests/unit/test_public_routes_are_keyed.py` treats a path `redact_path` redacts as a path carrying a credential, and so as proof that the public route holding it is reachable only by someone who has one. Every `/api/v1/public/` route must be either that or named in `_KEYED_ON_NOTHING` because it reads no stored record — `apply/config` and `process-media` are the two. Deleting a `_SECRET_PATH_SEGMENTS` entry therefore reds two tests, and the second one is the one that matters: `GET /public/telegram/session/{telegram_chat_id}` was keyed on a Telegram chat id and returned the driver's `application_token` to anyone who could name one (ENG-840).
 - uvicorn's access line and slowapi's rate-limit warning log the path through loggers of their own. `RedactLoggedPaths`, installed by `setup_global_logging`, redacts them the same way and withholds the query string; a library found logging a request path joins `_PATH_LOGGING_LIBRARIES`.
 

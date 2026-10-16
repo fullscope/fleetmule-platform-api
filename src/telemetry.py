@@ -106,6 +106,15 @@ def logfire_defaults(s: Any) -> dict[str, Any]:
         "logfire_service_name": process_service_name(),
         "logfire_environment": s.ENV,
         "logfire_include_content": s.LOGFIRE_INCLUDE_CONTENT,
+        # The API access log's ``path`` is already credential-redacted
+        # (``logging_middleware._SECRET_PATH_SEGMENTS``) and carries no query
+        # string; without this Logfire's scrubber rewrites every /auth/* and
+        # /credentials path to "[Scrubbed due to 'auth']" (ENG-1034). Workers
+        # have no such redaction, so they keep the scrubber. Ignored by a
+        # fleetmule-agents release that predates the field.
+        "logfire_unscrubbed_attributes": (
+            ("path",) if process_service_name() == API_SERVICE else ()
+        ),
     }
 
 
