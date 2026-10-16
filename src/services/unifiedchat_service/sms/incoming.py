@@ -73,7 +73,7 @@ class SmsIncomingMessageService:
         contact, contact_inbox = await self._set_contact(from_phone, None)
         contact_inbox_id = contact_inbox.id
 
-        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact, "phone")
 
         if message_sid:
             existing = await find_ingested_message(

@@ -196,6 +196,18 @@ class TestResolveCallAudience:
 class TestCountSwitchCandidates:
     """End-to-end count helper used by the modal's button-visibility check."""
 
+    @pytest.fixture(autouse=True)
+    def _everyone_is_a_member(self, monkeypatch):
+        # The mock session cannot answer the membership query; it has its own
+        # tests against a real database.
+        async def keep_all(_db, identities):
+            return identities
+
+        monkeypatch.setattr(
+            "src.services.unifiedchat_service.calls.fanout.drop_non_member_identities",
+            keep_all,
+        )
+
     @pytest.mark.asyncio
     async def test_excludes_requesting_user_from_count(self, monkeypatch):
         inbox = _inbox(inbox_id=10, inbox_type=UcInboxType.custom, carrier_id=1)

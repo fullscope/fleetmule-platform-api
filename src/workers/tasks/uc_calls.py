@@ -230,6 +230,8 @@ async def _announce_message_updated(session_factory, message) -> None:
             UcEventType.MESSAGE_UPDATED,
             {
                 "carrier_id": message.carrier_id,
+                "inbox_id": message.inbox_id,
+                "channel_type": message.channel_type,
                 "conversation_id": message.conversation_id,
                 "message_id": message.id,
                 "status": message.status,
@@ -554,15 +556,15 @@ async def _find_inbox_for_number(db, to_number: str | None):
     from fleetmule_core.models.uc_inbox import UcInbox
     from sqlmodel import select
 
+    from src.services.unifiedchat_service.inbox_identifiers import first_inbox_where
+
     if to_number:
         formatted = BaseSmsService.format_phone_number(to_number)
-        result = await db.exec(select(UcInbox).where(UcInbox.phone_number == formatted))
-        inbox = result.first()
+        inbox = await first_inbox_where(db, UcInbox.phone_number == formatted)
         if inbox:
             return inbox
 
-        result = await db.exec(select(UcInbox).where(UcInbox.phone_number == to_number))
-        inbox = result.first()
+        inbox = await first_inbox_where(db, UcInbox.phone_number == to_number)
         if inbox:
             return inbox
 

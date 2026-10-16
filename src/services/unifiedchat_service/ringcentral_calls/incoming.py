@@ -207,7 +207,7 @@ class RingCentralCallIncomingService:
 
         contact, contact_inbox = await self._set_contact(from_phone, None)
         contact_inbox_id = contact_inbox.id
-        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact, "phone")
 
         builder = ConversationBuilder(
             db=self.db,
@@ -363,7 +363,11 @@ class RingCentralCallIncomingService:
         if created:
             await self.dispatcher.dispatch(
                 UcEventType.CONVERSATION_CREATED,
-                {**base_event, "event": UcEventType.CONVERSATION_CREATED.value},
+                {
+                    **base_event,
+                    "channel_type": ChannelType.phone_call,
+                    "event": UcEventType.CONVERSATION_CREATED.value,
+                },
             )
         if announce_ringing:
             await self.dispatcher.dispatch(

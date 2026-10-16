@@ -18225,6 +18225,22 @@
             "description": "Only one pipeline stage: lead, screening, background_check, offer or onboarding. Ignored with archived_only.",
             "title": "Stage",
             "x-param-in": "query"
+          },
+          "tag": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only records carrying this tag (the carrier's own labels). Repeat for more; all must match. 'key' matches any value, 'key=value' exactly that value, 'key=' the key with no value. Keys are case-sensitive.",
+            "title": "Tag",
+            "x-param-in": "query"
           }
         },
         "required": [
@@ -20071,6 +20087,22 @@
             ],
             "description": "Exact status to list: lead, screening, background_check, offer, onboarding, active, inactive, terminated or archived. Omit for active, inactive and terminated.",
             "title": "Status",
+            "x-param-in": "query"
+          },
+          "tag": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only records carrying this tag (the carrier's own labels). Repeat for more; all must match. 'key' matches any value, 'key=value' exactly that value, 'key=' the key with no value. Keys are case-sensitive.",
+            "title": "Tag",
             "x-param-in": "query"
           }
         },
@@ -24505,6 +24537,22 @@
             "title": "Status",
             "x-param-in": "query"
           },
+          "tag": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only records carrying this tag (the carrier's own labels). Repeat for more; all must match. 'key' matches any value, 'key=value' exactly that value, 'key=' the key with no value. Keys are case-sensitive.",
+            "title": "Tag",
+            "x-param-in": "query"
+          },
           "type": {
             "anyOf": [
               {
@@ -27104,8 +27152,8 @@
           },
           "limit": {
             "default": 50,
-            "description": "Rows per page, 1-50 (default 50). Page on with offset or next_offset.",
-            "maximum": 50.0,
+            "description": "Rows per page, 1-200 (default 50). `total` is the true count whatever the page. For more rows, page on with next_offset, or use export.",
+            "maximum": 200.0,
             "minimum": 1.0,
             "title": "Limit",
             "type": "integer"
@@ -27485,7 +27533,7 @@
                 "type": "null"
               }
             ],
-            "description": "Company ids to include. Omit for every company the user belongs to (at most 50).",
+            "description": "Company ids to include. Omit for every company the user belongs to (up to 50 per call; `skipped` counts the rest).",
             "title": "Companies"
           },
           "env": {
@@ -27621,7 +27669,7 @@
               },
               "limit": {
                 "default": 50,
-                "maximum": 50.0,
+                "maximum": 200.0,
                 "minimum": 1.0,
                 "title": "Limit",
                 "type": "integer"
@@ -32201,7 +32249,7 @@
                 "type": "null"
               }
             ],
-            "description": "Sender email recorded on the message; defaults to the signed-in user's email.",
+            "description": "Leave it out: the message records the signed-in user's email, and any other address is refused.",
             "title": "Sender Email"
           },
           "sender_name": {
@@ -32213,7 +32261,7 @@
                 "type": "null"
               }
             ],
-            "description": "Name for the signature and the record; defaults to the signed-in user's name.",
+            "description": "Leave it out: the signature and the record use the signed-in user's name, and any other name is refused.",
             "title": "Sender Name"
           },
           "sender_role": {

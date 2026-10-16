@@ -391,7 +391,8 @@ def _recipients(payload: dict) -> list[str]:
 async def _find_recipient_inboxes(db, payload: dict, provider: str) -> list:
     """The inboxes this message was delivered to, in the order they were named.
 
-    Inboxes are matched by address only, case-insensitively: mail clients keep
+    Inboxes are matched by address only, ignoring case and surrounding spaces
+    as ``inbox_identifiers.inbox_email_matches`` does: mail clients keep
     whatever case the sender typed. ``agentmail_mailbox_id`` is never matched
     on — older deliveries stamped it on whichever inbox was first in ``To``,
     so a stored value can name another inbox's mailbox. It is stamped here
@@ -408,12 +409,12 @@ async def _find_recipient_inboxes(db, payload: dict, provider: str) -> list:
 
     result = await db.exec(
         select(UcInbox)
-        .where(func.lower(UcInbox.email).in_(addresses))
+        .where(func.lower(func.trim(UcInbox.email)).in_(addresses))
         .order_by(UcInbox.id)
     )
     by_address: dict[str, list[UcInbox]] = {}
     for inbox in result.all():
-        by_address.setdefault((inbox.email or "").lower(), []).append(inbox)
+        by_address.setdefault((inbox.email or "").strip().lower(), []).append(inbox)
     inboxes: list[UcInbox] = []
     for address in addresses:
         matches = by_address.get(address) or []

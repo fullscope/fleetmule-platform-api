@@ -138,7 +138,9 @@ class TelegramIncomingMessageService:
                 sender, contact_telegram_id, contact_source_id
             )
 
-        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+        record_inbox = await resolve_record_inbox(
+            self.db, self.inbox, contact, "telegram"
+        )
 
         message_id = str(message_data.get("message_id", ""))
         if message_id:

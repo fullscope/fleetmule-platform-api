@@ -134,6 +134,7 @@ from src.utils.filenames import (
     sanitize_s3_segment,
 )
 from src.utils.search_terms import match_all_terms
+from src.utils.uploads import read_upload
 
 # Content types an e-sign attachment may actually be, checked against the
 # bytes rather than the client-supplied header.
@@ -534,14 +535,7 @@ async def upload_global_template_pdf(
         )
 
     s3_service = get_s3_service()
-    file_bytes = await file.read()
-
-    MAX_TEMPLATE_FILE_SIZE = 50 * 1024 * 1024  # 50MB
-    if len(file_bytes) > MAX_TEMPLATE_FILE_SIZE:
-        raise HTTPException(
-            status_code=413,
-            detail=f"File size exceeds maximum allowed size of {MAX_TEMPLATE_FILE_SIZE // (1024 * 1024)}MB",
-        )
+    file_bytes = await read_upload(file, max_bytes=50 * 1024 * 1024)
 
     safe_name = sanitize_filename(file.filename or "template.pdf")
     s3_key = f"esign/templates/global/{uuid4()}/{safe_name}"
@@ -1256,13 +1250,13 @@ async def upload_esign_attachment(
 
         from fleetmule_core.integrations.s3 import get_s3_service
 
-        max_size = 10 * 1024 * 1024  # 10MB
-        content = await file.read()
-        if len(content) > max_size:
-            raise HTTPException(
-                status_code=413,
-                detail="File too large. Maximum size is 10MB.",
-            )
+        # An empty file is refused by the magic-byte check below.
+        content = await read_upload(
+            file,
+            max_bytes=10 * 1024 * 1024,
+            too_large_detail="File too large. Maximum size is 10MB.",
+            allow_empty=True,
+        )
 
         # Validate file magic bytes — Content-Type header is client-controlled and
         # cannot be trusted for security enforcement.
@@ -1687,11 +1681,6 @@ async def download_template(
     if template is None or template.client_id != client.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
-        )
-
-    if not template.s3_key:
-        raise HTTPException(
-            status_code=404, detail="Template has no downloadable PDF file"
         )
 
     # A row saved before the key check may hold another company's key. Answer

@@ -33,6 +33,7 @@ from src.services.unifiedchat_service.providers.ringcentral_provider import (
     RingCentralNotConfiguredError,
 )
 from src.services.unifiedchat_service.usage_tracking import track_sms_outgoing
+from src.utils.filenames import resolve_content_type, storable_mime_type
 
 logger = structlog.get_logger(__name__)
 
@@ -166,7 +167,13 @@ class RingCentralSendSmsService:
         attachments: list[dict] = []
         rc_files: list[tuple[str, bytes, str]] = []
         for f, content in zip(files, contents, strict=True):
-            mime = f.content_type or "application/octet-stream"
+            # Typed from the bytes: stored with the object and served by the
+            # attachment proxy under this type.
+            mime = storable_mime_type(
+                resolve_content_type(
+                    content, f.content_type or "application/octet-stream", f.filename
+                )
+            )
             meta = await asyncio.to_thread(
                 store_mms_bytes,
                 carrier_id=self.conversation.carrier_id,

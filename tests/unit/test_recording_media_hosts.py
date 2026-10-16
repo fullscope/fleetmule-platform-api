@@ -67,6 +67,8 @@ class TestRecordingProxyRefusesForeignUrls:
                 f"{_MODULE}.authenticate_request",
                 new=AsyncMock(return_value=_mock_admin_user()),
             ),
+            # Access is granted: what is pinned here is the host check after it.
+            patch(f"{_MODULE}.message_viewable_by", new=AsyncMock(return_value=True)),
             patch(f"{_MODULE}.resolve_recording_auth", new=auth),
             patch(f"{_MODULE}.httpx.AsyncClient", client_cls),
         ):

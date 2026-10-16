@@ -1,21 +1,26 @@
 import httpx
+import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response
 from fleetmule_core.db.session import get_db
 from fleetmule_core.models.uc_message import UcMessage
-from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.utils.html_documents import safe_browser_response_headers
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import authenticate_request, get_uc_db
+from src.services.unifiedchat_service.channel_permissions import message_viewable_by
 from src.services.unifiedchat_service.message_attributes import reread_for_update
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
 
 _TELEGRAM_API_BASE = "https://api.telegram.org"
+
+# Every response here is authorised for the caller (carrier and channel), so
+# only the caller's browser may keep it — never a shared cache.
+_CACHE_CONTROL = "private, max-age=86400"
 
 router = APIRouter()
 
@@ -89,19 +94,63 @@ async def _resolve_file_path(
         ) from None
 
 
+#: Messages sharing one Telegram file id that are checked for one the caller
+#: may open — the same file forwarded into several chats.
+_FILE_HOLDERS_CHECKED = 50
+
+
+def _holds_telegram_file(msg: UcMessage, file_id: str) -> bool:
+    """A single file keeps its id at the top level; an album or a multi-file
+    send keeps one per ``attachments`` item."""
+    attrs = msg.content_attributes or {}
+    if attrs.get("telegram_file_id") == file_id:
+        return True
+    items = attrs.get("attachments")
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and item.get("telegram_file_id") == file_id
+        for item in items
+    )
+
+
 @router.get("/telegram/{file_id:path}")
 async def proxy_telegram_file(
     file_id: str,
     request: Request,
     db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
 ):
     """Proxy a Telegram file by its file_id.
 
-    Uses the cached ``telegram_file_path`` stored in the message
-    content_attributes when available, otherwise calls ``getFile``
+    Served only for a file carried by a message the caller may open (see
+    ``message_viewable_by``). Uses the cached ``telegram_file_path`` stored in
+    the message content_attributes when available, otherwise calls ``getFile``
     to resolve it and persists the result for future requests.
     """
-    await authenticate_request(request)
+    current_user = await authenticate_request(request)
+    # The text match on ``attachments`` only narrows the candidates;
+    # ``_holds_telegram_file`` decides.
+    holders = await db.exec(
+        select(UcMessage)
+        .where(
+            sa.or_(
+                UcMessage.content_attributes["telegram_file_id"].as_string() == file_id,
+                sa.cast(UcMessage.content_attributes["attachments"], sa.Text).contains(
+                    file_id, autoescape=True
+                ),
+            )
+        )
+        .order_by(UcMessage.id.desc())
+        .limit(_FILE_HOLDERS_CHECKED)
+    )
+    for holder in holders.all():
+        if _holds_telegram_file(holder, file_id) and await message_viewable_by(
+            main_db, current_user, holder
+        ):
+            break
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+        )
 
     bot_token = get_settings().unifiedchat.telegram.bot_token.get_secret_value()
     if not bot_token:
@@ -180,7 +229,7 @@ async def proxy_telegram_file(
             content=file_resp.content,
             media_type=media_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": _CACHE_CONTROL,
                 "Content-Disposition": disposition,
                 # Never let the browser second-guess the declared type — that
                 # is how a "harmless" attachment becomes an HTML page.
@@ -223,31 +272,12 @@ async def proxy_email_attachment(
             detail="Attachment not found",
         )
 
-    # Tenant isolation: verify the requesting user has access to the
-    # message's carrier.  Carrier-scoped messages require explicit
-    # ``user_carrier_roles`` membership.  ``carrier_id IS NULL`` messages
-    # (platform primary inbox) are additionally accessible to
-    # ``super_admin``/``admin``, mirroring ``get_uc_carrier_scope``.
-    from fleetmule_core.models.user import SystemRoleEnum
-
-    if msg.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Attachment not found",
-            )
-    else:
-        membership_result = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == msg.carrier_id,
-            )
+    # Carrier membership and per-role channel access, judged on the message's
+    # conversation as the message list judges it.
+    if not await message_viewable_by(main_db, current_user, msg):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
         )
-        if membership_result.first() is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Attachment not found",
-            )
 
     attrs = msg.content_attributes or {}
 
@@ -281,7 +311,7 @@ async def proxy_email_attachment(
             content=content,
             media_type=media_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": _CACHE_CONTROL,
                 "Content-Disposition": disposition,
                 # Never let the browser second-guess the declared type — that
                 # is how a "harmless" attachment becomes an HTML page.
@@ -431,7 +461,7 @@ async def proxy_email_attachment(
             content=file_resp.content,
             media_type=media_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": _CACHE_CONTROL,
                 "Content-Disposition": disposition,
                 # Never let the browser second-guess the declared type — that
                 # is how a "harmless" attachment becomes an HTML page.
@@ -448,14 +478,11 @@ async def _authorize_attachment_message(
 ) -> UcMessage:
     """Find the message owning ``attachment_id`` and enforce tenant isolation.
 
-    Mirrors the access rules in ``proxy_email_attachment``: carrier-scoped
-    messages require explicit ``user_carrier_roles`` membership; ``carrier_id
-    IS NULL`` (platform primary inbox) messages are additionally visible to
-    ``super_admin``/``admin``. Raises 404 on miss or denial (never leaks
+    The access rule is ``message_viewable_by``'s, as in
+    ``proxy_email_attachment``. Raises 404 on miss or denial (never leaks
     existence).
     """
     import sqlalchemy as sa
-    from fleetmule_core.models.user import SystemRoleEnum
 
     result = await db.exec(
         select(UcMessage).where(
@@ -470,22 +497,12 @@ async def _authorize_attachment_message(
             status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
         )
 
-    if msg.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
-            )
-    else:
-        membership_result = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == msg.carrier_id,
-            )
+    # Carrier membership and per-role channel access, judged on the message's
+    # conversation as the message list judges it.
+    if not await message_viewable_by(main_db, current_user, msg):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
         )
-        if membership_result.first() is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
-            )
     return msg
 
 
@@ -535,7 +552,7 @@ async def proxy_sms_attachment(
         content=content,
         media_type=media_type,
         headers={
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": _CACHE_CONTROL,
             "Content-Disposition": disposition,
             "X-Content-Type-Options": "nosniff",
         },

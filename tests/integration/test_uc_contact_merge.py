@@ -10,7 +10,7 @@ there. Each test here gets its own in-memory database with both.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
@@ -105,9 +105,15 @@ async def client(db: AsyncSession):
     app.dependency_overrides[get_uc_dispatcher] = _dispatcher
     app.dependency_overrides[get_uc_carrier_scope] = _scope
     transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        ac.headers["Authorization"] = f"Bearer {token}"
-        yield ac
+    # Who may merge (``contacts.delete``, one carrier) is pinned in
+    # test_uc_inbox_permissions.py; these tests are about what a merge moves.
+    with patch(
+        "src.api.v1.endpoints.uc_contacts._can_delete_contact",
+        AsyncMock(return_value=True),
+    ):
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            ac.headers["Authorization"] = f"Bearer {token}"
+            yield ac
     app.dependency_overrides.clear()
 
 

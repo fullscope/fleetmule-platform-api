@@ -141,6 +141,8 @@ class CallStatusService:
         # Also push a MESSAGE_UPDATED so the chat bubble status refreshes.
         message_updated_event: dict = {
             "carrier_id": message.carrier_id,
+            "inbox_id": message.inbox_id,
+            "channel_type": message.channel_type,
             "conversation_id": message.conversation_id,
             "message_id": message.id,
             "status": message.status,

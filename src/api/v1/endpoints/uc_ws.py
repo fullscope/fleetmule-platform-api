@@ -10,6 +10,7 @@ from redis.asyncio import Redis
 from sqlmodel import select
 
 from src.events.types import AgentEventType, UcEventType
+from src.services.unifiedchat_service.ws_channel_visibility import ChannelVisibility
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -143,6 +144,9 @@ async def inbox_ws(websocket: WebSocket):
         include_null=include_null,
     )
 
+    # Per-role channel access, within the carrier scope above.
+    visibility = ChannelVisibility(websocket.app.state.unifiedchat_db_session, user)
+
     # --- Subscribe to Redis pub/sub ---
     redis: Redis = websocket.app.state.unifiedchat_redis
     pubsub = redis.pubsub()
@@ -177,6 +181,8 @@ async def inbox_ws(websocket: WebSocket):
                     channel=channel,
                     user_id=user.id,
                 ):
+                    continue
+                if not await visibility.allows(channel, data):
                     continue
 
                 event = {"event": channel, "data": data}

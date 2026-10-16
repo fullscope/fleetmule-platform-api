@@ -328,8 +328,10 @@ async def _dispatch_message_events(dispatcher, conversation, inbox, message) -> 
         UcEventType.MESSAGE_CREATED,
         {
             "carrier_id": conversation.carrier_id,
+            "inbox_id": conversation.inbox_id,
             "conversation_id": conversation.id,
             "message_id": message.id,
+            "channel_type": message.channel_type,
             "event": UcEventType.MESSAGE_CREATED.value,
         },
     )

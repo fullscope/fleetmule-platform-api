@@ -61,6 +61,19 @@ class SecuritySettings(BaseSettings):
     AUTH_RATE_LIMIT_LOGIN: str = "5/minute"
     AUTH_RATE_LIMIT_OAUTH: str = "10/minute"
 
+    # ── Per-account sign-in lock (ENG-1021) ──────────────────────────────────
+    # The IP limit above is only as good as X-Forwarded-For, which a client
+    # controls while PROXY_TRUSTED_HOSTS is "*", and is counted per process.
+    # This one counts sign-in attempts per typed address, and 2FA attempts per
+    # user, in Redis; a success clears the count. After LOGIN_FAILURE_LIMIT
+    # attempts without a success inside LOGIN_FAILURE_WINDOW_SECONDS (from the
+    # first), the next answers 429 until the window ends or the password is
+    # reset. See services/login_throttle.py.
+    #   APP_LOGIN_FAILURE_LIMIT=10
+    #   APP_LOGIN_FAILURE_WINDOW_SECONDS=900
+    LOGIN_FAILURE_LIMIT: int = Field(default=10, ge=1)
+    LOGIN_FAILURE_WINDOW_SECONDS: int = Field(default=900, ge=60)
+
     # ── Screening-account live test-login (StarPoint, ticket 4) ─────────────
     # POST .../screening-accounts/{provider}/test-login is the only route that
     # exercises a live third-party portal login on a user's click. A real
