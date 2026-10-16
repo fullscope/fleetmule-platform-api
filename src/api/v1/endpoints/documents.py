@@ -101,11 +101,7 @@ from src.utils.filenames import (
     storable_mime_type,
     storage_headers,
 )
-from src.utils.s3_keys import (
-    is_carrier_s3_key,
-    may_download_document_key,
-    names_other_carrier,
-)
+from src.utils.s3_keys import is_carrier_s3_key, may_download_document_key
 from src.utils.telegram_link import (
     telegram_delivery_target,
     telegram_link_is_dead,
@@ -254,15 +250,17 @@ def _dispatch_cdl_extraction(document_id: int, client_id: int) -> None:
         )
 
 
-def _files_of_carrier(
-    files: Iterable[EntityDocumentFile], client_id: int
+async def _files_of_carrier(
+    db: AsyncSession, files: Iterable[EntityDocumentFile], client_id: int
 ) -> list[EntityDocumentFile]:
-    """``files`` without any whose key names another carrier.
+    """``files`` the download route would serve to this carrier.
 
     File keys were taken from request bodies before ``create_document_file``
     checked them, and sending to Telegram downloads each one.
     """
-    return [f for f in files if not names_other_carrier(f.s3_key, client_id)]
+    return [
+        f for f in files if await may_download_document_key(db, f.s3_key, client_id)
+    ]
 
 
 async def _require_entity_of_carrier(
@@ -2065,7 +2063,7 @@ async def send_documents_to_telegram(
         )
     )
     result = await db.exec(stmt)
-    doc_files = _files_of_carrier(result.all(), client.id)
+    doc_files = await _files_of_carrier(db, result.all(), client.id)
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
@@ -2144,7 +2142,7 @@ async def send_driver_documents_to_telegram(
         )
     )
     result = await db.exec(stmt)
-    doc_files = _files_of_carrier(result.all(), client.id)
+    doc_files = await _files_of_carrier(db, result.all(), client.id)
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
@@ -2223,7 +2221,7 @@ async def send_vehicle_documents_to_telegram(
         )
     )
     result = await db.exec(stmt)
-    doc_files = _files_of_carrier(result.all(), client.id)
+    doc_files = await _files_of_carrier(db, result.all(), client.id)
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)

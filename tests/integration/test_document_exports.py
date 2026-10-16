@@ -118,7 +118,8 @@ async def _agreement(
     artifact = EsignArtifact(
         agreement_id=agreement.id,
         type="final_pdf",
-        s3_key=s3_key or f"esign/{carrier.id}/{agreement.id}/final.pdf",
+        # The layout public signing files every artifact under.
+        s3_key=s3_key or f"esign/agreements/{agreement.uuid}/document.pdf",
         filename="lease-signed.pdf",
         size_bytes=3,
     )
@@ -306,7 +307,13 @@ class TestCollectItems:
                 f"Signed agreements/Jo Doe (#{d})/Lease agreement/lease-signed.pdf",
             ]
         )
-        assert all(f"/{carrier.id}/" in item.s3_key for item in items)
+        # An agreement's key names its uuid, not the carrier; the paths above
+        # already show the neighbour's agreement is not among them.
+        assert all(
+            f"/{carrier.id}/" in item.s3_key
+            for item in items
+            if not item.s3_key.startswith("esign/agreements/")
+        )
 
     async def test_a_signed_agreement_filed_on_a_record_is_exported_once(
         self, db: AsyncSession, admin_user: User

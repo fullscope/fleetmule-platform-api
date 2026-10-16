@@ -15,7 +15,7 @@ from fleetmule_core.models.document import (
     EntityDocumentFile,
     EntityType,
 )
-from fleetmule_core.models.esign import EsignTemplate
+from fleetmule_core.models.esign import EsignAgreement, EsignStatus, EsignTemplate
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
@@ -25,7 +25,6 @@ from sqlmodel import select
 from src.services.binder_service import fetch_document_file
 from src.utils.s3_keys import (
     GLOBAL_TEMPLATE_PREFIX,
-    is_carrier_key,
     names_other_carrier,
 )
 
@@ -52,7 +51,6 @@ class TestKeyRules:
         ],
     )
     def test_own_upload_prefixes_are_the_carriers(self, key: str):
-        assert is_carrier_key(key, 7)
         assert not names_other_carrier(key, 7)
 
     @pytest.mark.parametrize(
@@ -66,8 +64,7 @@ class TestKeyRules:
             "clients/7/../8/x.pdf",
         ],
     )
-    def test_another_carriers_key_is_neither(self, key: str):
-        assert not is_carrier_key(key, 7)
+    def test_another_carriers_key_is_refused(self, key: str):
         assert names_other_carrier(key, 7)
 
     @pytest.mark.parametrize(
@@ -82,61 +79,109 @@ class TestKeyRules:
     def test_server_written_layouts_are_not_refused_on_read(self, key: str):
         """Read-time refusal must not hide files the platform itself filed."""
         assert not names_other_carrier(key, 7)
-        assert not is_carrier_key(key, 7)
 
-    def test_shared_prefix_is_only_admitted_where_asked(self):
-        key = GLOBAL_TEMPLATE_PREFIX + "u/x.pdf"
-        assert is_carrier_key(key, 7, shared=(GLOBAL_TEMPLATE_PREFIX,))
-        assert not is_carrier_key(key, 7)
+
+async def _agreement_key(db: AsyncSession, carrier: Client) -> str:
+    template = EsignTemplate(
+        client_id=carrier.id,
+        name="Tenancy Doc",
+        category="contract",
+        s3_key=f"esign/{carrier.id}/tenancy.pdf",
+        fields_definition={},
+        status=EsignStatus.active,
+    )
+    await template.save(db)
+    agreement = EsignAgreement(
+        client_id=carrier.id,
+        template_id=template.id,
+        entity_type="driver",
+        entity_id=1,
+        status="completed",
+    )
+    await agreement.save(db)
+    return f"esign/agreements/{agreement.uuid}/signed.pdf"
 
 
 class TestBinderFileKeys:
+    """A binder file is a document file: served by the download route's rule."""
+
     @pytest.mark.asyncio
-    async def test_a_foreign_key_is_not_fetched(self):
-        binder_file = MagicMock(s3_key="clients/8/vehicle/1/Permit/p.pdf")
+    async def test_only_the_carriers_own_files_are_fetched(self, db: AsyncSession):
+        mine = await _carrier(db, "S3K0010")
+        theirs = await _carrier(db, "S3K0011")
+        own_agreement = await _agreement_key(db, mine)
+        their_agreement = await _agreement_key(db, theirs)
+        keys = {
+            f"clients/{mine.id}/vehicle/1/Permit/p.pdf": True,
+            f"clients/{theirs.id}/vehicle/1/Permit/p.pdf": False,
+            own_agreement: True,
+            their_agreement: False,
+        }
         with patch(
             "src.services.binder_service.fetch_binder_file", return_value=b"%PDF"
         ) as fetch:
-            assert await fetch_document_file(binder_file, 7) is None
-            assert await fetch_document_file(binder_file, 8) == b"%PDF"
-        assert fetch.call_count == 1
+            for key, served in keys.items():
+                got = await fetch_document_file(db, MagicMock(s3_key=key), mine.id)
+                assert (got == b"%PDF") is served, key
+        assert fetch.call_count == 2
 
 
 class TestExportReaders:
     @pytest.mark.asyncio
-    async def test_export_drops_foreign_keys_and_off_prefix_claim_files(self):
+    async def test_each_source_is_held_to_its_own_downloads_rule(
+        self, db: AsyncSession
+    ):
         from src.services import document_export as de
 
-        def item(key: str, source: str) -> de.ExportItem:
+        mine = await _carrier(db, "S3K0012")
+        theirs = await _carrier(db, "S3K0013")
+        own_agreement = await _agreement_key(db, mine)
+        their_agreement = await _agreement_key(db, theirs)
+
+        def item(key: str, source: str, name: str) -> de.ExportItem:
             return de.ExportItem(
                 category=de.ExportCategory.incident,
                 s3_key=key,
-                filename=key.rsplit("/", 1)[-1],
+                filename=name,
                 entity_label=None,
                 document_type="",
                 source=source,
             )
 
         entity = [
-            item("clients/7/driver/1/CDL/own.pdf", "entity_document_file:1"),
-            item("clients/8/driver/1/CDL/foreign.pdf", "entity_document_file:2"),
-            item("esign/agreements/u/signed.pdf", "entity_document_file:3"),
+            item(
+                f"clients/{mine.id}/driver/1/CDL/a.pdf", "entity_document_file:1", "own"
+            ),
+            item(
+                f"clients/{theirs.id}/driver/1/CDL/b.pdf",
+                "entity_document_file:2",
+                "x1",
+            ),
+            item(own_agreement, "entity_document_file:3", "own-agreement"),
+            item(their_agreement, "entity_document_file:4", "x2"),
         ]
         incidents = [
             item(
-                "clients/7/incidents/1/attachments/claim/own.pdf",
+                f"clients/{mine.id}/incidents/1/attachments/claim/c.pdf",
                 "claim_event_attachment:1",
+                "own-claim",
             ),
-            item("esign/agreements/u/claim.pdf", "claim_event_attachment:2"),
+            item(own_agreement, "claim_event_attachment:2", "x3"),
+            item(
+                f"clients/{theirs.id}/incidents/1/i.pdf", "incident_attachment:1", "x4"
+            ),
         ]
-        carrier = MagicMock(id=7)
         with (
             patch.object(de, "_entity_types_for", return_value=[EntityType.driver]),
             patch.object(de, "_collect_entity_documents", return_value=entity),
             patch.object(de, "_collect_incidents", return_value=incidents),
         ):
             items = await de.collect_items(
-                MagicMock(), carrier, MagicMock(), {de.ExportCategory.incident}
+                db, mine, MagicMock(), {de.ExportCategory.incident}
             )
 
-        assert [i.filename for i in items] == ["own.pdf", "signed.pdf", "own.pdf"]
+        assert sorted(i.filename for i in items) == [
+            "own",
+            "own-agreement",
+            "own-claim",
+        ]

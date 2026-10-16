@@ -11,10 +11,11 @@ any object in the bucket.
 - The e-sign pdf-pages and overlay routes hold a body key to
   :func:`carrier_key_prefixes` (``overlay_ai_jobs.validate_s3_key``). The
   staff-only global-template routes take one with no carrier to hold it to.
-- Rows stored before those checks can still hold a foreign key, so readers of
-  tables that server-side writers also fill refuse a key that provably names
-  another carrier (:func:`names_other_carrier`). The binder PDF render, which
-  fleetmule-core composes, does not yet.
+- Rows stored before those checks can still hold a foreign key, so every
+  reader of document files (download, Telegram send, binder, export) applies
+  :func:`may_download_document_key`, and the export's other sources refuse a
+  key that provably names another carrier (:func:`names_other_carrier`). The
+  binder PDF render, which fleetmule-core composes, does not yet.
 """
 
 from __future__ import annotations
@@ -109,20 +110,6 @@ def carrier_key_prefixes(carrier_id: int) -> tuple[str, ...]:
         f"esign/{carrier_id}/",
         f"esign/attachments/{carrier_id}/",
     )
-
-
-def is_carrier_key(
-    key: str | None, carrier_id: int, *, shared: tuple[str, ...] = ()
-) -> bool:
-    """Whether ``key`` names an object this carrier may reference.
-
-    ``shared`` admits extra platform-wide prefixes for the one route that
-    needs them. A ``..`` path segment is refused outright: S3 does not
-    normalise it, but anything that resolves the key as a path would.
-    """
-    if not key or ".." in key.split("/"):
-        return False
-    return key.startswith(carrier_key_prefixes(carrier_id) + shared)
 
 
 #: Key layouts that carry the owning carrier's id as their second segment —
