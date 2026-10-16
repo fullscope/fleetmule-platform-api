@@ -62,6 +62,7 @@ import threading
 from typing import Any
 
 import structlog
+from pydantic import SecretStr
 
 logger = structlog.get_logger(__name__)
 
@@ -108,6 +109,67 @@ def logfire_defaults(s: Any) -> dict[str, Any]:
     }
 
 
+# AgentsConfig fields behind Logfire managed variables (MV-01).  The agents
+# observability fingerprint includes ``managed_variables_enabled`` and the key,
+# so the bootstrap config below and ``agents_setup.configure_agents`` must both
+# carry them (same function) or the later ``configure()`` reconfigures Logfire.
+MANAGED_FIELDS = (
+    "managed_variables_enabled",
+    "logfire_variables_api_key",
+    "managed_variables_label",
+)
+_managed_pin_warned: bool = False
+
+
+def apply_managed_variables(
+    config_dict: dict[str, Any], s: Any, config_cls: Any
+) -> None:
+    """Map the managed-variable settings onto ``config_dict``.
+
+    The dedicated settings win over the same keys in APP_AGENTS_CONFIG, an
+    explicitly set ``APP_MANAGED_VARIABLES_ENABLED=false`` included.  Unset,
+    blank or false values are removed, so nothing reaches AgentsConfig unless
+    it is on.  When the pinned AgentsConfig lacks the fields they are dropped
+    and one warning is logged (the key is never logged).
+    """
+    global _managed_pin_warned  # noqa: PLW0603
+
+    enabled = getattr(s, "MANAGED_VARIABLES_ENABLED", False)
+    explicit = getattr(s, "model_fields_set", None)
+    if isinstance(explicit, (set, frozenset)) and (
+        "MANAGED_VARIABLES_ENABLED" in explicit
+    ):
+        config_dict["managed_variables_enabled"] = enabled is True
+    elif enabled is True:
+        config_dict["managed_variables_enabled"] = True
+    key = getattr(s, "LOGFIRE_VARIABLES_API_KEY", None)
+    if isinstance(key, SecretStr) and key.get_secret_value().strip():
+        config_dict["logfire_variables_api_key"] = key.get_secret_value().strip()
+    label = getattr(s, "MANAGED_VARIABLES_LABEL", None)
+    if isinstance(label, str) and label.strip():
+        config_dict["managed_variables_label"] = label.strip()
+
+    for name in MANAGED_FIELDS:
+        value = config_dict.get(name)
+        if value is None or value is False or (isinstance(value, str) and not value):
+            config_dict.pop(name, None)
+
+    if not any(name in config_dict for name in MANAGED_FIELDS):
+        return
+    fields = getattr(config_cls, "model_fields", None)
+    if fields is None or all(name in fields for name in MANAGED_FIELDS):
+        return
+    for name in MANAGED_FIELDS:
+        config_dict.pop(name, None)
+    if not _managed_pin_warned:
+        _managed_pin_warned = True
+        logger.warning(
+            "managed_variables_unsupported_by_pin",
+            reason="installed fleetmule_agents AgentsConfig lacks managed "
+            "variable fields; settings ignored until the pin is bumped",
+        )
+
+
 def worker_service_name(app: Any) -> str:
     """``fm-browser-worker`` for a worker consuming only browser queues."""
     try:
@@ -135,7 +197,7 @@ def init_telemetry(service_name: str, *, instrument_celery: bool = True) -> bool
             fields = logfire_defaults(s)
             # Same precedence as agents_setup: AGENTS_CONFIG JSON keys win.
             for key, value in (s.AGENTS_CONFIG or {}).items():
-                if key.startswith("logfire_"):
+                if key.startswith("logfire_") or key in MANAGED_FIELDS:
                     fields[key] = value
             if not fields["logfire_enabled"]:
                 logger.debug("telemetry_disabled", service_name=service_name)
@@ -146,6 +208,7 @@ def init_telemetry(service_name: str, *, instrument_celery: bool = True) -> bool
                 configure_observability,
             )
 
+            apply_managed_variables(fields, s, AgentsConfig)
             # google_api_key is required by the model but unused here: this
             # config only carries logfire_* fields into configure_observability.
             configure_observability(
@@ -204,6 +267,8 @@ def flush_telemetry(timeout_millis: int = _FLUSH_TIMEOUT_MS) -> None:
 
 def _reset_for_tests() -> None:
     global _service_name, _celery_instrumented, _applied  # noqa: PLW0603
+    global _managed_pin_warned  # noqa: PLW0603
+    _managed_pin_warned = False
     _service_name = API_SERVICE
     _celery_instrumented = False
     _applied = False
