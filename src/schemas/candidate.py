@@ -783,6 +783,63 @@ class MedStopTrackingResponse(SQLModel):
     timeline: list[MedStopTrackingEvent] = []
 
 
+AccuSourceTrackingStage = Literal[
+    "ordered",
+    "registered",
+    "collected",
+    "at_lab",
+    "mro_review",
+    "report_ready",
+    "cancelled",
+]
+
+
+class AccuSourceTrackingStep(SQLModel):
+    key: AccuSourceTrackingStage
+    label: str
+    state: Literal["done", "current", "upcoming"]
+    at: datetime | None = None  # UTC; when the stage was reached
+
+
+class AccuSourceTrackingEvent(SQLModel):
+    at: datetime | None = None  # UTC
+    # order: an order status · vendor: the drug vendor's own event ·
+    # service / report / outcome: AccuSource finishing the drug screen.
+    source: str
+    status: str = ""
+    title: str
+    detail: str = ""
+
+
+class AccuSourceTrackingResponse(SQLModel):
+    """Where the candidate's AccuSource drug test stands.
+
+    Built from what AccuSource has told us (webhooks, the hourly poll, a
+    refresh). ``success=False`` means the candidate has no AccuSource drug
+    order. ``refreshed`` / ``message`` report a refresh: False with a message
+    when AccuSource could not be read, in which case the rest is the state as
+    last known.
+    """
+
+    success: bool
+    message: str = ""
+    refreshed: bool | None = None
+    profile_id: str | None = None
+    stage: AccuSourceTrackingStage | None = None
+    stage_label: str | None = None
+    stage_detail: str = ""
+    # The latest order status AccuSource reported: in_progress, on_hold, …
+    order_state: str | None = None
+    order_status: str | None = None
+    outcome: Literal["completed", "cancelled"] | None = None
+    checked_at: datetime | None = None
+    updated_at: datetime | None = None
+    lab: str = ""
+    registration_id: str = ""
+    steps: list[AccuSourceTrackingStep] = []
+    timeline: list[AccuSourceTrackingEvent] = []
+
+
 class WithdrawRequest(SQLModel):
     """Request body for withdraw-application and withdraw-consents endpoints."""
 
