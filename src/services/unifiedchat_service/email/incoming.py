@@ -64,7 +64,7 @@ class IncomingEmailService:
         # Step 1: identify contact by from_address
         contact, contact_inbox = await self._set_contact(from_address)
 
-        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact, "email")
 
         if message_id and await self._already_ingested(record_inbox.id, message_id):
             logger.info(

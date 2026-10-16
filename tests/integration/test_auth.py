@@ -2,12 +2,30 @@
 Integration tests for authentication endpoints.
 """
 
+from unittest.mock import patch
+
 import pytest
+import structlog
 from fleetmule_core.models.user import User, UserRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.security import create_access_token, get_password_hash
+from src.api.v1.endpoints.auth import limiter as _auth_limiter
+from src.core import security
+from src.core.security import (
+    create_access_token,
+    email_fingerprint,
+    get_password_hash,
+)
+
+
+@pytest.fixture(autouse=True)
+def _reset_auth_rate_limiter():
+    # The login limiter is module-level: without a reset, the logins in this
+    # file add up to 429s that depend on test order.
+    _auth_limiter.reset()
+    yield
+    _auth_limiter.reset()
 
 
 class TestAuthLogin:
@@ -83,6 +101,83 @@ class TestAuthLogin:
         # Inactive users must not receive a JWT — returns 403.
         assert response.status_code == 403
         assert response.json()["detail"] == "Account is inactive"
+
+    @pytest.mark.asyncio
+    async def test_login_account_without_password_returns_401(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A Google-only account has no hash; that is a wrong password, not a 500."""
+        google_only = User(
+            email="google-only@example.com",
+            first_name="Google",
+            hashed_password=None,
+            is_active=True,
+        )
+        await google_only.save(db)
+
+        response = await client.post(
+            "/api/v1/auth/login",
+            data={"username": "google-only@example.com", "password": "anything1A"},
+        )
+
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Incorrect email or password"
+
+    @pytest.mark.asyncio
+    async def test_login_failure_logs_no_typed_email(
+        self, client: AsyncClient, test_user: User
+    ):
+        """What was typed may be a password pasted into the wrong box."""
+        typed = "Pasted-Secret-Value-9@example.com"
+        with structlog.testing.capture_logs() as logs:
+            response = await client.post(
+                "/api/v1/auth/login",
+                data={"username": typed, "password": "wrong_password"},
+            )
+
+        assert response.status_code == 401
+        failures = [e for e in logs if e["event"] == "login_failed"]
+        assert len(failures) == 1
+        assert failures[0]["email_hash"] == email_fingerprint(typed)
+        assert typed not in repr(logs)
+        assert typed.lower() not in repr(logs)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["registered", "unknown", "no_hash", "service"])
+    async def test_every_failed_login_spends_one_hash_check(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, case: str
+    ):
+        """Response time must not say whether an address is registered."""
+        email = {
+            "registered": test_user.email,
+            "unknown": "nobody-here@example.com",
+            "no_hash": "google-only-timing@example.com",
+            "service": "service-timing@example.com",
+        }[case]
+        if case == "no_hash":
+            await User(
+                email=email, first_name="G", hashed_password=None, is_active=True
+            ).save(db)
+        if case == "service":
+            # A service account with a password it must never sign in with.
+            await User(
+                email=email,
+                first_name="S",
+                hashed_password=get_password_hash("wrong_password"),
+                is_active=True,
+                is_service=True,
+            ).save(db)
+
+        with patch.object(
+            security.password_hash, "verify", wraps=security.password_hash.verify
+        ) as verify:
+            response = await client.post(
+                "/api/v1/auth/login",
+                data={"username": email, "password": "wrong_password"},
+            )
+
+        assert response.status_code == 401
+        assert verify.call_count == 1
 
     @pytest.mark.asyncio
     async def test_login_missing_username(self, client: AsyncClient):
@@ -278,6 +373,29 @@ class TestDeactivatedUserAccess:
 
 class TestPasswordComplexity:
     """Weak passwords must be rejected on self-service and admin endpoints."""
+
+    @pytest.mark.asyncio
+    async def test_self_update_without_stored_password_is_400_not_500(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A Google-only user has no hash for current_password to match."""
+        google_only = User(
+            email="google-only-patch@example.com",
+            first_name="Google",
+            hashed_password=None,
+            is_active=True,
+        )
+        await google_only.save(db)
+        token = create_access_token(subject=google_only.id)
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"password": "NewPassw0rd", "current_password": "guess"},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Incorrect current password"
 
     @pytest.mark.asyncio
     async def test_self_update_weak_password_rejected(
