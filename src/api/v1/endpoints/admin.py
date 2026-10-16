@@ -33,6 +33,7 @@ from src.schemas.admin import (
     UserClientAssign,
     UserClientMembershipRead,
 )
+from src.services import login_throttle
 from src.utils.telegram_link import telegram_link_fields
 
 log = structlog.get_logger()
@@ -490,6 +491,19 @@ async def hard_delete_user(
     await db.execute(
         delete(UserClientMembership).where(UserClientMembership.user_id == user_id)
     )
+    # A personal schedule is nothing without its owner, and the FK's SET NULL on
+    # ``created_by`` would break ``ck_scheduled_tasks_scope``: remove them first
+    # (their runs cascade). ``scope`` arrives with the core release carrying
+    # personal schedules, so the pin window skips this.
+    from fleetmule_core.models.scheduled_task import ScheduledTask  # noqa: PLC0415
+
+    if hasattr(ScheduledTask, "scope"):
+        await db.execute(
+            delete(ScheduledTask).where(
+                ScheduledTask.scope == "personal",
+                ScheduledTask.created_by == user_id,
+            )
+        )
     # Hard delete — cascades to notifications, RBAC assignments; SET NULL on tasks, etc.
     await db.delete(user)
     await audit_service.record(
@@ -543,6 +557,8 @@ async def reset_password(
         target_type="user",
         target_id=user.id,
     )
+    # The new password must work now, not once a lock from failed sign-ins ends.
+    await login_throttle.clear_account(user.id, user.email)
     return None
 
 

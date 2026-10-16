@@ -20,6 +20,16 @@ _MODULE = "src.api.v1.endpoints.uc_attachments"
 _SETTINGS_PATCH = f"{_MODULE}.get_settings"
 _REQUIRE_AUTH_PATCH = f"{_MODULE}.authenticate_request"
 _HTTPX_PATCH = f"{_MODULE}.httpx.AsyncClient"
+
+
+@pytest.fixture(autouse=True)
+def _every_message_viewable():
+    """Per-role channel access needs real role rows; it has its own tests
+    (``test_uc_channel_view_paths.py``). Tests of a refusal patch over this."""
+    with patch(f"{_MODULE}.message_viewable_by", AsyncMock(return_value=True)):
+        yield
+
+
 # get_agentmail_email_service is a lazy import inside the function body —
 # patch the canonical location in the providers package.
 _AGENTMAIL_PATCH = (
@@ -71,9 +81,9 @@ def _mock_db_no_message() -> AsyncMock:
     return _mock_db_with_message(None)
 
 
-def _mock_db_uncached_telegram_file() -> AsyncMock:
-    """A message holding the file id but no cached Telegram file path."""
-    return _mock_db_with_message(_make_uc_message({"telegram_file_id": "x"}))
+def _mock_db_uncached_telegram_file(file_id: str) -> AsyncMock:
+    """A message holding *file_id* but no cached Telegram file path."""
+    return _mock_db_with_message(_make_uc_message({"telegram_file_id": file_id}))
 
 
 def _make_httpx_response(
@@ -157,7 +167,7 @@ class TestProxyTelegramFile:
 
     def test_returns_503_when_bot_token_not_configured(self):
         """Returns 503 when settings.unifiedchat.telegram.bot_token is falsy."""
-        db = _mock_db_uncached_telegram_file()
+        db = _mock_db_uncached_telegram_file("abc123")
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -312,7 +322,7 @@ class TestProxyTelegramFile:
 
     def test_calls_getfile_api_on_cache_miss(self):
         """Calls Telegram getFile when no telegram_file_path cached in DB."""
-        db = _mock_db_uncached_telegram_file()
+        db = _mock_db_uncached_telegram_file("file999")
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -348,7 +358,7 @@ class TestProxyTelegramFile:
 
     def test_returns_404_when_telegram_getfile_says_not_found(self):
         """Returns 404 when Telegram getFile API returns ok=False."""
-        db = _mock_db_uncached_telegram_file()
+        db = _mock_db_uncached_telegram_file("badfile")
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -375,7 +385,7 @@ class TestProxyTelegramFile:
 
     def test_returns_502_when_telegram_api_is_unreachable(self):
         """Returns 502 when httpx.RequestError is raised during getFile call."""
-        db = _mock_db_uncached_telegram_file()
+        db = _mock_db_uncached_telegram_file("file999")
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -478,7 +488,7 @@ class TestProxyTelegramFile:
             captured["auth"] = request.headers.get("Authorization")
             raise HTTPException(status_code=401)
 
-        db = _mock_db_uncached_telegram_file()
+        db = _mock_db_uncached_telegram_file("abc123")
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -518,7 +528,7 @@ class TestProxyTelegramFile:
         assert resp.status_code == 502
 
     def test_sets_cache_control_header(self):
-        """Response is cacheable by the browser only (private, max-age=86400)."""
+        """Only the caller's browser may cache an attachment served to them."""
         msg = _make_uc_message(
             {
                 "telegram_file_id": "abc123",
@@ -853,7 +863,7 @@ class TestProxyEmailAttachment:
         assert disposition.startswith("inline")
 
     def test_sets_cache_control_header(self):
-        """Response is cacheable by the browser only (private, max-age=86400)."""
+        """Only the caller's browser may cache an attachment served to them."""
         future_expiry = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
         msg = _make_uc_message(
             {
@@ -888,6 +898,34 @@ class TestProxyEmailAttachment:
             resp = client.get("/attachments/email/att-007")
 
         assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "private, max-age=86400"
+
+    def test_stored_imap_attachment_is_cached_privately(self):
+        """The IMAP branch serves the stored S3 object under the same header."""
+        msg = _make_uc_message(
+            {
+                "attachments": [
+                    {
+                        "attachment_id": "att-imap-1",
+                        "s3_key": "clients/1/unifiedchat/imap/att-imap-1.pdf",
+                        "content_type": "application/pdf",
+                        "filename": "rate.pdf",
+                    }
+                ]
+            }
+        )
+        db = _mock_db_with_message(msg)
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with (
+            _auth_ok(),
+            patch(_S3_PATCH, return_value=_mock_s3(b"pdf-bytes")),
+        ):
+            resp = client.get("/attachments/email/att-imap-1")
+
+        assert resp.status_code == 200, resp.text
+        assert resp.content == b"pdf-bytes"
         assert resp.headers["cache-control"] == "private, max-age=86400"
 
     def test_authenticates_via_bearer_header(self):
@@ -1076,38 +1114,28 @@ class TestProxySmsAttachment:
         assert resp.status_code == 502
 
 
-class TestTelegramFileIsScopedToTheCaller:
-    """The bot can fetch any file id it has seen, whichever carrier's chat
-    it came from, so the proxy now serves only a file a message the caller
-    may read carries (ENG-993)."""
+class TestTelegramFileCacheIsTheAuthorisedMessages:
+    """The cached path, type and name come from the message the caller was
+    just authorised for — not from whichever row holds the id first, which
+    can be another carrier's — and an album item caches on its own entry."""
 
-    def _request(self, msg, *, member: bool):
-        db = _mock_db_with_message(msg)
+    def _request(self, holders, viewable):
+        result = MagicMock()
+        result.all = MagicMock(return_value=holders)
+        db = AsyncMock()
+        db.exec = AsyncMock(return_value=result)
         app = _build_app(db)
-
-        membership = MagicMock()
-        membership.all = MagicMock(return_value=[7] if member else [])
-
-        async def _main_db():
-            main_db = AsyncMock()
-            main_db.exec = AsyncMock(return_value=membership)
-            yield main_db
-
-        app.dependency_overrides[get_db] = _main_db
         http_mock = AsyncMock()
         http_mock.get = AsyncMock(return_value=_make_httpx_response(200, b"bytes"))
         http_ctx = MagicMock()
         http_ctx.__aenter__ = AsyncMock(return_value=http_mock)
         http_ctx.__aexit__ = AsyncMock(return_value=False)
-
-        async def _carrier_user(request):
-            user = MagicMock()
-            user.id = 5
-            user.role = SystemRoleEnum.user
-            return user
-
         with (
-            patch(_REQUIRE_AUTH_PATCH, side_effect=_carrier_user),
+            patch(
+                f"{_MODULE}.message_viewable_by",
+                AsyncMock(side_effect=lambda _db, _u, m: m in viewable),
+            ),
+            _auth_ok(),
             patch(_SETTINGS_PATCH, return_value=_make_mock_settings()),
             patch(_HTTPX_PATCH, return_value=http_ctx),
         ):
@@ -1116,26 +1144,76 @@ class TestTelegramFileIsScopedToTheCaller:
             )
         return resp, http_mock
 
-    def _carrier_message(self):
-        return _make_uc_message(
-            {"telegram_file_id": "abc123", "telegram_file_path": "photos/f.jpg"},
+    def test_the_path_and_name_are_the_viewable_holders(self):
+        theirs = _make_uc_message(
+            {
+                "telegram_file_id": "abc123",
+                "telegram_file_path": "photos/theirs.jpg",
+                "file_name": "theirs.jpg",
+            },
+            carrier_id=8,
+        )
+        ours = _make_uc_message(
+            {
+                "telegram_file_id": "abc123",
+                "telegram_file_path": "photos/ours.jpg",
+                "file_name": "ours.jpg",
+            },
             carrier_id=7,
         )
 
-    def test_a_file_of_a_carrier_the_caller_is_not_in_is_not_found(self):
-        resp, http = self._request(self._carrier_message(), member=False)
+        resp, http = self._request([theirs, ours], viewable=[ours])
 
-        assert resp.status_code == 404
-        http.get.assert_not_awaited()
+        assert resp.status_code == 200, resp.text
+        assert http.get.await_args.args[0].endswith("/photos/ours.jpg")
+        assert "ours.jpg" in resp.headers["content-disposition"]
 
-    def test_a_file_no_message_holds_is_not_found(self):
-        resp, http = self._request(None, member=True)
+    def test_an_album_item_is_read_and_cached_on_its_own_entry(self):
+        item = {"telegram_file_id": "abc123", "mime_type": "image/jpeg"}
+        album = _make_uc_message(
+            {
+                "telegram_file_id": "cover",
+                "telegram_file_path": "photos/cover.jpg",
+                "attachments": [{"telegram_file_id": "cover"}, item],
+            },
+            carrier_id=7,
+        )
+        with patch(
+            f"{_MODULE}._resolve_file_path", AsyncMock(return_value="photos/item.jpg")
+        ):
+            resp, http = self._request([album], viewable=[album])
 
-        assert resp.status_code == 404
-        http.get.assert_not_awaited()
+        assert resp.status_code == 200, resp.text
+        assert http.get.await_args.args[0].endswith("/photos/item.jpg")
+        saved = album.content_attributes
+        assert saved["telegram_file_path"] == "photos/cover.jpg"
+        assert saved["attachments"][1]["telegram_file_path"] == "photos/item.jpg"
+        assert "telegram_file_path" not in item  # the stored dict is not mutated
+        album.save.assert_awaited_once()
 
-    def test_a_member_of_the_carrier_gets_the_file(self):
-        resp, _ = self._request(self._carrier_message(), member=True)
+    def test_a_failed_download_does_not_log_the_bot_token(self):
+        msg = _make_uc_message(
+            {"telegram_file_id": "abc123", "telegram_file_path": "photos/f.jpg"}
+        )
+        result = MagicMock()
+        result.all = MagicMock(return_value=[msg])
+        db = AsyncMock()
+        db.exec = AsyncMock(return_value=result)
+        http_mock = AsyncMock()
+        http_mock.get = AsyncMock(side_effect=httpx.ConnectError("down"))
+        http_ctx = MagicMock()
+        http_ctx.__aenter__ = AsyncMock(return_value=http_mock)
+        http_ctx.__aexit__ = AsyncMock(return_value=False)
+        with (
+            _auth_ok(),
+            patch(_SETTINGS_PATCH, return_value=_make_mock_settings("SECRET-TOKEN")),
+            patch(_HTTPX_PATCH, return_value=http_ctx),
+            patch(f"{_MODULE}.logger") as log,
+        ):
+            resp = TestClient(_build_app(db), raise_server_exceptions=False).get(
+                "/attachments/telegram/abc123"
+            )
 
-        assert resp.status_code == 200
-        assert resp.content == b"bytes"
+        assert resp.status_code == 502
+        assert log.warning.called
+        assert "SECRET-TOKEN" not in repr(log.warning.call_args_list)

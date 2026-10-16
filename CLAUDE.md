@@ -198,6 +198,12 @@ All resources are scoped to a `client_id` (carrier/company). `ClientDep` depende
 
 UnifiedChat scoping (`get_uc_carrier_scope()`) returns a `UcScope(carrier_ids, include_null)` tuple. `carrier_ids` is the explicit `user_carrier_roles` membership list (same as every other carrier dep — no admin bypass). `include_null` is `True` only for `super_admin`/`admin`, granting them visibility of `carrier_id IS NULL` rows in `uc_contacts`, `uc_conversations`, `uc_inboxes`, `uc_messages`, and `uc_attachments` (the platform primary inbox). Non-admins never see NULL-carrier rows.
 
+Within that scope, per-role channel toggles (`services/unifiedchat_service/channel_permissions.py`) decide which messages a user may read and act on; send and view are one toggle. Three things every new UnifiedChat path has to keep:
+
+- **Reads go through the shared helpers**: conversation lists and counts filter with `visible_conversations_clause`, message reads with `viewable_messages_clause`, single records with `conversation_visible_to` / `message_viewable_by` (the attachment and call routes' only access check); a send on a conversation checks `assert_can_send_on_conversation`. Filtering after a `LIMIT` returns short pages. All of them judge a conversation at its own carrier (`UcConversation.carrier_id`, not the message's or the inbox's): by its inbox's toggles when that carrier owns the inbox, otherwise by the toggles of every inbox the carrier owns combined — the case is a carrier conversation on the primary inbox, where contact merge leaves a claimed guest's thread. `get_allowed_channels` / `assert_can_send_channel` are for actions on an inbox itself.
+- **Every `MESSAGE_CREATED` / `MESSAGE_UPDATED` / `CONVERSATION_CREATED` / `CALL_STATUS_UPDATED` payload carries `inbox_id` and the message's `channel_type`** (a call status event may omit the latter). The socket (`ws_channel_visibility.py`) drops an event without its inbox for anyone short of `inboxes.manage`, and judges a shared-number call (platform inbox plus `audience_carrier_ids`) on the audience carriers' inboxes. Calls need the phone channel on both providers: the Twilio and RingCentral token mints leave out an inbox without it (the RingCentral refresh 404s), the Twilio fan-out rings only operators holding it, the switch routes 404 a call without it and `answered` ignores it. A RingCentral call rings every softphone registered on the inbox's extension, so the token is the only gate there.
+- **Every writer of `UcInbox.email` / `phone_number` / `telegram_id` checks that no other inbox holds the value**: the inbox create/update routes call `inbox_identifiers.assert_identifiers_available` (409), the email OAuth callback refuses a newly granted mailbox with `identifier_held_elsewhere`, and the primary inbox's startup bootstrap only logs a conflict. Inbound routing resolves by those identifiers through `first_inbox_where`.
+
 Resource-specific dependencies (`DriverDep`, `CandidateDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s. `DriverDep` and `CandidateDep` load the same `drivers` row but each names only its own path id — `{driver_id}` or `{candidate_id}` — because a dependency declaring both publishes the other as a query parameter on every route, and the agent tool manifest then offers the model two ids for one record.
 
 `VehicleDep` refuses an archived vehicle with a 400, which suits a write. Reads take `CarrierVehicleDep`, the same tenant check without that refusal: the vehicle page and its history lists, which the Archived tab and a driver's assignment history link to, and unassign, which is how a driver comes off an archived unit. On `VehicleDep` the page answered "Vehicle not found" for every archived unit (ENG-891).
@@ -518,6 +524,19 @@ A truck's ELD tablets and toll transponders are `/carriers/{client_id}/equipment
 up. Every id a handler takes — the body's `vehicle_id`, a move's target, the
 path's `equipment_id` — is checked against the carrier, and the create and move
 targets against the unit being archived.
+
+Tags (ENG-818) are a carrier's own AWS-style key/value labels on drivers,
+candidates and units, stored by fleetmule-core's `resource_tag_service`.
+`endpoints/resource_tags.py` adds (`POST …/{id}/tags`, value replaced for a key
+already carried) and removes (`DELETE …/{id}/tags?key=…`) under each record's
+own prefix and behind its own edit permission — `drivers.edit`,
+`hiring.manage`, `fleet.manage` — so a person reached as a driver and as a
+candidate has one set of tags and two doors to it. `…/tags/{drivers,vehicles}`
+lists the keys and values in use. None of those routes carries an `agent:*`
+tag. `list_drivers`, `list_candidates` and `list_vehicles` take a repeatable
+`tag` (`key`, `key=value`, or `key=` for no value; all must match) and every
+row and single read carries `tags`, null where a route did not look them up.
+Molly Query's catalog excludes `resource_tags` until it is reviewed.
 
 The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
 ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
@@ -1042,6 +1061,23 @@ because the pinned core may predate the column;
 `test_service_account_credentials.py` covers both sides and skips until it
 exists.
 
+Sign-in attempts are counted per account in Redis (`services/login_throttle.py`,
+ENG-1021): passwords per typed address — registered or not, so the lock says
+nothing about which addresses exist — and 2FA codes per user. Each attempt is
+counted by one atomic `INCR` *before* it is checked, so a parallel burst cannot
+slip past the limit. After `LOGIN_FAILURE_LIMIT` attempts without a success
+inside `LOGIN_FAILURE_WINDOW_SECONDS`, `/auth/login` and `/auth/login/verify`
+answer 429 with `Retry-After` without checking anything. A success clears the
+count, and so does either password reset (self-service or admin), for both the
+password and the 2FA lock (`clear_account`): a locked-out person resets and must
+be able to sign in at once. Anyone can lock an address
+for a window by guessing at it; that is the price of a lock that ignores the
+caller's IP. The slowapi limit beside it is per IP and per process, and the IP
+is only as good as `X-Forwarded-For`, which a client controls while
+`PROXY_TRUSTED_HOSTS` is `"*"`; production should set it to the load balancer's
+subnets. Redis down lets sign-in through. The suite never reaches a real Redis:
+the autouse `login_throttle_store` fixture replaces it.
+
 People *counted* rather than authenticated need the same care: the members
 list, the usage page's team-members seat count, and the admin carrier and
 hierarchy views each join `users` and filter with `not_service_account()` from
@@ -1049,6 +1085,23 @@ hierarchy views each join `users` and filter with `not_service_account()` from
 spends a seat. A new query over `user_carrier_roles` that means "people" does
 the same. Nor is she invited like one: both invite routes refuse her address,
 and they and the member-role route refuse to give a person `molly_agent`.
+
+Sign-in must not say which addresses are registered by *timing* either
+(ENG-1029): every `/auth/login` branch with no hash to check — unknown address,
+service account, Google-only account — spends one through
+`security.spend_password_check`, and `/auth/forgot-password` sends its email as a
+background task after the 202. A new branch on either route keeps that.
+
+Google sign-in matches an account by email only when Google says
+`email_verified` is `true`, and once an account carries a `google_id` only that
+Google identity (`sub`) signs in to it (`db/crud/user.py::sync_user_with_db`,
+ENG-1022). Nothing in the app clears a stored `google_id`, so someone who
+replaces their Google account signs in with a password or a reset link.
+
+`/auth/login/verify` refuses with `detail: {"code", "message"}`, and fm-web's 2FA
+step branches on the code: `invalid_code` keeps the user on the step,
+`mfa_session_expired` sends them back to the password. Renaming either moves
+that user to the wrong step.
 
 ### A sent message's attributes are its sender's
 
@@ -1266,6 +1319,27 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
   (`max_length`, `ge`/`le`) — an unbounded one reaches an `ILIKE` or a provider
   call at whatever size the caller sends.
 
+- **An upload route reads its file through `src/utils/uploads.read_upload`**,
+  never `await file.read()`: it refuses on the declared size before reading,
+  reads one byte past the limit and no further, and refuses an empty file. The
+  vision model 500s on bytes that are not an image or PDF, so a scan route
+  either checks them first (the CDL and applicant scans through
+  `require_scannable`, the registration scan with its own allowlist) or maps
+  the model's failure to a 502 (the incident scan). Every request body is
+  capped at `APP_MAX_REQUEST_BODY_BYTES` (110 MiB) by
+  `middleware/body_size.py`; routes keep their own smaller limits (ENG-1041).
+- **A stored file's key carries a `uuid` segment**, so a second upload with the
+  same name cannot overwrite the object an earlier row points at, and its name
+  and type go through `sanitize_filename` / `storable_mime_type`, which fit the
+  `filename` (255) and `mime_type` (100) columns. **An `s3_key` taken from a
+  request is checked before it is stored and again before it is presigned** —
+  `is_carrier_s3_key` (`src/utils/s3_keys.py`) for carrier files,
+  `services/esign_storage_keys.py` for eSign templates and their attachments. A document file's
+  download also admits what the server itself files: `documents/generated/{id}/`,
+  `permits/{id}/` and `esign/agreements/{uuid}/…` (owned by the agreement's
+  `client_id`); a new server-side writer of `EntityDocumentFile` under another
+  prefix must be added to `may_download_document_key`.
+
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`
 - Update schemas use `ConfigDict(extra="ignore")` to silently drop unknown fields
@@ -1293,7 +1367,8 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 ### Logging
 - Use `structlog.get_logger()` throughout — JSON in prod, colored console in dev
 - User context auto-bound via `structlog.contextvars.bind_contextvars()` in auth dependencies
-- A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
+- The auth routes log what was *typed* as `email_hash=security.email_fingerprint(...)`, never the raw value — it is sometimes a password pasted into the wrong box — and a failed send logs `error_type`, not the provider's text, which quotes the recipient.
+- A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. Logfire does not catch what this misses: `telemetry.logfire_defaults` exempts `path` from its scrubber in the API process (ENG-1034), so sign-in routes are readable there, and a bare path reaches it exactly as redacted here. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
 - That list has a second reader. `tests/unit/test_public_routes_are_keyed.py` treats a path `redact_path` redacts as a path carrying a credential, and so as proof that the public route holding it is reachable only by someone who has one. Every `/api/v1/public/` route must be either that or named in `_KEYED_ON_NOTHING` because it reads no stored record — `apply/config` and `process-media` are the two. Deleting a `_SECRET_PATH_SEGMENTS` entry therefore reds two tests, and the second one is the one that matters: `GET /public/telegram/session/{telegram_chat_id}` was keyed on a Telegram chat id and returned the driver's `application_token` to anyone who could name one (ENG-840).
 - uvicorn's access line and slowapi's rate-limit warning log the path through loggers of their own. `RedactLoggedPaths`, installed by `setup_global_logging`, redacts them the same way and withholds the query string; a library found logging a request path joins `_PATH_LOGGING_LIBRARIES`.
 

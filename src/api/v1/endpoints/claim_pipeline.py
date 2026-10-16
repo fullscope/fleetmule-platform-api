@@ -50,7 +50,7 @@ from src.schemas.incident import (
 from src.services import incident_activity
 from src.services.claim_analysis import analyze_claim_timeline
 from src.utils.filenames import is_inline_unsafe
-from src.utils.s3_keys import is_carrier_key, require_carrier_key
+from src.utils.s3_keys import is_carrier_s3_key
 
 logger = structlog.get_logger()
 
@@ -128,6 +128,16 @@ def _user_is_admin(user: User) -> bool:
     return user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
 
 
+def _require_carrier_keys(attachments, client_id: int) -> None:
+    """Refuse an attachment whose key is not under this carrier's prefix."""
+    for att in attachments or []:
+        if att.s3_key and not is_carrier_s3_key(att.s3_key, client_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid file reference.",
+            )
+
+
 async def _serialize_event(
     db: AsyncSessionDep, event: ClaimEvent, client_id: int
 ) -> ClaimEventRead:
@@ -142,9 +152,10 @@ async def _serialize_event(
     for a in attachments:
         a_data = a.model_dump()
         a_data["download_url"] = None
-        # The key came from a request body, so a row stored before writes were
-        # checked can name another carrier's object: never presign one.
-        if is_carrier_key(a.s3_key, client_id):
+        # A key outside this carrier's prefix is never signed: the row's key
+        # came from the client, and signing it would read another carrier's
+        # file. The attachment is still listed, without a link.
+        if is_carrier_s3_key(a.s3_key, client_id):
             try:
                 a_data["download_url"] = s3.get_presigned_download_url(
                     a.s3_key,
@@ -586,8 +597,7 @@ async def create_claim_event(
     data: ClaimEventCreate,
 ) -> Any:
     claim = await _get_claim(db, client.id, incident_id, claim_id)
-    for att in data.attachments or []:
-        require_carrier_key(att.s3_key, client.id)
+    _require_carrier_keys(data.attachments, client.id)
 
     event = ClaimEvent(
         claim_id=claim_id,
@@ -706,8 +716,7 @@ async def update_claim_event(
         event.payload = update_payload["payload"] or {}
 
     if "attachments" in update_payload:
-        for att in data.attachments or []:
-            require_carrier_key(att.s3_key, client.id)
+        _require_carrier_keys(data.attachments, client.id)
         # Replace-all semantics: drop existing rows, add new ones.
         existing = (
             await db.exec(

@@ -76,7 +76,7 @@ class CallIncomingService:
 
         contact, _ = await self._set_contact(from_phone, None)
 
-        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact, "phone")
 
         # Use call_sid as the conversation identifier when not locked to single —
         # keeps this specific call grouped with its status updates.
@@ -171,7 +171,11 @@ class CallIncomingService:
         if created:
             await self.dispatcher.dispatch(
                 UcEventType.CONVERSATION_CREATED,
-                {**base_event, "event": UcEventType.CONVERSATION_CREATED.value},
+                {
+                    **base_event,
+                    "channel_type": ChannelType.phone_call,
+                    "event": UcEventType.CONVERSATION_CREATED.value,
+                },
             )
         await self.dispatcher.dispatch(
             UcEventType.CALL_STATUS_UPDATED,

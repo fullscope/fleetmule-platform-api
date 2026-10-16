@@ -137,6 +137,22 @@ class TestInitTelemetry:
         assert defaults["logfire_service_name"] == applied.logfire_service_name
         assert defaults["logfire_token"] == applied.logfire_token
 
+    @pytest.mark.parametrize(
+        ("service", "expected"),
+        [("fm-api", ("path",)), ("fm-worker", ())],
+    )
+    def test_only_the_api_exempts_the_request_path_from_scrubbing(
+        self, recorder, service, expected
+    ):
+        """ENG-1034: the exemption sits in the shared defaults, so the
+        process bootstrap and configure_agents() build the same config."""
+        stub = recorder["use"]()
+        telemetry.init_telemetry(service)
+
+        defaults = telemetry.logfire_defaults(stub)
+
+        assert defaults["logfire_unscrubbed_attributes"] == expected
+
 
 class TestInstrumentationExtraGuard:
     def test_missing_extra_logs_once_and_keeps_everything_else(

@@ -32,6 +32,7 @@ from src.schemas.application_question import (
     CandidateReferralRead,
 )
 from src.schemas.driver import DriverRead
+from src.schemas.resource_tag import TagRead
 
 
 class MedStopLoginTestResponse(SQLModel):
@@ -885,6 +886,9 @@ class CandidateDetailRead(DriverRead):
     # Whether an SSN is on file — never the number, which is write-only
     # (``ssn`` on the update). The edit form shows this in its place.
     ssn_on_file: bool = False
+    #: The candidate's tags, alphabetical by key. Null where the route did not
+    #: look them up, so it never reads as "no tags".
+    tags: list[TagRead] | None = None
 
 
 class CdlDocumentItem(SQLModel):
