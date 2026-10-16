@@ -1471,6 +1471,401 @@ class TestGetInspectionsFilterParams:
         assert data[0]["vehicle_unit_number"] == "TRUCK-42"
 
 
+async def _seed_filter_inspections(
+    db: AsyncSession, carrier: Client
+) -> tuple[Driver, Vehicle]:
+    """Five inspections that each filter splits differently.
+
+    RPT-A  L1  2025-01-10  2 viols  vehicle OOS  driver Alice   unit TRK-7
+    RPT-B  L2  2025-03-05  0 viols  clean        driver Bob
+    RPT-C  L3  2025-05-20  1 viol   driver OOS   no driver
+    RPT-D  L2  2025-07-01  0 viols  vehicle OOS  no driver (OOS, not clean)
+    RPT-E  --  2025-09-15  3 viols  no OOS       driver Alice
+    """
+    alice = await _make_driver(db, carrier.id, first_name="Alice", last_name="Zane")
+    bob = await _make_driver(db, carrier.id, first_name="Bob", last_name="Adams")
+    truck = await _make_vehicle(db, carrier.id, unit_number="TRK-7")
+    await _make_inspection(
+        db,
+        carrier.id,
+        report_number="RPT-A",
+        level=1,
+        inspection_date=date(2025, 1, 10),
+        total_violations_count=2,
+        oos_vehicle=True,
+        oos_total=1,
+        driver_id=alice.id,
+        vehicle_id=truck.id,
+        state="TX",
+    )
+    await _make_inspection(
+        db,
+        carrier.id,
+        report_number="RPT-B",
+        level=2,
+        inspection_date=date(2025, 3, 5),
+        total_violations_count=0,
+        driver_id=bob.id,
+        state="OK",
+    )
+    await _make_inspection(
+        db,
+        carrier.id,
+        report_number="RPT-C",
+        level=3,
+        inspection_date=date(2025, 5, 20),
+        total_violations_count=1,
+        oos_driver=True,
+        oos_total=1,
+        state="TX",
+    )
+    await _make_inspection(
+        db,
+        carrier.id,
+        report_number="RPT-D",
+        level=2,
+        inspection_date=date(2025, 7, 1),
+        total_violations_count=0,
+        oos_vehicle=True,
+        oos_total=1,
+        state="NM",
+    )
+    await _make_inspection(
+        db,
+        carrier.id,
+        report_number="RPT-E",
+        level=None,
+        inspection_date=date(2025, 9, 15),
+        total_violations_count=3,
+        driver_id=alice.id,
+        vin="1FUJGLDR5CLBP8834",
+    )
+    return alice, truck
+
+
+class TestGetInspectionsExtendedFilters:
+    """Level, OOS, result, linkage, date, text and sort on GET /inspections."""
+
+    async def _get(self, client, carrier, token, **params) -> list[str]:
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200, response.text
+        return [row["report_number"] for row in response.json()]
+
+    @pytest.fixture
+    async def carrier(self, db: AsyncSession, admin_user: User) -> Client:
+        carrier = await _make_client_with_dot(db, usdot="7200001")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await _seed_filter_inspections(db, carrier)
+        return carrier
+
+    @pytest.mark.asyncio
+    async def test_no_filters_keeps_newest_first(self, client, carrier, admin_token):
+        assert await self._get(client, carrier, admin_token) == [
+            "RPT-E",
+            "RPT-D",
+            "RPT-C",
+            "RPT-B",
+            "RPT-A",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_filter_by_one_level(self, client, carrier, admin_token):
+        assert await self._get(client, carrier, admin_token, level=2) == [
+            "RPT-D",
+            "RPT-B",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_filter_by_several_levels(self, client, carrier, admin_token):
+        assert await self._get(client, carrier, admin_token, level=[1, 3]) == [
+            "RPT-C",
+            "RPT-A",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_level_outside_one_to_six_is_refused(
+        self, client: AsyncClient, carrier: Client, admin_token: str
+    ):
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            params={"level": 7},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("oos", "expected"),
+        [
+            ("any", ["RPT-D", "RPT-C", "RPT-A"]),
+            ("vehicle", ["RPT-D", "RPT-A"]),
+            ("driver", ["RPT-C"]),
+            ("none", ["RPT-E", "RPT-B"]),
+        ],
+    )
+    async def test_filter_by_oos(self, client, carrier, admin_token, oos, expected):
+        assert await self._get(client, carrier, admin_token, oos=oos) == expected
+
+    @pytest.mark.asyncio
+    async def test_unknown_oos_value_is_refused(
+        self, client: AsyncClient, carrier: Client, admin_token: str
+    ):
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            params={"oos": "trailer"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_clean_excludes_an_oos_order_without_violations(
+        self, client, carrier, admin_token
+    ):
+        """RPT-D has no violation but a vehicle OOS order: not clean."""
+        assert await self._get(client, carrier, admin_token, result="clean") == [
+            "RPT-B"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_filter_with_violations(self, client, carrier, admin_token):
+        assert await self._get(client, carrier, admin_token, result="violations") == [
+            "RPT-E",
+            "RPT-C",
+            "RPT-A",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_filter_driver_unlinked(self, client, carrier, admin_token):
+        assert await self._get(client, carrier, admin_token, driver_linked="false") == [
+            "RPT-D",
+            "RPT-C",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_filter_driver_linked(self, client, carrier, admin_token):
+        assert await self._get(client, carrier, admin_token, driver_linked="true") == [
+            "RPT-E",
+            "RPT-B",
+            "RPT-A",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_filter_by_date_range_is_inclusive(
+        self, client, carrier, admin_token
+    ):
+        assert await self._get(
+            client,
+            carrier,
+            admin_token,
+            date_from="2025-03-05",
+            date_to="2025-07-01",
+        ) == ["RPT-D", "RPT-C", "RPT-B"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("q", "expected"),
+        [
+            ("rpt-c", ["RPT-C"]),
+            ("alice zane", ["RPT-E", "RPT-A"]),
+            ("trk-7", ["RPT-A"]),
+            ("P8834", ["RPT-E"]),
+            ("NM", ["RPT-D"]),
+            ("100%", []),
+        ],
+    )
+    async def test_text_search(self, client, carrier, admin_token, q, expected):
+        assert await self._get(client, carrier, admin_token, q=q) == expected
+
+    @pytest.mark.asyncio
+    async def test_filters_combine(self, client, carrier, admin_token):
+        assert await self._get(
+            client, carrier, admin_token, oos="any", level=[1, 2]
+        ) == ["RPT-D", "RPT-A"]
+
+    @pytest.mark.asyncio
+    async def test_sort_by_violations_desc_ties_newest_first(
+        self, client, carrier, admin_token
+    ):
+        """B and D both have 0 violations; the newer, D, comes first."""
+        assert await self._get(
+            client, carrier, admin_token, sort_by="violations", sort_order="desc"
+        ) == ["RPT-E", "RPT-A", "RPT-C", "RPT-D", "RPT-B"]
+
+    @pytest.mark.asyncio
+    async def test_sort_by_level_puts_no_level_last_both_ways(
+        self, client, carrier, admin_token
+    ):
+        asc = await self._get(
+            client, carrier, admin_token, sort_by="level", sort_order="asc"
+        )
+        desc = await self._get(
+            client, carrier, admin_token, sort_by="level", sort_order="desc"
+        )
+        assert asc == ["RPT-A", "RPT-D", "RPT-B", "RPT-C", "RPT-E"]
+        assert desc == ["RPT-C", "RPT-D", "RPT-B", "RPT-A", "RPT-E"]
+
+    @pytest.mark.asyncio
+    async def test_sort_by_driver_last_name(self, client, carrier, admin_token):
+        """Adams before Zane; inspections with no driver sort last."""
+        assert await self._get(
+            client, carrier, admin_token, sort_by="driver", sort_order="asc"
+        ) == ["RPT-B", "RPT-E", "RPT-A", "RPT-D", "RPT-C"]
+
+    @pytest.mark.asyncio
+    async def test_sort_by_date_ascending(self, client, carrier, admin_token):
+        assert await self._get(
+            client, carrier, admin_token, sort_by="inspection_date", sort_order="asc"
+        ) == ["RPT-A", "RPT-B", "RPT-C", "RPT-D", "RPT-E"]
+
+    @pytest.mark.asyncio
+    async def test_unknown_sort_column_falls_back_to_newest_first(
+        self, client, carrier, admin_token
+    ):
+        assert await self._get(
+            client, carrier, admin_token, sort_by="raw_payload", sort_order="asc"
+        ) == ["RPT-E", "RPT-D", "RPT-C", "RPT-B", "RPT-A"]
+
+    @pytest.mark.asyncio
+    async def test_q_longer_than_100_characters_is_refused(
+        self, client: AsyncClient, carrier: Client, admin_token: str
+    ):
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            params={"q": "x" * 101},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+
+class TestListInspectionsPage:
+    """GET /inspections/page — the web table's paged, filtered view."""
+
+    @pytest.fixture
+    async def carrier(self, db: AsyncSession, admin_user: User) -> Client:
+        carrier = await _make_client_with_dot(db, usdot="7300001")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await _seed_filter_inspections(db, carrier)
+        return carrier
+
+    @pytest.mark.asyncio
+    async def test_page_carries_total_and_enriched_rows(
+        self, client: AsyncClient, carrier: Client, admin_token: str
+    ):
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/page",
+            params={"size": 2, "page": 1},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["total"] == 5
+        assert body["pages"] == 3
+        assert [r["report_number"] for r in body["items"]] == ["RPT-E", "RPT-D"]
+        assert body["items"][0]["driver_name"] == "Alice Zane"
+        assert "total_severity_weight" in body["items"][0]
+
+    @pytest.mark.asyncio
+    async def test_later_pages_continue_without_repeats(
+        self, client: AsyncClient, carrier: Client, admin_token: str
+    ):
+        seen: list[str] = []
+        for page in (1, 2, 3):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/inspections/page",
+                params={"size": 2, "page": page, "sort_by": "violations"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert response.status_code == 200
+            seen += [r["report_number"] for r in response.json()["items"]]
+        assert seen == ["RPT-E", "RPT-A", "RPT-C", "RPT-D", "RPT-B"]
+
+    @pytest.mark.asyncio
+    async def test_total_counts_only_matching_rows(
+        self, client: AsyncClient, carrier: Client, admin_token: str
+    ):
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/page",
+            params={"oos": "any", "level": [2]},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 1
+        assert [r["report_number"] for r in body["items"]] == ["RPT-D"]
+
+    @pytest.mark.asyncio
+    async def test_excludes_other_carriers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        carrier: Client,
+        admin_token: str,
+    ):
+        other = await _make_client_with_dot(db, usdot="7300002")
+        await _make_inspection(db, other.id, report_number="RPT-OTHER")
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/page",
+            params={"q": "RPT-OTHER"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_inspection_detail_route_still_resolves(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        carrier: Client,
+        admin_token: str,
+    ):
+        """Mounting /inspections/page must not shadow /inspections/{id}."""
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-DETAIL")
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["report_number"] == "RPT-DETAIL"
+
+    @pytest.mark.asyncio
+    async def test_carrier_without_dot_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = Client(name="No DOT LLC", usdot_number="")
+        await carrier.save(db)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/page",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_user_without_carrier_role_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7300003")
+        await _add_membership(db, test_user, carrier)
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/page",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 403
+
+
 # ---------------------------------------------------------------------------
 # GET /inspections & /inspections/{id} — has_dispute flag
 # ---------------------------------------------------------------------------
