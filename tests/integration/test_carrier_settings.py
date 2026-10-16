@@ -910,8 +910,8 @@ class TestApplicationSections:
         assert response.status_code == 200
         sections = response.json()["application_sections"]["sections"]
         assert sections[0] == {
-            "id": "personal",
-            "label": "Applicant Information",
+            "id": "documents",
+            "label": "Supporting Documents",
             "enabled": True,
             "locked": True,
             "position": 0,
@@ -944,7 +944,7 @@ class TestApplicationSections:
             json={
                 "application_sections": {
                     "sections": [
-                        {"id": "personal", "enabled": True, "position": 0},
+                        {"id": "documents", "enabled": True, "position": 0},
                         {"id": "employment", "enabled": True, "position": 1},
                         {"id": "military", "enabled": False, "position": 2},
                     ]
@@ -954,7 +954,11 @@ class TestApplicationSections:
 
         assert response.status_code == 200
         sections = response.json()["application_sections"]["sections"]
-        assert [s["id"] for s in sections[:3]] == ["personal", "employment", "military"]
+        assert [s["id"] for s in sections[:3]] == [
+            "documents",
+            "employment",
+            "military",
+        ]
         assert sections[2]["enabled"] is False
         # Stored normalised: every section, positions 0..n-1.
         await db.refresh(carrier)

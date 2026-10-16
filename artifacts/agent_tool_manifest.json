@@ -36060,7 +36060,7 @@
                 "type": "null"
               }
             ],
-            "description": "Sections of the driver application form: {sections: [{id, enabled, position}]}. Replaces the block; null resets to all on in the default order. Ids: personal, address, license, medical, driver-experience, employment, accidents, violations, required-questions, education, compliance, legal, military, driving-school, orientation, documents. Only medical, education, legal, military, driving-school and orientation can be off; personal stays first."
+            "description": "Sections of the driver application form: {sections: [{id, enabled, position}]}. Replaces the block; null resets to all on in the default order. Ids: documents, personal, address, license, medical, driver-experience, employment, accidents, violations, required-questions, education, compliance, legal, military, driving-school, orientation. Only medical, education, legal, military, driving-school and orientation can be off; documents stays first."
           },
           "assistant": {
             "anyOf": [
