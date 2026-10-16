@@ -336,8 +336,8 @@ Startup sequence:
 3. `init_db()` — connectivity verification only (no schema creation).
 4. `seed_rbac_v2(db)` — idempotent permission + role seeding from `fleetmule_core.rbac.seed`.
 5. `sync_system_templates(db, templates_dir=src/templates/system)` — syncs system document templates.
-6. `ensure_initial_admin(db, INITIAL_ADMIN_EMAIL)` — idempotent initial admin bootstrap (all environments).
-7. `seed_dev_data(db)` — only when `DEBUG_SEED_DEV_DUMMY_DATA=true`; tolerates `IntegrityError` from parallel workers.
+6. `ensure_initial_admin(db, INITIAL_ADMIN_EMAIL)` — idempotent initial admin bootstrap (all environments). The account gets no usable password and none is printed: its owner signs in with Google or through "Forgot password" (ENG-1069).
+7. `seed_dev_data(db)` — only when `DEBUG_SEED_DEV_DUMMY_DATA=true`, and refused unless `ENV` is `dev` or `test` (it prints the seeded passwords); tolerates `IntegrityError` from parallel workers.
 8. SMS service init (forces webhook auto-registration).
 9. UnifiedChat: `UcEventDispatcher` built from Redis + `AsyncSessionPool` + Celery, attached to `app.state.unifiedchat_dispatcher`; listeners registered via `register_listeners()`.
 

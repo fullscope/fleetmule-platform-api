@@ -277,8 +277,14 @@ ESIGN_TEMPLATES_DATA = [
 
 
 async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
-    """Ensure a super_admin user exists for the given email. Idempotent."""
-    from src.core.security import generate_password
+    """Ensure a super_admin user exists for the given email. Idempotent.
+
+    The account is created with a password nobody knows. Its owner signs in with
+    Google or chooses a password through "Forgot password". Nothing prints the
+    password: stdout reaches CloudWatch like every other stream, so a printed one
+    stayed readable there for as long as the account kept it (ENG-1069).
+    """
+    from src.core.security import unusable_password_hash
 
     email = normalize_email(email)
     existing = await find_user_by_email(db, email)
@@ -286,13 +292,12 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
         logger.info("initial_admin_exists", email=email)
         return
 
-    raw_password = generate_password()
     user = User(
         email=email,
         first_name="Admin",
         last_name="",
         role=SystemRoleEnum.super_admin,
-        hashed_password=get_password_hash(raw_password),
+        hashed_password=unusable_password_hash(),
         is_active=True,
     )
     db.add(user)
@@ -300,11 +305,11 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
     await db.refresh(user)
     await db.commit()
 
-    logger.info("initial_admin_created", email=email)
-    # Print to stdout only — structured log aggregators (CloudWatch, Datadog) must
-    # NOT receive plaintext credentials. ECS log drivers forward stderr/stdout
-    # separately from structured JSON, giving ops one-time visibility at deploy time.
-    print(f"[INITIAL ADMIN] Created super_admin for {email} — password: {raw_password}")  # noqa: T201
+    logger.info(
+        "initial_admin_created",
+        email=email,
+        sign_in="Google, or choose a password through Forgot password",
+    )
 
 
 async def ensure_system_automations_for_existing_carriers(db: AsyncSession) -> None:
@@ -363,10 +368,13 @@ async def seed_dev_data(db: AsyncSession) -> None:
     """
     from src.settings import get_settings
 
-    if get_settings().ENV == "prod":
+    # The seeded accounts' passwords are printed below, so they exist only
+    # where nobody but a developer signs in: never a deployed environment.
+    env = get_settings().ENV
+    if env not in ("dev", "test"):
         logger.warning(
             "seed_dev_data_blocked",
-            reason="Refusing to seed dummy data in ENV=prod",
+            reason=f"Refusing to seed dummy data in ENV={env}",
         )
         return
 
