@@ -109,6 +109,7 @@ from src.api.v1.person_date_params import (
     LICENSE_ISSUE_DATE_COLUMN,
     PersonDateRangeParams,
 )
+from src.api.v1.resource_tag_params import TagFilterParams, attach_tags
 from src.deps.rbac import require_carrier_permission
 from src.schemas.application_link import ApplicationLinkRead, ApplicationLinkUpdate
 from src.schemas.billing import BalanceAlert
@@ -781,6 +782,7 @@ async def list_candidates(
     recruiter_user_id: int | None = None,
     driver_type: DriverType | None = None,
     driving_mode: DrivingMode | None = None,
+    tag_filter: TagFilterParams = Depends(),
 ) -> Any:
     """List candidates for a client with pagination and sorting.
 
@@ -801,6 +803,9 @@ async def list_candidates(
         driving_mode=driving_mode,
         **dates.service_kwargs(),
     )
+    tag_clause = tag_filter.clause("driver")
+    if tag_clause is not None:
+        stmt = stmt.where(tag_clause)
     stmt = apply_sorting(
         stmt,
         sort,
@@ -812,7 +817,9 @@ async def list_candidates(
     async def transform(items: list) -> list:
         rows = [d.model_dump() for d in items]
         await fill_archive_fields(db, rows)
-        return [CandidateListItem.model_validate(r) for r in rows]
+        out = [CandidateListItem.model_validate(r) for r in rows]
+        await attach_tags(db, client_id=client.id, target="driver", items=out)
+        return out
 
     return await paginate(db, stmt, transformer=transform)
 
@@ -1267,6 +1274,9 @@ async def get_candidate(
     )
     detail.referral = await attribution_read.build_referral_read(db, candidate)
     detail.ssn_on_file = await driver_service.ssn_on_file(db, candidate.id)
+    await attach_tags(
+        db, client_id=candidate.client_id, target="driver", items=[detail]
+    )
     return detail
 
 

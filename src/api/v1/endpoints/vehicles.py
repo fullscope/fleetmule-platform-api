@@ -28,6 +28,7 @@ from src.api.deps import (
     VehicleDep,
 )
 from src.api.v1.pagination import FleetPage, apply_sorting, paginate, sort_params_for
+from src.api.v1.resource_tag_params import TagFilterParams, attach_tags
 from src.deps.rbac import require_carrier_permission
 from src.schemas.vehicle import (
     VehicleAssignmentCreate,
@@ -473,6 +474,7 @@ async def list_vehicles(
     ),
     notes: VehicleNotesParams = Depends(),
     exclusion: VehicleStatusExclusionParams = Depends(),
+    tag_filter: TagFilterParams = Depends(),
 ):
     """List a carrier's vehicles. Archived units are left out unless
     ``archived_only=true``, which lists only them: a unit missing from the
@@ -492,6 +494,9 @@ async def list_vehicles(
         **notes.service_kwargs(),
         **exclusion.service_kwargs(),
     )
+    tag_clause = tag_filter.clause("vehicle")
+    if tag_clause is not None:
+        stmt = stmt.where(tag_clause)
 
     # Permit-count plumbing (denominator + document_type map), computed once and
     # reused for both the sortable ORDER BY expression and the per-row counts.
@@ -522,6 +527,7 @@ async def list_vehicles(
             db, client.id, result, permit_doctype_map, permit_total
         )
         await _attach_equipment_types(db, client.id, result)
+        await attach_tags(db, client_id=client.id, target="vehicle", items=result)
         return result
 
     return await paginate(db, stmt, transformer=transform)
@@ -735,6 +741,9 @@ async def get_vehicle_detail(
         response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
         result = VehicleRead.model_validate(response_data)
         await _attach_equipment_types(db, vehicle.client_id, [result])
+        await attach_tags(
+            db, client_id=vehicle.client_id, target="vehicle", items=[result]
+        )
         return result
     except HTTPException:
         raise
