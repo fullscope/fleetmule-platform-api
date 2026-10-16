@@ -18225,6 +18225,22 @@
             "description": "Only one pipeline stage: lead, screening, background_check, offer or onboarding. Ignored with archived_only.",
             "title": "Stage",
             "x-param-in": "query"
+          },
+          "tag": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only records carrying this tag (the carrier's own labels). Repeat for more; all must match. 'key' matches any value, 'key=value' exactly that value, 'key=' the key with no value. Keys are case-sensitive.",
+            "title": "Tag",
+            "x-param-in": "query"
           }
         },
         "required": [
@@ -20071,6 +20087,22 @@
             ],
             "description": "Exact status to list: lead, screening, background_check, offer, onboarding, active, inactive, terminated or archived. Omit for active, inactive and terminated.",
             "title": "Status",
+            "x-param-in": "query"
+          },
+          "tag": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only records carrying this tag (the carrier's own labels). Repeat for more; all must match. 'key' matches any value, 'key=value' exactly that value, 'key=' the key with no value. Keys are case-sensitive.",
+            "title": "Tag",
             "x-param-in": "query"
           }
         },
@@ -24503,6 +24535,22 @@
             ],
             "description": "active, inactive, maintenance or out_of_service.",
             "title": "Status",
+            "x-param-in": "query"
+          },
+          "tag": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only records carrying this tag (the carrier's own labels). Repeat for more; all must match. 'key' matches any value, 'key=value' exactly that value, 'key=' the key with no value. Keys are case-sensitive.",
+            "title": "Tag",
             "x-param-in": "query"
           },
           "type": {
