@@ -14043,7 +14043,7 @@
       "agent_domains": [
         "compliance"
       ],
-      "brief": "Lists FMCSA inspections, newest first, with linked driver/vehicle, OOS flags, violation counts; filter by driver or vehicle. Totals: get_inspection_kpi_stats.",
+      "brief": "Lists FMCSA inspections: driver/vehicle, OOS, violation counts. Filter by level, OOS, result, driver, date, text; sortable. Totals: get_inspection_kpi_stats.",
       "method": "GET",
       "operation_id": "get_inspections",
       "parameters_json_schema": {
@@ -14052,6 +14052,34 @@
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "date_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Earliest inspection date to include, YYYY-MM-DD.",
+            "title": "Date From",
+            "x-param-in": "query"
+          },
+          "date_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest inspection date to include, YYYY-MM-DD.",
+            "title": "Date To",
+            "x-param-in": "query"
           },
           "driver_id": {
             "anyOf": [
@@ -14064,6 +14092,19 @@
             ],
             "description": "Only inspections linked to this Fleetmule driver; find the id with list_drivers.",
             "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "driver_linked": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "true: only inspections linked to a driver; false: only those with no driver linked yet.",
+            "title": "Driver Linked",
             "x-param-in": "query"
           },
           "env": {
@@ -14084,6 +14125,25 @@
             "title": "Env",
             "x-param-in": "query"
           },
+          "level": {
+            "anyOf": [
+              {
+                "items": {
+                  "maximum": 6,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxItems": 6,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "FMCSA inspection level(s), 1-6; repeat for several (1 = full, 2 = walk-around, 3 = driver only).",
+            "title": "Level",
+            "x-param-in": "query"
+          },
           "limit": {
             "default": 500,
             "description": "Page size, 1-2000 (default 500).",
@@ -14099,6 +14159,80 @@
             "minimum": 0,
             "title": "Offset",
             "type": "integer",
+            "x-param-in": "query"
+          },
+          "oos": {
+            "anyOf": [
+              {
+                "enum": [
+                  "any",
+                  "vehicle",
+                  "driver",
+                  "none"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Out-of-service filter: any (vehicle or driver OOS), vehicle, driver, or none (no OOS order).",
+            "title": "Oos",
+            "x-param-in": "query"
+          },
+          "q": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Text search over report number, state, VIN, linked driver name and unit number.",
+            "title": "Q",
+            "x-param-in": "query"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "enum": [
+                  "clean",
+                  "violations"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "clean: no violations and no OOS order; violations: at least one violation.",
+            "title": "Result",
+            "x-param-in": "query"
+          },
+          "sort_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Column to sort by: inspection_date (default), level, violations, oos, state, driver, vehicle.",
+            "title": "Sort By",
+            "x-param-in": "query"
+          },
+          "sort_order": {
+            "default": "desc",
+            "description": "asc or desc (default desc). Ties fall back to newest inspection first.",
+            "enum": [
+              "asc",
+              "desc"
+            ],
+            "title": "Sort Order",
+            "type": "string",
             "x-param-in": "query"
           },
           "vehicle_id": {
@@ -14121,7 +14255,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections",
-      "summary": "Get inspection records for this client, newest first."
+      "summary": "Get inspection records for this client, newest first unless sorted."
     },
     {
       "agent_domains": [
