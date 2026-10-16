@@ -63,6 +63,7 @@ from src.utils.filenames import (
     sanitize_filename,
     storage_headers,
 )
+from src.utils.uploads import read_upload
 
 _MAX_DISPUTE_DOC_BYTES = 25 * 1024 * 1024  # 25 MB
 
@@ -712,16 +713,8 @@ async def upload_dispute_document(
     """
     dispute = await _get_dispute_or_404(db, client.id, dispute_id)
 
-    file_content = await file.read()
+    file_content = await read_upload(file, max_bytes=_MAX_DISPUTE_DOC_BYTES)
     file_size = len(file_content)
-    if file_size > _MAX_DISPUTE_DOC_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=(
-                f"File size exceeds maximum allowed size of "
-                f"{_MAX_DISPUTE_DOC_BYTES // (1024 * 1024)}MB"
-            ),
-        )
 
     # Pass the filename so a saved HTML *fragment* (one opening with
     # ``<table>`` rather than ``<html>``) is typed from its extension instead

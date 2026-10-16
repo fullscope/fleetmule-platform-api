@@ -152,6 +152,55 @@ async def find_driver_for_phone(
     return preferred[0]
 
 
+def _identifier_conditions(
+    email: str | None, phone_number: str | None, telegram_id: str | None
+) -> list:
+    """OR-able conditions matching a contact on any of the given identifiers."""
+    norm_phone = normalize_phone(phone_number)
+    norm_email = normalize_email(email)
+    telegram = (telegram_id or "").strip() or None
+
+    conditions = []
+    if norm_email:
+        conditions.append(sa.func.lower(UcContact.email) == norm_email)
+    if norm_phone:
+        # Digit comparison, not equality: rows written raw by callers that
+        # skipped normalization are what made an existing contact look absent
+        # and got a second one created for the same person.
+        phone_condition = phone_column_matches(UcContact.phone_number, norm_phone)
+        conditions.append(
+            phone_condition
+            if phone_condition is not None
+            else UcContact.phone_number == norm_phone
+        )
+    if telegram:
+        conditions.append(UcContact.telegram_id == telegram)
+    return conditions
+
+
+async def find_contacts_matching(
+    db: AsyncSession,
+    *,
+    email: str | None = None,
+    phone_number: str | None = None,
+    telegram_id: str | None = None,
+) -> list[UcContact]:
+    """Every contact, in any carrier or none, matching any of the identifiers.
+
+    Oldest first. Used where one inbound identifier is shared by several
+    carriers' contacts and the caller has to decide between them.
+    """
+    conditions = _identifier_conditions(email, phone_number, telegram_id)
+    if not conditions:
+        return []
+    result = await db.exec(
+        select(UcContact)
+        .where(sa.or_(*conditions))
+        .order_by(UcContact.created_at.asc(), UcContact.id.asc())
+    )
+    return list(result.all())
+
+
 async def find_contact_for_carrier(
     db: AsyncSession,
     *,
@@ -180,25 +229,7 @@ async def find_contact_for_carrier(
     If multiple rows match (legacy duplicates predating this invariant), the
     oldest is returned so behavior is deterministic and merges stay stable.
     """
-    norm_phone = normalize_phone(phone_number)
-    norm_email = normalize_email(email)
-    telegram = (telegram_id or "").strip() or None
-
-    conditions = []
-    if norm_email:
-        conditions.append(sa.func.lower(UcContact.email) == norm_email)
-    if norm_phone:
-        # Digit comparison, not equality: rows written raw by callers that
-        # skipped normalization are what made an existing contact look absent
-        # and got a second one created for the same person.
-        phone_condition = phone_column_matches(UcContact.phone_number, norm_phone)
-        conditions.append(
-            phone_condition
-            if phone_condition is not None
-            else UcContact.phone_number == norm_phone
-        )
-    if telegram:
-        conditions.append(UcContact.telegram_id == telegram)
+    conditions = _identifier_conditions(email, phone_number, telegram_id)
     if not conditions:
         return None
 

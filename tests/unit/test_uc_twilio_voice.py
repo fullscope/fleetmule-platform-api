@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -11,6 +12,14 @@ from pydantic import SecretStr
 from src.api.v1.endpoints import uc_twilio_voice
 
 _MODULE = "src.api.v1.endpoints.uc_twilio_voice"
+
+
+@pytest.fixture(autouse=True)
+def _every_message_viewable():
+    """The call routes also check per-role channel access, which needs real
+    role rows; it has its own tests (``test_uc_channel_view_paths.py``)."""
+    with patch(f"{_MODULE}.message_viewable_by", AsyncMock(return_value=True)):
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +466,22 @@ class _BusyRedisStub:
         # member -> expiry_ts. Expired entries are pruned on read.
         self.online: dict[str, int] = {}
         self.busy: dict[str, int] = {}
+        # Plain sets (the per-user record of minted identities).
+        self.sets: dict[str, set[str]] = {}
+        self.expiries: dict[str, int] = {}
+
+    async def smembers(self, key):
+        return set(self.sets.get(key, set()))
+
+    async def sadd(self, key, *members):
+        bucket = self.sets.setdefault(key, set())
+        before = len(bucket)
+        bucket.update(members)
+        return len(bucket) - before
+
+    async def expire(self, key, seconds):
+        self.expiries[key] = seconds
+        return True
 
     def _bucket(self, key):
         decoded = key.decode() if isinstance(key, bytes) else key
@@ -553,7 +578,15 @@ class TestHeartbeatBusyState:
     """``/heartbeat`` toggles the busy entry based on the browser-reported
     ``is_busy`` flag, with the same TTL semantics as presence."""
 
-    def _make_app(self, user_id: int = 5):
+    def _make_app(
+        self,
+        user_id: int = 5,
+        minted: tuple[str, ...] = (
+            "operator-5-1-aa",
+            "operator-5-2-bb",
+            "operator-5-3-cc",
+        ),
+    ):
         # /heartbeat and /offline are deliberately DB-free: they resolve the
         # caller through get_current_user_id (JWT-only), not the session-
         # opening get_current_active_user — so that's the dependency to
@@ -567,12 +600,22 @@ class TestHeartbeatBusyState:
             return user_id
 
         redis = _BusyRedisStub()
+        # The identities this user's tokens were minted with.
+        redis.sets[f"uc:voice:identities:{user_id}"] = set(minted)
 
         async def _redis():
             return redis
 
+        async def _no_db():
+            # Only an identity missing from the minted record reaches the
+            # database; the tests that need that patch the check itself.
+            yield None
+
+        from fleetmule_core.db.session import get_db
+
         app.dependency_overrides[get_current_user_id] = _user_id
         app.dependency_overrides[get_uc_redis] = _redis
+        app.dependency_overrides[get_db] = _no_db
         return app, redis
 
     def test_heartbeat_with_is_busy_true_registers_busy(self):
@@ -796,15 +839,12 @@ def _override_uc_db(app: FastAPI, message: MagicMock | None):
     return db
 
 
-def _override_main_db_for_membership(app: FastAPI, *, is_member: bool):
-    """Override get_db so ``select(UserCarrierRole)`` returns a row
-    (membership exists) or None (no membership)."""
+def _override_main_db(app: FastAPI):
+    """Override get_db; ``message_viewable_by``, its only reader on these
+    routes, is patched (``_every_message_viewable``)."""
     from fleetmule_core.db.session import get_db
 
-    result = MagicMock()
-    result.first.return_value = 99 if is_member else None
     db = AsyncMock()
-    db.exec.return_value = result
 
     async def _fake_db():
         yield db
@@ -816,18 +856,17 @@ def _build_summarize_app(
     user: MagicMock,
     *,
     message: MagicMock | None,
-    is_carrier_member: bool = True,
 ) -> FastAPI:
     app = FastAPI()
     app.include_router(uc_twilio_voice.router, prefix="/voice")
     _override_auth(app, user)
     _override_uc_db(app, message)
-    _override_main_db_for_membership(app, is_member=is_carrier_member)
+    _override_main_db(app)
     return app
 
 
 def _mock_regular_user(user_id: int = 5) -> MagicMock:
-    """Non-admin user — the carrier-membership check applies."""
+    """Non-admin user."""
     from fleetmule_core.models.user import SystemRoleEnum
 
     user = _mock_user(user_id=user_id)
@@ -836,7 +875,8 @@ def _mock_regular_user(user_id: int = 5) -> MagicMock:
 
 
 def _mock_admin_user(user_id: int = 1) -> MagicMock:
-    """Admin user — bypasses the carrier-membership check."""
+    """Admin user: opens platform calls (no carrier), and a carrier's only
+    with a role there."""
     from fleetmule_core.models.user import SystemRoleEnum
 
     user = _mock_user(user_id=user_id)
@@ -848,8 +888,8 @@ class TestTriggerCallSummary:
     """``POST /calls/{call_sid}/summarize`` dispatches the AI-summary task
     when the transcript is ready, with idempotent short-circuits for
     cached/in-flight summaries and a 409 when the transcript isn't ready
-    yet. Non-admin users only see calls belonging to a carrier they're a
-    member of."""
+    yet. Only a caller who may open the call (``message_viewable_by``)
+    reaches any of it."""
 
     def test_unknown_call_sid_returns_404(self):
         app = _build_summarize_app(_mock_admin_user(), message=None)
@@ -861,29 +901,32 @@ class TestTriggerCallSummary:
         assert resp.status_code == 404
         mock_celery.send_task.assert_not_called()
 
-    def test_non_admin_without_carrier_membership_returns_404(self):
-        """A non-admin user must not learn that a call exists in a carrier
-        they don't belong to — the endpoint returns 404, not 403, to avoid
-        leaking call_sid existence."""
+    def test_call_the_caller_may_not_open_returns_404(self):
+        """A call the caller may not open — in a carrier they don't belong
+        to, admins included, or on a channel their role lacks — is a 404,
+        not a 403, so a call_sid's existence never leaks.
+        ``message_viewable_by`` decides; ``test_uc_channel_view_paths.py``
+        covers whom it refuses."""
         message = _mock_uc_message(carrier_id=42)
-        app = _build_summarize_app(
-            _mock_regular_user(), message=message, is_carrier_member=False
-        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+        viewable = AsyncMock(return_value=False)
 
-        with patch(f"{_MODULE}.celery_app") as mock_celery:
+        with (
+            patch(f"{_MODULE}.message_viewable_by", viewable),
+            patch(f"{_MODULE}.celery_app") as mock_celery,
+        ):
             client = TestClient(app)
             resp = client.post("/voice/calls/CA_xyz/summarize")
 
         assert resp.status_code == 404
+        assert viewable.await_args.args[2] is message
         mock_celery.send_task.assert_not_called()
 
-    def test_non_admin_with_carrier_membership_queues_summary(self):
+    def test_call_the_caller_may_open_queues_summary(self):
         message = _mock_uc_message(
             carrier_id=42, transcript_status="ready", dialogue="agent: hello"
         )
-        app = _build_summarize_app(
-            _mock_regular_user(), message=message, is_carrier_member=True
-        )
+        app = _build_summarize_app(_mock_regular_user(), message=message)
 
         with patch(f"{_MODULE}.celery_app") as mock_celery:
             client = TestClient(app)
@@ -896,22 +939,6 @@ class TestTriggerCallSummary:
             "src.workers.tasks.uc_calls.process_call_summary",
             args=[{"CallSid": "CA_xyz"}],
         )
-
-    def test_admin_without_carrier_membership_returns_404(self):
-        """Per RBAC v2 admins do NOT bypass the carrier-membership guard
-        for carrier-scoped messages — they must hold an explicit
-        user_carrier_roles row, same as everyone else."""
-        message = _mock_uc_message(carrier_id=42)
-        app = _build_summarize_app(
-            _mock_admin_user(), message=message, is_carrier_member=False
-        )
-
-        with patch(f"{_MODULE}.celery_app") as mock_celery:
-            client = TestClient(app)
-            resp = client.post("/voice/calls/CA_xyz/summarize")
-
-        assert resp.status_code == 404
-        mock_celery.send_task.assert_not_called()
 
     def test_transcript_not_ready_returns_409(self):
         message = _mock_uc_message(transcript_status="processing", dialogue=None)
@@ -1052,34 +1079,22 @@ class TestTriggerCallTranscription:
         assert resp.status_code == 404
         mock_celery.send_task.assert_not_called()
 
-    def test_non_admin_without_carrier_membership_returns_404(self):
-        """A non-admin must not learn a call exists in a carrier they don't
-        belong to — 404, not 403, to avoid leaking call_sid existence."""
+    def test_call_the_caller_may_not_open_returns_404(self):
+        """As for summarize: ``message_viewable_by`` refusing — a
+        non-member, an admin included — is a 404 that queues nothing."""
         message = _mock_transcribe_message(carrier_id=42)
-        app = _build_summarize_app(
-            _mock_regular_user(), message=message, is_carrier_member=False
-        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+        viewable = AsyncMock(return_value=False)
 
-        with patch(f"{_MODULE}.celery_app") as mock_celery:
+        with (
+            patch(f"{_MODULE}.message_viewable_by", viewable),
+            patch(f"{_MODULE}.celery_app") as mock_celery,
+        ):
             client = TestClient(app)
             resp = client.post("/voice/calls/CA_xyz/transcribe")
 
         assert resp.status_code == 404
-        mock_celery.send_task.assert_not_called()
-
-    def test_admin_without_carrier_membership_returns_404(self):
-        """Per RBAC v2 admins do NOT bypass the carrier-membership guard for
-        carrier-scoped messages."""
-        message = _mock_transcribe_message(carrier_id=42)
-        app = _build_summarize_app(
-            _mock_admin_user(), message=message, is_carrier_member=False
-        )
-
-        with patch(f"{_MODULE}.celery_app") as mock_celery:
-            client = TestClient(app)
-            resp = client.post("/voice/calls/CA_xyz/transcribe")
-
-        assert resp.status_code == 404
+        assert viewable.await_args.args[2] is message
         mock_celery.send_task.assert_not_called()
 
     def test_no_recording_attached_returns_409(self):
@@ -1282,3 +1297,137 @@ class TestCallRecordingProxy:
         assert resp.status_code == 404
         http.get.assert_not_awaited()
         ringcentral.assert_not_awaited()
+
+
+class TestHeartbeatIdentityRecord:
+    """The heartbeat accepts only identities minted for the caller: the
+    ``operator-{user}-`` prefix alone let a user put any inbox id after it
+    and ring — or show as busy — in another carrier's inbox."""
+
+    _make_app = TestHeartbeatBusyState._make_app
+
+    def test_identity_naming_an_inbox_never_minted_is_refused(self):
+        app, redis = self._make_app(user_id=5)
+        client = TestClient(app)
+
+        with patch(
+            f"{_MODULE}.identities_allowed_by_db", AsyncMock(return_value=False)
+        ) as allowed:
+            resp = client.post(
+                "/voice/heartbeat",
+                json={"identities": ["operator-5-1-aa", "operator-5-99-zz"]},
+            )
+
+        assert resp.status_code == 403
+        assert not redis.online
+        # Only the unrecorded identity was taken to the database.
+        assert allowed.await_args.args[1:] == (5, ["operator-5-99-zz"])
+
+    def test_minted_identity_needs_no_database(self):
+        app, redis = self._make_app(user_id=5)
+        client = TestClient(app)
+
+        with patch(f"{_MODULE}.identities_allowed_by_db", AsyncMock()) as allowed:
+            resp = client.post(
+                "/voice/heartbeat", json={"identities": ["operator-5-2-bb"]}
+            )
+
+        assert resp.status_code == 200
+        assert "operator-5-2-bb" in redis.online
+        allowed.assert_not_awaited()
+
+    def test_identity_minted_before_the_record_is_checked_once_then_recorded(self):
+        app, redis = self._make_app(user_id=5, minted=())
+        client = TestClient(app)
+
+        with patch(
+            f"{_MODULE}.identities_allowed_by_db", AsyncMock(return_value=True)
+        ) as allowed:
+            first = client.post(
+                "/voice/heartbeat", json={"identities": ["operator-5-4-dd"]}
+            )
+            second = client.post(
+                "/voice/heartbeat", json={"identities": ["operator-5-4-dd"]}
+            )
+
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert allowed.await_count == 1
+        assert "operator-5-4-dd" in redis.sets["uc:voice:identities:5"]
+
+    def test_offline_applies_the_same_check(self):
+        app, redis = self._make_app(user_id=5)
+        redis.online["operator-5-99-zz"] = 9_999_999_999
+        client = TestClient(app)
+
+        with patch(
+            f"{_MODULE}.identities_allowed_by_db", AsyncMock(return_value=False)
+        ):
+            resp = client.post(
+                "/voice/offline", json={"identities": ["operator-5-99-zz"]}
+            )
+
+        assert resp.status_code == 403
+        assert "operator-5-99-zz" in redis.online
+
+    def test_without_redis_the_prefix_check_still_applies(self):
+        from fleetmule_core.db.session import get_db
+
+        from src.api.deps import get_current_user_id
+
+        app = FastAPI()
+        app.include_router(uc_twilio_voice.router, prefix="/voice")
+
+        async def _user_id():
+            return 5
+
+        async def _no_db():
+            yield None
+
+        app.dependency_overrides[get_current_user_id] = _user_id
+        app.dependency_overrides[get_db] = _no_db
+        client = TestClient(app)
+
+        resp = client.post("/voice/offline", json={"identities": ["operator-9-1-zz"]})
+
+        assert resp.status_code == 403
+
+
+class TestMintRecordsIdentities:
+    def test_every_minted_identity_is_recorded_for_the_user(self):
+        from src.api.deps import get_uc_redis
+
+        app = _build_app()
+        user = _mock_user(user_id=3)
+        _override_auth(app, user)
+        _override_db(app)
+        redis = _BusyRedisStub()
+        redis.incr = AsyncMock(return_value=1)
+
+        async def _redis():
+            return redis
+
+        app.dependency_overrides[get_uc_redis] = _redis
+        inboxes = [
+            _mock_inbox(twiml_app_sid="AP_a", inbox_id=7),
+            _mock_inbox(twiml_app_sid="AP_b", inbox_id=8),
+        ]
+        mock_token = MagicMock()
+        mock_token.to_jwt.return_value = "jwt"
+        with (
+            patch(f"{_MODULE}.settings", _mock_settings()),
+            patch(
+                f"{_MODULE}.list_voice_inboxes_for_user",
+                new_callable=AsyncMock,
+                return_value=inboxes,
+            ),
+            patch(f"{_MODULE}.AccessToken", return_value=mock_token),
+            patch(f"{_MODULE}.VoiceGrant"),
+        ):
+            resp = TestClient(app).post("/voice/tokens", json={"identities": []})
+
+        assert resp.status_code == 200, resp.text
+        minted = {t["identity"] for t in resp.json()["tokens"]}
+        assert len(minted) == 2
+        assert redis.sets["uc:voice:identities:3"] == minted
+        assert redis.expiries["uc:voice:identities:3"] > 3600

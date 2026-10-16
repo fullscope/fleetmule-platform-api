@@ -43,6 +43,7 @@ from src.schemas.announcement import (
     AnnouncementUpdate,
 )
 from src.settings import get_settings
+from src.utils.uploads import read_upload
 
 log = structlog.get_logger()
 
@@ -453,15 +454,14 @@ async def upload_announcement_image(
                 ),
             )
 
-    file_content = await file.read(_MAX_ANNOUNCEMENT_IMAGE_SIZE + 1)
-    if len(file_content) > _MAX_ANNOUNCEMENT_IMAGE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "Image exceeds maximum allowed size of "
-                f"{_MAX_ANNOUNCEMENT_IMAGE_SIZE // (1024 * 1024)}MB"
-            ),
-        )
+    file_content = await read_upload(
+        file,
+        max_bytes=_MAX_ANNOUNCEMENT_IMAGE_SIZE,
+        too_large_detail=(
+            "Image exceeds maximum allowed size of "
+            f"{_MAX_ANNOUNCEMENT_IMAGE_SIZE // (1024 * 1024)}MB"
+        ),
+    )
 
     filename = f"{uuid.uuid4()}.{ext}"
     s3_key = f"{_ANNOUNCEMENT_IMAGE_S3_PREFIX}/{filename}"

@@ -12,6 +12,7 @@ from fleetmule_core.schemas.vehicle import (  # noqa: F401
 from sqlmodel import Field, SQLModel
 
 from src.schemas.driver import DriverRead
+from src.schemas.resource_tag import TagRead
 
 
 class DriverBrief(SQLModel):
@@ -62,6 +63,9 @@ class VehicleListItem(SQLModel):
     # Kinds of device on the unit (``tablet``, ``prepass``, ``ezpass``, …),
     # sorted and distinct. Empty for a unit with none.
     equipment_types: list[str] = Field(default_factory=list)
+    #: The unit's tags, alphabetical by key. Null where the route did not
+    #: look them up, so it never reads as "no tags".
+    tags: list[TagRead] | None = None
 
 
 class VehicleRead(SQLModel):
@@ -113,6 +117,8 @@ class VehicleRead(SQLModel):
     # would say "no devices" about a truck nobody looked at — so ``None`` is
     # "not reported here" and ``[]`` is "none".
     equipment_types: list[str] | None = None
+    #: The unit's tags. Filled by ``get_vehicle`` only, like ``equipment_types``.
+    tags: list[TagRead] | None = None
 
     current_driver: DriverRead | None = None
 
