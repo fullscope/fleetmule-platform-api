@@ -331,6 +331,10 @@ async def _migrate_group_chat(
     from sqlalchemy import update
     from sqlmodel import select
 
+    from src.services.unifiedchat_service.inbox_identifiers import (
+        identifier_held_elsewhere,
+    )
+
     # Update ChannelTelegram
     result = await db.exec(
         select(ChannelTelegram).where(ChannelTelegram.chat_id == old_chat_id)
@@ -365,9 +369,27 @@ async def _migrate_group_chat(
         )
 
     inboxes = (
-        await db.exec(select(UcInbox).where(UcInbox.telegram_id == old_chat_id))
+        await db.exec(
+            select(UcInbox)
+            .where(UcInbox.telegram_id == old_chat_id)
+            .order_by(UcInbox.id.asc())
+        )
     ).all()
     for inbox in inboxes:
+        # One inbox per chat id (``inbox_identifiers``): when another inbox —
+        # or a legacy duplicate moved just before this one — already holds
+        # the new id, this one keeps the old id rather than become a second
+        # receiver of the supergroup's messages.
+        if await identifier_held_elsewhere(
+            db, "telegram_id", new_chat_id, inbox_id=inbox.id
+        ):
+            await db.commit()
+            logger.warning(
+                "telegram_inbox_migration_conflict",
+                inbox_id=inbox.id,
+                new_chat_id=new_chat_id,
+            )
+            continue
         inbox.telegram_id = new_chat_id
         await inbox.save(db)
         logger.info("telegram_inbox_migrated", inbox_id=inbox.id)

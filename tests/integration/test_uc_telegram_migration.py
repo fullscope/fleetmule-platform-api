@@ -124,3 +124,22 @@ class TestSupergroupMigration:
         assert {m.conversation_id for m in messages} == {history.id}
         assert history.identifier == NEW
         assert (early.identifier, early.status) == (None, ConversationStatus.archived)
+
+    async def test_the_new_id_is_never_given_to_a_second_inbox(self, db: AsyncSession):
+        group = await _group_inbox(db)
+        duplicate = UcInbox(
+            name="Legacy duplicate",
+            type=UcInboxType.custom,
+            carrier_id=group.carrier_id,
+            telegram_id=OLD,
+        )
+        await duplicate.save(db)
+
+        await _migrate_group_chat(db, OLD, NEW, "Drivers")
+
+        holders = (
+            await db.exec(select(UcInbox.id).where(UcInbox.telegram_id == NEW))
+        ).all()
+        assert holders == [group.id]
+        await db.refresh(duplicate)
+        assert duplicate.telegram_id == OLD
