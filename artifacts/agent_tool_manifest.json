@@ -36016,6 +36016,52 @@
       "operation_id": "update_carrier_settings",
       "parameters_json_schema": {
         "properties": {
+          "application_sections": {
+            "anyOf": [
+              {
+                "description": "The driver application's sections as this carrier asks them —\n``Carrier.settings[\"application_sections\"]``, see core's\n``constants.application_sections``.",
+                "properties": {
+                  "sections": {
+                    "items": {
+                      "description": "One section of the driver application, as a carrier saves it.",
+                      "properties": {
+                        "enabled": {
+                          "default": true,
+                          "title": "Enabled",
+                          "type": "boolean"
+                        },
+                        "id": {
+                          "title": "Id",
+                          "type": "string"
+                        },
+                        "position": {
+                          "default": 0,
+                          "title": "Position",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "title": "ApplicationSectionConfig",
+                      "type": "object"
+                    },
+                    "title": "Sections",
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "sections"
+                ],
+                "title": "ApplicationSectionsSettings",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sections of the driver application form: {sections: [{id, enabled, position}]}. Replaces the block; null resets to all on in the default order. Ids: personal, address, license, medical, driver-experience, employment, accidents, violations, required-questions, education, compliance, legal, military, driving-school, orientation, documents. Only medical, education, legal, military, driving-school and orientation can be off; personal stays first."
+          },
           "assistant": {
             "anyOf": [
               {

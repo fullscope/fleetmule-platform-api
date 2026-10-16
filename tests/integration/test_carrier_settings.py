@@ -881,3 +881,145 @@ class TestDriverScoreWeightsSchema:
                     "roadside_weight": 20,  # sum = 120
                 }
             )
+
+
+# ---------------------------------------------------------------------------
+# Class: application_sections — the driver application's sections
+# ---------------------------------------------------------------------------
+
+
+class TestApplicationSections:
+    """GET/PATCH ``application_sections``: on/off and order of the sections."""
+
+    @pytest.mark.asyncio
+    async def test_unset_reads_as_every_section_in_the_default_order(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="7800101")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        sections = response.json()["application_sections"]["sections"]
+        assert sections[0] == {
+            "id": "personal",
+            "label": "Applicant Information",
+            "enabled": True,
+            "locked": True,
+            "position": 0,
+        }
+        assert all(s["enabled"] for s in sections)
+        assert len(sections) == 16
+        assert {s["id"] for s in sections if not s["locked"]} == {
+            "medical",
+            "education",
+            "legal",
+            "military",
+            "driving-school",
+            "orientation",
+        }
+
+    @pytest.mark.asyncio
+    async def test_patch_saves_the_order_and_switches(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="7800102")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "application_sections": {
+                    "sections": [
+                        {"id": "personal", "enabled": True, "position": 0},
+                        {"id": "employment", "enabled": True, "position": 1},
+                        {"id": "military", "enabled": False, "position": 2},
+                    ]
+                }
+            },
+        )
+
+        assert response.status_code == 200
+        sections = response.json()["application_sections"]["sections"]
+        assert [s["id"] for s in sections[:3]] == ["personal", "employment", "military"]
+        assert sections[2]["enabled"] is False
+        # Stored normalised: every section, positions 0..n-1.
+        await db.refresh(carrier)
+        stored = carrier.settings["application_sections"]["sections"]
+        assert len(stored) == 16
+        assert [s["position"] for s in stored] == list(range(16))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            [{"id": "license", "enabled": False, "position": 0}],
+            [{"id": "nope", "enabled": True, "position": 0}],
+            [
+                {"id": "legal", "enabled": True, "position": 0},
+                {"id": "legal", "enabled": False, "position": 1},
+            ],
+        ],
+    )
+    async def test_patch_refuses_what_cannot_be_stored(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        rows: list[dict],
+    ):
+        carrier = await _make_carrier(db, usdot="7800103")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"application_sections": {"sections": rows}},
+        )
+
+        assert response.status_code == 422
+        await db.refresh(carrier)
+        assert "application_sections" not in (carrier.settings or {})
+
+    @pytest.mark.asyncio
+    async def test_null_resets_and_other_settings_stay(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="7800104")
+        carrier.settings = {
+            "hiring_requirements": {"mvr": "No DUIs"},
+            "application_sections": {
+                "sections": [{"id": "education", "enabled": False, "position": 1}]
+            },
+        }
+        await carrier.save(db)
+        await _give_carrier_access(db, admin_user, carrier)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"application_sections": None},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert all(s["enabled"] for s in body["application_sections"]["sections"])
+        assert body["hiring_requirements"] == {"mvr": "No DUIs"}

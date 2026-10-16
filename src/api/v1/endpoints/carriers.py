@@ -20,6 +20,13 @@ from fastapi import (
     Query,
     status,
 )
+from fleetmule_core.constants.application_sections import (
+    SETTINGS_KEY as APPLICATION_SECTIONS_KEY,
+)
+from fleetmule_core.constants.application_sections import (
+    normalize_for_storage,
+    resolve_application_sections,
+)
 from fleetmule_core.constants.required_documents import (
     get_configured_required_documents,
     new_carrier_settings,
@@ -103,6 +110,7 @@ from src.schemas.client import (
     DEFAULT_READ_ALL_MESSAGES,
     MAX_ENGAGEMENT_LEVEL,
     MIN_ENGAGEMENT_LEVEL,
+    ApplicationSectionsRead,
     AssistantSettings,
     ClientSettingsRead,
     ClientSettingsUpdate,
@@ -296,6 +304,10 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     # so the settings form renders without null checks whether or not the
     # carrier has ever opened it.
     auto_enroll = resolve_auto_enroll_settings(raw)
+    # Resolved like winter chains: the editor always gets every section.
+    sections = ApplicationSectionsRead(
+        sections=[r.to_dict() for r in resolve_application_sections(raw)]
+    )
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
@@ -307,6 +319,7 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
         assistant=asst,
         winter_chains=chains,
         permit_auto_enroll=auto_enroll,
+        application_sections=sections,
     )
 
 
@@ -1136,6 +1149,7 @@ async def get_carrier_settings(
             "default_providers": "Default screening vendor per service; only keys sent change. mvr: tazworks, quest, accusource, starpoint or disabled. drug_test: medstop, quest, accusource, i3screen or disabled. disabled stops ordering that service.",
             "assistant": "Molly behaviour for the whole carrier; only keys sent change: alert_nudge_enabled (reply ends with an alert heads-up), proactive_followups_enabled (Molly may message people unprompted), event_agents_enabled.",
             "winter_chains": "Winter-chain compliance: {enabled, applies_to: [tractor|trailer], pre_season_lead_days 0-120, states: [{state, start_month, start_day, end_month, end_day}], notify_staff, notify_drivers}. Replaces the block; notify_drivers texts or emails drivers.",
+            "application_sections": "Sections of the driver application form: {sections: [{id, enabled, position}]}. Replaces the block; null resets to all on in the default order. Ids: personal, address, license, medical, driver-experience, employment, accidents, violations, required-questions, education, compliance, legal, military, driving-school, orientation, documents. Only medical, education, legal, military, driving-school and orientation can be off; personal stays first.",
             "permit_auto_enroll": "Permit auto-enrollment: {enabled: bool (default false), notify_roles: [carrier_owner|carrier_admin|fleet_manager], min_missing: 1-1000}. enabled=true enrols missing units at portals that charge per unit. Replaces the block; null clears it.",
         },
     ),
@@ -1231,6 +1245,14 @@ async def update_carrier_settings(
             current_settings.pop("permit_auto_enroll", None)
         else:
             current_settings["permit_auto_enroll"] = pae_update
+
+    if "application_sections" in update_data:
+        if settings_in.application_sections is None:
+            current_settings.pop(APPLICATION_SECTIONS_KEY, None)
+        else:
+            current_settings[APPLICATION_SECTIONS_KEY] = normalize_for_storage(
+                update_data["application_sections"]["sections"]
+            )
 
     if "default_providers" in update_data:
         dp_update = update_data["default_providers"]

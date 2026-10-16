@@ -1,6 +1,10 @@
 from datetime import datetime
 from typing import Literal
 
+from fleetmule_core.constants.application_sections import (
+    InvalidApplicationSectionsError,
+    normalize_for_storage,
+)
 from fleetmule_core.models.carrier import AuthorityStatus
 from fleetmule_core.schemas.permit_auto_enroll import (  # noqa: F401
     PermitAutoEnrollSettings,
@@ -281,6 +285,45 @@ class HiringPipelineSettings(SQLModel):
         return v
 
 
+class ApplicationSectionConfig(SQLModel):
+    """One section of the driver application, as a carrier saves it."""
+
+    id: str
+    enabled: bool = True
+    position: int = 0
+
+
+class ApplicationSectionsSettings(SQLModel):
+    """The driver application's sections as this carrier asks them —
+    ``Carrier.settings["application_sections"]``, see core's
+    ``constants.application_sections``."""
+
+    sections: list[ApplicationSectionConfig]
+
+    @field_validator("sections")
+    @classmethod
+    def validate_sections(
+        cls, v: list[ApplicationSectionConfig]
+    ) -> list[ApplicationSectionConfig]:
+        try:
+            normalize_for_storage([s.model_dump() for s in v])
+        except InvalidApplicationSectionsError as exc:
+            raise ValueError(str(exc)) from None
+        return v
+
+
+class ApplicationSectionRead(ApplicationSectionConfig):
+    label: str
+    #: Required of every application; cannot be switched off.
+    locked: bool
+
+
+class ApplicationSectionsRead(SQLModel):
+    """Every section, in this carrier's order — the default when unset."""
+
+    sections: list[ApplicationSectionRead]
+
+
 _VALID_HIRING_STEP_IDS = {
     "cdl_review",
     "mvr",
@@ -362,6 +405,7 @@ class ClientSettingsRead(SQLModel):
     assistant: AssistantSettings | None = None
     winter_chains: WinterChainsSettings | None = None
     permit_auto_enroll: PermitAutoEnrollSettings | None = None
+    application_sections: ApplicationSectionsRead | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -394,6 +438,8 @@ class ClientSettingsUpdate(SQLModel):
     #: Whole-block replace, same as ``winter_chains``. Absent leaves the stored
     #: block untouched; ``null`` clears it, which resolves back to disabled.
     permit_auto_enroll: PermitAutoEnrollSettings | None = None
+    #: Whole-block replace; ``null`` clears it, back to every section on.
+    application_sections: ApplicationSectionsSettings | None = None
 
     @model_validator(mode="before")
     @classmethod
