@@ -4,7 +4,7 @@ import inspect
 import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import sqlalchemy as sa
 import structlog
@@ -48,6 +48,7 @@ from fleetmule_core.services.sms_clean_rate import (
     compute_sms_clean_stats,
     window_cutoff,
 )
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
@@ -57,7 +58,13 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
 )
-from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.api.v1.pagination import (
+    FleetPage,
+    SortParams,
+    apply_sorting,
+    paginate,
+    sort_params_for,
+)
 from src.deps.rbac import require_carrier_permission
 from src.schemas.compliance import (
     ACK_RULES_IN_CORE,
@@ -123,6 +130,11 @@ alerts_router = APIRouter()
 #: Mounted without an ``agent:*`` tag (``api.py``): acknowledging an inspection
 #: takes it out of the "not yet linked" warning, which is a person's call.
 inspection_ack_router = APIRouter()
+#: Mounted without an ``agent:*`` tag, ahead of ``router`` (``api.py``): it is
+#: the web table's paged view of ``get_inspections``, which stays the agent's one
+#: inspection list, and ``/inspections/page`` must match before
+#: ``/inspections/{inspection_id}`` does.
+inspection_table_router = APIRouter()
 
 #: Whether the ``fleetmule-core`` pin carries the acknowledgement columns and
 #: service. Until it does, the acknowledgement routes answer 503 and every
@@ -1885,39 +1897,57 @@ async def get_inspection_kpi_stats(
     )
 
 
-@router.get(
-    "/inspections",
-    response_model=list[InspectionRead],
-    dependencies=[Depends(require_carrier_permission("compliance.view"))],
-    operation_id="get_inspections",
-    openapi_extra=agent_brief(
-        "Lists FMCSA inspections, newest first, with linked driver/vehicle, OOS flags, violation counts; filter by driver or vehicle. Totals: get_inspection_kpi_stats.",
-        params={
-            "driver_id": "Only inspections linked to this Fleetmule driver; find the id with list_drivers.",
-            "vehicle_id": "Only inspections linked to this Fleetmule vehicle; find the id with list_vehicles.",
-            "limit": "Page size, 1-2000 (default 500).",
-            "offset": "Number of rows to skip, for paging (default 0).",
-        },
-    ),
+#: Sortable columns of the inspection lists. Every sort ends on
+#: ``inspection_date`` then ``id`` (``_order_inspections``), so rows that tie on
+#: the chosen column keep one order and a paged caller never skips or repeats one.
+_INSPECTION_SORT_COLUMNS: dict[str, Any] = {
+    "inspection_date": FmcsaInspection.inspection_date,
+    "level": FmcsaInspection.level,
+    "violations": FmcsaInspection.total_violations_count,
+    "oos": FmcsaInspection.oos_total,
+    "state": FmcsaInspection.state,
+    "driver": (Driver.last_name, Driver.first_name),
+    "vehicle": Vehicle.unit_number,
+}
+#: Columns a row may have no value in; those rows sort last in both directions.
+_INSPECTION_SORT_NULLS_LAST = frozenset({"level", "state", "driver", "vehicle"})
+InspectionSortParams = sort_params_for(
+    _INSPECTION_SORT_COLUMNS, default="inspection_date"
 )
-async def get_inspections(
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-    driver_id: int | None = None,
-    vehicle_id: int | None = None,
-    limit: int = Query(LIST_LIMIT_DEFAULT, ge=1, le=LIST_LIMIT_MAX),
-    offset: int = Query(0, ge=0),
-) -> Any:
-    """Get inspection records for this client, newest first."""
-    if not client.usdot_number:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Client has no DOT number configured",
-        )
 
+_INSPECTION_FILTER_PARAMS = {
+    "driver_id": "Only inspections linked to this Fleetmule driver; find the id with list_drivers.",
+    "vehicle_id": "Only inspections linked to this Fleetmule vehicle; find the id with list_vehicles.",
+    "driver_linked": "true: only inspections linked to a driver; false: only those with no driver linked yet.",
+    "level": "FMCSA inspection level(s), 1-6; repeat for several (1 = full, 2 = walk-around, 3 = driver only).",
+    "oos": "Out-of-service filter: any (vehicle or driver OOS), vehicle, driver, or none (no OOS order).",
+    "result": "clean: no violations and no OOS order; violations: at least one violation.",
+    "date_from": "Earliest inspection date to include, YYYY-MM-DD.",
+    "date_to": "Latest inspection date to include, YYYY-MM-DD.",
+    "q": "Text search over report number, state, VIN, linked driver name and unit number.",
+    "sort_by": "Column to sort by: inspection_date (default), level, violations, oos, state, driver, vehicle.",
+    "sort_order": "asc or desc (default desc). Ties fall back to newest inspection first.",
+}
+
+
+@dataclass
+class InspectionFilters:
+    """Filters shared by the inspection list and its paged table view."""
+
+    driver_id: int | None = Query(None)
+    vehicle_id: int | None = Query(None)
+    driver_linked: bool | None = Query(None)
+    level: list[Annotated[int, Field(ge=1, le=6)]] | None = Query(None, max_length=6)
+    oos: Literal["any", "vehicle", "driver", "none"] | None = Query(None)
+    result: Literal["clean", "violations"] | None = Query(None)
+    date_from: date | None = Query(None)
+    date_to: date | None = Query(None)
+    q: str | None = Query(None, max_length=100)
+
+
+def _inspection_list_stmt(client_id: int, filters: InspectionFilters) -> Any:
+    """The carrier's inspections with their JOIN columns, filtered, unordered."""
     has_documents_expr, document_count_expr = _inspection_document_exprs()
-
     stmt = (
         select(
             FmcsaInspection,
@@ -1929,23 +1959,91 @@ async def get_inspections(
         )
         .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
         .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
-        .where(FmcsaInspection.client_id == client.id)
-        # id breaks ties on inspection_date: several inspections routinely
-        # share a date, and an unstable order would let a paged caller skip
-        # or repeat rows across requests.
-        .order_by(FmcsaInspection.inspection_date.desc(), FmcsaInspection.id.desc())
+        .where(FmcsaInspection.client_id == client_id)
     )
 
-    if driver_id is not None:
-        stmt = stmt.where(FmcsaInspection.driver_id == driver_id)
-    if vehicle_id is not None:
-        stmt = stmt.where(FmcsaInspection.vehicle_id == vehicle_id)
+    if filters.driver_id is not None:
+        stmt = stmt.where(FmcsaInspection.driver_id == filters.driver_id)
+    if filters.vehicle_id is not None:
+        stmt = stmt.where(FmcsaInspection.vehicle_id == filters.vehicle_id)
+    if filters.driver_linked is True:
+        stmt = stmt.where(FmcsaInspection.driver_id.is_not(None))
+    elif filters.driver_linked is False:
+        stmt = stmt.where(FmcsaInspection.driver_id.is_(None))
+    if filters.level:
+        stmt = stmt.where(FmcsaInspection.level.in_(filters.level))
 
-    result = await db.execute(stmt.offset(offset).limit(limit))
-    rows = result.all()
+    any_oos = sa.or_(FmcsaInspection.oos_vehicle, FmcsaInspection.oos_driver)
+    if filters.oos == "any":
+        stmt = stmt.where(any_oos)
+    elif filters.oos == "vehicle":
+        stmt = stmt.where(FmcsaInspection.oos_vehicle)
+    elif filters.oos == "driver":
+        stmt = stmt.where(FmcsaInspection.oos_driver)
+    elif filters.oos == "none":
+        stmt = stmt.where(sa.not_(any_oos))
 
-    inspections = [row[0] for row in rows]
-    insp_ids = [insp.id for insp in inspections if insp.id is not None]
+    # "Clean" matches the web's Result column: an OOS order with no counted
+    # violation is still not a clean inspection.
+    if filters.result == "clean":
+        stmt = stmt.where(FmcsaInspection.total_violations_count == 0, sa.not_(any_oos))
+    elif filters.result == "violations":
+        stmt = stmt.where(FmcsaInspection.total_violations_count > 0)
+
+    if filters.date_from is not None:
+        stmt = stmt.where(FmcsaInspection.inspection_date >= filters.date_from)
+    if filters.date_to is not None:
+        stmt = stmt.where(FmcsaInspection.inspection_date <= filters.date_to)
+
+    text = (filters.q or "").strip()
+    if text:
+        driver_name = (
+            func.coalesce(Driver.first_name, "")
+            + " "
+            + func.coalesce(Driver.last_name, "")
+        )
+        stmt = stmt.where(
+            sa.or_(
+                FmcsaInspection.report_number.icontains(text, autoescape=True),
+                FmcsaInspection.state.icontains(text, autoescape=True),
+                FmcsaInspection.vin.icontains(text, autoescape=True),
+                FmcsaInspection.vin2.icontains(text, autoescape=True),
+                driver_name.icontains(text, autoescape=True),
+                Vehicle.unit_number.icontains(text, autoescape=True),
+            )
+        )
+    return stmt
+
+
+def _order_inspections(stmt: Any, sort: SortParams) -> Any:
+    """Apply the requested sort, then newest-first and id as tie-breakers."""
+    if sort.sort_by in _INSPECTION_SORT_COLUMNS and sort.sort_by != "inspection_date":
+        stmt = apply_sorting(
+            stmt,
+            sort,
+            allowed_columns=_INSPECTION_SORT_COLUMNS,
+            nulls_last=_INSPECTION_SORT_NULLS_LAST,
+        )
+        return stmt.order_by(
+            FmcsaInspection.inspection_date.desc(), FmcsaInspection.id.desc()
+        )
+    # id breaks ties on inspection_date: several inspections routinely
+    # share a date, and an unstable order would let a paged caller skip
+    # or repeat rows across requests.
+    if sort.sort_order == "asc" and sort.sort_by == "inspection_date":
+        return stmt.order_by(
+            FmcsaInspection.inspection_date.asc(), FmcsaInspection.id.asc()
+        )
+    return stmt.order_by(
+        FmcsaInspection.inspection_date.desc(), FmcsaInspection.id.desc()
+    )
+
+
+async def _inspection_reads(
+    db: AsyncSession, client_id: int, rows: list[Any]
+) -> list[InspectionRead]:
+    """Enrich ``_inspection_list_stmt`` rows with severity weight and disputes."""
+    insp_ids = [row[0].id for row in rows if row[0].id is not None]
     viols_by_insp: dict[int, list[FmcsaViolation]] = {iid: [] for iid in insp_ids}
     if insp_ids:
         viol_result = await db.execute(
@@ -1954,7 +2052,7 @@ async def get_inspections(
         for viol in viol_result.scalars().all():
             viols_by_insp.setdefault(viol.inspection_id, []).append(viol)
 
-    dispute_map = await _inspection_dispute_map(db, client.id, insp_ids)
+    dispute_map = await _inspection_dispute_map(db, client_id, insp_ids)
 
     snap_date = datetime.now(UTC).date()
     enriched: list[InspectionRead] = []
@@ -1982,8 +2080,74 @@ async def get_inspections(
                 snap_date,
             )
         enriched.append(read)
-
     return enriched
+
+
+def _require_usdot(client: Any) -> None:
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+
+@router.get(
+    "/inspections",
+    response_model=list[InspectionRead],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_inspections",
+    openapi_extra=agent_brief(
+        "Lists FMCSA inspections: driver/vehicle, OOS, violation counts. Filter by level, OOS, result, driver, date, text; sortable. Totals: get_inspection_kpi_stats.",
+        params={
+            **_INSPECTION_FILTER_PARAMS,
+            "limit": "Page size, 1-2000 (default 500).",
+            "offset": "Number of rows to skip, for paging (default 0).",
+        },
+    ),
+)
+async def get_inspections(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    filters: InspectionFilters = Depends(),
+    sort: InspectionSortParams = Depends(),
+    limit: int = Query(LIST_LIMIT_DEFAULT, ge=1, le=LIST_LIMIT_MAX),
+    offset: int = Query(0, ge=0),
+) -> Any:
+    """Get inspection records for this client, newest first unless sorted."""
+    _require_usdot(client)
+    stmt = _order_inspections(_inspection_list_stmt(client.id, filters), sort)
+    result = await db.execute(stmt.offset(offset).limit(limit))
+    return await _inspection_reads(db, client.id, list(result.all()))
+
+
+@inspection_table_router.get(
+    "/inspections/page",
+    response_model=FleetPage[InspectionRead],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="list_inspections_page",
+)
+async def list_inspections_page(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    filters: InspectionFilters = Depends(),
+    sort: InspectionSortParams = Depends(),
+) -> Any:
+    """One page of the inspections table, filtered and sorted, with its total.
+
+    The same filters and sort as ``GET /inspections``; the page envelope adds
+    the matching total, which a plain array cannot carry, so the table can say
+    "1-25 of 1,240" and page through a carrier with more inspections than the
+    array route returns.
+    """
+    _require_usdot(client)
+    stmt = _order_inspections(_inspection_list_stmt(client.id, filters), sort)
+
+    async def transform(rows: list[Any]) -> list[InspectionRead]:
+        return await _inspection_reads(db, client.id, list(rows))
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.post(

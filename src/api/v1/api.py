@@ -623,6 +623,14 @@ api_router.include_router(
     prefix="/carriers/{client_id}/compliance",
     tags=["compliance"],
 )
+# Untagged and ahead of compliance.router: the web inspections table's paged
+# view; get_inspections is the agent's list, and /inspections/page must match
+# before /inspections/{inspection_id}.
+api_router.include_router(
+    compliance.inspection_table_router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["compliance"],
+)
 # compliance: self-evident
 api_router.include_router(
     compliance.router,
