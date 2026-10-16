@@ -1098,6 +1098,14 @@ Google identity (`sub`) signs in to it (`db/crud/user.py::sync_user_with_db`,
 ENG-1022). Nothing in the app clears a stored `google_id`, so someone who
 replaces their Google account signs in with a password or a reset link.
 
+`/auth/google/login?nonce=` stores the SPA's nonce in the session cookie, and the
+callback echoes it into the `/auth/callback#…&nonce=` fragment beside `token` or
+`mfa_token` (ENG-1071). It is echoed, never checked: fm-web accepts the token only
+when the nonce matches the one it stored before the redirect, which is what stops
+a callback URL carrying someone else's token from signing in whoever opens it. A
+start without a nonce still signs in, so an older fm-web keeps working; the
+pattern is base64url so the echo cannot add a fragment parameter.
+
 `/auth/login/verify` refuses with `detail: {"code", "message"}`, and fm-web's 2FA
 step branches on the code: `invalid_code` keeps the user on the step,
 `mfa_session_expired` sends them back to the password. Renaming either moves
