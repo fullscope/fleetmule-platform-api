@@ -446,8 +446,9 @@ async def upload_announcement_image(
     declared_size = request.headers.get("content-length")
     if declared_size and declared_size.isdigit():
         if int(declared_size) > _MAX_ANNOUNCEMENT_IMAGE_SIZE + _MULTIPART_ALLOWANCE:
+            # 413, as ``read_upload`` answers a file over the cap.
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                 detail=(
                     "Image exceeds maximum allowed size of "
                     f"{_MAX_ANNOUNCEMENT_IMAGE_SIZE // (1024 * 1024)}MB"

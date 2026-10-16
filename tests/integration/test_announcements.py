@@ -1182,7 +1182,7 @@ class TestAnnouncementImageUploadEndpoint:
         client: AsyncClient,
         admin_token: str,
     ):
-        """File larger than 10MB → 400, and S3 is never called."""
+        """File larger than 10MB → 413, and S3 is never called."""
         mock_s3 = MagicMock()
         mock_s3.upload_file.return_value = True
 
@@ -1198,7 +1198,7 @@ class TestAnnouncementImageUploadEndpoint:
                 files={"file": ("big.png", oversized_content, "image/png")},
             )
 
-        assert response.status_code == 400
+        assert response.status_code == 413
         mock_s3.upload_file.assert_not_called()
 
     @pytest.mark.asyncio
