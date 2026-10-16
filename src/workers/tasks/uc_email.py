@@ -269,9 +269,7 @@ async def _process_inbound_email_async(raw_payload: dict, provider: str = "agent
         logger.error("email_task_no_to_address")
         return
 
-    from fleetmule_core.models.uc_inbox import UcInbox
     from redis.asyncio import Redis
-    from sqlmodel import select
 
     from src.events.dispatcher import UcEventDispatcher
     from src.events.listeners import register_listeners
@@ -279,6 +277,10 @@ async def _process_inbound_email_async(raw_payload: dict, provider: str = "agent
         capture_compliance_reply,
     )
     from src.services.unifiedchat_service.email.incoming import IncomingEmailService
+    from src.services.unifiedchat_service.inbox_identifiers import (
+        first_inbox_where,
+        inbox_email_matches,
+    )
     from src.settings import settings
 
     async with get_async_db_with_factory() as (db, session_factory):
@@ -290,8 +292,7 @@ async def _process_inbound_email_async(raw_payload: dict, provider: str = "agent
             return
 
         # Look up inbox by matching email address
-        inbox_result = await db.exec(select(UcInbox).where(UcInbox.email == to_address))
-        inbox = inbox_result.first()
+        inbox = await first_inbox_where(db, inbox_email_matches(to_address))
 
         if not inbox:
             logger.info(

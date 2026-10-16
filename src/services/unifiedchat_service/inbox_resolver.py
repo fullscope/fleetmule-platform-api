@@ -18,13 +18,30 @@ from typing import Literal
 import structlog
 from fastapi import HTTPException, status
 from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
+from fleetmule_core.models.uc_message import (
+    ChannelType,
+    MessageStatus,
+    MessageType,
+    UcMessage,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services.unifiedchat_service.channel_permissions import (
+    allowed_channels_for_inboxes,
+)
 from src.services.unifiedchat_service.contact_resolver import phone_column_matches
+from src.services.unifiedchat_service.inbox_channels import CHANNEL_PHONE
+from src.services.unifiedchat_service.inbox_identifiers import (
+    InboxIdentifiers,
+    find_identifier_conflict,
+    first_inbox_where,
+    identifiers_of,
+)
 from src.services.unifiedchat_service.providers import sends_from_own_mailbox
 
 logger = structlog.get_logger(__name__)
@@ -84,6 +101,7 @@ async def upsert_primary_inbox(
                 "voice_intelligence_service_sid": voice_intelligence_service_sid,
             }
         inbox = UcInbox(**init_kwargs)
+        await _warn_on_identifier_conflict(db, inbox, before=None)
         db.add(inbox)
         await db.commit()
         await db.refresh(inbox)
@@ -98,6 +116,7 @@ async def upsert_primary_inbox(
         )
         return inbox
 
+    before = identifiers_of(inbox)
     changed: dict[str, object] = {}
     for field, value in derived.items():
         if field in ("type", "carrier_id") or value is not None:
@@ -120,6 +139,7 @@ async def upsert_primary_inbox(
         logger.info("primary_inbox_unchanged", inbox_id=inbox.id)
         return inbox
 
+    await _warn_on_identifier_conflict(db, inbox, before=before)
     await db.commit()
     await db.refresh(inbox)
     logger.info(
@@ -128,6 +148,23 @@ async def upsert_primary_inbox(
         changed_fields=list(changed.keys()),
     )
     return inbox
+
+
+async def _warn_on_identifier_conflict(
+    db: AsyncSession, inbox: UcInbox, *, before: InboxIdentifiers | None
+) -> None:
+    """Log, never refuse, a primary-inbox identifier a carrier inbox holds.
+
+    The primary's number and mailbox come from deploy configuration, and
+    refusing them here would leave the platform without its own channels at
+    startup. Inbound routing hands a shared identifier to the oldest inbox,
+    which for the primary is normally itself.
+    """
+    field = await find_identifier_conflict(db, inbox, before=before)
+    if field is not None:
+        logger.error(
+            "uc_primary_inbox_identifier_conflict", inbox_id=inbox.id, field=field
+        )
 
 
 async def resolve_transport_inbox(
@@ -210,10 +247,7 @@ async def find_inbox_by_phone_number(
         pass
 
     for candidate in candidates:
-        result = await db.exec(
-            select(UcInbox).where(UcInbox.phone_number == candidate).limit(1)
-        )
-        inbox = result.first()
+        inbox = await first_inbox_where(db, UcInbox.phone_number == candidate)
         if inbox is not None:
             return inbox
     return None
@@ -223,6 +257,7 @@ async def resolve_record_inbox(
     db: AsyncSession,
     inbox: UcInbox,
     contact: UcContact,
+    channel: ChannelDefaultName,
 ) -> UcInbox:
     """Return the inbox an incoming message's conversation/message should be
     recorded on.
@@ -235,6 +270,10 @@ async def resolve_record_inbox(
     ``PATCH /unifiedchat/contacts/{id}`` — is reused instead of duplicated
     onto the primary inbox where only admins would see it.
 
+    The carrier inbox is the one that routes ``channel`` through the primary
+    (the inbox that sends on the shared number or mailbox, so the one the
+    person is replying to), else the carrier's oldest inbox.
+
     Mirrors the outgoing convention used by ``InitiateCallService`` etc.,
     where transport flows through one inbox while the thread lives on
     another.
@@ -242,16 +281,77 @@ async def resolve_record_inbox(
     if inbox.type != UcInboxType.primary or contact.carrier_id is None:
         return inbox
 
-    result = await db.exec(
-        select(UcInbox)
-        .where(
-            UcInbox.type == UcInboxType.custom,
-            UcInbox.carrier_id == contact.carrier_id,
+    carrier_inbox = await find_carrier_system_default_inbox(
+        db, contact.carrier_id, channel
+    )
+    if carrier_inbox is None:
+        result = await db.exec(
+            select(UcInbox)
+            .where(
+                UcInbox.type == UcInboxType.custom,
+                UcInbox.carrier_id == contact.carrier_id,
+            )
+            .order_by(UcInbox.id.asc())
+            .limit(1)
         )
+        carrier_inbox = result.first()
+    return carrier_inbox or inbox
+
+
+# The message channel types each inbox channel sends on.
+_CHANNEL_MESSAGE_TYPES: dict[str, tuple[str, ...]] = {
+    "email": (ChannelType.email,),
+    "phone": (ChannelType.sms, ChannelType.phone_call),
+    "telegram": (ChannelType.telegram,),
+}
+
+
+async def latest_outgoing_carrier(
+    db: AsyncSession,
+    *,
+    primary_inbox: UcInbox,
+    channel: ChannelDefaultName,
+    contacts: list[UcContact],
+) -> int | None:
+    """Carrier whose conversation last sent to ``contacts`` over the primary.
+
+    Only messages that actually left through the primary inbox's number or
+    mailbox count — those on the primary itself and on carrier inboxes that
+    route ``channel`` through it — since a reply arriving on the primary is
+    a reply to one of them. ``None`` when the latest such message was the
+    primary's own (platform staff) or when none was ever sent.
+    """
+    contact_ids = [c.id for c in contacts if c.id is not None]
+    if not contact_ids:
+        return None
+    carrier_ids = sorted({c.carrier_id for c in contacts if c.carrier_id is not None})
+    routed_inbox_ids = [primary_inbox.id]
+    if carrier_ids:
+        result = await db.exec(
+            select(UcInbox).where(
+                UcInbox.type == UcInboxType.custom,
+                UcInbox.carrier_id.in_(carrier_ids),
+            )
+        )
+        for carrier_inbox in result.all():
+            transport = await resolve_transport_inbox(db, carrier_inbox, channel)
+            if transport.id == primary_inbox.id:
+                routed_inbox_ids.append(carrier_inbox.id)
+
+    result = await db.exec(
+        select(UcConversation.carrier_id)
+        .join(UcMessage, UcMessage.conversation_id == UcConversation.id)
+        .where(
+            UcConversation.contact_id.in_(contact_ids),
+            UcMessage.inbox_id.in_(routed_inbox_ids),
+            UcMessage.message_type == MessageType.outgoing,
+            UcMessage.channel_type.in_(_CHANNEL_MESSAGE_TYPES[channel]),
+            UcMessage.status != MessageStatus.failed,
+        )
+        .order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
         .limit(1)
     )
-    carrier_inbox = result.first()
-    return carrier_inbox or inbox
+    return result.first()
 
 
 async def find_carrier_system_default_inbox(
@@ -391,7 +491,8 @@ async def list_voice_inboxes_for_user(
 
     Access rules (no admin bypass for carrier-scoped inboxes per RBAC v2):
       - Every user (including super_admin/admin): every custom inbox for
-        carriers they hold a ``user_carrier_roles`` role in.
+        carriers they hold a ``user_carrier_roles`` role in, where their
+        role holds the phone channel (``get_allowed_channels``).
       - super_admin / admin additionally see the platform primary inbox
         (residual privilege over ``carrier_id IS NULL`` rows).
 
@@ -423,6 +524,10 @@ async def list_voice_inboxes_for_user(
             )
             .order_by(UcInbox.id)
         )
-        inboxes.extend(inbox_result.all())
+        carrier_inboxes = inbox_result.all()
+        allowed = await allowed_channels_for_inboxes(db, user, carrier_inboxes)
+        inboxes.extend(
+            inbox for inbox in carrier_inboxes if CHANNEL_PHONE in allowed[inbox.id]
+        )
 
     return inboxes
