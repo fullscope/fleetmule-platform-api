@@ -8,6 +8,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import create_access_token, get_password_hash
+from tests.conftest import requires_session_revocation_core
 
 
 class TestAuthLogin:
@@ -162,24 +163,35 @@ class TestTokenValidation:
 
 
 class TestLogout:
-    """Test logout endpoint if implemented"""
+    """``POST /auth/logout`` ends the session server-side (CASA 2.2.1)."""
 
     @pytest.mark.asyncio
-    async def test_logout_clears_session(self, client: AsyncClient, test_token: str):
-        """Test logout endpoint clears user session"""
+    async def test_logout_answers_no_content(
+        self, client: AsyncClient, test_token: str
+    ):
         response = await client.post(
             "/api/v1/auth/logout",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        # 200 if endpoint exists, 404 if not implemented
-        if response.status_code == 200:
-            # Try to use the same token after logout
-            follow_up = await client.get(
-                "/api/v1/users/me",
-                headers={"Authorization": f"Bearer {test_token}"},
-            )
-            assert follow_up.status_code in [401, 403]
+        assert response.status_code == 204
+
+    @requires_session_revocation_core
+    @pytest.mark.asyncio
+    async def test_the_same_token_is_refused_after_logout(
+        self, client: AsyncClient, test_token: str
+    ):
+        headers = {"Authorization": f"Bearer {test_token}"}
+        assert (
+            await client.get("/api/v1/users/me", headers=headers)
+        ).status_code == 200
+
+        logout = await client.post("/api/v1/auth/logout", headers=headers)
+
+        assert logout.status_code == 204
+        assert (
+            await client.get("/api/v1/users/me", headers=headers)
+        ).status_code == 401
 
 
 class TestDeactivatedUserAccess:
