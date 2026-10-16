@@ -35,8 +35,6 @@ from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import UcMessage
-from fleetmule_core.models.user import SystemRoleEnum
-from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -57,6 +55,7 @@ from src.api.deps import (
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.calls.fanout import (
     count_switch_candidates,
+    drop_non_member_identities,
     resolve_call_audience,
     select_fanout_identities,
 )
@@ -68,6 +67,12 @@ from src.services.unifiedchat_service.calls.recording_auth import (
     is_twilio_media_url,
     resolve_recording_auth,
 )
+from src.services.unifiedchat_service.calls.voice_identities import (
+    identities_allowed_by_db,
+    remember_identities,
+    unrecorded_identities,
+)
+from src.services.unifiedchat_service.channel_permissions import message_viewable_by
 from src.services.unifiedchat_service.conversation_member_service import add_member
 from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
 from src.services.unifiedchat_service.inbox_resolver import (
@@ -398,7 +403,8 @@ async def mint_voice_tokens(
 
     Access rules (from ``list_voice_inboxes_for_user``, no admin bypass
     for carrier-scoped inboxes per RBAC v2):
-      - Every user: every custom inbox for carriers they hold a role in.
+      - Every user: every custom inbox for carriers they hold a role in,
+        where that role holds the phone channel.
       - super_admin / admin: additionally the platform primary inbox
         (the residual privilege over ``carrier_id IS NULL`` rows).
 
@@ -507,6 +513,9 @@ async def mint_voice_tokens(
             )
         )
 
+    # What the heartbeat will accept from this user from now on.
+    await remember_identities(redis, current_user.id, *(e.identity for e in entries))
+
     logger.info(
         "twilio_voice_tokens_minted",
         user_id=current_user.id,
@@ -518,10 +527,42 @@ async def mint_voice_tokens(
     return VoiceTokensResponse(tokens=entries, skipped=skipped)
 
 
+async def _assert_owns_identities(
+    identities: list[str], user_id: int, redis: Any, db: AsyncSession
+) -> None:
+    """403 unless every identity is one this user was issued.
+
+    All-or-nothing, before any write. The prefix check alone admitted any
+    inbox id inside ``operator-{user}-{inbox}-{hex}``; the identity must
+    also be recorded for the user at mint. One that is not (a tab minted
+    before identities were recorded) is checked once against the inboxes the
+    user may take calls on and recorded if it passes — ``db`` is only used
+    then, so the steady-state heartbeat stays Redis-only.
+    """
+    for identity in identities:
+        if not _identity_belongs_to(identity, user_id):
+            raise HTTPException(status_code=403, detail="Identity mismatch")
+    if redis is None:
+        logger.warning("twilio_voice_identity_check_without_redis", user_id=user_id)
+        return
+    unrecorded = await unrecorded_identities(redis, user_id, identities)
+    if not unrecorded:
+        return
+    if not await identities_allowed_by_db(db, user_id, unrecorded):
+        logger.warning(
+            "twilio_voice_identity_refused",
+            user_id=user_id,
+            inbox_ids=sorted({inbox_id_from_identity(i) for i in unrecorded}),
+        )
+        raise HTTPException(status_code=403, detail="Identity mismatch")
+    await remember_identities(redis, user_id, *unrecorded)
+
+
 @router.post("/heartbeat")
 async def voice_heartbeat(
     body: VoicePresenceRequest,
     user_id: CurrentUserId,
+    db: AsyncSessionDep,
     redis: Any = Depends(get_uc_redis),
 ) -> dict:
     """Refresh the TTL on this operator's presence (and busy) entries.
@@ -540,15 +581,14 @@ async def voice_heartbeat(
     busy entries expire via the same TTL as presence.
 
     Deliberately DB-free (``CurrentUserId``, not ``CurrentUser``): this is
-    the hottest endpoint on the API and its only work is two Redis writes.
+    the hottest endpoint on the API and its only work is a few Redis calls.
+    ``db`` is a lazy session, touched only for an identity minted before
+    identities were recorded (see :func:`_assert_owns_identities`).
     """
     identities = body.all_identities()
     if not identities:
         return {"ok": True, "count": 0}
-    # All-or-nothing ownership check before any write.
-    for identity in identities:
-        if not _identity_belongs_to(identity, user_id):
-            raise HTTPException(status_code=403, detail="Identity mismatch")
+    await _assert_owns_identities(identities, user_id, redis, db)
     await _register_presence(redis, *identities)
     if body.is_busy:
         await _register_busy(redis, *identities)
@@ -561,6 +601,7 @@ async def voice_heartbeat(
 async def voice_offline(
     body: VoicePresenceRequest,
     user_id: CurrentUserId,
+    db: AsyncSessionDep,
     redis: Any = Depends(get_uc_redis),
 ) -> dict:
     """Explicitly remove Devices from the fan-out list.
@@ -573,9 +614,7 @@ async def voice_offline(
     identities = body.all_identities()
     if not identities:
         return {"ok": True, "count": 0}
-    for identity in identities:
-        if not _identity_belongs_to(identity, user_id):
-            raise HTTPException(status_code=403, detail="Identity mismatch")
+    await _assert_owns_identities(identities, user_id, redis, db)
     await _deregister_presence(redis, *identities)
     return {"ok": True, "count": len(identities)}
 
@@ -615,23 +654,10 @@ async def get_call_recording(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    # Tenant isolation — primary-inbox messages (carrier_id IS NULL) are
-    # gated by the residual super_admin/admin privilege; carrier-scoped
-    # messages require explicit user_carrier_roles membership for every
-    # user (no admin bypass per RBAC v2). Matches
-    # uc_attachments.proxy_email_attachment.
-    if message.carrier_id is None:
-        if user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
+    if not await message_viewable_by(main_db, user, message):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
 
@@ -733,26 +759,19 @@ async def mark_call_answered(
     The browser POSTs this when it accepts an inbound call (``call.accept()``).
     Best-effort by design: an unknown ``call_sid`` (the inbound leg isn't
     indexed yet, or this is an outbound leg already credited to its sender) is a
-    silent no-op so the accept UX is never blocked. Tenant isolation mirrors the
-    transcribe/switch routes — a user who can't see the call gets a no-op too.
+    silent no-op so the accept UX is never blocked. Access mirrors the
+    transcribe/switch routes (carrier membership, then the phone channel) — a
+    user who can't see the call gets a no-op too.
     """
     result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
     message = result.first()
     if not message:
         return
 
-    if message.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            return
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            return
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
+    if not await message_viewable_by(main_db, current_user, message):
+        return
 
     # Only inbound calls credit their answerer; outbound legs are already
     # credited to the user who placed them via the message builder.
@@ -794,18 +813,10 @@ async def trigger_call_transcription(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if message.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
+    if not await message_viewable_by(main_db, current_user, message):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
     # What is transcribed here is the call itself: Twilio's dual-channel call
@@ -917,18 +928,10 @@ async def trigger_call_summary(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if message.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
+    if not await message_viewable_by(main_db, current_user, message):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
     transcript = data.get("transcript") or {}
@@ -1008,18 +1011,10 @@ async def mark_call_summary_action_executed(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if message.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
+    if not await message_viewable_by(main_db, current_user, message):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     attrs = dict(message.content_attributes or {})
     data = dict(attrs.get("data") or {})
@@ -1055,6 +1050,8 @@ async def mark_call_summary_action_executed(
         UcEventType.MESSAGE_UPDATED,
         {
             "carrier_id": message.carrier_id,
+            "inbox_id": message.inbox_id,
+            "channel_type": message.channel_type,
             "conversation_id": message.conversation_id,
             "message_id": message.id,
             "status": message.status,
@@ -1136,7 +1133,8 @@ async def _load_switchable_call(
 
     Returns the call's message and the inbox it lives on, or raises
     HTTPException with the appropriate status:
-      - 404 if no message with that CallSid is visible to the user,
+      - 404 if no message with that CallSid is visible to the user (outside
+        their carriers, or on the phone channel their role does not hold),
       - 409 if the call isn't an inbound voice call, or (when
         ``require_in_progress=True``) isn't currently bridged.
 
@@ -1153,19 +1151,10 @@ async def _load_switchable_call(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    # Tenant isolation — same pattern as the recording / transcribe routes.
-    if message.carrier_id is None:
-        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    else:
-        membership = await main_db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == current_user.id,
-                UserCarrierRole.carrier_id == message.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Carrier membership and the phone channel, judged on the call's
+    # conversation as the message list judges it.
+    if not await message_viewable_by(main_db, current_user, message):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
     if (data.get("call_direction") or "").lower() != "inbound":
@@ -1311,7 +1300,7 @@ async def switch_call(
         audience_inbox_ids,
     ) = await resolve_call_audience(db, record_inbox=inbox, conversation=conversation)
 
-    online = await get_online_operators(redis)
+    online = await drop_non_member_identities(db, await get_online_operators(redis))
     busy_user_ids = await get_busy_user_ids(redis)
     # Strip *all* of the current user's identities from busy too — they're
     # the one bridged into the leg we're about to redirect, so their busy

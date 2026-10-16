@@ -17,6 +17,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.services.telegram_share_service import TelegramShareService
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.settings import settings
+from src.utils.filenames import resolve_content_type, storable_mime_type
 
 logger = structlog.get_logger(__name__)
 
@@ -150,8 +151,14 @@ class SendTelegramService:
         chat_id = await self._resolve_chat_id()
 
         file_bytes = await file.read()
-        mime_type = file.content_type or "application/octet-stream"
         file_name = file.filename or "file"
+        # Typed from the bytes: this type is stored on the message, and the
+        # attachment proxy serves the file under it from the API's own origin.
+        mime_type = storable_mime_type(
+            resolve_content_type(
+                file_bytes, file.content_type or "application/octet-stream", file_name
+            )
+        )
         content_type, tg_method, tg_field = _resolve_telegram_method(mime_type)
 
         share_service = TelegramShareService(bot_token)

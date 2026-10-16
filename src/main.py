@@ -31,6 +31,7 @@ from src.core.observability import setup_observability
 from src.db import init_db
 from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
 from src.middleware.audit_middleware import AuditMiddleware
+from src.middleware.body_size import BodySizeLimitMiddleware
 from src.middleware.security_headers import SecurityHeadersMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
@@ -342,6 +343,11 @@ if AGENT_ACTIONS_IN_CORE:
 from src.middleware.agent_input import AgentInputMiddleware  # noqa: E402
 
 app.add_middleware(AgentInputMiddleware)
+
+# Outside everything that reads a body (the agent policy records one, the
+# agent-input check parses one), inside CORS so a browser sees the 413 rather
+# than a CORS failure.
+app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.MAX_REQUEST_BODY_BYTES)
 
 app.add_middleware(
     SessionMiddleware,
