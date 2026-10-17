@@ -21,6 +21,12 @@ from src.schemas.client_users import ClientUserInvite, ClientUserRead
 
 log = structlog.get_logger()
 
+_OWNER_ROLE_NAME = "carrier_owner"
+_OWNER_ROLE_ASSIGN_MESSAGE = (
+    "The Owner role can't be assigned here. Use “Transfer Ownership” in "
+    "the carrier's Advanced settings to change who owns this carrier."
+)
+
 router = APIRouter()
 
 _ADMIN_SYSTEM_ROLES = (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
@@ -179,11 +185,29 @@ async def invite_client_user(
                 ),
             )
 
-        # Resolve the requested carrier role.
+        # Ownership is transfer-only (RBV2.9), as in ``carriers.invite_member``:
+        # refuse before anything is looked up or created (SEC-03).
+        if data.carrier_role == _OWNER_ROLE_NAME:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=_OWNER_ROLE_ASSIGN_MESSAGE,
+            )
+
+        # Resolve the requested carrier role: a built-in role
+        # (``carrier_id IS NULL``) or one of *this* carrier's custom roles. A
+        # custom role of another carrier is never visible here. If both exist
+        # under one name the carrier's own wins, matching
+        # ``carrier_role_service._get_carrier_role``.
         role_row = await db.exec(
-            select(CarrierRole).where(CarrierRole.name == data.carrier_role)
+            select(CarrierRole)
+            .where(
+                CarrierRole.name == data.carrier_role,
+                (CarrierRole.carrier_id == client.id)
+                | CarrierRole.carrier_id.is_(None),
+            )
+            .order_by(CarrierRole.carrier_id.is_(None))
         )
-        carrier_role = role_row.one_or_none()
+        carrier_role = role_row.first()
         if carrier_role is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
