@@ -211,6 +211,15 @@ class AssistantSettings(SQLModel):
         _assistant_settings, "DEFAULT_EVENT_AGENTS_ENABLED", False
     )
 
+    # P4R-03: the single gate for "owned work" (assigned agent tasks, the
+    # blocked-candidate sync and the flagged-screening task). It was read by
+    # core but never declared here, so a PATCH carrying it answered 200 and
+    # dropped it — no carrier could ever turn it on. Same ``getattr`` pattern,
+    # same ``False`` default as core's constant.
+    agent_tasks_enabled: bool = getattr(
+        _assistant_settings, "DEFAULT_AGENT_TASKS_ENABLED", False
+    )
+
 
 class InsuranceNotificationSettings(SQLModel):
     """Per-carrier insurance notification configuration."""

@@ -176,6 +176,18 @@ async def _age_out_starpoint_mvr(db, driver: Driver) -> None:
         passed=False,
         db=db,
     )
+    # The honest event alongside the notification above (P4R-12): the order
+    # never completed, so no result is coming. Keyed on the order id.
+    from src.services.order_failure_events import record_order_failed
+
+    await record_order_failed(
+        db,
+        driver,
+        screening_type="mvr",
+        reason_code="ttl_expiry",
+        provider="starpoint",
+        order_ref=driver.mvr_order_id,
+    )
 
     logger.warning(
         "starpoint_mvr_aged_out",

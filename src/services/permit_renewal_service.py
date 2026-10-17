@@ -4,7 +4,9 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 from fleetmule_core.models.permit import PermitStatus, VehiclePermit
-from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
+from fleetmule_core.models.task import Task, TaskPriority
+from fleetmule_core.services import agent_task_service
+from fleetmule_core.services.assignee_resolver import Capability, resolve_assignee
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -86,21 +88,36 @@ async def _create_renewal_alert_task(db: AsyncSession, permit: VehiclePermit) ->
     renewal_date = (
         permit.renewal_due_at.strftime("%Y-%m-%d") if permit.renewal_due_at else "soon"
     )
-    task = Task(
+    assignment = await resolve_assignee(
+        db,
+        carrier_id=permit.client_id,
+        entity_type="vehicle",
+        entity_id=permit.vehicle_id,
+        capability=Capability.permits,
+    )
+    # One task per permit and renewal date: the daily scan finds the same
+    # permit every day until it is renewed, and that is one fact.
+    due_key = (
+        permit.renewal_due_at.strftime("%Y-%m-%d") if permit.renewal_due_at else "none"
+    )
+    task, _ = await agent_task_service.create_or_touch(
+        db,
         client_id=permit.client_id,
+        dedup_key=f"permit_renewal:{permit.id}:{due_key}",
         title=f"Manual renewal needed: {permit.permit_type} (permit #{permit.id})",
         description=(
             f"Permit #{permit.id} ({permit.permit_type}) for vehicle "
             f"{permit.vehicle_id} is due for renewal by {renewal_date}.\n"
             "Auto-renewal is disabled for this permit. Please renew manually."
         ),
-        priority=TaskPriority.high,
-        status=TaskStatus.todo,
         module="permits",
         linked_entity_type="vehicle",
         linked_entity_id=permit.vehicle_id,
+        assignment=assignment,
+        priority=TaskPriority.high,
+        source_row=f"vehicle_permit:{permit.id}",
     )
-    await task.save(db)
+    await db.commit()
 
     logger.info(
         "permit_renewal_alert_task_created",

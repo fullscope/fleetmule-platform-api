@@ -170,8 +170,17 @@ async def dispatch_domain_event(
     )
 
     enqueued: list[str] = []
-    for dispatch in dispatches:
-        enqueued.append(_send(dispatch))
+    try:
+        for dispatch in dispatches:
+            enqueued.append(_send(dispatch))
+    except BaseException:
+        # The caller's savepoint rolls the runs back. A message already
+        # published points at a run that will not exist (the runner logs it as
+        # not visible and closes out); the keys must not outlive the runs.
+        from src.services.event_trigger_dispatch import release_cooldowns
+
+        await release_cooldowns(redis, dispatches)
+        raise
     return enqueued
 
 
@@ -373,7 +382,18 @@ async def relay_once(db: AsyncSession) -> int:
                 continue
 
             try:
-                enqueued = await dispatch_domain_event(db, event, redis=redis_client)
+                # A savepoint per event (P4R-12). Dispatch creates run rows and
+                # flushes them before it enqueues anything, so one that raises
+                # halfway - the first of two triggers done, the second not -
+                # left the first's ``pending`` run in this pass's transaction,
+                # and the commit below (kept for the retry bookkeeping) then
+                # persisted a run with no message behind it. The savepoint takes
+                # back exactly that event's rows; the attempt is still recorded
+                # on the event below, in the outer transaction.
+                async with db.begin_nested():
+                    enqueued = await dispatch_domain_event(
+                        db, event, redis=redis_client
+                    )
             except SoftTimeLimitExceeded as exc:
                 # The pass ran out of time; this event did nothing wrong. Counting
                 # it — and the rest of the batch behind it — as failures would
@@ -458,3 +478,128 @@ async def relay_once(db: AsyncSession) -> int:
         raise timed_out
 
     return handled
+
+
+#: Rows deleted per statement. Small enough to keep each transaction short on a
+#: table the relay is also claiming from, large enough that a backlog drains in
+#: a handful of statements.
+PRUNE_BATCH_SIZE = 1000
+
+#: Ceiling on statements per table per pass, so a first run against a large
+#: backlog stops (and resumes tomorrow) rather than holding a worker for ever.
+PRUNE_MAX_BATCHES = 200
+
+
+async def _delete_in_batches(db: AsyncSession, model, where: list) -> int:
+    """Delete rows matching *where* ``PRUNE_BATCH_SIZE`` at a time; commit each."""
+    from sqlalchemy import delete
+
+    total = 0
+    for _ in range(PRUNE_MAX_BATCHES):
+        ids = list(
+            (
+                await db.execute(
+                    select(col(model.id)).where(*where).limit(PRUNE_BATCH_SIZE)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not ids:
+            break
+        await db.execute(delete(model).where(col(model.id).in_(ids)))
+        await db.commit()
+        total += len(ids)
+    return total
+
+
+async def prune_once(
+    db: AsyncSession, *, now: datetime | None = None
+) -> dict[str, int]:
+    """Apply the retention windows once. Returns rows deleted per table.
+
+    Three deletes, each bounded by its own window setting:
+
+    * **published** ``domain_events`` older than ``DOMAIN_EVENT_RETENTION_DAYS``
+      (by ``published_at``);
+    * **dead-lettered** ones (``failed_at`` set, never published) older than
+      ``DOMAIN_EVENT_DEAD_LETTER_RETENTION_DAYS`` (by ``failed_at``) - kept
+      longer because they are what a replay after a fix needs;
+    * event-triggered ``scheduled_task_runs`` that finished (``success`` or
+      ``failed``) older than ``EVENT_RUN_RETENTION_DAYS``. A ``pending`` or
+      ``running`` run is never touched, whatever its age.
+
+    ``trigger_event_id`` is ``ON DELETE SET NULL``, so the order between the two
+    tables does not matter. A pending, retrying event is never deleted: only the
+    two terminal states above are.
+    """
+    from fleetmule_core.models.domain_event import DomainEvent
+    from fleetmule_core.models.scheduled_task import (
+        RunStatus,
+        ScheduledTaskRun,
+        TriggeredBy,
+    )
+
+    from src.settings.settings import get_settings
+
+    settings = get_settings()
+    at = now or datetime.now(UTC)
+    published_before = at - timedelta(days=settings.DOMAIN_EVENT_RETENTION_DAYS)
+    dead_before = at - timedelta(days=settings.DOMAIN_EVENT_DEAD_LETTER_RETENTION_DAYS)
+    runs_before = at - timedelta(days=settings.EVENT_RUN_RETENTION_DAYS)
+
+    published = await _delete_in_batches(
+        db,
+        DomainEvent,
+        [
+            col(DomainEvent.published_at).is_not(None),
+            col(DomainEvent.published_at) < published_before,
+        ],
+    )
+    dead = await _delete_in_batches(
+        db,
+        DomainEvent,
+        [
+            col(DomainEvent.published_at).is_(None),
+            col(DomainEvent.failed_at).is_not(None),
+            col(DomainEvent.failed_at) < dead_before,
+        ],
+    )
+    runs = await _delete_in_batches(
+        db,
+        ScheduledTaskRun,
+        [
+            col(ScheduledTaskRun.triggered_by) == TriggeredBy.event,
+            col(ScheduledTaskRun.status).in_([RunStatus.success, RunStatus.failed]),
+            col(ScheduledTaskRun.created_at) < runs_before,
+        ],
+    )
+    counts = {
+        "domain_events_published": published,
+        "domain_events_dead_lettered": dead,
+        "event_runs": runs,
+    }
+    logger.info("domain_events_pruned", **counts)
+    return counts
+
+
+@app.task(
+    name="src.workers.tasks.domain_event_relay.prune_domain_events",
+    soft_time_limit=600,
+    time_limit=660,
+    max_retries=0,
+)
+def prune_domain_events() -> dict[str, int]:
+    """Daily beat: retention for ``domain_events`` and event-triggered runs.
+
+    Default queue, like the relay: DB-only batched deletes that must not queue
+    behind agent runs. A no-op until the pinned core carries the outbox.
+    """
+    if not _outbox_available():
+        return {}
+    return run_async(_prune_domain_events())
+
+
+async def _prune_domain_events() -> dict[str, int]:
+    async with get_async_db() as db:
+        return await prune_once(db)

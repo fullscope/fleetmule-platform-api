@@ -67,10 +67,15 @@ from fleetmule_core.models.incident import (
     MatterType,
     VehicleCondition,
 )
-from fleetmule_core.models.task import Task, TaskCreatedSource, TaskPriority, TaskStatus
+from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_message import UcMessage
-from fleetmule_core.services import claim_matter_service, incident_service
+from fleetmule_core.services import (
+    agent_task_service,
+    claim_matter_service,
+    incident_service,
+)
+from fleetmule_core.services.assignee_resolver import Capability, resolve_assignee
 from fleetmule_core.services.autopilot import claim_thread_service, pattern_service
 from fleetmule_core.services.autopilot.config_service import AutopilotPolicy
 from fleetmule_core.services.autopilot.taxonomy import normalize_claim_number
@@ -1366,26 +1371,34 @@ async def _upsert_task(
             await db.flush()
         return existing, False
 
-    task = Task(
+    assignment = await resolve_assignee(
+        db,
+        carrier_id=carrier_id,
+        entity_type="incident",
+        entity_id=claim.incident_id,
+        capability=Capability.inbox,
+    )
+    # No commit here — see ``_create_incident``. ``create_or_touch`` only
+    # flushes, and the dedup key makes a retry idempotent while the retry can
+    # still see the earlier row's transaction.
+    task, created = await agent_task_service.create_or_touch(
+        db,
         client_id=carrier_id,
-        title=title[:500],
+        dedup_key=dedup_key,
+        title=title,
         description=description,
-        priority=priority,
-        status=TaskStatus.todo,
-        due_date=due_date,
         module="claims",
         linked_entity_type="incident",
         linked_entity_id=claim.incident_id,
-        assignee_ids=[],
-        created_by=None,
-        created_source=TaskCreatedSource.ai_agent,
-        source_conversation_id=conversation.id,
-        source_message_id=message.id,
-        ai_dedup_key=dedup_key,
+        assignment=assignment,
+        due_date=due_date,
+        priority=priority,
+        source_row=f"uc_message:{message.id}",
     )
-    # add + flush, not ``.save()`` — see ``_create_incident``. The dedup key
-    # makes a retry idempotent only while the retry can still see the earlier
-    # row's transaction; committing here breaks that pairing.
+    if not created:
+        return task, False
+    task.source_conversation_id = conversation.id
+    task.source_message_id = message.id
     db.add(task)
     await db.flush()
     await db.refresh(task)
