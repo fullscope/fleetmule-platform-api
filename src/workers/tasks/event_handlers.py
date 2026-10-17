@@ -30,7 +30,7 @@ import structlog
 from fleetmule_core.models.candidate_step_state import CandidateStepState
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.domain_event import DomainEvent
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.scheduled_task import ScheduledTask
 from fleetmule_core.schemas.candidate_readiness import next_action_for
 from fleetmule_core.schemas.pipeline import STEP_LABELS
@@ -98,6 +98,10 @@ async def readiness_recompute(db: AsyncSession, ctx: HandlerContext) -> HandlerR
     driver = await _candidate(db, ctx.event)
     if driver is None:
         return HandlerResult(transitions=0, skipped="no candidate")
+    if driver.status == DriverStatus.archived:
+        # An archived row is out of the pipeline: recomputing would write
+        # readiness for someone nobody is working on (P4R-09).
+        return HandlerResult(transitions=0, skipped="archived")
 
     transitions = await sync_readiness(db, candidate=driver, carrier=ctx.carrier)
     return HandlerResult(
