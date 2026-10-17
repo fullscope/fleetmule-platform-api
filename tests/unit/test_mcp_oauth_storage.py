@@ -143,6 +143,27 @@ async def test_entries_stored_before_encryption_are_rewritten_and_still_read(
     assert redis.data["login_throttle:pw:x"] == "3"
 
 
+async def test_after_a_key_rotation_old_entries_read_as_missing(
+    key, storage_for
+) -> None:
+    """A miss is what makes a connector register and sign in again; a raise
+    would answer every OAuth request with a 500 until Redis was flushed."""
+    redis = FakeRedis()
+    await storage_for(redis, key).store.put(
+        "abc", _CLIENT, collection="mcp-oauth-proxy-clients"
+    )
+    rotated = storage_for(redis, Fernet.generate_key().decode())
+
+    assert await rotated.store.get("abc", collection="mcp-oauth-proxy-clients") is None
+    # The startup pass leaves the unreadable entry alone rather than failing.
+    assert await encrypt_stored_entries(rotated) == 0
+
+    await rotated.store.put("abc", _CLIENT, collection="mcp-oauth-proxy-clients")
+    assert (
+        await rotated.store.get("abc", collection="mcp-oauth-proxy-clients") == _CLIENT
+    )
+
+
 async def test_a_second_pass_rewrites_nothing(key, storage_for) -> None:
     redis = FakeRedis()
     await RedisStore(client=redis).put("abc", _CLIENT, collection="mcp-a")

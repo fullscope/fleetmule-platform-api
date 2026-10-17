@@ -11,7 +11,9 @@ the same registrations. So the Redis store is wrapped in a
 The key is derived from ``APP_ENCRYPTION_KEY`` under a salt of its own, so
 every task derives the same one and it is never the key that protects the
 database columns. Rotating ``APP_ENCRYPTION_KEY`` therefore also makes the
-stored OAuth state unreadable: connectors register and sign in again.
+stored OAuth state unreadable. An entry that does not decrypt reads as
+missing, as in the store FastMCP builds itself, so connectors register and
+sign in again rather than getting a 500 on every OAuth request.
 
 The wrapper returns an entry without its encryption marker as it is, so
 entries written before it was installed stay readable but stay plaintext.
@@ -82,6 +84,7 @@ def build_mcp_oauth_storage(
     store = FernetEncryptionWrapper(
         key_value=RedisStore(client=redis, default_collection="mcp_oauth_clients"),
         fernet=storage_fernet(encryption_key),
+        raise_on_decryption_error=False,
     )
     return McpOAuthStorage(redis=redis, store=store)
 
