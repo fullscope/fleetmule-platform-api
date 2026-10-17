@@ -11,6 +11,14 @@ Both tasks are linked to the driver via ``linked_entity_type="driver"`` /
 Creation is idempotent via ``ai_dedup_key``: if the driver has already been
 terminated (and tasks created), a second call will not create duplicate tasks.
 
+Both tasks are always assigned (P4R-06). Interim rule until the core assignee
+resolver lands (P4R-10/11): the terminating user while they still hold a role on
+the carrier, otherwise the carrier owners. Each assignee is notified with a
+keyed ``task_assigned``. The tasks keep ``created_source=ai_agent`` and
+``created_by=None`` (``agent_task_service.create_or_touch`` sets both): relabelling
+them is a pending product decision (00-PLAN section 11) and the auto-close
+helpers only see ``ai_agent`` tasks.
+
 Both calls are non-fatal: exceptions are logged and swallowed so that the
 enclosing termination transaction always succeeds.
 """
@@ -19,7 +27,9 @@ from __future__ import annotations
 
 import structlog
 from fleetmule_core.models.driver import Driver
-from fleetmule_core.models.task import Task, TaskCreatedSource, TaskPriority, TaskStatus
+from fleetmule_core.models.task import Task, TaskPriority
+from fleetmule_core.services import agent_task_service
+from fleetmule_core.services.assignee_resolver import Capability, resolve_assignee
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -43,18 +53,17 @@ async def create_termination_followup_tasks(
 ) -> None:
     """Create AP and insurance-removal follow-up tasks for a terminated driver.
 
-    Both tasks are created with ``created_source=ai_agent`` to distinguish them
-    from manually created tasks. ``actor_id`` is stored as ``created_by`` when
-    provided.
+    Created through ``agent_task_service.create_or_touch`` (race-safe, audited)
+    and assigned to ``actor_id`` if still a carrier member, else the carrier
+    owners; each assignee is notified once.
 
     Idempotent: if a task with the same ``ai_dedup_key`` already exists for
-    this carrier, a second call silently skips creation. This prevents
-    duplicates when a driver is terminated more than once (e.g., a buggy
-    retry).
+    this carrier (open or closed), a second call silently skips creation. This
+    prevents duplicates when a driver is terminated more than once.
 
-    Non-fatal: each task creation is wrapped in its own try/except so that a
-    DB error on one task does not prevent the other — and neither blocks the
-    termination response.
+    Non-fatal: each task creation is wrapped in its own
+    try/except so that a DB error on one task does not prevent the other, and
+    neither blocks the termination response.
     """
     driver_full_name = f"{driver.first_name} {driver.last_name}"
     client_id = driver.client_id
@@ -129,28 +138,50 @@ async def _create_task_if_not_exists(
             )
             return
 
-        task = Task(
+        # The terminating user is the explicit owner while still eligible on
+        # the carrier; otherwise the resolver (driver's last actor, carrier
+        # admin, owner). ``create_or_touch`` creates the task in its own
+        # savepoint and tells each assignee once, so a failing task or
+        # notification leaves the termination in the caller's transaction intact.
+        assignment = await resolve_assignee(
+            db,
+            carrier_id=client_id,
+            entity_type="driver",
+            entity_id=driver_id,
+            capability=Capability.general,
+            explicit_owner_ids=[actor_id] if actor_id is not None else None,
+        )
+        task, created = await agent_task_service.create_or_touch(
+            db,
             client_id=client_id,
-            created_by=actor_id,
+            dedup_key=dedup_key,
             title=title,
             description=description,
-            priority=priority,
-            status=TaskStatus.todo,
             module=_TERMINATION_TASK_MODULE,
             linked_entity_type="driver",
             linked_entity_id=driver_id,
-            created_source=TaskCreatedSource.ai_agent,
-            ai_dedup_key=dedup_key,
-            assignee_ids=[],
+            assignment=assignment,
+            priority=priority,
+            source_row=f"driver:{driver_id}:terminated",
         )
-        await task.save(db)
+        assignee_ids = task.assignee_ids
 
+        if not assignee_ids:
+            logger.warning(
+                "termination_followup_task_unassigned_no_owner",
+                task_id=task.id,
+                client_id=client_id,
+                driver_id=driver_id,
+            )
         logger.info(
-            "termination_followup_task_created",
+            "termination_followup_task_created"
+            if created
+            else "termination_followup_task_already_exists",
             task_id=task.id,
             dedup_key=dedup_key,
             client_id=client_id,
             driver_id=driver_id,
+            assignee_ids=assignee_ids,
         )
     except Exception:
         logger.exception(
