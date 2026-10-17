@@ -147,6 +147,11 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         # order, silently and for every order after. ``confirm_license_number``
         # is the agent's door: it waives one order, visibly, on that order.
         "correct_cdl_license_number",
+        # Inspection link acknowledgement — takes an inspection out of the
+        # "not yet linked" warning for good. Accepting that a compliance
+        # warning no longer applies is a person's decision, not a tool call.
+        "acknowledge_inspection_links",
+        "clear_inspection_link_acknowledgements",
     }
 )
 

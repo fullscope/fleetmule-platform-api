@@ -21,13 +21,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.agent_action import agent_action, agent_brief
 from src.api.deps import (
-    AnyVehicleDep,
     AsyncSessionDep,
+    CarrierVehicleDep,
     ClientDep,
     CurrentUser,
     VehicleDep,
 )
 from src.api.v1.pagination import FleetPage, apply_sorting, paginate, sort_params_for
+from src.api.v1.resource_tag_params import TagFilterParams, attach_tags
 from src.deps.rbac import require_carrier_permission
 from src.schemas.vehicle import (
     VehicleAssignmentCreate,
@@ -442,15 +443,16 @@ async def _attach_equipment_types(
         params={
             "type": "tractor (power unit) or trailer.",
             "status": "active, inactive, maintenance or out_of_service.",
-            "archived_only": "true lists only archived units (the ones restore_vehicle can bring back); default false hides archived units.",
             "size": "Page size, 1 to 100. Default 50.",
         },
     ),
 )
 # The docstring is this route's MCP tool description, so it stays true at every
-# pin: only the response fields, which are unconditional. Which filters reach
-# the notes belongs on ``search`` and ``has_notes``, which vanish with the
-# parameters where core cannot honour them, as a docstring cannot.
+# pin: only the archived default and the response fields, which are
+# unconditional. Its lead says archived units are left out because without it
+# the model reported an archived unit as never added (ENG-891). Which filters
+# reach the notes belongs on ``search`` and ``has_notes``, which vanish with
+# the parameters where core cannot honour them, as a docstring cannot.
 async def list_vehicles(
     client: ClientDep,
     db: AsyncSessionDep,
@@ -460,14 +462,23 @@ async def list_vehicles(
     search: str | None = Query(
         None, max_length=200, description=VEHICLE_SEARCH_DESCRIPTION
     ),
-    archived_only: bool = False,
+    archived_only: bool = Query(
+        False,
+        description=(
+            "true lists only archived units (the ones restore_vehicle can bring "
+            "back); default false hides archived units."
+        ),
+    ),
     has_chains: bool | None = Query(
         None, description="Filter by winter-chain tag (true = tagged)."
     ),
     notes: VehicleNotesParams = Depends(),
     exclusion: VehicleStatusExclusionParams = Depends(),
+    tag_filter: TagFilterParams = Depends(),
 ):
-    """List all vehicles for a carrier.
+    """List a carrier's vehicles. Archived units are left out unless
+    ``archived_only=true``, which lists only them: a unit missing from the
+    default list may be archived rather than absent.
 
     Each row carries the unit's ``notes`` — where a carrier records an
     owner-operator leaving and coming back — and ``moved_to_active_at``, which
@@ -483,6 +494,9 @@ async def list_vehicles(
         **notes.service_kwargs(),
         **exclusion.service_kwargs(),
     )
+    tag_clause = tag_filter.clause("vehicle")
+    if tag_clause is not None:
+        stmt = stmt.where(tag_clause)
 
     # Permit-count plumbing (denominator + document_type map), computed once and
     # reused for both the sortable ORDER BY expression and the per-row counts.
@@ -513,6 +527,7 @@ async def list_vehicles(
             db, client.id, result, permit_doctype_map, permit_total
         )
         await _attach_equipment_types(db, client.id, result)
+        await attach_tags(db, client_id=client.id, target="vehicle", items=result)
         return result
 
     return await paginate(db, stmt, transformer=transform)
@@ -718,7 +733,7 @@ async def set_chains_tag(
     ),
 )
 async def get_vehicle_detail(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
 ):
     """Get detailed information for a specific vehicle."""
@@ -726,6 +741,9 @@ async def get_vehicle_detail(
         response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
         result = VehicleRead.model_validate(response_data)
         await _attach_equipment_types(db, vehicle.client_id, [result])
+        await attach_tags(
+            db, client_id=vehicle.client_id, target="vehicle", items=[result]
+        )
         return result
     except HTTPException:
         raise
@@ -963,7 +981,7 @@ async def update_odometer(
     ),
 )
 async def list_assignments(
-    vehicle: VehicleDep,
+    vehicle: CarrierVehicleDep,
     db: AsyncSessionDep,
 ):
     """List driver assignments for a vehicle."""
@@ -1042,7 +1060,7 @@ async def assign_driver(
     ),
 )
 async def unassign_driver(
-    vehicle: AnyVehicleDep,
+    vehicle: CarrierVehicleDep,
     current_user: CurrentUser,
     db: AsyncSessionDep,
     data: UnassignDriver,

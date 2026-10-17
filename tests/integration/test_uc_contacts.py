@@ -10,7 +10,7 @@ Endpoints tested:
 """
 
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest_asyncio
 from fleetmule_core.models.carrier import Carrier as Client
@@ -174,10 +174,16 @@ async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
     app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
     app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
 
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as ac:
-        yield ac, mock_dispatcher, admin_token
+    # The permissive scope above stands in for real role rows, which the
+    # write check reads; it has its own tests in test_uc_inbox_permissions.py.
+    with patch(
+        "src.api.v1.endpoints.uc_contacts.assert_can_act_on_contacts",
+        new=AsyncMock(),
+    ):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            yield ac, mock_dispatcher, admin_token
 
     app.dependency_overrides.clear()
 

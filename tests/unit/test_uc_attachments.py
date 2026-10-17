@@ -20,6 +20,16 @@ _MODULE = "src.api.v1.endpoints.uc_attachments"
 _SETTINGS_PATCH = f"{_MODULE}.get_settings"
 _REQUIRE_AUTH_PATCH = f"{_MODULE}.authenticate_request"
 _HTTPX_PATCH = f"{_MODULE}.httpx.AsyncClient"
+
+
+@pytest.fixture(autouse=True)
+def _every_message_viewable():
+    """Per-role channel access needs real role rows; it has its own tests
+    (``test_uc_channel_view_paths.py``). Tests of a refusal patch over this."""
+    with patch(f"{_MODULE}.message_viewable_by", AsyncMock(return_value=True)):
+        yield
+
+
 # get_agentmail_email_service is a lazy import inside the function body —
 # patch the canonical location in the providers package.
 _AGENTMAIL_PATCH = (
@@ -56,6 +66,7 @@ def _mock_db_with_message(msg) -> AsyncMock:
     """Return a mock AsyncSession whose exec().first() returns *msg*."""
     result_mock = MagicMock()
     result_mock.first = MagicMock(return_value=msg)
+    result_mock.all = MagicMock(return_value=[msg] if msg is not None else [])
     db = AsyncMock()
     db.exec = AsyncMock(return_value=result_mock)
     return db
@@ -63,6 +74,11 @@ def _mock_db_with_message(msg) -> AsyncMock:
 
 def _mock_db_no_message() -> AsyncMock:
     return _mock_db_with_message(None)
+
+
+def _mock_db_uncached_telegram_file(file_id: str) -> AsyncMock:
+    """A message holding *file_id* but no cached Telegram file path."""
+    return _mock_db_with_message(_make_uc_message({"telegram_file_id": file_id}))
 
 
 def _make_httpx_response(
@@ -140,7 +156,7 @@ class TestProxyTelegramFile:
 
     def test_returns_503_when_bot_token_not_configured(self):
         """Returns 503 when settings.unifiedchat.telegram.bot_token is falsy."""
-        db = _mock_db_no_message()
+        db = _mock_db_uncached_telegram_file("abc123")
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -295,7 +311,7 @@ class TestProxyTelegramFile:
 
     def test_calls_getfile_api_on_cache_miss(self):
         """Calls Telegram getFile when no telegram_file_path cached in DB."""
-        db = _mock_db_no_message()
+        db = _mock_db_uncached_telegram_file("file999")
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -331,7 +347,7 @@ class TestProxyTelegramFile:
 
     def test_returns_404_when_telegram_getfile_says_not_found(self):
         """Returns 404 when Telegram getFile API returns ok=False."""
-        db = _mock_db_no_message()
+        db = _mock_db_uncached_telegram_file("badfile")
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -358,7 +374,7 @@ class TestProxyTelegramFile:
 
     def test_returns_502_when_telegram_api_is_unreachable(self):
         """Returns 502 when httpx.RequestError is raised during getFile call."""
-        db = _mock_db_no_message()
+        db = _mock_db_uncached_telegram_file("file999")
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -461,7 +477,7 @@ class TestProxyTelegramFile:
             captured["auth"] = request.headers.get("Authorization")
             raise HTTPException(status_code=401)
 
-        db = _mock_db_no_message()
+        db = _mock_db_uncached_telegram_file("abc123")
         app = _build_app(db)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -501,7 +517,7 @@ class TestProxyTelegramFile:
         assert resp.status_code == 502
 
     def test_sets_cache_control_header(self):
-        """Response includes Cache-Control: public, max-age=86400."""
+        """Only the caller's browser may cache an attachment served to them."""
         msg = _make_uc_message(
             {
                 "telegram_file_id": "abc123",
@@ -527,7 +543,7 @@ class TestProxyTelegramFile:
             resp = client.get("/attachments/telegram/abc123")
 
         assert resp.status_code == 200
-        assert "max-age=86400" in resp.headers["cache-control"]
+        assert resp.headers["cache-control"] == "private, max-age=86400"
 
 
 # ===========================================================================
@@ -836,7 +852,7 @@ class TestProxyEmailAttachment:
         assert disposition.startswith("inline")
 
     def test_sets_cache_control_header(self):
-        """Response includes Cache-Control: public, max-age=86400."""
+        """Only the caller's browser may cache an attachment served to them."""
         future_expiry = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
         msg = _make_uc_message(
             {
@@ -871,7 +887,35 @@ class TestProxyEmailAttachment:
             resp = client.get("/attachments/email/att-007")
 
         assert resp.status_code == 200
-        assert "max-age=86400" in resp.headers["cache-control"]
+        assert resp.headers["cache-control"] == "private, max-age=86400"
+
+    def test_stored_imap_attachment_is_cached_privately(self):
+        """The IMAP branch serves the stored S3 object under the same header."""
+        msg = _make_uc_message(
+            {
+                "attachments": [
+                    {
+                        "attachment_id": "att-imap-1",
+                        "s3_key": "clients/1/unifiedchat/imap/att-imap-1.pdf",
+                        "content_type": "application/pdf",
+                        "filename": "rate.pdf",
+                    }
+                ]
+            }
+        )
+        db = _mock_db_with_message(msg)
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with (
+            _auth_ok(),
+            patch(_S3_PATCH, return_value=_mock_s3(b"pdf-bytes")),
+        ):
+            resp = client.get("/attachments/email/att-imap-1")
+
+        assert resp.status_code == 200, resp.text
+        assert resp.content == b"pdf-bytes"
+        assert resp.headers["cache-control"] == "private, max-age=86400"
 
     def test_authenticates_via_bearer_header(self):
         """The endpoint authenticates the request via the Authorization header
@@ -1043,7 +1087,7 @@ class TestProxySmsAttachment:
         assert resp.headers["content-type"] == "image/jpeg"
         assert resp.headers["content-disposition"].startswith("inline")
         assert "mms_0.jpg" in resp.headers["content-disposition"]
-        assert "max-age=86400" in resp.headers["cache-control"]
+        assert resp.headers["cache-control"] == "private, max-age=86400"
 
     def test_returns_502_when_s3_download_fails(self):
         db = _mock_db_with_message(self._sms_message())

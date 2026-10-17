@@ -22,14 +22,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.security import create_access_token, get_password_hash
 
 
-class TestUpdateMeAndTheDeadLinkMarker:
-    """``PATCH /users/me`` is the second writer of ``telegram_chat_id``.
-
-    It has to clear the dead-link marker when the id really changes — a user
-    who re-links by hand must become reachable — and it must not clear it on a
-    write that changed nothing, because that silently resurrects a chat
-    Telegram has already refused.
-    """
+class TestUpdateMeDoesNotLinkTelegram:
+    """ENG-1016: ``PATCH /users/me`` set any chat id on the signed-in account,
+    skipping the link token that proves the Telegram account opened it — so
+    one user could attach another's chat and receive their bot turns. Linking
+    is fleetmule-core's deep-link flow alone; this route refuses a change,
+    disconnects on ``null``, and accepts a form re-sending the stored id as the
+    no-op it is."""
 
     @staticmethod
     async def _dead_linked(db: AsyncSession, user: User, chat_id: str) -> User:
@@ -40,13 +39,99 @@ class TestUpdateMeAndTheDeadLinkMarker:
         return user
 
     @pytest.mark.asyncio
-    async def test_resending_the_same_dead_chat_id_does_not_revive_it(
+    async def test_a_different_chat_id_is_refused_and_nothing_is_written(
         self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
     ):
-        """``exclude_unset`` drops keys the client never sent, not keys it
-        re-sent unchanged — so a profile form that reloads and PUTs the object
-        back would otherwise clear the marker and start notifications firing at
-        the dead chat again until the next failure re-marked it."""
+        await self._dead_linked(db, test_user, "tg_mine")
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"first_name": "Renamed", "telegram_chat_id": "tg_someone_else"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 400
+        assert "Settings > Integrations" in response.json()["detail"]
+        await db.refresh(test_user)
+        assert test_user.telegram_chat_id == "tg_mine"
+        assert test_user.first_name != "Renamed"
+        assert test_user.telegram_disconnected_at is not None
+
+    @pytest.mark.asyncio
+    async def test_null_disconnects_like_the_delete_route(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        await self._dead_linked(db, test_user, "tg_mine")
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"first_name": "Renamed", "telegram_chat_id": None},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+        await db.refresh(test_user)
+        assert test_user.telegram_chat_id is None
+        assert test_user.telegram_disconnected_at is None
+        assert test_user.first_name == "Renamed"
+
+    @pytest.mark.asyncio
+    async def test_a_refused_request_disconnects_nothing(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """The disconnect commits, so it waits for every refusal."""
+        await self._dead_linked(db, test_user, "tg_mine")
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={
+                "telegram_chat_id": None,
+                "password": "N3w-passw0rd!",
+                "current_password": "not-the-password",
+            },
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 400
+        await db.refresh(test_user)
+        assert test_user.telegram_chat_id == "tg_mine"
+
+    @pytest.mark.asyncio
+    async def test_null_on_an_unlinked_account_is_a_no_op(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"first_name": "Same", "telegram_chat_id": None},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+        await db.refresh(test_user)
+        assert test_user.telegram_chat_id is None
+
+    @pytest.mark.asyncio
+    async def test_an_unlinked_account_cannot_link_by_naming_a_chat(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        assert test_user.telegram_chat_id is None
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"telegram_chat_id": "tg_someone_else"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 400
+        await db.refresh(test_user)
+        assert test_user.telegram_chat_id is None
+
+    @pytest.mark.asyncio
+    async def test_resending_the_stored_chat_id_is_a_no_op(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """A form that reloads the profile and sends it back is not a change,
+        and must not revive a chat Telegram has already refused."""
         await self._dead_linked(db, test_user, "tg_dead_me")
 
         response = await client.patch(
@@ -58,50 +143,9 @@ class TestUpdateMeAndTheDeadLinkMarker:
         assert response.status_code == 200
         assert response.json()["first_name"] == "Same"
         await db.refresh(test_user)
+        assert test_user.telegram_chat_id == "tg_dead_me"
         assert test_user.telegram_disconnected_at is not None
         assert test_user.telegram_disconnected_reason is not None
-        # UserPublic reports the raw columns, not a derived flag.
-        assert response.json()["telegram_disconnected_at"] is not None
-
-    @pytest.mark.asyncio
-    async def test_a_genuinely_new_chat_id_clears_the_marker(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
-    ):
-        """The other arm. Without it the guard above is satisfied by a handler
-        that never clears the marker at all, which strands anyone who re-links
-        by hand on a link the API keeps calling dead."""
-        await self._dead_linked(db, test_user, "tg_dead_me")
-
-        response = await client.patch(
-            "/api/v1/users/me",
-            json={"telegram_chat_id": "tg_fresh_me"},
-            headers={"Authorization": f"Bearer {test_token}"},
-        )
-
-        assert response.status_code == 200
-        await db.refresh(test_user)
-        assert test_user.telegram_chat_id == "tg_fresh_me"
-        assert test_user.telegram_disconnected_at is None
-        assert test_user.telegram_disconnected_reason is None
-        assert response.json()["telegram_disconnected_at"] is None
-        assert response.json()["telegram_chat_id"] == "tg_fresh_me"
-
-    @pytest.mark.asyncio
-    async def test_a_patch_that_never_names_the_field_leaves_the_marker(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
-    ):
-        """The ordinary profile edit — the shape fleetmule-web sends today."""
-        await self._dead_linked(db, test_user, "tg_dead_me")
-
-        response = await client.patch(
-            "/api/v1/users/me",
-            json={"first_name": "Renamed"},
-            headers={"Authorization": f"Bearer {test_token}"},
-        )
-
-        assert response.status_code == 200
-        await db.refresh(test_user)
-        assert test_user.telegram_disconnected_at is not None
 
 
 class TestUserEndpoints:
@@ -153,23 +197,48 @@ class TestUserEndpoints:
         assert data["last_name"] == "Name"
 
     @pytest.mark.asyncio
-    async def test_update_user_email(
-        self, client: AsyncClient, test_user: User, test_token: str
+    @pytest.mark.parametrize("sent", ["newemail@example.com", None])
+    async def test_update_user_email_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        sent: str | None,
     ):
-        """Test updating email via own profile"""
-        update_data = {
-            "email": "newemail@example.com",
-        }
+        """ENG-1017: the sign-in and reset address moved on a session alone,
+        with nothing proving the new address was the caller's."""
+        original = test_user.email
 
         response = await client.patch(
             "/api/v1/users/me",
-            json=update_data,
+            json={"first_name": "Renamed", "email": sent},
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["email"] == "newemail@example.com"
+        assert response.status_code == 400
+        assert "support" in response.json()["detail"]
+        await db.refresh(test_user)
+        assert test_user.email == original
+        assert test_user.first_name != "Renamed"
+
+    @pytest.mark.asyncio
+    async def test_resending_the_stored_email_in_any_spelling_is_a_no_op(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """A form that sends the profile back is not a change of address."""
+        original = test_user.email
+
+        response = await client.patch(
+            "/api/v1/users/me",
+            json={"first_name": "Same", "email": f"  {original.upper()} "},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["first_name"] == "Same"
+        await db.refresh(test_user)
+        assert test_user.email == original
 
     @pytest.mark.asyncio
     async def test_update_user_password(
@@ -635,3 +704,29 @@ class TestCarrierPermissionsInMeEndpoint:
         assert carrier_deleted.id not in carrier_ids, (
             "Soft-deleted carrier must not appear in carriers[] even with a role"
         )
+
+
+class TestTheLinkTokenIsNeverReturned:
+    """ENG-1031: the pending connect link is a bearer secret, so no profile
+    response carries it — the client has the link from the route that mints
+    it."""
+
+    @pytest.mark.asyncio
+    async def test_no_profile_response_carries_the_token(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        from fleetmule_core.services import user_service
+
+        await user_service.generate_telegram_link_token(db, test_user)
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        responses = [
+            await client.get("/api/v1/users/me", headers=headers),
+            await client.patch(
+                "/api/v1/users/me", json={"first_name": "Same"}, headers=headers
+            ),
+        ]
+
+        for response in responses:
+            assert response.status_code == 200, response.text
+            assert "telegram_link_token" not in response.json()

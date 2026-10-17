@@ -74,6 +74,53 @@ _EMPLOYER_NOT_FOUND_RE = re.compile(
 )
 
 
+# Keyed by ClearinghouseResult / ClearinghouseSubmissionStatus values; plain
+# strings so this module keeps importing no core models at load time.
+_RESULT_PHRASES = {
+    "not_prohibited": "driver is not prohibited",
+    "prohibited": "driver is prohibited",
+    "not_found": "no record found in the Clearinghouse",
+}
+
+
+def _submit_activity_description(
+    query_type: str,
+    *,
+    submission_status: str | None,
+    result: str | None,
+    query_id_missing: bool,
+) -> str:
+    """The timeline sentence for a submitted query — what actually happened.
+
+    A full query is never complete when it is submitted: FMCSA sends the driver
+    a consent request and the result comes back days later through the consent
+    poll. "check completed" on every submit (the old wording) was followed, for
+    drivers who never consented, by an expiry entry a week later.
+
+    fleetmule-core migration ``unm0none1x2a`` rewrites old rows to this
+    wording; keep the two in step.
+    """
+    if query_id_missing:
+        return (
+            f"FMCSA Clearinghouse {query_type} query submitted — tracking ID not "
+            "captured, pending automatic reconciliation"
+        )
+    if submission_status == "consent_requested":
+        return (
+            f"FMCSA Clearinghouse {query_type} query submitted — waiting for the "
+            "driver's consent"
+        )
+    if submission_status == "completed":
+        phrase = _RESULT_PHRASES.get(result or "")
+        return f"FMCSA Clearinghouse {query_type} query completed" + (
+            f" — {phrase}" if phrase else ""
+        )
+    return (
+        f"FMCSA Clearinghouse {query_type} query submitted — the result is not "
+        "available yet"
+    )
+
+
 def _sanitize_clearinghouse_error(raw: str | None) -> str:
     """Map a raw Clearinghouse automation error to a safe, user-facing message.
 
@@ -463,13 +510,11 @@ async def _run_check(
         activity = CandidateActivity(
             driver_id=driver.id,
             type="clearinghouse_queried",
-            description=(
-                f"FMCSA Clearinghouse {query_type} check completed"
-                if not query_id_missing
-                else (
-                    f"FMCSA Clearinghouse {query_type} query submitted — "
-                    "tracking ID not captured, pending automatic reconciliation"
-                )
+            description=_submit_activity_description(
+                query_type,
+                submission_status=result.submission_status,
+                result=result.result,
+                query_id_missing=query_id_missing,
             ),
             metadata_={
                 "query_type": query_type,

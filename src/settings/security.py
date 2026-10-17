@@ -63,6 +63,19 @@ class SecuritySettings(BaseSettings):
     AUTH_RATE_LIMIT_LOGIN: str = "5/minute"
     AUTH_RATE_LIMIT_OAUTH: str = "10/minute"
 
+    # ── Per-account sign-in lock (ENG-1021) ──────────────────────────────────
+    # The IP limit above is only as good as X-Forwarded-For, which a client
+    # controls while PROXY_TRUSTED_HOSTS is "*", and is counted per process.
+    # This one counts sign-in attempts per typed address, and 2FA attempts per
+    # user, in Redis; a success clears the count. After LOGIN_FAILURE_LIMIT
+    # attempts without a success inside LOGIN_FAILURE_WINDOW_SECONDS (from the
+    # first), the next answers 429 until the window ends or the password is
+    # reset. See services/login_throttle.py.
+    #   APP_LOGIN_FAILURE_LIMIT=10
+    #   APP_LOGIN_FAILURE_WINDOW_SECONDS=900
+    LOGIN_FAILURE_LIMIT: int = Field(default=10, ge=1)
+    LOGIN_FAILURE_WINDOW_SECONDS: int = Field(default=900, ge=60)
+
     # ── Screening-account live test-login (StarPoint, ticket 4) ─────────────
     # POST .../screening-accounts/{provider}/test-login is the only route that
     # exercises a live third-party portal login on a user's click. A real
@@ -97,6 +110,14 @@ class SecuritySettings(BaseSettings):
     #   APP_WEBHOOK_RATE_LIMIT_SMS=60/minute    (AgentPhone SMS — higher volume)
     #   APP_WEBHOOK_RATE_LIMIT_TELEMATICS=300/minute
     WEBHOOK_RATE_LIMIT: str = "30/minute"
+
+    # Largest body a webhook route reads (src/utils/webhook_body.py). Provider
+    # events are a few kilobytes; inbound email carries the message, inline
+    # images and all, so its two routes get their own limit.
+    #   APP_WEBHOOK_MAX_BODY_BYTES=1048576
+    #   APP_WEBHOOK_EMAIL_MAX_BODY_BYTES=26214400
+    WEBHOOK_MAX_BODY_BYTES: int = 1024 * 1024
+    WEBHOOK_EMAIL_MAX_BODY_BYTES: int = 25 * 1024 * 1024
     WEBHOOK_RATE_LIMIT_SMS: str = "60/minute"
     # Telematics safety-event webhooks (Motive). A whole fleet's events land
     # on one endpoint and arrive in bursts, so the general 30/minute limit is

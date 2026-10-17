@@ -26,6 +26,7 @@ from sqlalchemy import distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core import sessions
+from src.db.crud.user import find_user_by_email
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
 from src.utils.secret_compare import secrets_equal
@@ -307,7 +308,7 @@ async def get_current_user(
             # OAuth path (Claude Desktop / Google): use email claim.
             email = mcp_token.claims.get("email")
             if email:
-                user = await user_service.find_by_email(db, email)
+                user = await find_user_by_email(db, email)
                 if user and user.is_active:
                     structlog.contextvars.bind_contextvars(
                         user_id=user.id,
@@ -738,20 +739,20 @@ async def get_vehicle(
 VehicleDep = Annotated[Vehicle, Depends(get_vehicle)]
 
 
-async def get_vehicle_any(
+async def get_carrier_vehicle(
     client: ClientDep,
     db: AsyncSessionDep,
     vehicle_id: int,
 ) -> Vehicle:
-    """The ``{vehicle_id}`` unit of the carrier, archived or not.
-
-    ``VehicleDep`` without its archived refusal, for a clean-up that must still
-    reach an archived unit (ending a driver's assignment on it).
-    """
+    """Dependency for a vehicle of the client's, archived or not."""
     return await _carrier_vehicle(db, client, vehicle_id)
 
 
-AnyVehicleDep = Annotated[Vehicle, Depends(get_vehicle_any)]
+#: ``VehicleDep`` without its archived refusal: for reads, which an archived
+#: vehicle's page makes (the Archived tab and a driver's assignment history
+#: link to it), and for ending an assignment, which is how a driver is taken
+#: off an archived unit.
+CarrierVehicleDep = Annotated[Vehicle, Depends(get_carrier_vehicle)]
 
 
 async def _carrier_vehicle(
@@ -759,8 +760,8 @@ async def _carrier_vehicle(
 ) -> Vehicle:
     """The vehicle ``vehicle_id`` names, if it belongs to ``client``; else 404.
 
-    ``VehicleDep`` without its archived refusal, for a route that must still
-    reach an archived vehicle's records.
+    Shared by ``VehicleDep``, which then refuses an archived vehicle, and
+    ``CarrierVehicleDep``, which does not.
     """
     vehicle = await Vehicle.find(db, vehicle_id)
     if vehicle is None or vehicle.client_id != client.id:

@@ -18,6 +18,7 @@ from src.api.v1.endpoints import (
     admin_delinquency,
     admin_mcp_usage,
     admin_permit_health,
+    admin_screening,
     admin_stats,
     admin_subscription_tiers,
     admin_subscriptions,
@@ -65,11 +66,13 @@ from src.api.v1.endpoints import (
     permit_cards,
     permit_portal,
     permits,
+    personal_schedules,
     pev,
     public,
     public_binder,
     public_uploads,
     research,
+    resource_tags,
     safety_events,
     scheduled_tasks,
     screening_integrations,
@@ -77,7 +80,6 @@ from src.api.v1.endpoints import (
     subscription,
     tasks,
     telegram,
-    telegram_auth,
     uc_attachments,
     uc_contacts,
     uc_conversations,
@@ -109,6 +111,7 @@ from src.deps.feature_flags import (
     require_subscription_enabled,
     require_unifiedchat_enabled,
 )
+from src.utils.webhook_body import webhook_body_limit
 
 #: Whether the pinned ``fleetmule-core`` carries the autonomy policy.
 #:
@@ -195,7 +198,6 @@ api_router = APIRouter()
 
 # Auth & Users — no agent:* tag → excluded from MCP/Tier-2 automatically
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
-api_router.include_router(telegram_auth.router, prefix="/auth", tags=["auth"])
 # users.context_router: GET /me — not needed by sub-agents via MCP/REST.
 api_router.include_router(
     users.context_router,
@@ -288,6 +290,14 @@ api_router.include_router(
 )
 api_router.include_router(
     admin_delinquency.router,
+    prefix="/admin",
+    tags=["admin"],
+)
+# Support actions on a driver's paid screenings (re-open a PSP, with refund).
+# Money-moving and super-admin only — kept off the agent:* surface like the
+# other admin billing routers.
+api_router.include_router(
+    admin_screening.router,
     prefix="/admin",
     tags=["admin"],
 )
@@ -515,7 +525,8 @@ api_router.include_router(
 # Same prefix as esign.router but no agent:* tag. Designer PDF page
 # insert/delete: overlay remapping is browser-only; exposing this as a Molly
 # tool would let a model rewrite s3_key and silently shift every later
-# placement. Package "Download All": a zip, which a tool would read as text.
+# placement. Package "Download All" and the template editor's preview: a zip
+# and a PDF, which a tool would read as text.
 api_router.include_router(
     esign_pages_router,
     prefix="/carriers/{client_id}/esign",
@@ -551,6 +562,20 @@ api_router.include_router(
     prefix="/carriers/{client_id}/vehicles",
     tags=["vehicles", "agent:fleet", "agent:driver_ops"],
 )
+# Tags (ENG-818): human-only, so no ``agent:*`` tag on any of them — see
+# ``endpoints/resource_tags.py``. Each sits under the prefix of the record it
+# tags, behind that record's own edit permission.
+for _tag_router, _prefix, _tag in (
+    (resource_tags.driver_router, "/carriers/{client_id}/drivers", "drivers"),
+    (
+        resource_tags.candidate_router,
+        "/carriers/{client_id}/candidates",
+        "candidates",
+    ),
+    (resource_tags.vehicle_router, "/carriers/{client_id}/vehicles", "vehicles"),
+    (resource_tags.catalog_router, "/carriers/{client_id}/tags", "tags"),
+):
+    api_router.include_router(_tag_router, prefix=_prefix, tags=[_tag])
 # vehicle equipment: a truck's tablets and toll transponders. ``agent:fleet``
 # only, like the binder: fleet already owns the vehicle, and driver_ops reaches
 # vehicles for assignments, which devices have nothing to do with.
@@ -588,6 +613,13 @@ api_router.include_router(
 )
 api_router.include_router(
     compliance.alerts_router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["compliance"],
+)
+# Untagged: acknowledging an inspection hides it from the "not yet linked"
+# warning, a person's decision, so it is no agent tool (CRITICAL_OPERATION_IDS).
+api_router.include_router(
+    compliance.inspection_ack_router,
     prefix="/carriers/{client_id}/compliance",
     tags=["compliance"],
 )
@@ -804,6 +836,14 @@ api_router.include_router(
     prefix="/carriers/{client_id}/telegram",
     tags=["telegram"],
 )
+# Personal schedules: a user's own Molly runs, owner-only, not carrier-nested.
+# No ``agent:*`` tag: Molly manages them through hand-written orchestrator tools
+# (agents D3), never through generated REST tools.
+api_router.include_router(
+    personal_schedules.router,
+    prefix="/users/me/schedules",
+    tags=["personal-schedules"],
+)
 # scheduled_tasks: self-evident
 api_router.include_router(
     scheduled_tasks.router,
@@ -1012,12 +1052,23 @@ if _PORTAL_LOGIN_IN_CORE:
     api_router.include_router(
         public_portal_login.router, prefix="/public/portal-login", tags=["public"]
     )
-api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
+# Webhook routes read the whole body into memory, so each router caps it
+# (src/utils/webhook_body.py); inbound email carries the message itself.
+_webhook_body = [Depends(webhook_body_limit("WEBHOOK_MAX_BODY_BYTES"))]
+_email_webhook_body = [Depends(webhook_body_limit("WEBHOOK_EMAIL_MAX_BODY_BYTES"))]
+
+api_router.include_router(
+    webhooks.router,
+    prefix="/webhooks",
+    tags=["webhooks"],
+    dependencies=_webhook_body,
+)
 # Motive webhooks — HMAC-SHA1, no agent tag (not an MCP tool).
 api_router.include_router(
     webhook_motive.router,
     prefix="/webhooks/motive",
     tags=["webhooks"],
+    dependencies=_webhook_body,
 )
 api_router.include_router(research.router, prefix="/research", tags=["research"])
 
@@ -1080,31 +1131,31 @@ api_router.include_router(
     uc_webhook_telegram.router,
     prefix="/unifiedchat/webhooks/telegram",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 api_router.include_router(
     uc_webhook_agentmail.router,
     prefix="/unifiedchat/webhooks/agentmail",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_email_webhook_body],
 )
 api_router.include_router(
     uc_webhook_resend.router,
     prefix="/unifiedchat/webhooks/resend",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_email_webhook_body],
 )
 api_router.include_router(
     uc_webhook_sms.router,
     prefix="/unifiedchat/webhooks/sms",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 api_router.include_router(
     uc_webhook_calls.router,
     prefix="/unifiedchat/webhooks/calls",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 # RingCentral — single endpoint per inbox handles SMS, telephony, and
 # recording events. Validation handshake is performed on the same path.
@@ -1112,7 +1163,7 @@ api_router.include_router(
     uc_webhook_ringcentral.router,
     prefix="/unifiedchat/webhooks/ringcentral",
     tags=["unifiedchat-webhooks"],
-    dependencies=_uc_gate,
+    dependencies=[*_uc_gate, *_webhook_body],
 )
 
 # UnifiedChat — Twilio Voice SDK browser access tokens (operator browsers

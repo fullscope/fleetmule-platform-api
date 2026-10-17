@@ -19,7 +19,7 @@ import asyncio
 from datetime import UTC, datetime
 
 import structlog
-from fleetmule_core.integrations.stripe import get_stripe_service
+from fleetmule_core.integrations.stripe import StripeService, get_stripe_service
 from fleetmule_core.models.onboarding import (
     ONBOARDING_STEP_ORDER,
     CarrierOnboardingState,
@@ -188,12 +188,13 @@ async def apply_custom_price(
     sub: CarrierSubscription,
     *,
     unit_amount_cents: int,
-) -> None:
+) -> str | None:
     """Move a live subscription onto the client's custom price, from the next cycle.
 
-    Mints (or reuses) a per-client Stripe Price for ``unit_amount_cents`` on the
-    subscription's billing interval, memoizes it on the client's
-    ``client_discounts`` row, then modifies the live Stripe subscription with
+    Mints a per-client Stripe Price for ``unit_amount_cents`` on the
+    subscription's billing interval (or reuses the one memoized on the client's
+    ``client_discounts`` row when that row already holds the amount), then
+    modifies the live Stripe subscription with
     ``proration_behavior="none"`` — the period the client has already paid for is
     left completely untouched (no credit, no charge, no adjustment line) and the
     new amount is simply what the next invoice bills.
@@ -208,17 +209,33 @@ async def apply_custom_price(
       truck-count auto-upgrade is cancelled, since ``is_custom_price`` exempts
       them from tier matching for good.
 
+    Returns the Stripe Price id the subscription now bills on, ``None`` when
+    there is no Stripe subscription. The caller memoizes it once the amount is
+    stored: ``set_custom_price`` clears the memo whenever the amount changes, so
+    memoizing here, before the store, would be undone.
+
     Raises on Stripe failure so the caller can surface it (nothing else is
     mutated on failure).
     """
     if not sub.stripe_subscription_id:
-        return
+        return None
     interval = SubscriptionInterval(sub.billing_interval)
     interval_str = str(interval)
 
     svc = get_stripe_service()
     row = await subscription_service.get_custom_price(db, sub.user_id)
-    price_id = subscription_service.custom_stripe_price_id_for_interval(row, interval)
+    # The admin routes call this before the new amount is stored, so the row
+    # may still hold the old one. Its memoized Price is for that old amount:
+    # reuse it only when the stored amount matches.
+    stored_matches = (
+        subscription_service.custom_price_for_interval(row, interval)
+        == unit_amount_cents
+    )
+    price_id = (
+        subscription_service.custom_stripe_price_id_for_interval(row, interval)
+        if stored_matches
+        else None
+    )
     if not price_id:
         price_id = await asyncio.to_thread(
             svc.ensure_price,
@@ -226,8 +243,6 @@ async def apply_custom_price(
             unit_amount_cents=unit_amount_cents,
             interval=interval_str,
         )
-        subscription_service.set_custom_stripe_price_id(row, interval, price_id)
-        await row.save(db)
 
     await asyncio.to_thread(
         lambda: svc.modify_subscription_price(
@@ -260,6 +275,7 @@ async def apply_custom_price(
         interval=interval_str,
         switched_from_tier_id=switched_from_tier_id,
     )
+    return price_id
 
 
 async def _reopen_select_plan_onboarding(db: AsyncSession, user_id: int) -> None:
@@ -269,49 +285,72 @@ async def _reopen_select_plan_onboarding(db: AsyncSession, user_id: int) -> None
     "Subscribe to a plan" onboarding step is re-opened (removed from
     completed/skipped) on every carrier they own.  Their next carrier-page visit
     then chases them to re-subscribe.  Best-effort — never raises.
+
+    Leaves the commit to the caller.  The rows are locked in id order before
+    they are read, so a step someone records on the onboarding page at the same
+    moment is kept (ENG-1033).  Everything runs in a savepoint: a failure undoes
+    only the reopen, and the cancellation's session and the subscription it
+    holds stay usable.
     """
     step = OnboardingStep.select_plan.value
     try:
-        carrier_ids = await balance_service.list_owned_carrier_ids(db, user_id)
-        if not carrier_ids:
-            return
-        states = (
-            await db.exec(
-                select(CarrierOnboardingState).where(
-                    CarrierOnboardingState.client_id.in_(carrier_ids)
+        async with db.begin_nested():
+            carrier_ids = await balance_service.list_owned_carrier_ids(db, user_id)
+            if not carrier_ids:
+                return
+            states = (
+                await db.exec(
+                    select(CarrierOnboardingState)
+                    .where(CarrierOnboardingState.client_id.in_(carrier_ids))
+                    .order_by(CarrierOnboardingState.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
-            )
-        ).all()
-        for state in states:
-            completed = list(state.completed_steps or [])
-            skipped = list(state.skipped_steps or [])
-            if step not in completed and step not in skipped:
-                continue
-            completed = [s for s in completed if s != step]
-            skipped = [s for s in skipped if s != step]
-            state.completed_steps = completed
-            state.skipped_steps = skipped
-            # Onboarding is no longer fully done now that a step re-opened.
-            state.completed_at = None
-            done = set(completed) | set(skipped)
-            state.current_step = next(
-                (s for s in ONBOARDING_STEP_ORDER if s not in done), None
-            )
-            await state.save(db)
-            logger.info(
-                "select_plan_onboarding_reopened",
-                user_id=user_id,
-                carrier_id=state.client_id,
-            )
+            ).all()
+            for state in states:
+                completed = list(state.completed_steps or [])
+                skipped = list(state.skipped_steps or [])
+                if step not in completed and step not in skipped:
+                    continue
+                completed = [s for s in completed if s != step]
+                skipped = [s for s in skipped if s != step]
+                state.completed_steps = completed
+                state.skipped_steps = skipped
+                # Onboarding is no longer fully done now that a step re-opened.
+                state.completed_at = None
+                done = set(completed) | set(skipped)
+                state.current_step = next(
+                    (s for s in ONBOARDING_STEP_ORDER if s not in done), None
+                )
+                db.add(state)
+                logger.info(
+                    "select_plan_onboarding_reopened",
+                    user_id=user_id,
+                    carrier_id=state.client_id,
+                )
     except Exception:  # noqa: BLE001
         logger.warning("reopen_select_plan_onboarding_failed", user_id=user_id)
 
 
-def _unused_refund_cents(payment: SubscriptionPayment | None, now: datetime) -> int:
+class RefundUnavailable(Exception):
+    """A refund was asked for and is owed, but the payment to refund is unknown.
+
+    Raised before anything is cancelled, so the caller can say so instead of
+    cancelling the subscription and silently refunding nothing.
+    """
+
+
+def _unused_refund_cents(
+    payment: SubscriptionPayment | None,
+    now: datetime,
+    *,
+    amount_cents: int | None = None,
+) -> int:
     """Prorated unused portion (cents) of *payment* remaining after *now*.
 
-    ``amount_cents`` scaled by the fraction of the paid period still in the
-    future.  Zero when the period has ended, hasn't started, or is unknown.
+    The amount (``amount_cents``, default the payment's own) scaled by the
+    fraction of the paid period still in the future.  Zero when the period has
+    ended, hasn't started, or is unknown.
     """
     if payment is None or not payment.period_start or not payment.period_end:
         return 0
@@ -326,7 +365,46 @@ def _unused_refund_cents(payment: SubscriptionPayment | None, now: datetime) -> 
     if total <= 0 or remaining <= 0:
         return 0
     fraction = min(1.0, remaining / total)
-    return max(0, int(round(payment.amount_cents * fraction)))
+    base = payment.amount_cents if amount_cents is None else amount_cents
+    return max(0, int(round(base * fraction)))
+
+
+async def _refund_basis(
+    svc: StripeService, payment: SubscriptionPayment
+) -> tuple[str | None, int]:
+    """``(payment_intent_id, plan_cents)`` for the paid invoice behind *payment*.
+
+    Both come from the invoice as Stripe holds it now:
+
+    * The PaymentIntent.  Invoice webhooks from Stripe API versions since
+      2025-03-31 carry no ``payment_intent``, so rows recorded from them have
+      none stored, and a refund that looked only at the row found nothing to
+      refund.
+    * The plan amount.  ``amount_cents`` is everything the invoice collected.
+      A first invoice can include the one-off catch-up for use before
+      subscribing; that was for days already used and is not part of what the
+      unused period is worth.
+
+    Falls back to what the row holds when the invoice cannot be read.
+    """
+    intent_id = payment.stripe_payment_intent_id
+    plan_cents = payment.amount_cents
+    invoice_id = payment.stripe_invoice_id
+    if not invoice_id or invoice_id.startswith("refund:"):
+        return intent_id, plan_cents
+    try:
+        invoice = await asyncio.to_thread(svc.get_invoice, invoice_id)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "subscription_refund_invoice_unreadable",
+            payment_id=payment.id,
+            invoice_id=invoice_id,
+            exc_info=True,
+        )
+        return intent_id, plan_cents
+    intent_id = intent_id or StripeService.invoice_payment_intent_id(invoice)
+    one_off = StripeService.invoice_one_off_cents(invoice)
+    return intent_id, max(0, plan_cents - one_off)
 
 
 async def cancel_immediately(
@@ -344,28 +422,41 @@ async def cancel_immediately(
 
     Refund is attempted *before* cancellation so a refund failure aborts the whole
     operation (nothing is canceled); the idempotency key makes a retry safe.
+
+    Raises :class:`RefundUnavailable` — again before anything is canceled —
+    when a refund is owed but the payment behind it cannot be identified.
+    Having nothing to refund (no paid charge, or the paid period is over) is
+    not that: the subscription is canceled and ``refund_issued`` is false.
     """
     svc = get_stripe_service()
     now = datetime.now(UTC)
 
-    # The current period's charge = newest paid payment that has a refundable
-    # PaymentIntent.  Its proration gives the amount to return.
+    # The current period's charge = the newest paid payment.  Its proration
+    # gives the amount to return.
     current: SubscriptionPayment | None = None
     refund_cents = 0
+    intent_id: str | None = None
     if refund:
         payments = await subscription_service.list_payments(db, user_id=sub.user_id)
-        current = next(
-            (p for p in payments if p.status == "paid" and p.stripe_payment_intent_id),
-            None,
-        )
-        refund_cents = _unused_refund_cents(current, now)
+        current = next((p for p in payments if p.status == "paid"), None)
+        if current is not None and _unused_refund_cents(current, now) > 0:
+            intent_id, plan_cents = await _refund_basis(svc, current)
+            refund_cents = _unused_refund_cents(current, now, amount_cents=plan_cents)
+            if refund_cents > 0 and not intent_id:
+                raise RefundUnavailable(
+                    f"No PaymentIntent found for subscription payment {current.id}"
+                )
+            if intent_id and not current.stripe_payment_intent_id:
+                # Keep it, so the history row and any later look-up have it.
+                current.stripe_payment_intent_id = intent_id
+                await current.save(db)
 
     refund_id: str | None = None
     if current is not None and refund_cents > 0:
         period_key = int(current.period_end.timestamp()) if current.period_end else 0
         result = await asyncio.to_thread(
             lambda: svc.refund_payment_intent(
-                payment_intent_id=current.stripe_payment_intent_id,
+                payment_intent_id=intent_id,
                 amount_cents=refund_cents,
                 idempotency_key=f"subcancel-{sub.id}-{period_key}",
             )
@@ -390,6 +481,9 @@ async def cancel_immediately(
     # Chase the owner to re-subscribe: re-open the plan step so onboarding
     # resurfaces on their next carrier-page visit.
     await _reopen_select_plan_onboarding(db, sub.user_id)
+    # Committed here, not by whoever commits next: the reopen holds the
+    # carriers' onboarding rows locked until then.
+    await db.commit()
 
     # Record the refund in payment history (idempotent by the synthetic invoice
     # id built from the Stripe refund id).

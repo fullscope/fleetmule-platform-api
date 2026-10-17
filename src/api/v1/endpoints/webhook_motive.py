@@ -92,7 +92,7 @@ async def receive_motive_webhook(
 
     try:
         payload = json.loads(raw_body)
-    except json.JSONDecodeError:
+    except ValueError:  # malformed, or not UTF-8 (UnicodeDecodeError)
         logger.info("motive_webhook_non_json_body_acked", integration_id=integration.id)
         return {"ok": True}
 

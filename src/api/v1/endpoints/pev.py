@@ -28,6 +28,7 @@ from fleetmule_core.models.pev import (
     PevScheduledSendStatus,
 )
 from fleetmule_core.models.task import Task
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services.pev_service import pev_service
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,6 +57,7 @@ from src.schemas.pev import (
     PevTimelineEventRead,
     PevUpdateRequest,
 )
+from src.utils.filenames import content_disposition_filename
 
 logger = structlog.get_logger(__name__)
 
@@ -71,6 +73,17 @@ def _as_aware_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+async def _may_see_signing_link(db: AsyncSession, user: Any, client_id: int) -> bool:
+    """Whether ``user`` may be shown a PEV's live employer signing link.
+
+    The link is the employer's credential: whoever holds it can open the form
+    and submit the verification as that employer. The read routes are open to
+    ``hiring.view`` (viewer, driver_ops), so they withhold it from anyone who
+    could not send or resend the request themselves (B5-17).
+    """
+    return await has_carrier_permission(db, user, client_id, "hiring.manage")
 
 
 async def _enrich_pev_request(
@@ -282,6 +295,42 @@ async def _get_pev_request_or_404(
             detail="PEV request not found",
         )
     return pev_req
+
+
+async def _latest_email_attempt(
+    db: AsyncSession, pev_request_id: int, *, since: datetime
+) -> PevAttempt | None:
+    """The newest email attempt on a request logged at or after ``since``."""
+    result = await db.exec(
+        select(PevAttempt)
+        .where(
+            PevAttempt.pev_request_id == pev_request_id,
+            PevAttempt.method != PevAttemptMethod.phone_call,
+            PevAttempt.sent_at >= since,
+        )
+        .order_by(PevAttempt.sent_at.desc())
+        .limit(1)
+    )
+    return result.first()
+
+
+async def _raise_if_delivery_failed(
+    pev_req: PevRequest, attempt: PevAttempt | None
+) -> None:
+    """Answer 502 when the email provider refused the send.
+
+    ``send_pev_email`` records a failed attempt and returns normally, so a
+    refused address used to come back as a 200 the UI toasted as "sent" while
+    the request stayed pending (B5-08). The attempt is already committed, so
+    the request's log shows the failure whatever the caller does next.
+    """
+    if attempt is None or attempt.success:
+        return
+    reason = attempt.error_message or "the email provider refused it"
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f"The email to {pev_req.employer_email} was not sent: {reason}",
+    )
 
 
 async def _sync_pev_with_employment(
@@ -537,19 +586,21 @@ async def list_pev_requests(
         tasks_result = await db.exec(select(Task).where(Task.id.in_(response_task_ids)))
         tasks_by_id = {t.id: t for t in tasks_result.all()}
 
+    show_signing_link = await _may_see_signing_link(db, current_user, client_id_val)
     enriched = []
     for pev_req in pev_requests:
-        enriched.append(
-            await _enrich_pev_request(
-                db,
-                pev_req,
-                emp_histories,
-                preloaded_attempts=attempts_by_pev.get(pev_req.id, []),
-                preloaded_scheduled_sends=schedules_by_pev.get(pev_req.id, []),
-                preloaded_responses=responses_by_pev.get(pev_req.id, []),
-                tasks_by_id=tasks_by_id,
-            )
+        data = await _enrich_pev_request(
+            db,
+            pev_req,
+            emp_histories,
+            preloaded_attempts=attempts_by_pev.get(pev_req.id, []),
+            preloaded_scheduled_sends=schedules_by_pev.get(pev_req.id, []),
+            preloaded_responses=responses_by_pev.get(pev_req.id, []),
+            tasks_by_id=tasks_by_id,
         )
+        if not show_signing_link:
+            data.esign_signing_url = None
+        enriched.append(data)
     return enriched
 
 
@@ -578,6 +629,8 @@ async def get_pev_request(
 
     # Base enrichment
     base = await _enrich_pev_request(db, pev_req)
+    if not await _may_see_signing_link(db, current_user, client.id):
+        base.esign_signing_url = None
     detail_data = base.model_dump()
 
     # Load linked EmploymentHistory for employment context
@@ -644,25 +697,38 @@ async def send_pev_request(
         pev_req.employer_email = body.employer_email
         await pev_req.save(db)
 
+    # ``send_pev_email`` returns quietly when there is no address, so without
+    # this the caller was told "sent" about an email that never left (B5-08).
+    if not pev_req.employer_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Add the employer's email before sending",
+        )
+
     # If already linked to a completed/voided agreement use void_and_resend
     if pev_req.esign_agreement_id:
         agreement = await EsignAgreement.find(db, pev_req.esign_agreement_id)
         if agreement and agreement.status.value in ("completed", "voided"):
+            started_at = datetime.now(UTC)
             await pev_service.void_and_resend(
                 db=db,
                 pev_request=pev_req,
                 triggered_by_user_id=current_user.id,
             )
             await db.refresh(pev_req)
+            await _raise_if_delivery_failed(
+                pev_req, await _latest_email_attempt(db, pev_req.id, since=started_at)
+            )
             return await _enrich_pev_request(db, pev_req)
 
-    await pev_service.send_pev_email(
+    attempt = await pev_service.send_pev_email(
         db=db,
         pev_request=pev_req,
         method=PevAttemptMethod.manual,
         triggered_by_user_id=current_user.id,
     )
     await db.refresh(pev_req)
+    await _raise_if_delivery_failed(pev_req, attempt)
     return await _enrich_pev_request(db, pev_req)
 
 
@@ -975,12 +1041,21 @@ async def send_all_pev_requests(
             skipped += 1
             continue
         try:
-            await pev_service.send_pev_email(
+            attempt = await pev_service.send_pev_email(
                 db=db,
                 pev_request=pev_req,
                 method=PevAttemptMethod.manual,
                 triggered_by_user_id=current_user.id,
             )
+            # A refused address is recorded as a failed attempt, not raised,
+            # and used to be counted here as sent (B5-08).
+            if attempt is not None and not attempt.success:
+                errors.append(
+                    f"{pev_req.employer_name or 'Employer'} "
+                    f"({pev_req.employer_email}): "
+                    f"{attempt.error_message or 'email was not sent'}"
+                )
+                continue
             sent += 1
         except Exception as exc:
             error_msg = f"Failed for pev_request_id={pev_req.id}"
@@ -1119,7 +1194,9 @@ async def download_pev_pdf(
     url = s3_service.get_presigned_download_url(
         object_name=artifact.s3_key,
         expiration=3600,
-        filename=artifact.filename or f"pev-{pev_req.id}.pdf",
+        filename=content_disposition_filename(
+            artifact.filename or "", fallback=f"pev-{pev_req.id}.pdf"
+        ),
     )
 
     if not url:

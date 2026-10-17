@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fleetmule_core.db.session import AsyncSessionPool
@@ -14,17 +14,24 @@ from fleetmule_core.services.docs.system_templates import sync_system_templates
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.agents_setup import configure_agents, is_agents_configured
 from src.api.agent_action import AGENT_ACTIONS_IN_CORE
+from src.api.errors import (
+    bounded_path_ids,
+    database_error_handler,
+    unhandled_exception_handler,
+)
 from src.api.v1.api import api_router
 from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
 from src.db import init_db
 from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
 from src.middleware.audit_middleware import AuditMiddleware
+from src.middleware.body_size import BodySizeLimitMiddleware
 from src.middleware.security_headers import SecurityHeadersMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
@@ -292,6 +299,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     version=_APP_VERSION,
+    # 422 for an integer path id no row can have, before any route dependency
+    # runs (see ``src/api/errors.py``).
+    dependencies=[Depends(bounded_path_ids)],
     docs_url="/docs" if settings.ENABLE_DOCS else None,
     redoc_url="/redoc" if settings.ENABLE_DOCS else None,
     openapi_url="/openapi.json" if settings.ENABLE_DOCS else None,
@@ -312,6 +322,10 @@ app = FastAPI(
 # (audit issue #6 — brute-force protection on login / OAuth routes).
 app.state.limiter = auth_limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+# A value Postgres refuses answers 400, and an unhandled exception is logged
+# where Logfire sees it; neither response carries exception text (ENG-1045).
+app.add_exception_handler(DBAPIError, database_error_handler)
+app.add_exception_handler(Exception, unhandled_exception_handler)
 
 # The agent policy gate, added before every other middleware so it runs
 # innermost: after request ids, access logging and the RBAC cache are in place,
@@ -329,6 +343,11 @@ if AGENT_ACTIONS_IN_CORE:
 from src.middleware.agent_input import AgentInputMiddleware  # noqa: E402
 
 app.add_middleware(AgentInputMiddleware)
+
+# Outside everything that reads a body (the agent policy records one, the
+# agent-input check parses one), inside CORS so a browser sees the 413 rather
+# than a CORS failure.
+app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.MAX_REQUEST_BODY_BYTES)
 
 app.add_middleware(
     SessionMiddleware,

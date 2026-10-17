@@ -77,7 +77,10 @@ def configure_agents() -> bool:
     try:
         from fleetmule_agents import AgentsConfig, configure  # noqa: PLC0415
 
-        from src.telemetry import logfire_defaults  # noqa: PLC0415
+        from src.telemetry import (  # noqa: PLC0415
+            apply_managed_variables,
+            logfire_defaults,
+        )
 
         config_dict: dict[str, Any] = dict(s.AGENTS_CONFIG) if s.AGENTS_CONFIG else {}
 
@@ -153,6 +156,8 @@ def configure_agents() -> bool:
             if not config_dict.get(k):
                 config_dict[k] = None
 
+        apply_managed_variables(config_dict, s, AgentsConfig)
+
         # Fail-fast: google_api_key is required.
         if not config_dict.get("google_api_key"):
             logger.error(
@@ -172,6 +177,9 @@ def configure_agents() -> bool:
             env=s.ENV,
             orchestrator_legs=config_dict.get("orchestrator_models"),
             domain_legs=config_dict.get("domain_models"),
+            managed_variables_enabled=bool(
+                config_dict.get("managed_variables_enabled")
+            ),
         )
     except Exception:
         logger.error("agents_configure_failed", exc_info=True)

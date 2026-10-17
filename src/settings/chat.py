@@ -185,6 +185,15 @@ class ChatSettings(BaseSettings):
     LOGFIRE_TOKEN: SecretStr | None = None
     LOGFIRE_INCLUDE_CONTENT: bool = True
 
+    # ── Logfire managed variables (MV-01) ────────────────────────────────
+    # Live model chain + managed evolved-guidance prompt, edited in the Logfire
+    # UI. Off = no Logfire variable calls. The key needs project:read_variables.
+    # Mapped onto AgentsConfig by ``agents_setup``; the same keys are also
+    # accepted inside AGENTS_CONFIG JSON (these dedicated settings win).
+    MANAGED_VARIABLES_ENABLED: bool = False
+    LOGFIRE_VARIABLES_API_KEY: SecretStr | None = None
+    MANAGED_VARIABLES_LABEL: str | None = None
+
     # ── Consolidated agent/model configuration ───────────────────────────
     # Single JSON env var for all agent/model settings.  Fields map 1:1
     # to ``fleetmule_agents.AgentsConfig``.  Example:
