@@ -396,3 +396,23 @@ class TestBotRestAuthWithMultipartBody:
         )
 
         assert response.status_code in (401, 403), response.text
+
+
+class TestBotKeyAdminUnchangedByTheMfaGates:
+    """The admin MFA gates judge bearer tokens only (ENG-1067).
+
+    Molly's tools reach the API on the bot key as the user, and the platform-admin
+    eSign tools are agent-tagged, so an admin keeps them on that path.
+    """
+
+    @pytest.mark.asyncio
+    async def test_admin_reaches_a_platform_admin_agent_tool(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        admin = await _make_user(
+            db, email="botadmin@example.com", role=SystemRoleEnum.admin
+        )
+        response = await client.get(
+            "/api/v1/esign/overlay-ai-config", headers=_bot_headers(admin.id)
+        )
+        assert response.status_code == 200

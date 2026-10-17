@@ -341,11 +341,8 @@ class TestOAuthCallbackEnforces2FA:
     token (``#mfa_token=...``) instead of a full access token (``#token=...``).
 
     These tests stub ``sync_user_with_db`` and ``oauth.google`` completely so they
-    do not require a real Google round-trip.  The user's totp_enabled / totp_secret
-    attributes are set via types.SimpleNamespace because the installed
-    fleetmule-core package on this branch may not yet have those columns in the
-    test SQLite schema; the auth callback reads those attributes but does NOT make
-    further DB calls, so a duck-typed namespace object works correctly.
+    do not require a real Google round-trip. The stub returns the real user row,
+    as ``sync_user_with_db`` does: the callback reads its role as well.
     """
 
     @pytest.mark.asyncio
@@ -357,21 +354,16 @@ class TestOAuthCallbackEnforces2FA:
     ):
         """When the resolved OAuth user has totp_enabled=True, the redirect must
         carry ``#mfa_token=`` instead of ``#token=``."""
-        import types
         from unittest.mock import AsyncMock, patch
 
         mock_token_data = {
             "userinfo": {"email": test_user.email, "sub": "google-sub-123"}
         }
 
-        # Duck-typed user object with totp_enabled=True so we don't depend on
-        # whether the fleetmule_core User model has the column yet.
-        mfa_user = types.SimpleNamespace(
-            id=test_user.id,
-            is_active=True,
-            totp_enabled=True,
-            totp_secret="JBSWY3DPEHPK3PXP",
-        )
+        test_user.totp_enabled = True
+        test_user.totp_secret = "JBSWY3DPEHPK3PXP"
+        await test_user.save(db)
+        mfa_user = test_user
 
         import src.api.v1.endpoints.auth as auth_module
 
@@ -408,19 +400,13 @@ class TestOAuthCallbackEnforces2FA:
     ):
         """When the resolved OAuth user has totp_enabled=False, the redirect must
         carry ``#token=`` (full access token), not ``#mfa_token=``."""
-        import types
         from unittest.mock import AsyncMock, patch
 
         mock_token_data = {
             "userinfo": {"email": test_user.email, "sub": "google-sub-456"}
         }
 
-        plain_user = types.SimpleNamespace(
-            id=test_user.id,
-            is_active=True,
-            totp_enabled=False,
-            totp_secret=None,
-        )
+        plain_user = test_user
 
         import src.api.v1.endpoints.auth as auth_module
 

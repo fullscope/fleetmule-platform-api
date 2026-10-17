@@ -72,6 +72,31 @@ async def set_inproc_identity(user: Any, db: Any) -> AsyncIterator[None]:
         _inproc_identity.reset(token)
 
 
+#: Whether this request's bearer access token carries the ``mfa`` claim, for the
+#: admin gates below. ``None`` when the request did not authenticate with one —
+#: in-process tools, the bot key, MCP OAuth — and those paths are left as they
+#: were. ``get_current_user`` sets it on entry, so a value from an earlier
+#: request in the same context (one test driving several) never survives.
+_bearer_mfa: ContextVar[bool | None] = ContextVar("fleetmule_bearer_mfa", default=None)
+
+PLATFORM_ADMIN_ROLES = (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+
+#: fm-web reads ``code`` to send the person back to sign in with their code.
+MFA_REQUIRED_DETAIL = {
+    "code": "mfa_required",
+    "message": "Sign in again with your two-factor code to use admin features.",
+}
+
+
+def admin_mfa_missing(user: User) -> bool:
+    """Is *user* an admin on a bearer token minted without a second factor?
+
+    Such a token predates 2FA being required of admins, was issued before the
+    account became one, or was minted for an agent-action replay.
+    """
+    return user.role in PLATFORM_ADMIN_ROLES and _bearer_mfa.get() is False
+
+
 AsyncSessionDep = Annotated[AsyncSession, Depends(get_db)]
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 
@@ -135,6 +160,7 @@ async def get_current_user(
     # This is safe because the injected user was already authenticated at
     # the boundary of ChatService._run, so using its .id as the lookup key
     # cannot escalate auth.  We still check is_active here to match Path 1.
+    _bearer_mfa.set(None)
     inproc = _inproc_identity.get()
     if inproc is not None:
         injected_user, _injected_db = inproc
@@ -188,6 +214,7 @@ async def get_current_user(
         if user is None:
             raise credentials_exception
 
+        _bearer_mfa.set(payload.get("mfa") is True)
         structlog.contextvars.bind_contextvars(user_id=user.id, user_email=user.email)
         return user
 
@@ -526,10 +553,14 @@ async def get_admin_user(current_user: CurrentUser, db: AsyncSessionDep) -> User
     Dependency that ensures the user is an admin or super_admin.
     Reads from the denormalized system_role column.
     """
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+    if current_user.role not in PLATFORM_ADMIN_ROLES:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin access required",
+        )
+    if admin_mfa_missing(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=MFA_REQUIRED_DETAIL
         )
     return current_user
 
@@ -543,6 +574,10 @@ async def get_super_admin_user(current_user: CurrentUser) -> User:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Super admin access required",
+        )
+    if admin_mfa_missing(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=MFA_REQUIRED_DETAIL
         )
     return current_user
 

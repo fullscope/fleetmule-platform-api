@@ -828,19 +828,26 @@ def test_token(test_user) -> str:
 
 @pytest.fixture
 def admin_token(admin_user) -> str:
-    """Generate a valid JWT token for admin user"""
+    """Generate a valid JWT token for admin user.
+
+    Minted as after the 2FA step: the admin gates refuse an admin's token
+    without the ``mfa`` claim.
+    """
     from src.core.security import create_access_token
 
-    return create_access_token(subject=admin_user.id, expires_delta=timedelta(hours=24))
+    return create_access_token(
+        subject=admin_user.id, expires_delta=timedelta(hours=24), mfa=True
+    )
 
 
 @pytest.fixture
 def super_admin_token(super_admin_user) -> str:
-    """Generate a valid JWT token for super admin user"""
+    """Generate a valid JWT token for super admin user, minted as after the 2FA
+    step (see ``admin_token``)."""
     from src.core.security import create_access_token
 
     return create_access_token(
-        subject=super_admin_user.id, expires_delta=timedelta(hours=24)
+        subject=super_admin_user.id, expires_delta=timedelta(hours=24), mfa=True
     )
 
 

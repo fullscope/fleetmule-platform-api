@@ -20,7 +20,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 from fleetmule_core.models.user import User
 from slowapi import Limiter
 
-from src.api.deps import AsyncSessionDep
+from src.api.deps import PLATFORM_ADMIN_ROLES, AsyncSessionDep
 from src.core import security, two_factor
 from src.db.crud.user import find_user_by_email, sync_user_with_db
 from src.deps.feature_flags import require_password_reset_enabled
@@ -30,7 +30,13 @@ from src.schemas.password_reset import (
     ResetPasswordRequest,
     ResetPasswordResponse,
 )
-from src.schemas.two_factor import LoginVerifyRequest
+from src.schemas.two_factor import (
+    LoginEnrollRequest,
+    LoginEnrollResponse,
+    LoginEnrollSetupRequest,
+    LoginVerifyRequest,
+    TwoFactorSetupResponse,
+)
 from src.services import login_throttle
 from src.settings import get_settings
 
@@ -154,19 +160,41 @@ async def login(
             "mfa_token": security.create_mfa_token(subject=user.id),
         }
 
+    # An admin account does not sign in without 2FA: it sets 2FA up first.
+    if user.role in PLATFORM_ADMIN_ROLES:
+        logger.info("login_mfa_enrollment_required", user_id=user.id)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_mfa_enrollment_required(user.id),
+        )
+
     # DP.7b: junction is the authoritative role source. No sync needed at login.
-    access_token = security.create_access_token(subject=user.id)
+    access_token = security.create_access_token(subject=user.id, mfa=False)
 
     return {"access_token": access_token, "token_type": "bearer"}
 
 
 # The two ways the 2FA step refuses, with a code a client can branch on: one
 # keeps the user on the code step, the other sends them back to the password.
+# The enrolment step below refuses with the same two.
 _MFA_INVALID_CODE = {"code": "invalid_code", "message": "Invalid authentication code"}
 _MFA_SESSION_EXPIRED = {
     "code": "mfa_session_expired",
     "message": "Invalid or expired verification session. Please sign in again.",
 }
+
+
+def _mfa_enrollment_required(user_id: int) -> dict:
+    """The 403 an admin without 2FA gets in place of a session.
+
+    A 403 rather than a 200 without ``access_token``: a client that does not
+    know the code shows a refusal instead of storing no token (ENG-1018).
+    """
+    return {
+        "code": "mfa_enrollment_required",
+        "message": "Admin accounts must set up two-factor authentication to sign in.",
+        "enrollment_token": security.create_mfa_enrollment_token(subject=user_id),
+    }
 
 
 @router.post("/login/verify")
@@ -221,8 +249,92 @@ async def login_verify(
         )
 
     await login_throttle.clear(throttle_key)
-    access_token = security.create_access_token(subject=user.id)
+    access_token = security.create_access_token(subject=user.id, mfa=True)
     return {"access_token": access_token, "token_type": "bearer"}
+
+
+async def _enrolling_user(db, enrollment_token: str) -> User:
+    """The admin an enrolment token was issued to, while enrolment still applies.
+
+    Anything else — a bad or expired token, an account deactivated or turned
+    into a service account since, one that finished enrolling in another tab —
+    sends the client back to sign in.
+    """
+    try:
+        user_id = security.decode_mfa_enrollment_token(enrollment_token)
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=_MFA_SESSION_EXPIRED
+        ) from None
+    user = await User.find(db, user_id)
+    if (
+        not user
+        or getattr(user, "is_service", False)
+        or not user.is_active
+        or user.totp_enabled
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=_MFA_SESSION_EXPIRED
+        )
+    return user
+
+
+@router.post("/login/enroll/setup", response_model=TwoFactorSetupResponse)
+@limiter.limit(lambda: settings.AUTH_RATE_LIMIT_LOGIN)
+async def login_enroll_setup(
+    request: Request,
+    db: AsyncSessionDep,
+    body: LoginEnrollSetupRequest,
+) -> TwoFactorSetupResponse:
+    """Forced enrolment, first step: a new secret for the authenticator app.
+
+    For an admin whose sign-in answered ``mfa_enrollment_required``. Each call
+    replaces the pending secret, as ``/users/me/2fa/setup`` does.
+    """
+    user = await _enrolling_user(db, body.enrollment_token)
+    secret = two_factor.generate_secret()
+    user.totp_secret = secret
+    await user.save(db)
+    return TwoFactorSetupResponse(
+        secret=secret, otpauth_uri=two_factor.provisioning_uri(secret, user.email)
+    )
+
+
+@router.post("/login/enroll", response_model=LoginEnrollResponse)
+@limiter.limit(lambda: settings.AUTH_RATE_LIMIT_LOGIN)
+async def login_enroll(
+    request: Request,
+    db: AsyncSessionDep,
+    body: LoginEnrollRequest,
+) -> LoginEnrollResponse:
+    """Forced enrolment, second step: confirm a code, turn 2FA on, sign in.
+
+    Codes count against the same per-account lock as ``/login/verify``.
+    """
+    user = await _enrolling_user(db, body.enrollment_token)
+    assert user.id is not None  # persisted user always has a PK
+    throttle_key = login_throttle.mfa_key(user.id)
+    await _count_attempt(throttle_key)
+
+    if not user.totp_secret:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=_MFA_SESSION_EXPIRED
+        )
+    if not two_factor.verify_totp(user.totp_secret, body.code):
+        logger.warning("login_mfa_enrollment_failed", user_id=user.id)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=_MFA_INVALID_CODE
+        )
+
+    backup_codes = two_factor.activate(user)
+    await user.save(db)
+    await login_throttle.clear(throttle_key)
+    logger.info("login_mfa_enrolled", user_id=user.id)
+    return LoginEnrollResponse(
+        access_token=security.create_access_token(subject=user.id, mfa=True),
+        token_type="bearer",
+        backup_codes=backup_codes,
+    )
 
 
 @router.get("/google/login")
@@ -278,7 +390,17 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
         )
         return RedirectResponse(url=frontend_url)
 
-    jwt_token = security.create_access_token(subject=user.id)
+    if user.role in PLATFORM_ADMIN_ROLES:
+        logger.info("oauth_callback_mfa_enrollment_required", user_id=user.id)
+        enrollment_token = security.create_mfa_enrollment_token(subject=user.id)
+        return RedirectResponse(
+            url=(
+                f"{settings.FRONTEND_BASE_URL}/auth/callback"
+                f"#mfa_enrollment_token={enrollment_token}"
+            )
+        )
+
+    jwt_token = security.create_access_token(subject=user.id, mfa=False)
 
     # Use URL fragment (#) instead of query parameter (?) to avoid leaking
     # the JWT in server logs, referrer headers, and browser history (issue #3).

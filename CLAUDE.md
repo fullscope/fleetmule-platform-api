@@ -1048,9 +1048,9 @@ Mounted behind `_PORTAL_LOGIN_IN_CORE` in `api.py`, the same pin-window shape as
 the agent policy above; `tests/conftest.py` carries `requires_portal_login_core`.
 
 Service accounts (`users.is_service`, today only Molly) are refused at **every
-route that issues a credential** — password login and its 2FA step, the Google
-callback, forgot-password and the reset link, the admin password reset and 2FA
-setup — and answered like an unknown account
+route that issues a credential** — password login, its 2FA step and admin 2FA
+enrolment, the Google callback, forgot-password and the reset link, the admin
+password reset and 2FA setup — and answered like an unknown account
 wherever a distinct response would confirm one exists. They are **not** refused
 in JWT resolution (`get_current_user`, `authenticate_request`): Molly's runs
 authenticate through a token minted for her id, so a refusal there switches off
@@ -1102,6 +1102,21 @@ replaces their Google account signs in with a password or a reset link.
 step branches on the code: `invalid_code` keeps the user on the step,
 `mfa_session_expired` sends them back to the password. Renaming either moves
 that user to the wrong step.
+
+Admin accounts sign in with 2FA, and admin power needs it (ENG-1067, CASA
+3.3.1). An access token minted after a TOTP or backup code (`/auth/login/verify`,
+`/auth/login/enroll`) carries `mfa: true`; no other mint does
+(`create_access_token(mfa=)`). `AdminUser`, `SuperAdminUser` and
+`require_system_permission` refuse an admin's bearer token without it with 403
+`{code: mfa_required}`, except for a system permission the `user` role also
+holds. An admin without 2FA gets no session from either sign-in: 403
+`{code: mfa_enrollment_required, enrollment_token}`, or
+`#mfa_enrollment_token=` from the Google callback, which
+`/auth/login/enroll/setup` and `/auth/login/enroll` turn into 2FA and a session;
+nor can an admin switch 2FA off. The gates judge bearer tokens only: the bot
+key, MCP OAuth and in-process tools leave `_bearer_mfa` unset and pass as before.
+The inline `role in (super_admin, admin)` checks (the platform inbox among them)
+do not ask about the claim at all.
 
 ### A sent message's attributes are its sender's
 

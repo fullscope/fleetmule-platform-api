@@ -21,14 +21,22 @@ import structlog
 from fastapi import HTTPException, Query, Request, status
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_role import CarrierRole
-from fleetmule_core.models.user import User
+from fleetmule_core.models.system_permission import SystemPermission
+from fleetmule_core.models.system_role import SystemRole
+from fleetmule_core.models.system_role_permission import SystemRolePermission
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.rbac.system_role_service import has_system_permission
 from sqlalchemy import func
 from sqlmodel import select
 
-from src.api.deps import AsyncSessionDep, CurrentUser
+from src.api.deps import (
+    MFA_REQUIRED_DETAIL,
+    AsyncSessionDep,
+    CurrentUser,
+    admin_mfa_missing,
+)
 
 # Defined where the workers can import it without the request layer; the routes
 # import it from here.
@@ -398,6 +406,20 @@ async def require_billing_manager(
     return owner
 
 
+async def _base_role_permissions(db) -> set[str]:
+    """The system permissions the ``user`` role holds, as seeded."""
+    result = await db.exec(
+        select(SystemPermission.key)
+        .join(
+            SystemRolePermission,
+            SystemRolePermission.system_permission_id == SystemPermission.id,
+        )
+        .join(SystemRole, SystemRole.id == SystemRolePermission.system_role_id)
+        .where(SystemRole.name == SystemRoleEnum.user.value)
+    )
+    return set(result.all())
+
+
 def require_system_permission(permission_key: str) -> Callable:
     """Return a FastAPI dependency that enforces a system-tier permission.
 
@@ -422,6 +444,20 @@ def require_system_permission(permission_key: str) -> Callable:
         current_user: CurrentUser,
         db: AsyncSessionDep,
     ) -> None:
+        # An admin on a token minted without a second factor keeps what every
+        # account holds (creating and deleting its own carriers) and nothing
+        # the admin role adds.
+        if admin_mfa_missing(current_user):
+            if permission_key in await _base_role_permissions(db):
+                return
+            log.warning(
+                "rbac.system_permission_mfa_required",
+                user_id=current_user.id,
+                permission=permission_key,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=MFA_REQUIRED_DETAIL
+            )
         allowed = await has_system_permission(db, current_user, permission_key)
         if not allowed:
             log.warning(

@@ -109,11 +109,10 @@ class RestReplay:
         from src.main import app  # noqa: PLC0415
 
         query = payload.get("query") or ""
-        headers = {
-            "Authorization": (
-                f"Bearer {create_access_token(actor.id, expires_delta=_TOKEN_TTL)}"
-            )
-        }
+        # No second factor was checked on the way here, so the replay reaches
+        # no admin route even when the approver is an admin.
+        token = create_access_token(actor.id, expires_delta=_TOKEN_TTL, mfa=False)
+        headers = {"Authorization": f"Bearer {token}"}
         if held.content_type:
             headers["Content-Type"] = held.content_type
         async with httpx.AsyncClient(

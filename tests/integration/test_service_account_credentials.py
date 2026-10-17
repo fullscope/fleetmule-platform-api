@@ -6,7 +6,7 @@ sign in as, and the route that matters most is not login at all: an admin
 password reset would give her a password, after which the ordinary login route
 would accept it. So every door is tested, not just the front one:
 
-* password login and its 2FA second step,
+* password login, its 2FA second step and admin 2FA enrolment,
 * forgot-password (no link sent) and the reset link itself,
 * the admin password reset,
 * the Telegram token exchange and 2FA provisioning.
@@ -152,6 +152,33 @@ class TestSignIn:
 
         assert response.status_code == 401
         assert "access_token" not in response.json()
+
+    @requires_agent_policy_core
+    @pytest.mark.asyncio
+    async def test_2fa_enrolment_refuses_a_service_account(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A valid enrolment token and a valid code are not enough either."""
+        secret = pyotp.random_base32()
+        molly = await _service_user(
+            db, hashed_password=get_password_hash(_VALID_PASSWORD), totp_secret=secret
+        )
+        token = security.create_mfa_enrollment_token(subject=molly.id)
+
+        setup = await client.post(
+            "/api/v1/auth/login/enroll/setup", json={"enrollment_token": token}
+        )
+        enroll = await client.post(
+            "/api/v1/auth/login/enroll",
+            json={"enrollment_token": token, "code": pyotp.TOTP(secret).now()},
+        )
+
+        assert setup.status_code == 401
+        assert enroll.status_code == 401
+        assert "access_token" not in enroll.json()
+        await db.refresh(molly)
+        assert molly.totp_secret == secret
+        assert not molly.totp_enabled
 
 
 @requires_agent_policy_core

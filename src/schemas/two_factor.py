@@ -37,3 +37,25 @@ class LoginVerifyRequest(SQLModel):
 
     mfa_token: str
     code: str
+
+
+class LoginEnrollSetupRequest(SQLModel):
+    """An admin without 2FA asks for a secret to add to an authenticator app,
+    with the enrolment token their sign-in returned."""
+
+    enrollment_token: str
+
+
+class LoginEnrollRequest(SQLModel):
+    """An admin confirms the new secret with a code from the app."""
+
+    enrollment_token: str
+    code: str
+
+
+class LoginEnrollResponse(SQLModel):
+    """2FA is on: the backup codes, shown once, and the session it opens."""
+
+    access_token: str
+    token_type: str
+    backup_codes: list[str]

@@ -99,13 +99,27 @@ def generate_password(length: int = 16) -> str:
     return "".join(combined)
 
 
-def create_access_token(subject: str | Any, expires_delta: timedelta | None = None):
+def create_access_token(
+    subject: str | Any,
+    expires_delta: timedelta | None = None,
+    *,
+    mfa: bool = False,
+):
+    """Mint an access token for *subject*.
+
+    ``mfa`` is true only where a TOTP or backup code was checked on the way to
+    this token (``/auth/login/verify`` and ``/auth/login/enroll``). It puts the
+    ``mfa`` claim in the token, which is what the admin gates in
+    ``api/deps.py`` require; without it an admin's token reaches no admin route.
+    """
     s = get_settings()
     if expires_delta:
         expire = datetime.now(UTC) + expires_delta
     else:
         expire = datetime.now(UTC) + timedelta(minutes=s.ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode = {"exp": expire, "sub": str(subject), "type": "access"}
+    if mfa:
+        to_encode["mfa"] = True
     secret = s.SECRET_KEY
     if hasattr(secret, "get_secret_value"):
         secret = secret.get_secret_value()
@@ -148,6 +162,40 @@ def decode_mfa_token(token: str) -> int:
     payload = jwt.decode(token, _jwt_secret(), algorithms=[s.ALGORITHM])
     if payload.get("type") != "mfa":
         raise jwt.InvalidTokenError("Not an MFA token")
+    return int(payload["sub"])
+
+
+# Longer than the code step's window: setting 2FA up can mean installing an
+# authenticator app first, and a token that lapses after the QR was scanned
+# sends the admin round again for a new secret the app does not have.
+MFA_ENROLLMENT_TOKEN_EXPIRE_MINUTES = 15
+
+
+def create_mfa_enrollment_token(subject: str | Any) -> str:
+    """Mint a short-lived token for an admin who must set up 2FA to sign in.
+
+    Issued in place of an access token when the password or Google step passed
+    for an admin account without 2FA. Its own ``type`` keeps it out of
+    ``/auth/login/verify`` and every authenticated route: it is accepted only
+    by ``/auth/login/enroll/*``, which turns 2FA on and only then mints an
+    access token.
+    """
+    s = get_settings()
+    expire = datetime.now(UTC) + timedelta(minutes=MFA_ENROLLMENT_TOKEN_EXPIRE_MINUTES)
+    to_encode = {"exp": expire, "sub": str(subject), "type": "mfa_enroll"}
+    return jwt.encode(to_encode, _jwt_secret(), algorithm=s.ALGORITHM)
+
+
+def decode_mfa_enrollment_token(token: str) -> int:
+    """Validate an enrolment token and return the user id it was issued for.
+
+    Raises ``jwt.InvalidTokenError`` if it is expired, malformed, or not of
+    type ``mfa_enroll``.
+    """
+    s = get_settings()
+    payload = jwt.decode(token, _jwt_secret(), algorithms=[s.ALGORITHM])
+    if payload.get("type") != "mfa_enroll":
+        raise jwt.InvalidTokenError("Not an MFA enrolment token")
     return int(payload["sub"])
 
 

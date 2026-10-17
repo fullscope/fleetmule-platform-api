@@ -82,6 +82,21 @@ def verify_and_consume_backup_code(
     return False, None
 
 
+def activate(user) -> list[str]:
+    """Turn 2FA on for *user*, whose pending secret a code has just confirmed.
+
+    Backup codes are minted on the first activation and returned to be shown
+    exactly once; re-enabling later keeps the existing codes and returns an
+    empty list. The caller saves the user.
+    """
+    user.totp_enabled = True
+    if user.totp_backup_codes:
+        return []
+    codes = generate_backup_codes()
+    user.totp_backup_codes = hash_backup_codes(codes)
+    return codes
+
+
 def backup_codes_remaining(stored: str | None) -> int:
     """Count unused backup codes."""
     if not stored:

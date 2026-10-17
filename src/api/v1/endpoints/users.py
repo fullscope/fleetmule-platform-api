@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.api.deps import AsyncSessionDep, CurrentUser
+from src.api.deps import PLATFORM_ADMIN_ROLES, AsyncSessionDep, CurrentUser
 from src.core import two_factor
 from src.core.security import (
     get_password_hash,
@@ -268,6 +268,15 @@ async def disconnect_telegram_me(current_user: CurrentUser, db: AsyncSessionDep)
 # ---------------------------------------------------------------------------
 
 
+def _refuse_for_admin(user: User) -> None:
+    """Admin accounts cannot switch 2FA off: sign-in requires it of them."""
+    if user.role in PLATFORM_ADMIN_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Two-factor authentication is required for admin accounts.",
+        )
+
+
 @router.get("/me/2fa", response_model=TwoFactorStatus)
 async def get_2fa_status(current_user: CurrentUser) -> TwoFactorStatus:
     """Report whether 2FA is configured and enforced for the current user."""
@@ -334,11 +343,7 @@ async def enable_2fa(
             detail="Invalid authentication code.",
         )
 
-    current_user.totp_enabled = True
-    new_codes: list[str] = []
-    if not current_user.totp_backup_codes:
-        new_codes = two_factor.generate_backup_codes()
-        current_user.totp_backup_codes = two_factor.hash_backup_codes(new_codes)
+    new_codes = two_factor.activate(current_user)
     await current_user.save(db)
 
     return TwoFactorBackupCodesResponse(backup_codes=new_codes)
@@ -351,8 +356,9 @@ async def disable_2fa(
     """Turn 2FA off for login while keeping the secret so it can be re-enabled.
 
     Requires a valid current code (or backup code) so a hijacked session can't
-    silently weaken the account.
+    silently weaken the account. Refused for admin accounts, which must keep it.
     """
+    _refuse_for_admin(current_user)
     if not current_user.totp_enabled:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -413,7 +419,9 @@ async def remove_2fa(
     """Fully remove 2FA — clears the secret and backup codes.
 
     Requires a valid current code (or backup code) to confirm ownership.
+    Refused for admin accounts, which must keep it.
     """
+    _refuse_for_admin(current_user)
     if not current_user.totp_secret:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
