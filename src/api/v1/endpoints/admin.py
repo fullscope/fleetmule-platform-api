@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 import structlog
@@ -528,6 +529,15 @@ async def hard_delete_user(
     return {"message": "User permanently deleted"}
 
 
+def _body_is_empty(raw: bytes) -> bool:
+    if not raw.strip():
+        return True
+    try:
+        return json.loads(raw) in ({}, None)
+    except ValueError:
+        return False
+
+
 @router.post(
     "/users/{user_id}/reset-password", response_model=AdminPasswordResetResponse
 )
@@ -546,8 +556,9 @@ async def reset_password(
     """
     # CASA 1.1.2 (ENG-1069): this route used to take ``new_password`` and set
     # it, leaving a long-lived password the admin knew. A client still sending
-    # one is told, rather than answered 200 over a password nobody set.
-    if await request.body():
+    # one is told, rather than answered 200 over a password nobody set. An
+    # empty object or ``null`` from a generic client asks for nothing.
+    if not _body_is_empty(await request.body()):
         raise HTTPException(
             status_code=400,
             detail=(

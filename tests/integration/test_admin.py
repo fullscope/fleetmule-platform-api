@@ -878,6 +878,63 @@ class TestAdminResetPassword:
         send_email.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [b"{}", b"null", b"  "])
+    async def test_an_empty_body_from_a_generic_client_still_resets(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        body: bytes,
+    ):
+        target = await _make_user(db, "resetpwd-empty@example.com")
+
+        with patch(
+            "src.api.v1.endpoints.admin.send_password_reset_email", autospec=True
+        ) as send_email:
+            response = await client.post(
+                f"/api/v1/admin/users/{target.id}/reset-password",
+                headers={
+                    "Authorization": f"Bearer {admin_token}",
+                    "Content-Type": "application/json",
+                },
+                content=body,
+            )
+
+        assert response.status_code == 200
+        send_email.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [b"not json", b"[]", b'{"note": "x"}'])
+    async def test_any_other_body_is_still_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        body: bytes,
+    ):
+        target = await _make_user(db, "resetpwd-other@example.com")
+        before = target.hashed_password
+
+        with patch(
+            "src.api.v1.endpoints.admin.send_password_reset_email", autospec=True
+        ) as send_email:
+            response = await client.post(
+                f"/api/v1/admin/users/{target.id}/reset-password",
+                headers={
+                    "Authorization": f"Bearer {admin_token}",
+                    "Content-Type": "application/json",
+                },
+                content=body,
+            )
+
+        assert response.status_code == 400
+        await db.refresh(target)
+        assert target.hashed_password == before
+        send_email.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_reset_is_refused_while_reset_links_are_switched_off(
         self,
         client: AsyncClient,
