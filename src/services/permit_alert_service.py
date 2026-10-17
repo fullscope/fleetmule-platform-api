@@ -2,7 +2,9 @@
 
 import structlog
 from fleetmule_core.models.permit import VehiclePermit
-from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
+from fleetmule_core.models.task import Task, TaskPriority
+from fleetmule_core.services import agent_task_service
+from fleetmule_core.services.assignee_resolver import Capability, resolve_assignee
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger()
@@ -26,17 +28,31 @@ async def create_permit_failure_task(
     if permit.retry_count > 0:
         description_parts.append(f"Retry count: {permit.retry_count}")
 
-    task = Task(
+    assignment = await resolve_assignee(
+        db,
+        carrier_id=permit.client_id,
+        entity_type="vehicle",
+        entity_id=permit.vehicle_id,
+        capability=Capability.permits,
+    )
+    # One task per failed attempt of one permit: a redelivered failure is the
+    # same fact, the next retry's failure is a new one.
+    task, _ = await agent_task_service.create_or_touch(
+        db,
         client_id=permit.client_id,
+        dedup_key=f"permit_failure:{permit.id}:{permit.retry_count}",
         title=f"Permit automation failed: {permit.permit_type} (permit #{permit.id})",
         description="\n".join(description_parts),
-        priority=TaskPriority.high,
-        status=TaskStatus.todo,
         module="permits",
         linked_entity_type="vehicle",
         linked_entity_id=permit.vehicle_id,
+        assignment=assignment,
+        priority=TaskPriority.high,
+        source_row=f"vehicle_permit:{permit.id}",
     )
-    await task.save(db)
+    # ``create_or_touch`` flushes; this producer's callers rely on the task
+    # being durable before the engineering alert goes out.
+    await db.commit()
 
     logger.info(
         "permit_failure_task_created",

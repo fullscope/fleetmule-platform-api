@@ -334,6 +334,8 @@ jobs:
           REGISTRY=${{ steps.ecr-login.outputs.registry }}
           IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
           BROWSER_WORKER_IMAGE="${REGISTRY}/fleetmule-platform-browser-worker:${{ github.sha }}"
+          AGENTS_WORKER_SERVICE="fleetmule-api-agents-worker"
+          AGENTS_WORKER_TASK_DEF="fleetmule-platform-${DEPLOY_ENV}-agents-worker"
 
           # --- Fetch canonical env var config from SSM (written by Terraform) ---
           aws ssm get-parameter \
@@ -406,6 +408,30 @@ jobs:
             --output text)
           echo "Celery task definition: ${CELERY_TASK_DEF_ARN}"
 
+          # --- Register agents-worker task definition (P4R-14) ---
+          # Same image + same container-config/-2 secrets as celery, single
+          # container (no beat), consuming only `-Q agents`. Production only, and
+          # skipped until `terraform apply` has created the service, so this
+          # workflow can ship before the human apply without failing.
+          HAS_AGENTS_WORKER="false"
+          if [ "$DEPLOY_ENV" == "production" ]; then
+            AGENTS_STATUS=$(aws ecs describe-services               --cluster $CLUSTER --services $AGENTS_WORKER_SERVICE               --query 'services[0].status' --output text 2>/dev/null || echo "MISSING")
+            if [ "$AGENTS_STATUS" == "ACTIVE" ]; then HAS_AGENTS_WORKER="true"; fi
+          fi
+          if [ "$HAS_AGENTS_WORKER" == "true" ]; then
+            aws ecs describe-task-definition               --task-definition $AGENTS_WORKER_TASK_DEF               --query taskDefinition > agents-worker-task-def.json
+
+            jq --arg IMAGE "$IMAGE"                --slurpfile CONFIG container-config.json                --slurpfile CONFIG2 container-config-2.json               '(.containerDefinitions[].image) = $IMAGE |
+               (.containerDefinitions[].secrets) = ($CONFIG[0].secrets + $CONFIG2[0].secrets) |
+               (.containerDefinitions[].environment) = $CONFIG[0].environment |
+               del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)'               agents-worker-task-def.json > new-agents-worker-task-def.json
+
+            AGENTS_WORKER_TASK_DEF_ARN=$(aws ecs register-task-definition               --cli-input-json file://new-agents-worker-task-def.json               --query 'taskDefinition.taskDefinitionArn'               --output text)
+            echo "agents-worker task definition: ${AGENTS_WORKER_TASK_DEF_ARN}"
+          else
+            echo "Skipping agents-worker deploy — service not present in ${DEPLOY_ENV}"
+          fi
+
           # --- Register browser-worker task definition (production only, and only if image was rebuilt) ---
           HAS_BW_CHANGES="${{ needs.build-browser-worker.result == 'success' && 'true' || 'false' }}"
           if [ "$HAS_BW_CHANGES" == "true" ]; then
@@ -468,6 +494,10 @@ jobs:
             --desired-count 1 \
             --force-new-deployment
 
+          if [ "$HAS_AGENTS_WORKER" == "true" ]; then
+            aws ecs update-service               --cluster $CLUSTER               --service $AGENTS_WORKER_SERVICE               --task-definition "$AGENTS_WORKER_TASK_DEF_ARN"               --desired-count 1               --force-new-deployment
+          fi
+
           if [ "$HAS_BW_CHANGES" == "true" ]; then
             aws ecs update-service \
               --cluster $CLUSTER \
@@ -491,6 +521,12 @@ jobs:
           wait $API_PID || API_OK=1
           wait $CELERY_PID || CELERY_OK=1
 
+          AGENTS_OK=0
+          if [ "$HAS_AGENTS_WORKER" == "true" ]; then
+            aws ecs wait services-stable --cluster $CLUSTER --services $AGENTS_WORKER_SERVICE || AGENTS_OK=1
+            if [ "$AGENTS_OK" -ne 0 ]; then echo "agents-worker service failed to stabilize"; fi
+          fi
+
           if [ "$HAS_BW_CHANGES" == "true" ]; then
             aws ecs wait services-stable --cluster $CLUSTER --services $BROWSER_WORKER_SERVICE &
             BROWSER_WORKER_PID=$!
@@ -503,5 +539,6 @@ jobs:
           if [ "$CELERY_OK" -ne 0 ]; then echo "Celery service failed to stabilize"; fi
           if [ "$API_OK" -ne 0 ] || [ "$CELERY_OK" -ne 0 ]; then exit 1; fi
           if [ "$HAS_BW_CHANGES" == "true" ] && [ "${BROWSER_WORKER_OK:-0}" -ne 0 ]; then exit 1; fi
+          if [ "$AGENTS_OK" -ne 0 ]; then exit 1; fi
 
           echo "All services deployed successfully!"

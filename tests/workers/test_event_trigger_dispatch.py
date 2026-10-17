@@ -420,7 +420,7 @@ class TestTheDailyCap:
     async def test_the_cap_refuses_the_event_after_it(self, db: AsyncSession):
         """Distinct events, so nothing else could be refusing the second."""
         carrier = await _carrier(db)
-        await _trigger(db, carrier, max_runs_per_day=1)
+        await _trigger(db, carrier, max_runs_per_day=1, mode="llm", handler=None)
 
         first = await _event(db, carrier, entity_id=1)
         assert (
@@ -455,7 +455,7 @@ class TestTheDailyCap:
         this is about the cap and the index.
         """
         carrier = await _carrier(db)
-        await _trigger(db, carrier, max_runs_per_day=2)
+        await _trigger(db, carrier, max_runs_per_day=2, mode="llm", handler=None)
 
         first = await _event(db, carrier, entity_id=1)
         assert (
@@ -488,7 +488,7 @@ class TestTheDailyCap:
 
     async def test_yesterdays_runs_do_not_count_against_today(self, db: AsyncSession):
         carrier = await _carrier(db)
-        task = await _trigger(db, carrier, max_runs_per_day=1)
+        task = await _trigger(db, carrier, max_runs_per_day=1, mode="llm", handler=None)
         stale = ScheduledTaskRun(
             scheduled_task_id=task.id,
             client_id=carrier.id,

@@ -36119,6 +36119,11 @@
               {
                 "description": "Per-carrier assistant (Molly) behavior settings.\n\nCarrier-wide and surface-independent: a change here applies to every\nmember of the carrier, wherever they talk to the assistant.",
                 "properties": {
+                  "agent_tasks_enabled": {
+                    "default": false,
+                    "title": "Agent Tasks Enabled",
+                    "type": "boolean"
+                  },
                   "alert_nudge_enabled": {
                     "default": true,
                     "title": "Alert Nudge Enabled",
