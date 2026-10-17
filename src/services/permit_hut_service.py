@@ -8,7 +8,8 @@ request uses a per-**carrier** tagged reply address:
 
     molly+hut-<carrierId>-<sig>@fleetmule.com
 
-where ``sig`` is a short HMAC of the carrier id keyed with ``SECRET_KEY``. The
+where ``sig`` is an HMAC of the carrier id keyed with ``SECRET_KEY``, signed
+by ``fleetmule_core.utils.reply_tag`` like the PEV and insurance tags. The
 inventory fetch is per-carrier (a single fetch record per carrier + portal), so
 the carrier id is the stable routing key — no per-run token is needed. When the
 CSV lands in the shared inbox, the inbound webhook verifies the signature and
@@ -25,14 +26,12 @@ neither sibling depends on the other.
 from __future__ import annotations
 
 import csv
-import hashlib
-import hmac
 import io
 
 import structlog
+from fleetmule_core.utils.reply_tag import tag_signature, verify_tag_signature
 
 from src.settings.settings import get_settings
-from src.utils.secret_compare import secrets_equal
 
 logger = structlog.get_logger(__name__)
 
@@ -40,9 +39,6 @@ logger = structlog.get_logger(__name__)
 _HUT_TAG_PREFIX = "hut-"
 # HMAC namespace so a carrier-id signature can't be reused in another context.
 _HUT_SIG_NAMESPACE = "permit-hut"
-# Signature length (hex chars) embedded in the plus-tag — 8 hex ≈ 32 bits,
-# ample to reject spoofed tags while keeping the local-part short.
-_HUT_SIG_LEN = 8
 
 
 def _split_email(addr: str) -> tuple[str, str]:
@@ -51,13 +47,6 @@ def _split_email(addr: str) -> tuple[str, str]:
         return "", ""
     local, _, domain = addr.partition("@")
     return local, domain
-
-
-def _hut_signature(carrier_id: int) -> str:
-    """Deterministic short HMAC of a carrier id, keyed with ``SECRET_KEY``."""
-    secret = get_settings().SECRET_KEY.get_secret_value().encode("utf-8")
-    msg = f"{_HUT_SIG_NAMESPACE}:{int(carrier_id)}".encode()
-    return hmac.new(secret, msg, hashlib.sha256).hexdigest()[:_HUT_SIG_LEN]
 
 
 def hut_reply_address(carrier_id: int) -> str:
@@ -73,7 +62,9 @@ def hut_reply_address(carrier_id: int) -> str:
             "APP_PERMITS__HUT_REPLY_BASE must be a full email address "
             f"(local@domain); got {base!r}"
         )
-    sig = _hut_signature(carrier_id)
+    sig = tag_signature(_HUT_SIG_NAMESPACE, carrier_id)
+    if sig is None:
+        raise ValueError("APP_SECRET_KEY must be set to sign a HUT reply address")
     return f"{local}+{_HUT_TAG_PREFIX}{int(carrier_id)}-{sig}@{domain}"
 
 
@@ -111,7 +102,7 @@ def parse_hut_carrier_id(to_address: str) -> int | None:
         carrier_id = int(id_str)
     except ValueError:
         return None
-    if not secrets_equal(sig, _hut_signature(carrier_id)):
+    if not verify_tag_signature(_HUT_SIG_NAMESPACE, carrier_id, sig):
         logger.warning("permit_hut_bad_signature", to_address=to_address)
         return None
     return carrier_id

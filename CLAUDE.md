@@ -1372,6 +1372,32 @@ call site cannot be written the way the first twelve were. Keep the helper
 here rather than importing one from `fleetmule-core`: this repo consumes that
 package by pinned release, so the import would land days after the fix.
 
+### Signing keys
+
+`SECRET_KEY` signs nothing directly. Each JWT purpose, and the session cookie,
+signs with its own key, `core/security.signing_key(TokenPurpose.X)` (HKDF of
+`SECRET_KEY`), so a token minted for one purpose does not verify for another
+whatever its claims say (ENG-1085). A new kind of token adds a `TokenPurpose`;
+`tests/unit/test_token_purposes.py` re-signs every verifier's own claims with
+every other purpose's key and must refuse each. Access tokens are read only
+through `security.decode_access_token`, which `get_current_user`,
+`get_current_user_id` and the inbox socket all call. It also accepts a token
+signed with `SECRET_KEY` itself while one lasts, so the release signed nobody
+out, and keeps the `type` check that stops the other tokens that secret signed.
+The fallback can go once `ACCESS_TOKEN_EXPIRE_MINUTES` has passed since that
+release. Two things still take `SECRET_KEY` as input and stay that way: FastMCP's
+`jwt_signing_key` (it derives a salted key of its own, and changing its input
+signs every MCP client out) and `generate_carrier_uid`, which names a carrier
+in a forwarding address and is never verified.
+
+Reply-address tags (`+hut-` here, `+pev-`/`+ins-` in fleetmule-core) are signed
+by fleetmule-core's `utils/reply_tag`: 16 hex characters, with the 8-character
+tags sent before ENG-1085 accepted until `LEGACY_TAGS_ACCEPTED_UNTIL`.
+
+Secrets at rest go through fleetmule-core's `get_encryption_service()`, the
+inbox channel secrets included, so every process holds every key in
+`APP_ENCRYPTION_KEYS`. `docs/encryption-key-rotation.md` is how to rotate it.
+
 ### LLM models
 
 A job that makes a single model call asks `fleetmule_core.services.llm_models.profile_model("<profile>")` for its model — `analysis`, `classifier`, `call_summary`, `transcription`, `claim_analysis`, `overlay`, and so on — and never constructs a `GoogleModel`/`AnthropicModel`/`genai.Client`; `tests/unit/test_model_factory_adoption.py` greps `src/` for it. The chain, fallbacks, temperature, thinking budget and timeout belong to the profile (`fleetmule_agents/core/model_profiles.py`, overridable per deployment under `model_profiles` in `APP_AGENTS_CONFIG`), not to the call site. Workers that wrap their own legs use the public `fleetmule_agents.build_model_leg`, never the private `_build_single_model`. **The `model_spec` you record is the model that answered** — `answering_model_spec(result, default)` from `fleetmule_core.services.usage.llm_usage` — never the configured one: after a fallback they differ, and so does the price. Headless runs carry it on `HeadlessRunResult.model_spec` / `telemetry["model_spec"]`.

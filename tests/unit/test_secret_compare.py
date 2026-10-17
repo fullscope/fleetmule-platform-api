@@ -190,7 +190,7 @@ class TestVerifiersRefuseANonAsciiSignature:
     @pytest.mark.parametrize(
         "sig", [NON_ASCII, LONE_SURROGATE], ids=["non-ascii", "lone-surrogate"]
     )
-    def test_permit_hut_reply_address(self, sig, monkeypatch):
+    def test_permit_hut_reply_address(self, sig):
         """The signature here comes out of an address anyone can email.
 
         The surrogate case is reachable and the header ones are not: this
@@ -198,11 +198,12 @@ class TestVerifiersRefuseANonAsciiSignature:
         and ``json.loads`` turns a literal ``\\ud800`` into one.  A header
         cannot carry a surrogate, because ASGI decodes headers as latin-1.
         """
+        from fleetmule_core.utils.reply_tag import TAG_SIGNATURE_LENGTH
+
         from src.services import permit_hut_service
 
-        monkeypatch.setattr(
-            permit_hut_service, "_hut_signature", lambda carrier_id: "abc123"
-        )
+        # A tag's own length, so the parser gets as far as comparing it.
+        sig = (sig * TAG_SIGNATURE_LENGTH)[:TAG_SIGNATURE_LENGTH]
         prefix = permit_hut_service._HUT_TAG_PREFIX
         assert (
             permit_hut_service.parse_hut_carrier_id(

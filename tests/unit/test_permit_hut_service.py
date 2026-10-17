@@ -7,6 +7,8 @@ sniffing, and the inbound-email router's dispatch decision.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from src.services.permit_hut_service import (
@@ -52,6 +54,24 @@ class TestReplyAddressRoundTrip:
         flip = "0" if local[-1] != "0" else "1"
         tampered = f"{local[:-1]}{flip}@{domain}"
         assert parse_hut_carrier_id(tampered) is None
+
+    def test_a_new_address_carries_a_64_bit_signature(self):
+        local = hut_reply_address(4821).partition("@")[0]
+        sig = local.rsplit("-", 1)[1]
+        assert len(sig) == 16
+        int(sig, 16)
+
+    def test_an_address_requested_with_an_8_character_tag_still_routes(
+        self, monkeypatch
+    ):
+        """A CSV requested before the tag grew still arrives for days after."""
+        # Inside the window whatever today's date is.
+        monkeypatch.setattr(
+            "fleetmule_core.utils.reply_tag.LEGACY_TAGS_ACCEPTED_UNTIL",
+            datetime.now(UTC) + timedelta(days=1),
+        )
+        local, _, domain = hut_reply_address(4821).partition("@")
+        assert parse_hut_carrier_id(f"{local[:-8]}@{domain}") == 4821
 
     def test_tampered_id_rejected(self):
         # Same signature, different carrier id → signature no longer matches.
