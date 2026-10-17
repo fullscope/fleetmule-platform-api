@@ -918,13 +918,10 @@ class TestApplicationSections:
         }
         assert all(s["enabled"] for s in sections)
         assert len(sections) == 16
-        assert {s["id"] for s in sections if not s["locked"]} == {
-            "medical",
-            "education",
-            "legal",
-            "military",
-            "driving-school",
-            "orientation",
+        assert {s["id"] for s in sections if s["locked"]} == {
+            "documents",
+            "personal",
+            "license",
         }
 
     @pytest.mark.asyncio
