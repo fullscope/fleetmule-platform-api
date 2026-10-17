@@ -12,7 +12,8 @@ configuration under the ``channels`` namespace, e.g.::
     }
 
 Sensitive values (passwords, bot tokens, API secrets) are encrypted at rest
-with the platform's Fernet key (``APP_ENCRYPTION_KEY``) and stored as
+with the platform's Fernet key (``APP_ENCRYPTION_KEYS``, or
+``APP_ENCRYPTION_KEY``) and stored as
 ``<field>_encrypted`` strings.  Plaintext is never persisted; on read the
 modal receives a masked placeholder so secrets are not echoed back to the
 browser.
@@ -25,7 +26,11 @@ import hmac
 from copy import deepcopy
 from typing import Any
 
-from fleetmule_core.db.encryption import EncryptionError, EncryptionService
+from fleetmule_core.db.encryption import (
+    EncryptionError,
+    EncryptionService,
+    get_encryption_service,
+)
 from fleetmule_core.models.uc_inbox import UcInbox
 
 from src.settings import get_settings
@@ -166,9 +171,15 @@ def resolve_email_endpoints(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _encryption_service() -> EncryptionService:
-    """Return the singleton EncryptionService bound to APP_ENCRYPTION_KEY."""
-    key = get_settings().ENCRYPTION_KEY.get_secret_value()
-    return EncryptionService(key)
+    """The platform's encryption service, holding every configured key.
+
+    fleetmule-core's singleton rather than one built here from this app's own
+    ``APP_ENCRYPTION_KEY``: that one would hold a single key, so after a
+    rotation added a new one (``APP_ENCRYPTION_KEYS``) an inbox secret saved
+    elsewhere under it would read as empty here, and the old key could never
+    be retired while this path still encrypted with it.
+    """
+    return get_encryption_service()
 
 
 def encrypt_secret(plaintext: str | None) -> str:

@@ -10,7 +10,9 @@ from src.settings.security import SecuritySettings
 # A key that satisfies the minimum length requirement.
 _VALID_KEY = "a" * 32
 _VALID_SECRET = "s" * 32
-_VALID_ENCRYPTION_KEY = "e" * 32
+# A real Fernet key: the validator builds the service from it.
+_VALID_ENCRYPTION_KEY = "VuJ6W_LBvpPNDEKMirRiq2hjvj4bHsYEbToS-wIOOO4="
+_OTHER_ENCRYPTION_KEY = "u7wGBbMSKpQEmh3QWkFw2ScxfeIRxmJlEvqsJKD2XIg="
 # A key that is too short.
 _SHORT_KEY = "short"
 
@@ -74,6 +76,31 @@ class TestEncryptionKeyValidator:
     def test_valid_encryption_key_no_raise(self):
         s = SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="")
         assert s.ENCRYPTION_KEY.get_secret_value() == _VALID_ENCRYPTION_KEY
+
+    def test_a_key_list_alone_is_enough(self, monkeypatch):
+        monkeypatch.setenv("APP_ENCRYPTION_KEY", "")
+        monkeypatch.setenv(
+            "APP_ENCRYPTION_KEYS", f"{_OTHER_ENCRYPTION_KEY},{_VALID_ENCRYPTION_KEY}"
+        )
+        SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="")
+
+    @pytest.mark.parametrize(
+        ("keys", "key"),
+        [
+            (f"{_VALID_ENCRYPTION_KEY},not-a-key", _VALID_ENCRYPTION_KEY),
+            ("", "not-a-key"),
+        ],
+        ids=["mistyped-in-the-list", "mistyped-single"],
+    )
+    def test_a_key_that_is_not_a_fernet_key_refuses_to_boot(
+        self, monkeypatch, keys, key
+    ):
+        """A rotation's typo fails the deploy rather than every decrypt."""
+        monkeypatch.setenv("APP_ENCRYPTION_KEYS", keys)
+        monkeypatch.setenv("APP_ENCRYPTION_KEY", key)
+        with pytest.raises(ValidationError, match="not valid Fernet keys") as exc:
+            SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="")
+        assert _VALID_ENCRYPTION_KEY not in str(exc.value)
 
     def test_empty_encryption_key_dev_env_no_raise(self, monkeypatch):
         monkeypatch.setenv("APP_ENV", "dev")

@@ -1,6 +1,12 @@
 import os
+from types import SimpleNamespace
 from typing import Literal
 
+from fleetmule_core.db.encryption import (
+    EncryptionError,
+    EncryptionService,
+    configured_keys,
+)
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
 
@@ -25,6 +31,12 @@ class SecuritySettings(BaseSettings):
 
     ENCRYPTION_KEY: SecretStr = Field(
         SecretStr(""), validation_alias="APP_ENCRYPTION_KEY"
+    )
+    # Fernet keys, comma-separated, newest first; replaces ENCRYPTION_KEY
+    # wherever it is set. Read by fleetmule-core (``configured_keys``); only
+    # the boot check below reads it here.
+    ENCRYPTION_KEYS: SecretStr = Field(
+        SecretStr(""), validation_alias="APP_ENCRYPTION_KEYS"
     )
 
     BOT_API_KEY: SecretStr = SecretStr("")
@@ -291,13 +303,14 @@ class SecuritySettings(BaseSettings):
 
         Checks (in strict environments only — prod, staging):
 
-        1. **SECRET_KEY** — must be ≥ 32 characters.  JWTs and session cookies
-           are signed with this value; an empty or short key makes forgery
-           trivial.
+        1. **SECRET_KEY** — must be ≥ 32 characters.  Every JWT and the
+           session cookie is signed with a key derived from this value
+           (``core/security.signing_key``); an empty or short key makes
+           forgery trivial.
         2. **BOT_API_KEY** — must be ≥ 32 characters when any MCP/chat surface
            is active (``CHAT_ENABLED=True`` or ``MCP_BASE_URL`` is set).
-        3. **ENCRYPTION_KEY** — must be non-empty.  Used to encrypt PII such as
-           SSNs.
+        3. **ENCRYPTION_KEY** / **ENCRYPTION_KEYS** — at least one key, and
+           every key a valid Fernet key.  Used to encrypt PII such as SSNs.
 
         In dev/test the validator is skipped so developers can run the server
         without needing production-grade secrets.
@@ -323,13 +336,25 @@ class SecuritySettings(BaseSettings):
                 f"Generate one with: python -c 'import secrets; print(secrets.token_urlsafe(48))'"
             )
 
-        # -- ENCRYPTION_KEY (issue #14) -----------------------------------------
-        if not self.ENCRYPTION_KEY.get_secret_value():
+        # -- ENCRYPTION_KEY(S) (issue #14, ENG-1085) ----------------------------
+        keys = configured_keys(
+            SimpleNamespace(
+                ENCRYPTION_KEYS=self.ENCRYPTION_KEYS.get_secret_value(),
+                ENCRYPTION_KEY=self.ENCRYPTION_KEY.get_secret_value(),
+            )
+        )
+        if not keys:
             raise ValueError(
-                "ENCRYPTION_KEY must be non-empty in prod/staging. "
-                "SSN encryption uses this key. "
+                "ENCRYPTION_KEY must be non-empty in prod/staging (or "
+                "ENCRYPTION_KEYS set). SSN encryption uses this key. "
                 "Generate one with: python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'"
             )
+        # A mistyped key in a rotation fails this deploy, leaving the running
+        # tasks serving, instead of failing every decrypt after it.
+        try:
+            EncryptionService(keys)
+        except EncryptionError as e:
+            raise ValueError(f"Encryption keys are not valid Fernet keys: {e}") from e
 
         # -- BOT_API_KEY --------------------------------------------------------
         chat_enabled: bool = getattr(self, "CHAT_ENABLED", False)
