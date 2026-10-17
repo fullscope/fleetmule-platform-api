@@ -60,6 +60,7 @@ import jwt
 import structlog
 from fleetmule_core.models.uc_inbox import UcInbox
 
+from src.core.security import TokenPurpose, signing_key
 from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     EMAIL_AUTH_OAUTH,
@@ -82,8 +83,9 @@ PROVIDER_MICROSOFT = EMAIL_OAUTH_PROVIDER_MICROSOFT
 CALLBACK_PATH = "/api/v1/unifiedchat/inboxes/email-oauth/callback"
 
 # ``state`` is a short-lived JWT rather than an opaque id so the callback
-# needs no server-side session store — it is signed with the platform
-# SECRET_KEY and expires quickly enough that replay isn't useful.
+# needs no server-side session store — it is signed with a key of its own
+# derived from SECRET_KEY (``TokenPurpose.EMAIL_OAUTH_STATE``) and expires
+# quickly enough that replay isn't useful.
 _STATE_TOKEN_TYPE = "uc_email_oauth"
 _STATE_TTL_SECONDS = 600
 _STATE_ALGORITHM = "HS256"
@@ -304,7 +306,7 @@ def callback_origin() -> str:
 
 
 def _state_secret() -> str:
-    return get_settings().SECRET_KEY.get_secret_value()
+    return signing_key(TokenPurpose.EMAIL_OAUTH_STATE)
 
 
 def build_state(*, inbox_id: int, user_id: int, provider: str) -> str:

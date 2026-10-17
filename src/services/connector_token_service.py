@@ -35,6 +35,7 @@ from fleetmule_core.models.user_connection import ConnectorProvider
 from fleetmule_core.services import user_connection_service
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.security import TokenPurpose, signing_key
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -141,13 +142,6 @@ class ConnectorOAuthError(Exception):
     """A Google OAuth call failed in a way the caller should surface."""
 
 
-def _jwt_secret() -> str:
-    secret = get_settings().SECRET_KEY
-    if hasattr(secret, "get_secret_value"):
-        secret = secret.get_secret_value()
-    return secret
-
-
 def redirect_uri(provider: ConnectorProvider) -> str:
     """The callback URL registered in the Google Cloud console for *provider*.
 
@@ -176,7 +170,11 @@ def create_state_token(user_id: int, return_to: ReturnTo = _DEFAULT_RETURN_TO) -
         "type": _STATE_TOKEN_TYPE,
         "return_to": return_to,
     }
-    return jwt.encode(payload, _jwt_secret(), algorithm=settings.ALGORITHM)
+    return jwt.encode(
+        payload,
+        signing_key(TokenPurpose.CONNECTOR_OAUTH_STATE),
+        algorithm=settings.ALGORITHM,
+    )
 
 
 def decode_state_token(token: str) -> StateTokenPayload:
@@ -189,7 +187,11 @@ def decode_state_token(token: str) -> StateTokenPayload:
     round-trips at deploy time) keep working.
     """
     settings = get_settings()
-    payload = jwt.decode(token, _jwt_secret(), algorithms=[settings.ALGORITHM])
+    payload = jwt.decode(
+        token,
+        signing_key(TokenPurpose.CONNECTOR_OAUTH_STATE),
+        algorithms=[settings.ALGORITHM],
+    )
     if payload.get("type") != _STATE_TOKEN_TYPE:
         raise jwt.InvalidTokenError("Not a connector OAuth state token")
     return_to = payload.get("return_to")

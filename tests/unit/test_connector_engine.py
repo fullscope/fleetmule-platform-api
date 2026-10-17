@@ -416,12 +416,12 @@ class TestStateAudienceAndClientBinding:
         assert oauth_flow.decode_state(token).client_id == "c9"
 
     def test_token_without_audience_is_rejected(self):
-        from src.services import connector_token_service
+        from src.core.security import TokenPurpose, signing_key
         from src.settings import get_settings
 
         forged = jwt.encode(
             {"type": oauth_flow.STATE_TOKEN_TYPE, "sub": "1", "slug": "notion"},
-            connector_token_service._jwt_secret(),
+            signing_key(TokenPurpose.CONNECTOR_GENERIC_OAUTH_STATE),
             algorithm=get_settings().ALGORITHM,
         )
         with pytest.raises(jwt.InvalidTokenError):

@@ -16,7 +16,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import jwt
@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 from fleetmule_core.models.user import SystemRoleEnum, User
 
 from src.api.v1.endpoints import uc_ws
+from src.core.security import TokenPurpose, signing_key
 from src.events.types import AgentEventType, UcEventType
 
 # ---------------------------------------------------------------------------
@@ -59,7 +60,8 @@ def _make_token(user_id: int, expired: bool = False) -> str:
         "exp": exp,
         "type": "access",
     }
-    return jwt.encode(payload, _TEST_SECRET, algorithm=_ALGORITHM)
+    key = signing_key(TokenPurpose.ACCESS, _mock_settings())
+    return jwt.encode(payload, key, algorithm=_ALGORITHM)
 
 
 def _mock_settings() -> MagicMock:
@@ -185,7 +187,7 @@ class TestResolveWsUser:
         ws = _build_resolve_websocket(app)
 
         mock_settings = _mock_settings()
-        with patch(f"{_MODULE}.get_settings", return_value=mock_settings):
+        with patch("src.core.security.get_settings", return_value=mock_settings):
             user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
                 ws, "not-a-jwt"
             )
@@ -202,7 +204,7 @@ class TestResolveWsUser:
         token = _make_token(user_id=1, expired=True)
         mock_settings = _mock_settings()
 
-        with patch(f"{_MODULE}.get_settings", return_value=mock_settings):
+        with patch("src.core.security.get_settings", return_value=mock_settings):
             user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
                 ws, token
             )
@@ -210,6 +212,54 @@ class TestResolveWsUser:
         assert user is None
         assert member_carrier_ids == set()
         assert include_null is False
+
+    @pytest.mark.parametrize(
+        ("purpose", "token_type"),
+        [
+            (TokenPurpose.MFA, "mfa"),
+            (TokenPurpose.PASSWORD_RESET, "password_reset"),
+            (TokenPurpose.CONNECTOR_OAUTH_STATE, "connector_oauth_state"),
+        ],
+    )
+    async def test_a_token_minted_for_another_purpose_is_refused(
+        self, purpose, token_type
+    ):
+        """An MFA step, a reset link or an OAuth state carries a numeric
+        ``sub``, and the socket used to take any of them as a sign-in."""
+        app = _build_app()
+        ws = _build_resolve_websocket(app)
+        mock_settings = _mock_settings()
+        payload = {
+            "sub": "1",
+            "exp": datetime.now(UTC) + timedelta(hours=1),
+            "type": token_type,
+        }
+        for key in (signing_key(purpose, mock_settings), _TEST_SECRET):
+            token = jwt.encode(payload, key, algorithm=_ALGORITHM)
+            with patch("src.core.security.get_settings", return_value=mock_settings):
+                user, _, _ = await uc_ws._resolve_ws_user(ws, token)
+            assert user is None
+
+    async def test_an_access_token_signed_before_purpose_keys_still_opens(self):
+        """Signed with ``SECRET_KEY`` itself, as before ENG-1085."""
+        mock_user = _mock_user(user_id=7, role=SystemRoleEnum.super_admin)
+        factory = _session_factory_for_user(mock_user, carrier_ids=[])
+        app = _build_app(session_factory=factory)
+        ws = _build_resolve_websocket(app)
+        payload = {
+            "sub": "7",
+            "exp": datetime.now(UTC) + timedelta(hours=1),
+            "type": "access",
+        }
+        token = jwt.encode(payload, _TEST_SECRET, algorithm=_ALGORITHM)
+
+        with (
+            patch("src.core.security.get_settings", return_value=_mock_settings()),
+            patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
+        ):
+            user, _, _ = await uc_ws._resolve_ws_user(ws, token)
+
+        assert user is mock_user
 
     # ------------------------------------------------------------------
     # User lookup failures
@@ -224,7 +274,7 @@ class TestResolveWsUser:
         mock_settings = _mock_settings()
 
         with (
-            patch(f"{_MODULE}.get_settings", return_value=mock_settings),
+            patch("src.core.security.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=None)),
         ):
             user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
@@ -245,7 +295,7 @@ class TestResolveWsUser:
         mock_settings = _mock_settings()
 
         with (
-            patch(f"{_MODULE}.get_settings", return_value=mock_settings),
+            patch("src.core.security.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
             user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
@@ -274,7 +324,7 @@ class TestResolveWsUser:
         mock_settings = _mock_settings()
 
         with (
-            patch(f"{_MODULE}.get_settings", return_value=mock_settings),
+            patch("src.core.security.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
             user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
@@ -297,7 +347,7 @@ class TestResolveWsUser:
         mock_settings = _mock_settings()
 
         with (
-            patch(f"{_MODULE}.get_settings", return_value=mock_settings),
+            patch("src.core.security.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
             user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
@@ -324,7 +374,7 @@ class TestResolveWsUser:
         mock_settings = _mock_settings()
 
         with (
-            patch(f"{_MODULE}.get_settings", return_value=mock_settings),
+            patch("src.core.security.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
             user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
@@ -347,7 +397,7 @@ class TestResolveWsUser:
         mock_settings = _mock_settings()
 
         with (
-            patch(f"{_MODULE}.get_settings", return_value=mock_settings),
+            patch("src.core.security.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
             user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
@@ -381,7 +431,7 @@ class TestResolveWsUser:
         mock_settings.ALGORITHM = _ALGORITHM
 
         with (
-            patch(f"{_MODULE}.get_settings", return_value=mock_settings),
+            patch("src.core.security.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
             user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
@@ -415,7 +465,7 @@ class TestInboxWs:
 
     def _settings_patch(self):
         """Return a patch context manager for get_settings."""
-        return patch(f"{_MODULE}.get_settings", return_value=_mock_settings())
+        return patch("src.core.security.get_settings", return_value=_mock_settings())
 
     @pytest.fixture(autouse=True)
     def _every_channel_viewable(self):

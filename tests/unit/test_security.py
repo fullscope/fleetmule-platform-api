@@ -7,10 +7,12 @@ from datetime import timedelta
 import pytest
 
 from src.core.security import (
+    TokenPurpose,
     create_access_token,
     generate_password,
     get_password_hash,
     password_hash,
+    signing_key,
     validate_password_strength,
     verify_password,
 )
@@ -137,9 +139,7 @@ class TestTokenValidation:
         token = create_access_token(subject)
         settings = get_settings()
 
-        secret = settings.SECRET_KEY
-        if hasattr(secret, "get_secret_value"):
-            secret = secret.get_secret_value()
+        secret = signing_key(TokenPurpose.ACCESS)
 
         payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
 
@@ -154,9 +154,7 @@ class TestTokenValidation:
         token = create_access_token("user_123")
         settings = get_settings()
 
-        secret = settings.SECRET_KEY
-        if hasattr(secret, "get_secret_value"):
-            secret = secret.get_secret_value()
+        secret = signing_key(TokenPurpose.ACCESS)
 
         payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
 
@@ -172,9 +170,7 @@ class TestTokenValidation:
         token = create_access_token("user_123")
         settings = get_settings()
 
-        secret = settings.SECRET_KEY
-        if hasattr(secret, "get_secret_value"):
-            secret = secret.get_secret_value()
+        secret = signing_key(TokenPurpose.ACCESS)
 
         payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
 

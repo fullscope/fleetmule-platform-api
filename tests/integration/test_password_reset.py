@@ -227,7 +227,7 @@ class TestResetPassword:
                 "pwh": security.password_reset_fingerprint(test_user.hashed_password),
                 "exp": datetime.now(UTC) - timedelta(minutes=1),
             },
-            security._jwt_secret(),
+            security.signing_key(security.TokenPurpose.PASSWORD_RESET),
             algorithm="HS256",
         )
 

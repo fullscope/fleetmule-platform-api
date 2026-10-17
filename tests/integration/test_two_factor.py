@@ -290,9 +290,7 @@ class TestMfaTokenRejectedAsBearerToken:
         from src.settings import get_settings
 
         s = get_settings()
-        secret = s.SECRET_KEY
-        if hasattr(secret, "get_secret_value"):
-            secret = secret.get_secret_value()
+        secret = security.signing_key(security.TokenPurpose.ACCESS)
 
         token = security.create_access_token(subject=test_user.id)
         payload = pyjwt.decode(token, secret, algorithms=[s.ALGORITHM])
@@ -305,9 +303,7 @@ class TestMfaTokenRejectedAsBearerToken:
         from src.settings import get_settings
 
         s = get_settings()
-        secret = s.SECRET_KEY
-        if hasattr(secret, "get_secret_value"):
-            secret = secret.get_secret_value()
+        secret = security.signing_key(security.TokenPurpose.MFA)
 
         token = security.create_mfa_token(subject=test_user.id)
         payload = pyjwt.decode(token, secret, algorithms=[s.ALGORITHM])

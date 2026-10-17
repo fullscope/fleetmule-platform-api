@@ -3,15 +3,18 @@ import hashlib
 import secrets
 import string
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import Any
 
 import jwt
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fleetmule_core.auth.permissions import ADMIN_ROLES  # noqa: F401  re-export
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 from pydantic import BaseModel
 
-from src.settings import get_settings
+from src.settings import Settings, get_settings
 
 
 class Token(BaseModel):
@@ -99,6 +102,50 @@ def generate_password(length: int = 16) -> str:
     return "".join(combined)
 
 
+class TokenPurpose(StrEnum):
+    """What a key derived from ``SECRET_KEY`` signs; each has its own key.
+
+    One key for every token meant a token minted for one purpose verified for
+    every other, so only a ``type`` claim — which each verifier had to
+    remember to check — stood between a password-reset link and a session.
+    With a key per purpose a token signed for one does not verify for another
+    at all (CASA 4.1.3, ENG-1085).
+    """
+
+    ACCESS = "access"
+    MFA = "mfa"
+    PASSWORD_RESET = "password_reset"
+    CONNECTOR_OAUTH_STATE = "connector_oauth_state"
+    CONNECTOR_GENERIC_OAUTH_STATE = "connector_generic_oauth_state"
+    EMAIL_OAUTH_STATE = "uc_email_oauth_state"
+    SESSION_COOKIE = "session_cookie"
+
+
+def _secret_key(settings: Settings | None = None) -> str:
+    secret = (settings or get_settings()).SECRET_KEY
+    if hasattr(secret, "get_secret_value"):
+        secret = secret.get_secret_value()
+    return secret
+
+
+def signing_key(purpose: TokenPurpose, settings: Settings | None = None) -> str:
+    """The key for *purpose*: HKDF-SHA256 of ``SECRET_KEY``, as hex.
+
+    Derived rather than configured, so every task computes the same keys from
+    the one secret it already holds and nothing is added to deploy.
+    """
+    return (
+        HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=None,
+            info=f"fleetmule-api/{purpose.value}".encode(),
+        )
+        .derive(_secret_key(settings).encode("utf-8"))
+        .hex()
+    )
+
+
 def create_access_token(subject: str | Any, expires_delta: timedelta | None = None):
     s = get_settings()
     if expires_delta:
@@ -106,23 +153,40 @@ def create_access_token(subject: str | Any, expires_delta: timedelta | None = No
     else:
         expire = datetime.now(UTC) + timedelta(minutes=s.ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode = {"exp": expire, "sub": str(subject), "type": "access"}
-    secret = s.SECRET_KEY
-    if hasattr(secret, "get_secret_value"):
-        secret = secret.get_secret_value()
-    encoded_jwt = jwt.encode(to_encode, secret, algorithm=s.ALGORITHM)
-    return encoded_jwt
+    return jwt.encode(
+        to_encode, signing_key(TokenPurpose.ACCESS), algorithm=s.ALGORITHM
+    )
+
+
+def decode_access_token(token: str, settings: Settings | None = None) -> dict:
+    """Validate an access token and return its claims.
+
+    Raises ``jwt.InvalidTokenError`` (or a subclass) if the token is expired,
+    malformed, signed for another purpose, or not of type ``access``.
+
+    A token signed with ``SECRET_KEY`` itself is one minted before access
+    tokens had a key of their own, and is accepted while it lasts so the
+    release signs nobody out. That grants nothing new: whoever holds
+    ``SECRET_KEY`` can derive every purpose's key anyway, and the ``type``
+    check below is what keeps the other tokens that secret signed — an MFA
+    step, a reset link — from passing. No such token outlives
+    ``ACCESS_TOKEN_EXPIRE_MINUTES`` after the release, so the fallback can go
+    once that much time has passed.
+    """
+    s = settings or get_settings()
+    try:
+        payload = jwt.decode(
+            token, signing_key(TokenPurpose.ACCESS, s), algorithms=[s.ALGORITHM]
+        )
+    except jwt.InvalidSignatureError:
+        payload = jwt.decode(token, _secret_key(s), algorithms=[s.ALGORITHM])
+    if payload.get("type") != "access":
+        raise jwt.InvalidTokenError("Not an access token")
+    return payload
 
 
 # Short window between entering the correct password and the 2FA code.
 MFA_TOKEN_EXPIRE_MINUTES = 5
-
-
-def _jwt_secret() -> str:
-    s = get_settings()
-    secret = s.SECRET_KEY
-    if hasattr(secret, "get_secret_value"):
-        secret = secret.get_secret_value()
-    return secret
 
 
 def create_mfa_token(subject: str | Any) -> str:
@@ -135,7 +199,7 @@ def create_mfa_token(subject: str | Any) -> str:
     s = get_settings()
     expire = datetime.now(UTC) + timedelta(minutes=MFA_TOKEN_EXPIRE_MINUTES)
     to_encode = {"exp": expire, "sub": str(subject), "type": "mfa"}
-    return jwt.encode(to_encode, _jwt_secret(), algorithm=s.ALGORITHM)
+    return jwt.encode(to_encode, signing_key(TokenPurpose.MFA), algorithm=s.ALGORITHM)
 
 
 def decode_mfa_token(token: str) -> int:
@@ -145,7 +209,7 @@ def decode_mfa_token(token: str) -> int:
     malformed, or not of type ``mfa``.
     """
     s = get_settings()
-    payload = jwt.decode(token, _jwt_secret(), algorithms=[s.ALGORITHM])
+    payload = jwt.decode(token, signing_key(TokenPurpose.MFA), algorithms=[s.ALGORITHM])
     if payload.get("type") != "mfa":
         raise jwt.InvalidTokenError("Not an MFA token")
     return int(payload["sub"])
@@ -188,7 +252,9 @@ def create_password_reset_token(user_id: int, hashed_password: str | None) -> st
         "type": "password_reset",
         "pwh": password_reset_fingerprint(hashed_password),
     }
-    return jwt.encode(to_encode, _jwt_secret(), algorithm=s.ALGORITHM)
+    return jwt.encode(
+        to_encode, signing_key(TokenPurpose.PASSWORD_RESET), algorithm=s.ALGORITHM
+    )
 
 
 def decode_password_reset_token(token: str) -> tuple[int, str]:
@@ -199,7 +265,9 @@ def decode_password_reset_token(token: str) -> tuple[int, str]:
     check is what enforces single-use semantics once the hash rotates.
     """
     s = get_settings()
-    payload = jwt.decode(token, _jwt_secret(), algorithms=[s.ALGORITHM])
+    payload = jwt.decode(
+        token, signing_key(TokenPurpose.PASSWORD_RESET), algorithms=[s.ALGORITHM]
+    )
     if payload.get("type") != "password_reset":
         raise jwt.InvalidTokenError("Not a password reset token")
     return int(payload["sub"]), payload.get("pwh", "")

@@ -17,7 +17,7 @@ from fleetmule_core.models.user_connection import (
 )
 from fleetmule_core.services import user_connection_service
 
-from src.core.security import get_password_hash
+from src.core.security import TokenPurpose, get_password_hash, signing_key
 from src.services import connector_token_service
 
 pytestmark = pytest.mark.asyncio
@@ -97,9 +97,7 @@ async def test_state_token_missing_return_to_claim_falls_back_to_settings():
     from src.settings import get_settings
 
     settings = get_settings()
-    secret = settings.SECRET_KEY
-    if hasattr(secret, "get_secret_value"):
-        secret = secret.get_secret_value()
+    secret = signing_key(TokenPurpose.CONNECTOR_OAUTH_STATE)
     legacy_payload = {
         "exp": datetime.now(UTC) + timedelta(seconds=600),
         "sub": "42",
@@ -118,9 +116,7 @@ async def test_state_token_malicious_return_to_claim_falls_back_to_settings():
     from src.settings import get_settings
 
     settings = get_settings()
-    secret = settings.SECRET_KEY
-    if hasattr(secret, "get_secret_value"):
-        secret = secret.get_secret_value()
+    secret = signing_key(TokenPurpose.CONNECTOR_OAUTH_STATE)
     forged_payload = {
         "exp": datetime.now(UTC) + timedelta(seconds=600),
         "sub": "42",

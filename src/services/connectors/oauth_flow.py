@@ -31,6 +31,7 @@ from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.services import mcp_oauth_client_service, user_connection_service
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.security import TokenPurpose, signing_key
 from src.services import connector_token_service
 from src.services.connectors import http, registration
 from src.services.connectors.env import env_value, generic_redirect_uri
@@ -102,7 +103,9 @@ def create_state(
     if code_verifier:
         payload["pv"] = get_encryption_service().encrypt(code_verifier)
     return jwt.encode(
-        payload, connector_token_service._jwt_secret(), algorithm=settings.ALGORITHM
+        payload,
+        signing_key(TokenPurpose.CONNECTOR_GENERIC_OAUTH_STATE),
+        algorithm=settings.ALGORITHM,
     )
 
 
@@ -111,7 +114,7 @@ def decode_state(token: str) -> StatePayload:
     settings = get_settings()
     payload = jwt.decode(
         token,
-        connector_token_service._jwt_secret(),
+        signing_key(TokenPurpose.CONNECTOR_GENERIC_OAUTH_STATE),
         algorithms=[settings.ALGORITHM],
         audience=STATE_AUDIENCE,
     )

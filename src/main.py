@@ -28,6 +28,7 @@ from src.api.errors import (
 from src.api.v1.api import api_router
 from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
+from src.core.security import TokenPurpose, signing_key
 from src.db import init_db
 from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
 from src.middleware.audit_middleware import AuditMiddleware
@@ -364,7 +365,7 @@ app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.MAX_REQUEST_BODY_
 
 app.add_middleware(
     SessionMiddleware,
-    secret_key=settings.SECRET_KEY.get_secret_value(),
+    secret_key=signing_key(TokenPurpose.SESSION_COOKIE, settings),
     https_only=settings.ENV == "prod",  # Set to False only for local localhost dev
     same_site="lax",  # Crucial for OAuth redirects
 )
@@ -535,6 +536,9 @@ def _build_mcp_auth(settings):
         # declares issuer = base_url (.../mcp), which strict clients (Claude.ai) reject.
         issuer_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
         required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
+        # Not a ``signing_key`` purpose: FastMCP derives its own key from this
+        # under a salt of its own, and its tokens carry their own audience.
+        # Changing the input would sign every connected MCP client out.
         jwt_signing_key=settings.SECRET_KEY.get_secret_value(),
         require_authorization_consent=True,
         client_storage=_mcp_client_storage,

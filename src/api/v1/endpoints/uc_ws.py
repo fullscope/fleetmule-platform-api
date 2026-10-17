@@ -1,7 +1,6 @@
 import asyncio
 import json
 
-import jwt
 import structlog
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fleetmule_core.models.user import SystemRoleEnum, User
@@ -9,9 +8,9 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from redis.asyncio import Redis
 from sqlmodel import select
 
+from src.core.security import decode_access_token
 from src.events.types import AgentEventType, UcEventType
 from src.services.unifiedchat_service.ws_channel_visibility import ChannelVisibility
-from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -42,13 +41,8 @@ async def _resolve_ws_user(
 
     Returns ``(None, set(), False)`` on auth failure.
     """
-    settings = get_settings()
-    secret = settings.SECRET_KEY
-    if hasattr(secret, "get_secret_value"):
-        secret = secret.get_secret_value()
-
     try:
-        payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
+        payload = decode_access_token(token)
         user_id = int(payload["sub"])
     except Exception:
         logger.debug("ws_auth_failed", exc_info=True)

@@ -3,7 +3,6 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Annotated, Any, NamedTuple
 
-import jwt
 import structlog
 from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
@@ -25,6 +24,7 @@ from fleetmule_core.services import client_service, user_service
 from sqlalchemy import distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.security import decode_access_token
 from src.db.crud.user import find_user_by_email
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
@@ -161,19 +161,10 @@ async def get_current_user(
         )
 
         try:
-            # Get secret (handling Pydantic SecretStr if necessary)
-            secret = settings.SECRET_KEY
-            if hasattr(secret, "get_secret_value"):
-                secret = secret.get_secret_value()
-
-            payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
-
-            # Reject tokens that are not access tokens (e.g. MFA step-up tokens
-            # with type="mfa").  Without this check an MFA token — which proves
-            # only that the password step passed — could be submitted as a full
-            # bearer token, bypassing the second authentication factor entirely.
-            if payload.get("type") != "access":
-                raise credentials_exception
+            # Refuses anything but an access token: an MFA step-up token proves
+            # only that the password step passed, and accepted here it would
+            # bypass the second factor entirely.
+            payload = decode_access_token(token, settings)
 
             user_id: str = payload.get("sub")
             if user_id is None:
@@ -418,16 +409,9 @@ async def get_current_user_id(token: TokenDep, settings: SettingsDep) -> int:
         raise credentials_exception
 
     try:
-        secret = settings.SECRET_KEY
-        if hasattr(secret, "get_secret_value"):
-            secret = secret.get_secret_value()
-
-        payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
-
-        # Same guard as get_current_user: reject non-access tokens (e.g.
-        # MFA step-up tokens) so this path can't bypass the second factor.
-        if payload.get("type") != "access":
-            raise credentials_exception
+        # Same check as get_current_user, so this path can't bypass the
+        # second factor with an MFA step-up token either.
+        payload = decode_access_token(token, settings)
 
         sub = payload.get("sub")
         if sub is None:
