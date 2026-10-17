@@ -256,10 +256,11 @@ class SecuritySettings(BaseSettings):
     #
     # Modes: off | log_only (default) | enforce
     #
-    # Production runs enforce (APP_MCP_STRICT_AUD, ENG-1065): in the 14 days to
-    # 2026-10-17, log_only saw 14,355 tokens and every aud matched. The default
-    # stays log_only because the expected audience comes from MCP_BASE_URL, and
-    # without one (local, tests) enforce would refuse every request.
+    # Production is to run enforce (APP_MCP_STRICT_AUD=enforce, ENG-1065): in the
+    # 14 days to 2026-10-17 it ran log_only and saw 14,355 tokens, every aud
+    # matching. The default stays log_only because the expected audience comes
+    # from MCP_BASE_URL, and without one (local, tests) enforce would refuse
+    # every request.
     MCP_STRICT_AUD: Literal["off", "log_only", "enforce"] = "log_only"
     # Expected audience value for MCP OAuth tokens (e.g. the MCP base URL).
     # Leave as None to log without matching in log_only mode.
@@ -290,10 +291,11 @@ class SecuritySettings(BaseSettings):
     #
     # Env var: APP_MCP_RATE_LIMIT_MODE=enforce
     #
-    # Production runs enforce (ENG-1065): in the 14 days to 2026-10-17 log_only
-    # logged no would-block hit. The count is per task (the limiter starts on
-    # its in-memory backend in production), so the real ceiling is this limit
-    # times the task count. The default stays log_only for local runs.
+    # Production is to run enforce (APP_MCP_RATE_LIMIT_MODE=enforce, ENG-1065): in
+    # the 14 days to 2026-10-17 it ran log_only and logged no would-block hit.
+    # The count is per task (the limiter starts on its in-memory backend in
+    # production), so the real ceiling is this limit times the task count. The
+    # default stays log_only for local runs.
     MCP_RATE_LIMIT_MODE: Literal["off", "log_only", "enforce"] = "log_only"
 
     # Rate limit string in ``limits`` library format, e.g. ``"100/minute"`` or
