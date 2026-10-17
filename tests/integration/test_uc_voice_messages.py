@@ -690,13 +690,13 @@ class TestAnalysisReadsTheRecording:
 
 
 class TestVoiceReview:
-    async def test_unclear_safety_message_in_a_group_is_raised_urgent_and_resolver_owned(
+    async def test_unclear_safety_message_in_a_group_is_raised_urgent_and_unassigned(
         self, db: AsyncSession
     ):
         """The ticket's case: an Uzbek voice note nobody could follow, which
-        sounds like an accident, in a group with no clear owner. P4R-11: the
-        resolver names an owner (here the carrier's owners) rather than leaving
-        it unassigned."""
+        sounds like an accident, in a group with no clear owner. It is raised,
+        and with no real owner it stays unassigned: the resolver's fallback
+        would page one person with every such review."""
         conv, msg = await _voice_conversation(db)
         # Two members and nothing to pick between them: the ambiguity the group
         # rule drops a task for, so only the safety exemption can raise this.
@@ -724,10 +724,10 @@ class TestVoiceReview:
         assert task.status == TaskStatus.todo
         assert task.due_date == datetime.now(UTC).date()
         # An ambiguous owner: raised anyway, because a possible accident is
-        # not the kind of task the group rule exists to drop, and owned by
-        # whoever the resolver picks (no model-proposed member to honour).
-        assert task.assignee_ids
-        assert task.assignment_reason == "carrier_owner"
+        # not the kind of task the group rule exists to drop, and left
+        # unassigned (no model-proposed member to honour).
+        assert task.assignee_ids == []
+        assert task.assignment_reason is None
         assert task.title == (
             "Possible safety issue: listen to Akbar's voice message in Wenz Drivers"
         )
