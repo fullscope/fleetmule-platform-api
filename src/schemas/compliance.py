@@ -606,6 +606,65 @@ class ManualInspectionCreate(BaseModel):
     violations: list[ManualViolationCreate] = []
 
 
+class ScannedViolation(BaseModel):
+    """A violation read off a scanned report, shaped for the manual-entry form.
+
+    ``violation_code`` is None when the row printed no federal code, and
+    ``violation_type`` when its unit column could not be read: the form asks
+    the person rather than guessing.
+    """
+
+    violation_code: str | None = None
+    violation_description: str | None = None
+    violation_type: Literal["driver", "vehicle"] | None = None
+    unit_number: str | None = None
+    oos_status: bool = False
+    citation_number: str | None = None
+    # From SMS Appendix A by code, never from the model.
+    basic_category: str | None = None
+    severity: int | None = None
+
+
+class ScannedCitation(BaseModel):
+    """A traffic citation read off a scanned ticket."""
+
+    citation_number: str | None = None
+    violation_date: date | None = None
+    state: str | None = None
+    statute: str | None = None
+    description: str | None = None
+    court_name: str | None = None
+    court_date: date | None = None
+
+
+class InspectionScanResult(BaseModel):
+    """What a scan read, for the manual-inspection form to prefill. Saves nothing.
+
+    The inspection fields mirror ``ManualInspectionCreate``. ``oos_driver`` and
+    ``oos_vehicle`` are None when no inspection report was read (a ticket on its
+    own says nothing about them). ``usdot_mismatch`` is true when the documents
+    name a USDOT number other than this carrier's.
+    """
+
+    report_number: str | None = None
+    inspection_date: date | None = None
+    state: str | None = None
+    level: int | None = None
+    level_description: str | None = None
+    vin: str | None = None
+    vehicle_make: str | None = None
+    vehicle_type: str | None = None
+    oos_vehicle: bool | None = None
+    oos_driver: bool | None = None
+    hazmat: bool | None = None
+    violations: list[ScannedViolation] = []
+    citations: list[ScannedCitation] = []
+    usdot_number: str | None = None
+    usdot_mismatch: bool = False
+    quality_issues: list[str] = []
+    confidence_score: float = 0.0
+
+
 # ---------------------------------------------------------------------------
 # #8 — Inspection CSA impact detail
 # ---------------------------------------------------------------------------
