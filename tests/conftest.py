@@ -256,6 +256,21 @@ requires_portal_login_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the portal-login service",
 )
 
+#: Whether the installed ``fleetmule-core`` has the SMS Appendix A lookup public
+#: (``basic_measure_service.lookup_appendix_a``, the release after v1.5.3). The
+#: inspection scan fills BASIC and severity from it and leaves both empty
+#: without it; ``src/services/inspection_scan.py`` reads the same symbol. Keyed
+#: on the function, which fm-core's ``TestLookupAppendixA`` pins by name. Delete
+#: it with the pin bump past that release.
+APPENDIX_LOOKUP_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.basic_measure_service"),
+    "lookup_appendix_a",
+)
+requires_appendix_lookup_core = pytest.mark.skipif(
+    not APPENDIX_LOOKUP_IN_CORE,
+    reason="fleetmule-core pin predates the public Appendix A lookup",
+)
+
 #: Whether the installed ``fleetmule-core`` carries a carrier's own
 #: screening-vendor account vault (``CarrierScreeningAccount`` /
 #: ``screening_account_service`` — StarPoint MVR, tickets 1-3). Same shape as
