@@ -60,8 +60,10 @@ leaves a task that cannot read what the others write.
    The first run is a dry run: it prints, per column, how many tokens it would
    rotate. The last must show **0 rotated and 0 undecryptable in every
    column**; run `--commit` again until it does (a secret saved during the run
-   is counted as changed and left for the next). The output names columns and
-   row ids, never a value. It also reports `not yet encrypted` plaintext in
+   is counted as changed and left for the next). `--commit` writes in one
+   transaction, so every row it rotates stays locked until the run ends and the
+   app's writes to those rows wait: run it off-peak. The output names columns
+   and row ids, never a value. It also reports `not yet encrypted` plaintext in
    `EncryptedString` columns: that is `fleetmule-core-encrypt-columns
    --commit`'s job, not a reason to stop.
 
