@@ -1,6 +1,6 @@
 """Unit tests for the ``MCP_BASE_URL`` branch of ``src.main._build_mcp_auth``.
 
-Covers the Google OAuth provider, the Redis-backed client store and the
+Covers the Google OAuth provider, the encrypted Redis-backed client store and the
 ``MultiAuth`` wiring on fastmcp 4. Nothing dials out: ``Redis.from_url`` only
 builds a lazy client, and the HTTP routes are inspected, never called.
 """
@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+from cryptography.fernet import Fernet
 from fastmcp.server.auth.auth import MultiAuth
 from fastmcp.server.auth.providers.google import GoogleProvider
 from pydantic import SecretStr
@@ -25,6 +27,7 @@ def _settings(**overrides):
         "GOOGLE_CLIENT_ID": "client-id.apps.googleusercontent.com",
         "GOOGLE_CLIENT_SECRET": SecretStr("google-secret"),
         "SECRET_KEY": SecretStr("k" * 64),
+        "ENCRYPTION_KEY": SecretStr(Fernet.generate_key().decode()),
         "BOT_API_KEY": SecretStr("bot-key"),
         "MCP_LEGACY_BOT_TOKEN_ACCEPTED": False,
     }
@@ -45,20 +48,21 @@ def test_base_url_builds_multiauth_around_google_provider():
     assert str(auth.server.base_url).rstrip("/") == "https://mcp.example.test/mcp"
 
 
-def test_oauth_client_storage_is_the_redis_store():
+def test_oauth_client_storage_is_the_redis_store_encrypted():
+    """FastMCP encrypts only a store it builds itself (ENG-1082)."""
     from key_value.aio.stores.redis import RedisStore
+    from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
 
     auth = _build_mcp_auth(_settings())
 
     store = auth.server._client_storage
-    assert store is not None
-    # The provider may wrap the store; unwrap to find the Redis one.
-    seen = []
-    node = store
-    while node is not None and node not in seen:
-        seen.append(node)
-        node = getattr(node, "key_value", None)
-    assert any(isinstance(n, RedisStore) for n in seen)
+    assert isinstance(store, FernetEncryptionWrapper)
+    assert isinstance(store.key_value, RedisStore)
+
+
+def test_oauth_without_an_encryption_key_refuses_to_start():
+    with pytest.raises(RuntimeError, match="APP_ENCRYPTION_KEY"):
+        _build_mcp_auth(_settings(ENCRYPTION_KEY=SecretStr("")))
 
 
 def test_redis_url_falls_back_to_localhost_when_unset():

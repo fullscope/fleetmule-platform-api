@@ -267,6 +267,17 @@ async def lifespan(app: FastAPI):
                 reason="APP_SUBSCRIPTION_ENABLED=false",
             )
 
+        # Encrypt the MCP OAuth entries stored in plaintext: before the store
+        # was encrypted, or by a task still on the old code (one writing after
+        # this pass is caught by the next deploy's). Idempotent; a failure
+        # costs only the rewrite.
+        if _mcp_oauth_storage is not None:
+            try:
+                rewritten = await encrypt_stored_entries(_mcp_oauth_storage)
+                logger.info("mcp_oauth_store_encrypted", rewritten=rewritten)
+            except Exception:
+                logger.warning("mcp_oauth_store_encryption_failed", exc_info=True)
+
         await _configure_unifiedchat(app)
         _configure_medstop_session_cache(app)
 
@@ -460,52 +471,38 @@ from src.mcp.bot_auth_middleware import (  # noqa: E402
     BotApiKeyAuthMiddleware,
     BotTokenVerifier,
 )
+from src.mcp.oauth_storage import (  # noqa: E402
+    McpOAuthStorage,
+    build_mcp_oauth_storage,
+    encrypt_stored_entries,
+)
 
 
-def _build_mcp_auth(settings):
+def _build_mcp_oauth_storage(settings) -> McpOAuthStorage | None:
+    """The OAuth proxy's encrypted Redis store, or ``None`` when OAuth is off.
+
+    Redis-backed so OAuth client registrations are shared across all ECS task
+    instances. Without this, registration lands on Task A while the browser's
+    /authorize request may hit Task B (via ALB round-robin), which returns 400
+    "Unregistered" because its in-memory dict is empty. Encrypted because it
+    holds the users' Google tokens — see ``src/mcp/oauth_storage.py``.
+    """
+    if not settings.MCP_BASE_URL:
+        return None
+    return build_mcp_oauth_storage(
+        settings.REDIS_URL, settings.ENCRYPTION_KEY.get_secret_value()
+    )
+
+
+def _build_mcp_auth(settings, storage: McpOAuthStorage | None = None):
     """Build the MCP auth provider, or ``None`` when OAuth is not configured."""
     if not settings.MCP_BASE_URL:
         return None
 
     from fastmcp.server.auth.auth import MultiAuth
     from fastmcp.server.auth.providers.google import GoogleProvider
-    from key_value.aio.stores.redis import RedisStore
-    from redis.asyncio import Redis as AsyncRedis
 
-    # Use Redis-backed client storage so OAuth client registrations are shared
-    # across all ECS task instances.  Without this, registration lands on Task A
-    # while the browser's /authorize request may hit Task B (via ALB round-robin),
-    # which returns 400 "Unregistered" because its in-memory dict is empty.
-    #
-    # IMPORTANT: build the client ourselves via `Redis.from_url()` and inject it
-    # with `client=` rather than passing `url=` directly to `RedisStore`.
-    # RedisStore's `url=` path (`_create_redis_client_from_url`) parses out
-    # host/port/user/pass but never inspects the URL scheme, so a `rediss://`
-    # URL silently connects in plaintext and hangs forever against a TLS-only
-    # endpoint (e.g. ElastiCache with transit encryption enabled). `Redis.from_url()`
-    # handles `rediss://` correctly. Explicit socket timeouts also make
-    # `/mcp/register` and `/mcp/authorize` fail fast (5xx) instead of hanging
-    # indefinitely when Redis is unreachable.
-    #
-    # decode_responses=True is REQUIRED: py-key-value-aio's RedisStore reads
-    # via `client.get()` and does `isinstance(redis_response, str)` before
-    # deserializing (key_value/aio/stores/redis/store.py::_get_managed_entry).
-    # Without decode_responses, redis-py returns raw `bytes`, that isinstance
-    # check always fails, and RedisStore._get_managed_entry silently returns
-    # None — so get_client() never finds a client that register_client() just
-    # wrote (the write path doesn't care about str vs bytes, only the read
-    # path does), producing "Client ID '<id>' is not registered with this
-    # server" on every /mcp/authorize call even though the key exists in Redis.
-    _mcp_redis_client = AsyncRedis.from_url(
-        settings.REDIS_URL or "redis://localhost:6379/0",
-        socket_connect_timeout=5,
-        socket_timeout=5,
-        decode_responses=True,
-    )
-    _mcp_client_storage = RedisStore(
-        client=_mcp_redis_client,
-        default_collection="mcp_oauth_clients",
-    )
+    storage = storage or _build_mcp_oauth_storage(settings)
 
     _google_provider = GoogleProvider(
         client_id=settings.GOOGLE_CLIENT_ID,
@@ -524,7 +521,7 @@ def _build_mcp_auth(settings):
         required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
         jwt_signing_key=settings.SECRET_KEY.get_secret_value(),
         require_authorization_consent=True,
-        client_storage=_mcp_client_storage,
+        client_storage=storage.store,
     )
     return MultiAuth(
         server=_google_provider,
@@ -537,7 +534,8 @@ def _build_mcp_auth(settings):
     )
 
 
-_mcp_auth = _build_mcp_auth(settings)
+_mcp_oauth_storage = _build_mcp_oauth_storage(settings)
+_mcp_auth = _build_mcp_auth(settings, _mcp_oauth_storage)
 
 from src.mcp import file_bridge  # noqa: E402
 
