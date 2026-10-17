@@ -78,7 +78,11 @@ async def _make_user(
 
 
 def _token_for(user: User) -> str:
-    return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    # As after the 2FA step: an admin's token without the claim holds no admin
+    # power (ENG-1067).
+    return create_access_token(
+        subject=user.id, expires_delta=timedelta(hours=24), mfa=True
+    )
 
 
 async def _make_inbox(

@@ -4,11 +4,12 @@ import json
 import jwt
 import structlog
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from redis.asyncio import Redis
 from sqlmodel import select
 
+from src.core.admin_mfa import PLATFORM_ADMIN_ROLES
 from src.events.types import AgentEventType, UcEventType
 from src.services.unifiedchat_service.ws_channel_visibility import ChannelVisibility
 from src.settings import get_settings
@@ -61,10 +62,10 @@ async def _resolve_ws_user(
         if not user or not user.is_active:
             return None, set(), False
 
-        include_null = user.role in (
-            SystemRoleEnum.super_admin,
-            SystemRoleEnum.admin,
-        )
+        # The socket authenticates outside get_current_user, so it reads the
+        # token's own mfa claim: an admin signed in without a second factor
+        # does not get the platform inbox's events (ENG-1067).
+        include_null = user.role in PLATFORM_ADMIN_ROLES and payload.get("mfa") is True
         result = await db.exec(
             select(UserCarrierRole.carrier_id).where(UserCarrierRole.user_id == user.id)
         )

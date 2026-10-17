@@ -24,7 +24,7 @@ from fastapi.responses import RedirectResponse
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.announcement import Announcement
 from fleetmule_core.models.announcement_view import AnnouncementView
-from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user import User
 from fleetmule_core.services import audit_service
 from sqlalchemy import func, literal, or_
 from sqlalchemy.exc import IntegrityError
@@ -32,6 +32,7 @@ from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.api.v1.pagination import FleetPage, paginate
+from src.core.admin_mfa import holds_platform_admin
 from src.deps.rbac import require_system_permission
 from src.schemas.announcement import (
     AnnouncementCreate,
@@ -173,10 +174,7 @@ async def list_announcements(
     ``published_at`` DESC.  Users with admin roles may additionally pass
     ``?include_drafts=true`` to include unpublished announcements.
     """
-    can_manage = current_user.role in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    )
+    can_manage = holds_platform_admin(current_user)
 
     viewed_expr = _is_viewed_expr(current_user)
     stmt = select(Announcement, viewed_expr.label("is_viewed"))
@@ -240,10 +238,7 @@ async def get_announcement(
     announcement = await _get_announcement_or_404(db, announcement_id)
 
     # Non-admins cannot view drafts
-    if not announcement.is_published and current_user.role not in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    ):
+    if not announcement.is_published and not holds_platform_admin(current_user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Announcement not found",

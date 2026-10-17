@@ -7,13 +7,14 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import HTMLResponse
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
-from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services.uc_inbox_defaults import ensure_carrier_default
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, uc_scope_filter
+from src.core.admin_mfa import holds_platform_admin
 from src.schemas.uc_inbox import (
     ChannelDefaultsMap,
     ChannelRolePermissions,
@@ -471,10 +472,7 @@ async def update_inbox(
     # Carrier-scoped inboxes require `inboxes.manage` on the owning carrier
     # for every user — no admin bypass per RBAC v2.
     if inbox.carrier_id is None:
-        if current_user.role not in (
-            SystemRoleEnum.super_admin,
-            SystemRoleEnum.admin,
-        ):
+        if not holds_platform_admin(current_user):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
             )
@@ -648,10 +646,7 @@ async def _load_inbox_for_manage(
         )
 
     if inbox.carrier_id is None:
-        if current_user.role not in (
-            SystemRoleEnum.super_admin,
-            SystemRoleEnum.admin,
-        ):
+        if not holds_platform_admin(current_user):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
             )

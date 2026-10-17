@@ -26,11 +26,12 @@ from fleetmule_core.models.uc_message import (
     MessageType,
     UcMessage,
 )
-from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.core.admin_mfa import holds_platform_admin
 from src.services.unifiedchat_service.channel_permissions import (
     allowed_channels_for_inboxes,
 )
@@ -504,7 +505,7 @@ async def list_voice_inboxes_for_user(
 
     # Residual super_admin/admin privilege: access to the platform
     # primary inbox (carrier_id IS NULL).
-    if user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+    if holds_platform_admin(user):
         primary = await load_primary_inbox(db)
         if primary is not None:
             inboxes.append(primary)

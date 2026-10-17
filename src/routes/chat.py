@@ -84,7 +84,6 @@ from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
-from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.models.user_chat_preference import UserChatPreference
 from fleetmule_core.services.chat import history_key
@@ -98,6 +97,7 @@ from sqlmodel import func, select
 
 import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.core.admin_mfa import holds_platform_admin
 from src.services.chat.attachments import (
     ChatFileOffer,
     build_chat_file_offers,
@@ -1390,7 +1390,7 @@ async def create_global_conversation(
     adding another.
     """
     assert current_user.id is not None
-    is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    is_admin = holds_platform_admin(current_user)
     if body.user_id is not None and body.user_id != current_user.id and not is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

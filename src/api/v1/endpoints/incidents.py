@@ -43,7 +43,7 @@ from fleetmule_core.models.incident import (
     IncidentVehicle,
     IncidentVehicleRole,
 )
-from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user import User
 from fleetmule_core.services import claim_matter_service, incident_service
 from fleetmule_core.services.docs.pdf import pdf_service
 from sqlmodel import func, select
@@ -51,6 +51,7 @@ from sqlmodel import func, select
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.core.admin_mfa import holds_platform_admin
 from src.deps.rbac import require_carrier_permission
 from src.schemas.incident import (
     IncidentActivityPage,
@@ -2251,7 +2252,7 @@ async def delete_incident_adjuster(
 
 
 def _user_is_system_admin(user: User) -> bool:
-    return user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    return holds_platform_admin(user)
 
 
 async def _serialize_note(db: AsyncSessionDep, note: IncidentNote) -> IncidentNoteRead:

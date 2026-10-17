@@ -44,7 +44,7 @@ _ALGORITHM = "HS256"
 # ---------------------------------------------------------------------------
 
 
-def _make_token(user_id: int, expired: bool = False) -> str:
+def _make_token(user_id: int, expired: bool = False, mfa: bool = False) -> str:
     """Create a signed JWT for the given user_id."""
     from datetime import datetime, timezone
 
@@ -59,6 +59,8 @@ def _make_token(user_id: int, expired: bool = False) -> str:
         "exp": exp,
         "type": "access",
     }
+    if mfa:
+        payload["mfa"] = True
     return jwt.encode(payload, _TEST_SECRET, algorithm=_ALGORITHM)
 
 
@@ -263,14 +265,15 @@ class TestResolveWsUser:
     # ------------------------------------------------------------------
 
     async def test_super_admin_returns_include_null_true(self):
-        """super_admin must get include_null=True and their explicit carrier set."""
+        """super_admin signed in with 2FA gets include_null=True and their
+        explicit carrier set."""
         mock_user = _mock_user(user_id=2, role=SystemRoleEnum.super_admin)
 
         factory = _session_factory_for_user(mock_user, carrier_ids=[])
         app = _build_app(session_factory=factory)
         ws = _build_resolve_websocket(app)
 
-        token = _make_token(user_id=2)
+        token = _make_token(user_id=2, mfa=True)
         mock_settings = _mock_settings()
 
         with (
@@ -286,14 +289,15 @@ class TestResolveWsUser:
         assert include_null is True
 
     async def test_admin_returns_include_null_true(self):
-        """admin must get include_null=True and their explicit carrier set."""
+        """admin signed in with 2FA gets include_null=True and their explicit
+        carrier set."""
         mock_user = _mock_user(user_id=3, role=SystemRoleEnum.admin)
 
         factory = _session_factory_for_user(mock_user, carrier_ids=[42])
         app = _build_app(session_factory=factory)
         ws = _build_resolve_websocket(app)
 
-        token = _make_token(user_id=3)
+        token = _make_token(user_id=3, mfa=True)
         mock_settings = _mock_settings()
 
         with (
@@ -307,6 +311,28 @@ class TestResolveWsUser:
         assert user is mock_user
         assert member_carrier_ids == {42}
         assert include_null is True
+
+    @pytest.mark.parametrize("role", [SystemRoleEnum.super_admin, SystemRoleEnum.admin])
+    async def test_an_admin_token_without_the_mfa_claim_gets_no_platform_events(
+        self, role
+    ):
+        """ENG-1067: the platform inbox is an admin power, and a token minted
+        without a second factor carries none. Its carriers stay."""
+        mock_user = _mock_user(user_id=3, role=role)
+        factory = _session_factory_for_user(mock_user, carrier_ids=[42])
+        ws = _build_resolve_websocket(_build_app(session_factory=factory))
+
+        with (
+            patch(f"{_MODULE}.get_settings", return_value=_mock_settings()),
+            patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
+        ):
+            user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
+                ws, _make_token(user_id=3)
+            )
+
+        assert user is mock_user
+        assert member_carrier_ids == {42}
+        assert include_null is False
 
     # ------------------------------------------------------------------
     # Regular user: carrier_ids derived from UserCarrierRole rows
@@ -370,7 +396,7 @@ class TestResolveWsUser:
         app = _build_app(session_factory=factory)
         ws = _build_resolve_websocket(app)
 
-        token = _make_token(user_id=7)
+        token = _make_token(user_id=7, mfa=True)
 
         # Simulate Pydantic's SecretStr which has get_secret_value()
         secret_obj = MagicMock()

@@ -71,7 +71,11 @@ async def _member(
 
 
 def _auth(user: User) -> dict[str, str]:
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    # As after the 2FA step: an admin's token without the claim holds no admin
+    # power (ENG-1067).
+    token = create_access_token(
+        subject=user.id, expires_delta=timedelta(hours=1), mfa=True
+    )
     return {"Authorization": f"Bearer {token}"}
 
 

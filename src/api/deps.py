@@ -25,6 +25,12 @@ from fleetmule_core.services import client_service, user_service
 from sqlalchemy import distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.admin_mfa import (
+    PLATFORM_ADMIN_ROLES,
+    _bearer_mfa,
+    admin_mfa_missing,
+    holds_platform_admin,
+)
 from src.db.crud.user import find_user_by_email
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
@@ -72,29 +78,11 @@ async def set_inproc_identity(user: Any, db: Any) -> AsyncIterator[None]:
         _inproc_identity.reset(token)
 
 
-#: Whether this request's bearer access token carries the ``mfa`` claim, for the
-#: admin gates below. ``None`` when the request did not authenticate with one —
-#: in-process tools, the bot key, MCP OAuth — and those paths are left as they
-#: were. ``get_current_user`` sets it on entry, so a value from an earlier
-#: request in the same context (one test driving several) never survives.
-_bearer_mfa: ContextVar[bool | None] = ContextVar("fleetmule_bearer_mfa", default=None)
-
-PLATFORM_ADMIN_ROLES = (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
-
 #: fm-web reads ``code`` to send the person back to sign in with their code.
 MFA_REQUIRED_DETAIL = {
     "code": "mfa_required",
     "message": "Sign in again with your two-factor code to use admin features.",
 }
-
-
-def admin_mfa_missing(user: User) -> bool:
-    """Is *user* an admin on a bearer token minted without a second factor?
-
-    Such a token predates 2FA being required of admins, was issued before the
-    account became one, or was minted for an agent-action replay.
-    """
-    return user.role in PLATFORM_ADMIN_ROLES and _bearer_mfa.get() is False
 
 
 AsyncSessionDep = Annotated[AsyncSession, Depends(get_db)]
@@ -1108,10 +1096,7 @@ async def get_uc_carrier_scope(
 ) -> UcScope:
     """Resolve the UnifiedChat scope for the current user."""
     carrier_ids = await get_carrier_ids(current_user, db)
-    include_null = current_user.role in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    )
+    include_null = holds_platform_admin(current_user)
     return UcScope(carrier_ids=carrier_ids, include_null=include_null)
 
 

@@ -23,12 +23,13 @@ from fleetmule_core.models.incident import (
     Incident,
     IncidentClaim,
 )
-from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user import User
 from fleetmule_core.services import claim_matter_service
 from sqlmodel import select
 
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.core.admin_mfa import holds_platform_admin
 from src.deps.rbac import require_carrier_permission
 from src.schemas.incident import (
     ClaimAnalysisRead,
@@ -125,7 +126,7 @@ async def _touch_incident(
 
 
 def _user_is_admin(user: User) -> bool:
-    return user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    return holds_platform_admin(user)
 
 
 def _require_carrier_keys(attachments, client_id: int) -> None:

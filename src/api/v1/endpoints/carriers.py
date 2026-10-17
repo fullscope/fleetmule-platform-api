@@ -77,6 +77,7 @@ from src.api.deps import (
     CurrentUser,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.core.admin_mfa import holds_platform_admin
 from src.core.security import generate_password, get_password_hash
 from src.db.crud.user import find_user_by_email
 from src.deps.rbac import (
@@ -788,10 +789,7 @@ async def _get_carrier_for_closing(
             status_code=status.HTTP_404_NOT_FOUND, detail="Carrier not found"
         )
 
-    is_platform_staff = current_user.role in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    )
+    is_platform_staff = holds_platform_admin(current_user)
     is_owner_by_id = carrier.owner_id == current_user.id
     owner_role_result = await db.exec(
         select(UserCarrierRole)

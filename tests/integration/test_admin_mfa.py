@@ -5,18 +5,19 @@ admin gates refuse an admin's bearer token minted without the ``mfa`` claim.
 """
 
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import jwt
 import pyotp
 import pytest
-from fleetmule_core.models.user import User
+from fleetmule_core.models.announcement import Announcement
+from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.endpoints.auth import limiter as _auth_limiter
-from src.core import security, two_factor
+from src.core import admin_mfa, security, two_factor
 
 _ADMIN_ROUTE = "/api/v1/admin/users"
 _SUPER_ADMIN_ROUTE = "/api/v1/admin/delinquency/steps"
@@ -159,6 +160,77 @@ class TestSystemPermissionsRequireTheMfaClaim:
             _ADMIN_PERMISSION_ROUTE, headers=_auth(_token(test_user, mfa=False))
         )
         assert response.status_code == 200
+
+
+class TestInlineAdminPowersNeedTheClaim:
+    """What the admin role grants outside the admin router (drafts, the
+    platform inbox, closing any carrier) is withheld from an admin token
+    without the claim, as the router's gates withhold theirs."""
+
+    @pytest.mark.asyncio
+    async def test_drafts_are_hidden_from_an_admin_token_without_the_claim(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        published = Announcement(
+            title="Published",
+            content="x",
+            is_published=True,
+            published_at=datetime.now(UTC),
+        )
+        draft = Announcement(title="Draft", content="x", is_published=False)
+        await published.save(db)
+        await draft.save(db)
+
+        without = await client.get(
+            "/api/v1/announcements/?include_drafts=true",
+            headers=_auth(_token(admin_user, mfa=False)),
+        )
+        with_claim = await client.get(
+            "/api/v1/announcements/?include_drafts=true",
+            headers=_auth(_token(admin_user, mfa=True)),
+        )
+        one_draft = await client.get(
+            f"/api/v1/announcements/{draft.id}",
+            headers=_auth(_token(admin_user, mfa=False)),
+        )
+
+        assert [a["title"] for a in without.json()["items"]] == ["Published"]
+        assert with_claim.json()["total"] == 2
+        assert one_draft.status_code == 404
+
+    @pytest.mark.parametrize(
+        ("role", "claim", "expected"),
+        [
+            (SystemRoleEnum.admin, True, True),
+            (SystemRoleEnum.admin, False, False),
+            # Not a bearer request (in-process tools, bot key): left as it was.
+            (SystemRoleEnum.admin, None, True),
+            (SystemRoleEnum.super_admin, False, False),
+            (SystemRoleEnum.user, True, False),
+        ],
+    )
+    def test_holds_platform_admin_reads_role_and_claim(self, role, claim, expected):
+        user = User(id=1, email="a@x.test", role=role)
+        reset = admin_mfa._bearer_mfa.set(claim)
+        try:
+            assert admin_mfa.holds_platform_admin(user) is expected
+        finally:
+            admin_mfa._bearer_mfa.reset(reset)
+
+    @pytest.mark.asyncio
+    async def test_the_platform_inbox_channels_follow_the_claim(self, db: AsyncSession):
+        from src.services.unifiedchat_service.channel_permissions import channel_access
+
+        user = User(id=1, email="a@x.test", role=SystemRoleEnum.admin)
+        held = {}
+        for claim in (True, False):
+            reset = admin_mfa._bearer_mfa.set(claim)
+            try:
+                held[claim] = (await channel_access(db, user, [None])).platform
+            finally:
+                admin_mfa._bearer_mfa.reset(reset)
+
+        assert held == {True: True, False: False}
 
 
 class TestSignInMintsTheClaim:

@@ -1115,8 +1115,12 @@ holds. An admin without 2FA gets no session from either sign-in: 403
 `/auth/login/enroll/setup` and `/auth/login/enroll` turn into 2FA and a session;
 nor can an admin switch 2FA off. The gates judge bearer tokens only: the bot
 key, MCP OAuth and in-process tools leave `_bearer_mfa` unset and pass as before.
-The inline `role in (super_admin, admin)` checks (the platform inbox among them)
-do not ask about the claim at all.
+Outside those gates, a check that grants the caller something for its admin role
+(drafts, the platform inbox and its channels, closing any carrier, others' notes)
+asks `holds_platform_admin(user)` (`src/core/admin_mfa.py`), never
+`user.role in (super_admin, admin)`; the inbox socket reads the claim off its
+own token. A role check describing another account (who a call rings, a
+listing's `is_admin`) is not such a check.
 
 ### A sent message's attributes are its sender's
 

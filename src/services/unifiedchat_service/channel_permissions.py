@@ -27,7 +27,7 @@ from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
-from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import (
     has_carrier_permission,
@@ -37,6 +37,7 @@ from sqlalchemy.orm import aliased
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.core.admin_mfa import holds_platform_admin
 from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     CHANNEL_PHONE,
@@ -212,9 +213,6 @@ async def users_with_channel(
 _CHANNELLED_MESSAGE_TYPES: tuple[str, ...] = tuple(_CHANNEL_BY_MESSAGE_TYPE)
 
 
-_PLATFORM_ROLES = (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
-
-
 @dataclass(frozen=True)
 class _CarrierChannels:
     """One carrier's channels for a user: per inbox it owns, and off them."""
@@ -310,7 +308,7 @@ async def channel_access(
             }
             elsewhere = frozenset().union(*by_inbox.values())
         carriers[carrier_id] = _CarrierChannels(by_inbox=by_inbox, elsewhere=elsewhere)
-    return ChannelAccess(platform=user.role in _PLATFORM_ROLES, carriers=carriers)
+    return ChannelAccess(platform=holds_platform_admin(user), carriers=carriers)
 
 
 async def conversation_channels(

@@ -12,7 +12,6 @@ from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
-from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from pydantic import BaseModel
 from sqlmodel import select
@@ -27,6 +26,7 @@ from src.api.deps import (
     get_uc_redis,
     uc_scope_filter,
 )
+from src.core.admin_mfa import holds_platform_admin
 from src.events.types import UcEventType
 from src.schemas.uc_contact import (
     ContactCreate,
@@ -536,7 +536,7 @@ async def _can_delete_contact(db: AsyncSession, user, carrier_id: int | None) ->
     ``get_uc_carrier_scope().include_null``) and only they may delete them.
     """
     if carrier_id is None:
-        return user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+        return holds_platform_admin(user)
     return await has_carrier_permission(db, user, carrier_id, "contacts.delete")
 
 
