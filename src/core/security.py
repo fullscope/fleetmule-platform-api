@@ -7,6 +7,7 @@ from enum import StrEnum
 from typing import Any
 
 import jwt
+import structlog
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fleetmule_core.auth.permissions import ADMIN_ROLES  # noqa: F401  re-export
@@ -15,6 +16,8 @@ from pwdlib.hashers.argon2 import Argon2Hasher
 from pydantic import BaseModel
 
 from src.settings import Settings, get_settings
+
+logger = structlog.get_logger()
 
 
 class Token(BaseModel):
@@ -158,7 +161,17 @@ def create_access_token(subject: str | Any, expires_delta: timedelta | None = No
     )
 
 
-def decode_access_token(token: str, settings: Settings | None = None) -> dict:
+#: After this instant an access token signed with ``SECRET_KEY`` itself is
+#: refused. It must fall at least ``ACCESS_TOKEN_EXPIRE_MINUTES`` (7 days) after
+#: the ENG-1085 release reaches production, or a session minted before it ends
+#: early; one deployed later than that signs those sessions out once, nothing
+#: worse.
+LEGACY_ACCESS_TOKENS_ACCEPTED_UNTIL = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+def decode_access_token(
+    token: str, settings: Settings | None = None, *, now: datetime | None = None
+) -> dict:
     """Validate an access token and return its claims.
 
     Raises ``jwt.InvalidTokenError`` (or a subclass) if the token is expired,
@@ -170,8 +183,9 @@ def decode_access_token(token: str, settings: Settings | None = None) -> dict:
     ``SECRET_KEY`` can derive every purpose's key anyway, and the ``type``
     check below is what keeps the other tokens that secret signed — an MFA
     step, a reset link — from passing. No such token outlives
-    ``ACCESS_TOKEN_EXPIRE_MINUTES`` after the release, so the fallback can go
-    once that much time has passed.
+    ``ACCESS_TOKEN_EXPIRE_MINUTES`` after the release, so the fallback ends at
+    :data:`LEGACY_ACCESS_TOKENS_ACCEPTED_UNTIL`. Each acceptance logs
+    ``legacy_access_token_accepted``; once that stops, delete the fallback.
     """
     s = settings or get_settings()
     try:
@@ -179,7 +193,10 @@ def decode_access_token(token: str, settings: Settings | None = None) -> dict:
             token, signing_key(TokenPurpose.ACCESS, s), algorithms=[s.ALGORITHM]
         )
     except jwt.InvalidSignatureError:
+        if (now or datetime.now(UTC)) >= LEGACY_ACCESS_TOKENS_ACCEPTED_UNTIL:
+            raise
         payload = jwt.decode(token, _secret_key(s), algorithms=[s.ALGORITHM])
+        logger.info("legacy_access_token_accepted", user_id=payload.get("sub"))
     if payload.get("type") != "access":
         raise jwt.InvalidTokenError("Not an access token")
     return payload

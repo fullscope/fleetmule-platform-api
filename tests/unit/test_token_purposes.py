@@ -160,6 +160,27 @@ class TestTokensSignedBeforePurposeKeys:
         with pytest.raises(jwt.InvalidSignatureError):
             security.decode_access_token(forged)
 
+    def test_the_fallback_ends_on_its_date(self):
+        """Nothing else would ever remove it."""
+        token = self._legacy("access")
+        last = security.LEGACY_ACCESS_TOKENS_ACCEPTED_UNTIL - timedelta(seconds=1)
+
+        assert security.decode_access_token(token, now=last)["sub"] == "7"
+        with pytest.raises(jwt.InvalidSignatureError):
+            security.decode_access_token(
+                token, now=security.LEGACY_ACCESS_TOKENS_ACCEPTED_UNTIL
+            )
+
+    def test_each_acceptance_is_logged(self):
+        from structlog.testing import capture_logs
+
+        with capture_logs() as logs:
+            security.decode_access_token(self._legacy("access"))
+            security.decode_access_token(security.create_access_token(subject=7))
+
+        accepted = [e for e in logs if e["event"] == "legacy_access_token_accepted"]
+        assert [e["user_id"] for e in accepted] == ["7"]
+
     def test_an_expired_legacy_token_is_refused(self):
         settings = get_settings()
         payload = {
