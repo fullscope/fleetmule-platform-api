@@ -425,6 +425,178 @@ class TestInviteClientUserEndpoint:
         assert response.status_code == 201
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("inviter_role", ["carrier_admin", "carrier_owner"])
+    async def test_invite_carrier_owner_is_refused_and_creates_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        inviter_role: str,
+    ):
+        """SEC-03: ownership is transfer-only; no user/membership is created."""
+        inviter = await _make_user(db, email=f"{inviter_role}-inv@carrier.com")
+        carrier = await _make_client_with_membership(
+            db, inviter, "8200090", carrier_role=inviter_role
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/users/invite",
+            headers={"Authorization": f"Bearer {_token_for(inviter)}"},
+            json={
+                "email": "wannabe-owner@carrier.com",
+                "first_name": "Wanna",
+                "carrier_role": "carrier_owner",
+            },
+        )
+
+        assert response.status_code == 400
+        assert "Transfer Ownership" in response.json()["detail"]
+        created = await db.exec(
+            select(User).where(User.email == "wannabe-owner@carrier.com")
+        )
+        assert created.one_or_none() is None
+
+    @pytest.mark.asyncio
+    async def test_invite_existing_user_as_owner_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        inviter = await _make_user(db, email="ca-own@carrier.com")
+        carrier = await _make_client_with_membership(
+            db, inviter, "8200091", carrier_role="carrier_admin"
+        )
+        target = await _make_user(db, email="existing-target@carrier.com")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/users/invite",
+            headers={"Authorization": f"Bearer {_token_for(inviter)}"},
+            json={
+                "email": target.email,
+                "first_name": "T",
+                "carrier_role": "carrier_owner",
+            },
+        )
+
+        assert response.status_code == 400
+        rows = await db.exec(
+            select(UserClientMembership).where(
+                UserClientMembership.user_id == target.id
+            )
+        )
+        assert rows.all() == []
+
+    @pytest.mark.asyncio
+    async def test_invite_with_another_carriers_custom_role_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """SEC-03: a custom role owned by a different carrier is not resolvable."""
+        inviter = await _make_user(db, email="ca-x@carrier.com")
+        carrier = await _make_client_with_membership(
+            db, inviter, "8200092", carrier_role="carrier_admin"
+        )
+        other_owner = await _make_user(db, email="other-owner@carrier.com")
+        other = await _make_client_with_membership(db, other_owner, "8200093")
+        db.add(CarrierRole(name="other_custom", carrier_id=other.id, is_system=False))
+        await db.commit()
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/users/invite",
+            headers={"Authorization": f"Bearer {_token_for(inviter)}"},
+            json={
+                "email": "xcarrier@carrier.com",
+                "first_name": "X",
+                "carrier_role": "other_custom",
+            },
+        )
+
+        assert response.status_code == 400
+        assert "Unknown carrier role" in response.json()["detail"]
+        created = await db.exec(
+            select(User).where(User.email == "xcarrier@carrier.com")
+        )
+        assert created.one_or_none() is None
+
+    @pytest.mark.asyncio
+    async def test_invite_with_this_carriers_custom_role_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        inviter = await _make_user(db, email="ca-own-custom@carrier.com")
+        carrier = await _make_client_with_membership(
+            db, inviter, "8200094", carrier_role="carrier_admin"
+        )
+        custom = CarrierRole(
+            name="dispatch_lead", carrier_id=carrier.id, is_system=False
+        )
+        db.add(custom)
+        await db.commit()
+        await db.refresh(custom)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/users/invite",
+            headers={"Authorization": f"Bearer {_token_for(inviter)}"},
+            json={
+                "email": "dl@carrier.com",
+                "first_name": "D",
+                "carrier_role": "dispatch_lead",
+            },
+        )
+
+        assert response.status_code == 201
+        user = (await db.exec(select(User).where(User.email == "dl@carrier.com"))).one()
+        ucr = (
+            await db.exec(
+                select(UserCarrierRole).where(UserCarrierRole.user_id == user.id)
+            )
+        ).one()
+        assert ucr.carrier_role_id == custom.id
+        assert ucr.carrier_id == carrier.id
+
+    @pytest.mark.asyncio
+    async def test_invite_same_named_custom_roles_in_two_carriers_resolves_own(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Duplicate names across carriers used to hit one_or_none() -> 500."""
+        inviter = await _make_user(db, email="ca-dup@carrier.com")
+        carrier = await _make_client_with_membership(
+            db, inviter, "8200095", carrier_role="carrier_admin"
+        )
+        other_owner = await _make_user(db, email="dup-owner@carrier.com")
+        other = await _make_client_with_membership(db, other_owner, "8200096")
+        mine = CarrierRole(name="shared_name", carrier_id=carrier.id, is_system=False)
+        theirs = CarrierRole(name="shared_name", carrier_id=other.id, is_system=False)
+        db.add(mine)
+        db.add(theirs)
+        await db.commit()
+        await db.refresh(mine)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/users/invite",
+            headers={"Authorization": f"Bearer {_token_for(inviter)}"},
+            json={
+                "email": "dup@carrier.com",
+                "first_name": "D",
+                "carrier_role": "shared_name",
+            },
+        )
+
+        assert response.status_code == 201
+        user = (
+            await db.exec(select(User).where(User.email == "dup@carrier.com"))
+        ).one()
+        ucr = (
+            await db.exec(
+                select(UserCarrierRole).where(UserCarrierRole.user_id == user.id)
+            )
+        ).one()
+        assert ucr.carrier_role_id == mine.id
+
+    @pytest.mark.asyncio
     async def test_invite_requires_authentication(
         self,
         client: AsyncClient,

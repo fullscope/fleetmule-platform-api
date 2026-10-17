@@ -402,6 +402,23 @@ async def _process_tazworks_order_completed(
                 passed=False,
                 db=db,
             )
+            # The honest event, alongside the notification (which keeps its
+            # wording for now): the order failed, no result is coming. Keyed on
+            # the provider's order id so a redelivered webhook is one event.
+            from src.services.order_failure_events import record_order_failed
+
+            await record_order_failed(
+                db,
+                driver,
+                screening_type="mvr",
+                reason_code=(
+                    "cancelled"
+                    if normalized_status == "cancelled"
+                    else "provider_error"
+                ),
+                provider=driver.mvr_provider or "tazworks",
+                order_ref=order_guid,
+            )
 
         # Insurance auto-send + stage auto-advance are pipeline decisions, so
         # they only fire while this result is still the live hiring signal. A
@@ -872,43 +889,6 @@ async def _attach_mvr_pdf(db, driver, client, pid: str, report_url: str | None) 
         )
 
 
-async def _attach_drug_pdf(
-    db, driver, client, notes: dict, pid: str, report_url: str | None
-) -> dict:
-    from fleetmule_core.services.screening_report_service import attach_screening_report
-
-    if notes.get("drug_report_document_id"):
-        return notes
-
-    pdf_bytes = None
-    if report_url:
-        pdf_bytes = await client.download_report_url(str(report_url))
-    if not pdf_bytes:
-        pdf_bytes = await client.get_drug_report_pdf(pid)
-    if not pdf_bytes:
-        return notes
-
-    try:
-        _, doc_id = await attach_screening_report(
-            db,
-            driver,
-            pdf_bytes,
-            document_type="Pre-employment drug test results",
-            filename=f"DrugTest_{driver.last_name}_{pid}.pdf",
-            uploaded_by_id=None,
-        )
-        notes["drug_report_document_id"] = doc_id
-        driver.drug_test_notes = notes
-        await driver.save(db)
-    except Exception as exc:
-        logger.error(
-            "accusource_drug_pdf_attach_failed",
-            driver_id=driver.id,
-            error=str(exc),
-        )
-    return notes
-
-
 def _dispatch_mvr_ai_review(driver) -> None:
     """Enqueue adjudication. AI sets mvr_result; do not set pass here."""
     try:
@@ -928,30 +908,6 @@ def _dispatch_mvr_ai_review(driver) -> None:
         )
 
 
-async def _notify_drug_results_ready(db, driver) -> None:
-    """Report available ≠ passed. Notify ops to review PDF / record verdict."""
-    try:
-        from fleetmule_core.services.notification_service import (
-            notify_screening_complete,
-        )
-
-        await notify_screening_complete(
-            client_id=driver.client_id,
-            candidate_id=driver.id,
-            candidate_name=f"{driver.first_name} {driver.last_name}",
-            screening_type="Drug Test",
-            passed=False,
-            db=db,
-            ai_summary="Drug report ready — review PDF and record pass/fail.",
-        )
-    except Exception:
-        logger.warning(
-            "accusource_drug_notify_failed",
-            driver_id=driver.id,
-            exc_info=True,
-        )
-
-
 async def _mark_mvr_report_ready(driver, report_url: str | None) -> None:
     """Processing finished. Do not set mvr_result or clear."""
     if driver.mvr_status not in _MVR_TERMINAL_ADJUDICATED:
@@ -959,20 +915,6 @@ async def _mark_mvr_report_ready(driver, report_url: str | None) -> None:
     driver.mvr_completed_at = datetime.now(UTC)
     if report_url:
         driver.mvr_report_url = str(report_url)
-
-
-async def _mark_drug_results_ready(
-    driver, notes: dict, pid: str, report_url: str | None
-) -> dict:
-    notes["profile_id"] = pid
-    notes["provider"] = "accusource"
-    if report_url:
-        notes["drug_report_url"] = str(report_url)
-    notes["completed_at"] = datetime.now(UTC).isoformat()
-    if driver.drug_test_status in _DRUG_PRE_RESULT:
-        driver.drug_test_status = "results_ready"
-    driver.drug_test_notes = notes
-    return notes
 
 
 async def _process_accusource_webhook(
@@ -985,13 +927,20 @@ async def _process_accusource_webhook(
       - service_status_change + Completed → service finished (no report URL
         in payload). MVR → mvr_status=report_ready; drug stores status only
         until drug_report_ready.
-      - final_report_ready → report_ready + PDF URL + attach + AI
-      - drug_report_ready → drug_test_status=results_ready + PDF
-        (NOT passed — API has no pass/fail boolean; verdict is in the PDF)
-      - order_status_change / profile_status_change (drug) stores AccuSource
-        status; may advance to ``scheduled`` when the status text implies
-        collection is underway. Ignored once a drug test has results or an
-        MVR is report_ready.
+      - final_report_ready → report_ready + PDF URL + attach + AI (MVR); for a
+        drug-only profile, a backstop for a missed drug_report_ready
+      - drug_report_ready → every drug order is Completed *or Cancelled*:
+        ``accusource_drug_tracking.reconcile`` reads which before moving the
+        record (results_ready + PDF, or a cancelled outcome)
+      - profile_status_change stores AccuSource status; may advance a drug
+        test to ``scheduled`` when the status text implies collection is
+        underway. Ignored once a drug test has results or an MVR is
+        report_ready.
+      - order_status_change: per-order status. MVR as profile_status_change;
+        drug orders are tracked one by one, and an all-cancelled set ends
+        the test at once.
+      - drug_order_updates (no ``type`` field): the drug vendor's
+        registration / collection / lab / MRO events, for the timeline.
       - Adjudication (AI / manual) sets clear|consider / passed|failed
 
     AccuSource OAuth is per-carrier. PDF fetches use that carrier's vault
@@ -1003,13 +952,20 @@ async def _process_accusource_webhook(
         build_accusource_client,
     )
 
-    profile_id = payload.get("profile_id")
+    from src.services import accusource_drug_tracking as drug_tracking
+
+    # drug_order_updates spells these profileID / clientId.
+    profile_id = drug_tracking.webhook_profile_id(payload)
     if profile_id is None:
-        logger.warning("accusource_webhook_missing_profile_id", event_type=event_type)
+        logger.warning(
+            "accusource_webhook_missing_profile_id",
+            event_type=event_type,
+            payload_keys=sorted(payload.keys()),
+        )
         return
 
     pid = str(profile_id)
-    client_id_hint = str(payload.get("client_id") or "").strip() or None
+    client_id_hint = str(drug_tracking.webhook_client_id(payload) or "").strip() or None
 
     async with async_session_factory() as db:
         matches = await _find_drivers_by_accusource_profile(
@@ -1046,36 +1002,165 @@ async def _process_accusource_webhook(
             )
 
         service_channel = await _resolve_service_channel(payload, client=channel_client)
+        now = datetime.now(UTC)
 
-        if event_type in ("profile_status_change", "order_status_change"):
-            # order_status_change is what AccuSource actually sends for
-            # order/profile progress; profile_status_change is kept for
-            # accounts configured to send it.
+        async def _drug_client(driver):
+            try:
+                return await _client_for(driver)
+            except AccuSourceCredentialsError as exc:
+                logger.warning(
+                    "accusource_webhook_pdf_skipped_no_creds",
+                    driver_id=driver.id,
+                    client_id=driver.client_id,
+                    error=str(exc),
+                )
+                return None
+
+        async def _reconcile_drug(driver, *, source, report_url=None):
+            as_client = await _drug_client(driver)
+            live = None
+            if as_client is not None:
+                live = await drug_tracking.fetch_drug_orders(as_client, pid)
+            await drug_tracking.reconcile(
+                db,
+                driver,
+                as_client,
+                source=source,
+                live=live,
+                report_url=report_url,
+            )
+
+        drug_matches = [d for d, ch in matches if ch == "drug"]
+
+        if event_type == "drug_order_updates":
+            # The drug vendor's own events, passed through by AccuSource.
+            logger.info(
+                "accusource_drug_vendor_update",
+                profile_id=pid,
+                code=payload.get("code"),
+                short=payload.get("short"),
+                match_count=len(drug_matches),
+            )
+            for driver in drug_matches:
+                if driver.drug_test_status not in _DRUG_PRE_RESULT:
+                    continue
+                notes, milestone = drug_tracking.record_vendor_update(
+                    dict(driver.drug_test_notes or {}), payload, received_at=now
+                )
+                driver.drug_test_notes = notes
+                if driver.drug_test_status == "pending" and milestone is not None:
+                    # A site, a collection, a lab: the test is under way.
+                    driver.drug_test_status = "scheduled"
+                await driver.save(db)
+            return
+
+        if event_type == "order_status_change" and drug_matches:
+            state = drug_tracking.normalize_order_state(
+                payload.get("status_id", payload.get("statusId")),
+                payload.get("status"),
+            )
             raw = _accusource_status_text(payload)
             logger.info(
                 "accusource_webhook_status",
                 event_type=event_type,
                 profile_id=pid,
+                order_id=payload.get("order_id"),
                 accusource_status=raw,
+                order_state=state,
                 status_id=payload.get("status_id") or payload.get("statusId"),
                 payload_keys=sorted(payload.keys()),
             )
-            if not raw:
+            for driver in drug_matches:
+                if driver.drug_test_status not in _DRUG_PRE_RESULT:
+                    # Results are in; a late progress event must not
+                    # overwrite the status text shown for them.
+                    continue
+                notes = dict(driver.drug_test_notes or {})
+                if state != "unknown":
+                    notes, _ = drug_tracking.record_order_status(
+                        notes,
+                        order_id=payload.get("order_id"),
+                        state=state,
+                        status_text=raw,
+                        at=now,
+                        source="webhook",
+                    )
+                if raw:
+                    notes["accusource_status"] = raw
+                    notes["accusource_status_id"] = payload.get(
+                        "status_id"
+                    ) or payload.get("statusId")
+                driver.drug_test_notes = notes
+                if (
+                    driver.drug_test_status == "pending"
+                    and raw
+                    and _drug_profile_status_implies_scheduled(raw)
+                ):
+                    driver.drug_test_status = "scheduled"
+                await driver.save(db)
+                if state == "cancelled":
+                    # Nothing more is coming for a cancelled order but a
+                    # drug_report_ready whose report is mostly empty: end the
+                    # test now if every drug order is cancelled. A completed
+                    # order waits for that report instead.
+                    await _reconcile_drug(driver, source=event_type)
+            if all(ch == "drug" for _, ch in matches):
+                return
+
+        if event_type in ("profile_status_change", "order_status_change"):
+            # order_status_change is what AccuSource actually sends for
+            # order/profile progress; profile_status_change is kept for
+            # accounts configured to send it. Drug matches of an
+            # order_status_change were handled above.
+            raw = _accusource_status_text(payload)
+            # An order's own status, read from its id first: AccuSource's
+            # text is not always there, and the id is what they document.
+            order_state = (
+                drug_tracking.normalize_order_state(
+                    payload.get("status_id", payload.get("statusId")),
+                    payload.get("status"),
+                )
+                if event_type == "order_status_change"
+                else "unknown"
+            )
+            logger.info(
+                "accusource_webhook_status",
+                event_type=event_type,
+                profile_id=pid,
+                accusource_status=raw,
+                order_state=order_state,
+                status_id=payload.get("status_id") or payload.get("statusId"),
+                payload_keys=sorted(payload.keys()),
+            )
+            if not raw and order_state == "unknown":
                 return
             for driver, channel in matches:
                 notes = dict(driver.drug_test_notes or {})
                 if channel == "mvr":
-                    mapped = _ACCUSOURCE_MVR_STATUS_MAP.get(
-                        raw.strip().lower(), "pending"
-                    )
+                    if order_state != "unknown":
+                        mapped = drug_tracking.MVR_STATUS_FOR_ORDER_STATE.get(
+                            order_state, "pending"
+                        )
+                    else:
+                        mapped = _ACCUSOURCE_MVR_STATUS_MAP.get(
+                            raw.strip().lower(), "pending"
+                        )
                     # Once the report is ready, final_report_ready and
                     # adjudication own the status — a progress event must
                     # not move it back or lock it as cancelled/error.
                     if driver.mvr_status not in _MVR_TERMINAL_ADJUDICATED | {
                         "report_ready"
                     }:
+                        if mapped == "cancelled":
+                            # Recorded and announced here: the final report
+                            # that follows finds it settled and says nothing,
+                            # so this is the carrier's only word of it.
+                            await drug_tracking.mark_mvr_cancelled(db, driver, pid)
+                            continue
                         driver.mvr_status = mapped
                 elif channel == "drug":
+                    if event_type == "order_status_change":
+                        continue
                     if driver.drug_test_status not in _DRUG_PRE_RESULT:
                         # Results are in; a late progress event must not
                         # overwrite the status text shown for them.
@@ -1121,6 +1206,12 @@ async def _process_accusource_webhook(
                     )
                     notes["service_events"] = events
                     if _is_service_complete(status):
+                        notes = drug_tracking.record_event(
+                            notes,
+                            "service",
+                            f"{service_name or 'Drug screen'} completed",
+                            at=now,
+                        )
                         notes["accusource_status"] = status or "Completed"
                         notes["accusource_status_id"] = payload.get("status_id")
                         # Do not advance to results_ready — wait for
@@ -1137,14 +1228,22 @@ async def _process_accusource_webhook(
                     await driver.save(db)
             return
 
-        if event_type in ("profile_completed", "final_report_ready"):
+        # AccuSource sends ``profile_complete``; its guide says
+        # ``profile_completed``. Both are the same event.
+        if event_type in (
+            "profile_complete",
+            "profile_completed",
+            "final_report_ready",
+        ):
             report_url = payload.get("final_report_url") or payload.get("report_url")
             mvr_matches = [(d, ch) for d, ch in matches if ch == "mvr"]
-            drug_matches = [(d, ch) for d, ch in matches if ch == "drug"]
 
             for driver, _ in mvr_matches:
-                await _mark_mvr_report_ready(driver, report_url)
-                await driver.save(db)
+                if driver.mvr_status == "cancelled":
+                    # Already cancelled (order_status_change 33). Its report
+                    # is empty whatever the profile read says, and the AI
+                    # review would flag it as a result.
+                    continue
                 try:
                     as_client = await _client_for(driver)
                 except AccuSourceCredentialsError as exc:
@@ -1154,50 +1253,55 @@ async def _process_accusource_webhook(
                         client_id=driver.client_id,
                         error=str(exc),
                     )
-                else:
+                    as_client = None
+                # The profile completes once its orders are Completed *or
+                # Cancelled*. A cancelled MVR's report is no driving record,
+                # and the AI review would grade it — and could clear it.
+                if (
+                    as_client is not None
+                    and await drug_tracking.fetch_mvr_verdict(as_client, pid)
+                    == "cancelled"
+                ):
+                    await drug_tracking.mark_mvr_cancelled(db, driver, pid)
+                    continue
+                await _mark_mvr_report_ready(driver, report_url)
+                await driver.save(db)
+                if as_client is not None:
                     await _attach_mvr_pdf(db, driver, as_client, pid, report_url)
                 if event_type == "final_report_ready" or driver.mvr_report_document_id:
                     _dispatch_mvr_ai_review(driver)
 
-            # profile_completed with only a drug profile: drug_report_ready is
-            # the drug-specific signal. Still stash completion metadata.
-            if event_type == "profile_completed" and not mvr_matches:
-                for driver, _ in drug_matches:
-                    notes = dict(driver.drug_test_notes or {})
-                    notes["profile_completed_at"] = datetime.now(UTC).isoformat()
-                    driver.drug_test_notes = notes
-                    await driver.save(db)
+            # A drug-only profile: drug_report_ready is the drug signal, and
+            # comes first. This is the backstop for one that never arrived
+            # (AccuSource does not send it when report generation fails):
+            # read the orders and finish the test if they are done.
+            if not mvr_matches:
+                for driver in drug_matches:
+                    if event_type != "final_report_ready":
+                        notes = dict(driver.drug_test_notes or {})
+                        notes["profile_completed_at"] = now.isoformat()
+                        driver.drug_test_notes = notes
+                        await driver.save(db)
+                    if driver.drug_test_status in _DRUG_PRE_RESULT:
+                        await _reconcile_drug(driver, source=event_type)
             return
 
         if event_type == "drug_report_ready":
             report_url = payload.get("drug_report_url") or payload.get("report_url")
-            drug_matches = [(d, ch) for d, ch in matches if ch == "drug"]
             if not drug_matches:
-                for driver, _ in matches:
-                    if (
-                        str((driver.drug_test_notes or {}).get("profile_id") or "")
-                        == pid
-                    ):
-                        drug_matches.append((driver, "drug"))
+                drug_matches = [
+                    driver
+                    for driver, _ in matches
+                    if str((driver.drug_test_notes or {}).get("profile_id") or "")
+                    == pid
+                ]
 
-            for driver, _ in drug_matches:
-                notes = dict(driver.drug_test_notes or {})
-                notes = await _mark_drug_results_ready(driver, notes, pid, report_url)
-                await driver.save(db)
-                try:
-                    as_client = await _client_for(driver)
-                except AccuSourceCredentialsError as exc:
-                    logger.warning(
-                        "accusource_webhook_pdf_skipped_no_creds",
-                        driver_id=driver.id,
-                        client_id=driver.client_id,
-                        error=str(exc),
-                    )
-                else:
-                    await _attach_drug_pdf(
-                        db, driver, as_client, notes, pid, report_url
-                    )
-                await _notify_drug_results_ready(db, driver)
+            # Sent once every drug order is Completed *or Cancelled*, with a
+            # report either way; reconcile reads which before moving anything.
+            for driver in drug_matches:
+                await _reconcile_drug(
+                    driver, source="drug_report_ready", report_url=report_url
+                )
             return
 
         logger.info(
@@ -1206,6 +1310,9 @@ async def _process_accusource_webhook(
             profile_id=pid,
             match_count=len(matches),
             service_channel=service_channel,
+            status=payload.get("status"),
+            status_id=payload.get("status_id"),
+            payload_keys=sorted(payload.keys()),
         )
 
 
@@ -1247,17 +1354,23 @@ async def accusource_webhook(
             hint="Set APP_ACCUSOURCE__WEBHOOK_SECRET to enable verification",
         )
 
+    from src.services import accusource_drug_tracking as drug_tracking
+
     raw_body = await request.body()
     body = json_object(raw_body)
     event_type = str(body.get("type") or "")
     payload = body.get("payload") or {}
     if not isinstance(payload, dict):
         payload = {}
+    if not event_type and drug_tracking.is_drug_order_update(payload):
+        # The one AccuSource webhook with no ``type``: the drug vendor's own
+        # events, passed through, under a code/status/message envelope.
+        event_type = "drug_order_updates"
 
     logger.info(
         "accusource_webhook_received",
         event_type=event_type,
-        profile_id=payload.get("profile_id"),
+        profile_id=drug_tracking.webhook_profile_id(payload),
     )
 
     # A repeat re-ran the AI review and the results notification, and grew the

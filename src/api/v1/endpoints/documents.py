@@ -1,5 +1,6 @@
 import html
 import importlib
+import inspect
 import secrets
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
@@ -314,6 +315,24 @@ async def _dispatch_examiner_verification(
             document_id=getattr(document, "id", None),
             exc_info=True,
         )
+
+
+def _document_event_facts(document_id: int | None, document_type: str | None):
+    """``document_id`` / ``document_type`` for ``notify_document_uploaded``.
+
+    Core puts them on the ``document_uploaded`` domain event (P4R-13) so a
+    trigger can say "when a Medical Card is uploaded". Pin-window guard: the
+    keywords only exist from the core release that carries that change, and an
+    older pin must keep working with no facts rather than fail the upload's
+    notice.
+    """
+    from fleetmule_core.services.notification_service import (
+        notify_document_uploaded,
+    )
+
+    if "document_id" not in inspect.signature(notify_document_uploaded).parameters:
+        return {}
+    return {"document_id": document_id, "document_type": document_type}
 
 
 async def _resolve_entity_display_name(
@@ -771,6 +790,7 @@ async def create_document(
                     ),
                     doc_name=document_in.document_type or "Document",
                     db=db,
+                    **_document_event_facts(document.id, document_in.document_type),
                 )
             except Exception:
                 logger.exception(
@@ -970,6 +990,7 @@ async def upload_document(
                 ),
                 doc_name=filename,
                 db=db,
+                **_document_event_facts(document.id, document_type),
             )
         except Exception:
             logger.exception(

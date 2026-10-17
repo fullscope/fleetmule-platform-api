@@ -1191,6 +1191,22 @@ them — so set it once those orders are drained, or record their results by han
   refresh routes set the same fields without running the AI review. A delivery
   that raises releases its claim, so the provider's retry runs; Redis down
   processes it. The suite fakes the store (`webhook_replay_store`).
+- **An AccuSource drug test is finished by its orders, not by an event**
+  (`src/services/accusource_drug_tracking.py`). `drug_report_ready` fires
+  when every drug order is Completed *or Cancelled* — a cancelled no-show
+  sends it too, with a report URL and nothing saying which — so `reconcile`
+  reads the orders (`GET /profile/{id}`) before moving the record:
+  `results_ready` + PDF, or a cancelled outcome (status left alone, carrier
+  told once, the card offers the reset). `drug_order_updates`, the drug
+  vendor's collection/lab/MRO events, has **no `type`** and spells the ids
+  `profileID`/`clientId`; the endpoint recognises it by shape. The webhooks,
+  the half-hourly `accusource_drug_poll` (the backstop for a final webhook
+  that never landed) and the card's refresh route all go through `reconcile`.
+  An MVR profile ends the same way, so `final_report_ready` /
+  `profile_complete` and `refresh-mvr` read the MVR order's own status first:
+  a cancelled MVR is recorded as `cancelled` (`mark_mvr_cancelled`) instead of
+  having its empty report attached and graded by the AI review, which could
+  clear it.
 - **Every webhook router carries `webhook_body_limit`** in `api.py`: 1 MiB, or
   25 MiB for the two inbound-email routes. `test_every_webhook_router_is_capped`
   fails on a new `/webhooks/` POST route without it.

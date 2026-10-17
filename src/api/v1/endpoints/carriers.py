@@ -1291,46 +1291,9 @@ async def update_carrier_settings(
             db, carrier.id, is_proactive_followups_enabled(carrier.settings)
         )
 
-        # The shipped event triggers, seeded on the same write. Idempotent, so
-        # a carrier that already has them gets nothing; the handler set is read
-        # off this deploy's own registry rather than listed again, which is
-        # what stops a subscription being seeded for something this release
-        # cannot run.
-        #
-        # Skipped outright until the ``fleetmule-core`` pin carries the
-        # catalog. This lands in three merges — core, then the pin bump, then
-        # this — and nothing enforces that order, so between the first and the
-        # second the import is simply absent. Letting it raise would turn a
-        # carrier saving *any* setting into a 500 for the length of that
-        # window, over an automation they did not ask about; the next settings
-        # save after the pin moves seeds them. ``ModuleNotFoundError`` and not
-        # ``ImportError``: a module that is there and fails to import is a
-        # broken release, and must not be quietly skipped.
-        #
-        # Logged per save rather than once per process, unlike the relay's
-        # equivalent: this line names the carrier that went unseeded, and that
-        # list is what somebody needs after the pin moves. A settings save is a
-        # person clicking a switch, so there is no burst for it to bury.
-        try:
-            from fleetmule_core.services.agent_trigger_catalog import (
-                ensure_default_agent_triggers,
-            )
-
-            from src.workers.tasks.event_handlers import EVENT_HANDLERS
-        except ModuleNotFoundError:
-            log.warning(
-                "agent_trigger_catalog_unavailable",
-                client_id=carrier.id,
-                remedy=(
-                    "bump the fleetmule-core pin in pyproject.toml to a release "
-                    "carrying agent_trigger_catalog; the triggers seed on the "
-                    "next settings save after that"
-                ),
-            )
-        else:
-            await ensure_default_agent_triggers(
-                db, carrier.id, available_handlers=frozenset(EVENT_HANDLERS)
-            )
+        # The shipped event triggers are no longer seeded here (P4R-04): they
+        # come from ``seed_system_automations``, the one call site that runs for
+        # every carrier on create, update and the startup backfill.
 
     await carrier.save(db)
 
@@ -1491,8 +1454,8 @@ async def invite_member(
 
         captured_password = raw_password
 
-        # Never the password: this line ships to the log store in every
-        # environment, and the temporary password signs the new user in.
+        # Never log the temporary password (SEC-02): it is a live credential and
+        # reaches the invitee only through the invite email.
         log.info(
             "carrier_invite_user_created",
             user_id=new_user.id,

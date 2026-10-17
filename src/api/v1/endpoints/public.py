@@ -1859,6 +1859,65 @@ async def get_driver_application(
     return _build_app_response(driver, app)
 
 
+def build_hiring_chat_notice(
+    *, carrier_name: str, client_id: int, candidate_id: int, frontend_base_url: str
+) -> str:
+    """Text for the platform-wide hiring chat: carrier + candidate id/link only.
+
+    That chat is shared by every carrier's staff and platform operators, so the
+    message must not carry the applicant's name, phone or email (SEC-06). The
+    link is a normal in-app route that is gated by the viewer's own carrier
+    membership.
+    """
+    link = (
+        f"{frontend_base_url.rstrip('/')}/carriers/{client_id}"
+        f"/hiring/candidates/{candidate_id}"
+    )
+    return (
+        "🚛 New application submitted\n"
+        f"Carrier: {carrier_name}\n"
+        f"Candidate #{candidate_id}\n"
+        f"{link}"
+    )
+
+
+async def _post_hiring_chat_notice(db, driver) -> None:
+    """Send the non-PII new-application notice to ``TELEGRAM_HIRING_CHAT_ID``."""
+    try:
+        from src.settings.settings import get_settings
+
+        _settings = get_settings()
+        bot_token = _settings.TELEGRAM_BOT_TOKEN.get_secret_value()
+        chat_id = _settings.TELEGRAM_HIRING_CHAT_ID
+        if not bot_token or not chat_id:
+            return
+
+        client_name = "Unknown"
+        try:
+            await db.refresh(driver, ["client"])
+            if driver.client:
+                client_name = driver.client.name
+        except Exception:
+            logger.debug(
+                "driver_client_refresh_failed", driver_id=driver.id, exc_info=True
+            )
+
+        text = build_hiring_chat_notice(
+            carrier_name=client_name,
+            client_id=driver.client_id,
+            candidate_id=driver.id,
+            frontend_base_url=_settings.FRONTEND_BASE_URL,
+        )
+
+        async with httpx.AsyncClient(timeout=30.0) as client_http:
+            await client_http.post(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                json={"chat_id": chat_id, "text": text},
+            )
+    except Exception:
+        logger.warning("telegram_notification_failed", exc_info=True)
+
+
 @router.post("/apply/{token}/sign")
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def sign_application(
@@ -2000,43 +2059,10 @@ async def sign_application(
 
     # TODO: skip pdf generation, we need to generate it when it's requested (like button "Export as PDF")
 
-    # Telegram notification (fire-and-forget)
+    # Telegram notification (fire-and-forget). Goes to the platform-wide hiring
+    # chat shared by every carrier, so it carries no applicant PII (SEC-06).
     async def _send_telegram_notification() -> None:
-        try:
-            from src.settings.settings import get_settings
-
-            _settings = get_settings()
-            bot_token = _settings.TELEGRAM_BOT_TOKEN.get_secret_value()
-            chat_id = _settings.TELEGRAM_HIRING_CHAT_ID
-            if not bot_token or not chat_id:
-                return
-
-            # Resolve client name
-            client_name = "Unknown"
-            try:
-                await db.refresh(driver, ["client"])
-                if driver.client:
-                    client_name = driver.client.name
-            except Exception:
-                logger.debug(
-                    "driver_client_refresh_failed", driver_id=driver.id, exc_info=True
-                )
-
-            text = (
-                f"🚛 New Application Submitted!\n"
-                f"Driver: {driver.first_name} {driver.last_name}\n"
-                f"Client: {client_name}\n"
-                f"Phone: {driver.phone or 'N/A'}\n"
-                f"Email: {driver.email or 'N/A'}"
-            )
-
-            async with httpx.AsyncClient(timeout=30.0) as client_http:
-                await client_http.post(
-                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                    json={"chat_id": chat_id, "text": text},
-                )
-        except Exception:
-            logger.warning("telegram_notification_failed", exc_info=True)
+        await _post_hiring_chat_notice(db, driver)
 
     background_tasks.add_task(_send_telegram_notification)
 

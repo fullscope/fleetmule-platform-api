@@ -282,11 +282,11 @@ class TestAssigneeResolution:
             actor_id=str(test_user.id),
         ).save(db)
 
-        assignees = await agent_work.resolve_assignee_ids(
-            db, driver=candidate, carrier=carrier
-        )
+        assignment = await agent_work.candidate_assignment(db, driver=candidate)
+        assignees = assignment.user_ids
 
         assert assignees == [test_user.id]
+        assert assignment.reason == "last_actor"
 
     @pytest.mark.asyncio
     async def test_someone_who_left_the_carrier_does_not_get_it(
@@ -307,9 +307,8 @@ class TestAssigneeResolution:
             actor_id=str(test_user.id),  # never given a role on this carrier
         ).save(db)
 
-        assignees = await agent_work.resolve_assignee_ids(
-            db, driver=candidate, carrier=carrier
-        )
+        assignment = await agent_work.candidate_assignment(db, driver=candidate)
+        assignees = assignment.user_ids
 
         assert assignees == [admin_user.id]
 
@@ -328,9 +327,8 @@ class TestAssigneeResolution:
             actor_id="system:importer",
         ).save(db)
 
-        assignees = await agent_work.resolve_assignee_ids(
-            db, driver=candidate, carrier=carrier
-        )
+        assignment = await agent_work.candidate_assignment(db, driver=candidate)
+        assignees = assignment.user_ids
 
         assert assignees == [admin_user.id]
 
