@@ -6,15 +6,14 @@ consistency checks and the prompt that teaches them live in
 an unattended run is one ``Molly.run_unattended`` call. What stays here is the
 host's half of ``NeedsHuman``: the question is delivered like any report *and*
 opened as work for a person, through ``agent_task_service.create_or_touch``
-(keyed per automation and entity, assigned by suggested role with the carrier
-owners as fallback).
+(keyed per automation and entity, assigned by the shared core resolver, which
+honours the suggested role as a hint).
 """
 
 from __future__ import annotations
 
 import structlog
 from fleetmule_agents import NeedsHuman
-from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 logger = structlog.get_logger()
@@ -36,51 +35,6 @@ def question_dedup_key(
     return f"molly_ask:{automation_id}:{entity}"[:255]
 
 
-async def resolve_assignee_ids(
-    db: AsyncSession, client_id: int, role: str | None
-) -> list[int]:
-    """Active, non-service holders of the built-in *role* at the carrier.
-
-    Falls back to the carrier owners when the role is unnamed or nobody holds
-    it, so a question is never left for nobody when somebody can be found.
-    Interim: the audit's shared assignee resolver replaces this.
-    """
-    from fleetmule_core.models.carrier_role import CarrierRole  # noqa: PLC0415
-    from fleetmule_core.models.user import User  # noqa: PLC0415
-    from fleetmule_core.models.user_carrier_role import (  # noqa: PLC0415
-        UserCarrierRole,
-    )
-    from fleetmule_core.rbac.carrier_role_service import (  # noqa: PLC0415
-        carrier_owner_ids,
-    )
-
-    from src.utils.service_accounts import not_service_account  # noqa: PLC0415
-
-    if role:
-        rows = (
-            await db.exec(
-                select(UserCarrierRole.user_id)
-                .join(
-                    CarrierRole,
-                    col(CarrierRole.id) == col(UserCarrierRole.carrier_role_id),
-                )
-                .join(User, col(User.id) == col(UserCarrierRole.user_id))
-                .where(
-                    col(UserCarrierRole.carrier_id) == client_id,
-                    col(CarrierRole.name) == role,
-                    col(CarrierRole.carrier_id).is_(None),
-                    col(User.is_active).is_(True),
-                    not_service_account(),
-                )
-                .order_by(col(UserCarrierRole.id))
-            )
-        ).all()
-        found = list(dict.fromkeys(rows))
-        if found:
-            return found
-    return await carrier_owner_ids(db, client_id)
-
-
 async def open_question_task(
     db: AsyncSession,
     *,
@@ -95,11 +49,15 @@ async def open_question_task(
     Never raises: the question is still delivered through the run's own output,
     and failing the run over bookkeeping would discard work that was paid for.
     Skipped where the carrier has not enabled agent-created tasks. When nobody
-    can be found to own it the task is created unassigned with the suggested
-    role in the description — a follow-up for the shared assignee resolver.
+    can be found to own it (a carrier with no eligible member) the task is created
+    unassigned with the suggested role in the description.
     """
     from fleetmule_core.models.carrier import Carrier  # noqa: PLC0415
     from fleetmule_core.services import agent_task_service  # noqa: PLC0415
+    from fleetmule_core.services.assignee_resolver import (  # noqa: PLC0415
+        Capability,
+        resolve_assignee,
+    )
     from fleetmule_core.services.assistant_settings import (  # noqa: PLC0415
         is_agent_tasks_enabled,
     )
@@ -117,8 +75,19 @@ async def open_question_task(
                 return None
 
             role = outcome.suggested_assignee_role
-            assignees = await resolve_assignee_ids(db, client_id, role)
             has_entity = bool(outcome.entity_type and outcome.entity_id)
+            # The shared resolver (P4R-11): the person who last worked the
+            # entity, else the suggested role, else the general chain (admin,
+            # owner). Active, non-service carrier members only.
+            assignment = await resolve_assignee(
+                db,
+                carrier_id=client_id,
+                entity_type=outcome.entity_type if has_entity else None,
+                entity_id=outcome.entity_id if has_entity else None,
+                capability=Capability.general,
+                role_hint=role,
+            )
+            assignees = assignment.user_ids
             description = f"{outcome.question}\n\nWhy: {outcome.why}"
             if role and not assignees:
                 description += f"\n\nSuggested assignee role: {role}."
@@ -140,7 +109,7 @@ async def open_question_task(
                 module=_TASK_MODULE,
                 linked_entity_type=(outcome.entity_type[:50] if has_entity else None),
                 linked_entity_id=outcome.entity_id if has_entity else None,
-                assignee_ids=assignees,
+                assignment=assignment,
                 due_date=None,
                 source_row=f"scheduled_task_run:{run_id}:{source}",
             )
@@ -164,4 +133,4 @@ async def open_question_task(
     return task.id
 
 
-__all__ = ["open_question_task", "question_dedup_key", "resolve_assignee_ids"]
+__all__ = ["open_question_task", "question_dedup_key"]

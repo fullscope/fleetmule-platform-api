@@ -82,6 +82,7 @@ from pydantic import ValidationError
 from sqlalchemy import and_, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession as SQLModelAsyncSession
 from starlette.responses import JSONResponse, StreamingResponse
 
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
@@ -268,8 +269,15 @@ if _LICENSE_CHECK_IN_CORE:
     )
 
     _LICENSE_MISMATCH_ERRORS: tuple[type[Exception], ...] = (_LicenseMismatchError,)
+    try:
+        from fleetmule_core.services.screening_license_check import (
+            record_license_refusal as _record_license_refusal,
+        )
+    except ImportError:  # pragma: no cover - core with the check, without H-062
+        _record_license_refusal = None
 else:  # pragma: no cover - exercised only at a pre-check core pin
     _LICENSE_MISMATCH_ERRORS = ()
+    _record_license_refusal = None
 
 
 def _license_confirmation(confirmed: bool) -> dict[str, bool]:
@@ -278,9 +286,53 @@ def _license_confirmation(confirmed: bool) -> dict[str, bool]:
     return {"license_confirmed": confirmed} if _LICENSE_CHECK_IN_CORE else {}
 
 
-def _raise_license_mismatch(exc: Exception) -> Never:
+async def _raise_license_mismatch(
+    exc: Exception,
+    *,
+    db: AsyncSession,
+    candidate: Any,
+    actor: Any,
+    screening_type: str,
+    provider: str | None = None,
+) -> Never:
     """409 naming both numbers, so a caller can ask a human which is right
-    and order again with ``confirm_license_number=true``."""
+    and order again with ``confirm_license_number=true``.
+
+    The refusal is first recorded as a ``screening_order_refused`` domain event
+    (event catalog H-062) - its own outcome, not an order failure. This route
+    answers 409 and the request's session is closed without a commit, which
+    would roll the event back with the refused order, so it is committed here -
+    in a dedicated short-lived session on the request session's bind, never by
+    committing the request session itself. Committing that one would also commit
+    anything else the request had flushed before the check ran, and answer 409
+    over it. Best-effort: a failure to record never changes the answer.
+    """
+    if _record_license_refusal is not None:
+        try:
+            client_id = candidate.client_id
+            driver_id = candidate.id
+            name = f"{candidate.first_name} {candidate.last_name or ''}".strip()
+            actor_id = getattr(actor, "id", None)
+            # Own session and transaction: only the event is committed.
+            async with SQLModelAsyncSession(
+                bind=db.bind, expire_on_commit=False
+            ) as event_db:
+                await _record_license_refusal(
+                    event_db,
+                    error=exc,
+                    client_id=client_id,
+                    driver_id=driver_id,
+                    screening_type=screening_type,
+                    provider=provider,
+                    actor_user_id=actor_id,
+                    entity_name=name or None,
+                )
+                await event_db.commit()
+        except Exception:
+            logger.exception(
+                "license_refusal_event_failed",
+                candidate_id=getattr(candidate, "id", None),
+            )
     raise HTTPException(
         status_code=409,
         detail={
@@ -461,6 +513,59 @@ def _raise_starpoint_operation_error(exc: Exception) -> Never:
         # operator must look before anyone re-orders; never a gateway error.
         raise HTTPException(status_code=409, detail=detail) from exc
     raise HTTPException(status_code=502, detail=detail) from exc
+
+
+async def _record_starpoint_order_failure(
+    db: Any, exc: Exception, candidate: Any, actor_id: int
+) -> None:
+    """Record ``screening_order_failed`` for a Starpoint order the portal broke.
+
+    Only the categories that mean "the order did not go through": the portal
+    unavailable (the 502 below) and rejected credentials. A 429 cooldown, a 409
+    (already ordered / in flight / outcome unknown) and a 400 input problem are
+    the caller's to act on and are not failed orders - recording a double-tap as
+    a failure would open a task telling a recruiter to re-run an order that is
+    in flight.
+    """
+    category = getattr(getattr(exc, "summary", None), "category", None)
+    not_failures = {
+        "login_cooldown",
+        "validation_error",
+        "order_not_found",
+        "already_ordered",
+        "order_outcome_unknown",
+        "already_in_flight",
+    }
+    if category in not_failures:
+        return
+    from src.services.order_failure_events import record_order_failed
+
+    client_id, driver_id = candidate.client_id, candidate.id
+    name = f"{candidate.first_name or ''} {candidate.last_name or ''}".strip()
+
+    class _Ref:
+        pass
+
+    ref = _Ref()
+    ref.client_id, ref.id, ref.first_name, ref.last_name = (
+        client_id,
+        driver_id,
+        name,
+        None,
+    )
+    await db.rollback()
+    await record_order_failed(
+        db,
+        ref,
+        screening_type="mvr",
+        reason_code=(
+            "provider_not_configured"
+            if category == "invalid_credentials"
+            else "provider_error"
+        ),
+        provider="starpoint",
+        actor_user_id=actor_id,
+    )
 
 
 def _starpoint_redis_client() -> Any | None:
@@ -2762,6 +2867,7 @@ async def run_mvr(
             # prepaid balance.
             charge=(mvr_provider == "tazworks"),
             license_confirmed=confirm_license_number,
+            provider=mvr_provider,
         )
 
     if not _STARPOINT_IN_CORE:
@@ -2784,8 +2890,10 @@ async def run_mvr(
             ),
             charge=False,
             license_confirmed=confirm_license_number,
+            provider="starpoint",
         )
     except _STARPOINT_ERRORS as exc:
+        await _record_starpoint_order_failure(db, exc, candidate, current_user.id)
         _raise_starpoint_operation_error(exc)
     finally:
         if starpoint_redis is not None:
@@ -2826,6 +2934,7 @@ async def order_tazworks_mvr(
         candidate=candidate,
         order_fn=hiring_service.order_tazworks_mvr,
         license_confirmed=confirm_license_number,
+        provider="tazworks",
     )
 
 
@@ -2890,8 +2999,10 @@ async def order_starpoint_mvr(
             ),
             charge=False,
             license_confirmed=confirm_license_number,
+            provider="starpoint",
         )
     except _STARPOINT_ERRORS as exc:
+        await _record_starpoint_order_failure(db, exc, candidate, current_user.id)
         _raise_starpoint_operation_error(exc)
     finally:
         if starpoint_redis is not None:
@@ -3028,8 +3139,22 @@ async def order_accusource_mvr(
             **_license_confirmation(confirm_license_number),
         )
     except _LICENSE_MISMATCH_ERRORS as exc:
-        _raise_license_mismatch(exc)
+        await _raise_license_mismatch(
+            exc,
+            db=db,
+            candidate=candidate,
+            actor=current_user,
+            screening_type="mvr",
+            provider="accusource",
+        )
     except DomainValidationError as exc:
+        from src.services.order_failure_events import (
+            record_order_failed_from_exception,
+        )
+
+        await record_order_failed_from_exception(
+            db, exc, candidate, actor_user_id=current_user.id
+        )
         _raise_domain_error(exc)
 
     extras = getattr(result, "_accusource_order_extras", None) or {}
@@ -3053,6 +3178,7 @@ async def _run_mvr_and_debit(
     order_fn,
     charge: bool = True,
     license_confirmed: bool = False,
+    provider: str | None = None,
 ) -> Any:
     """Shared order + optional prepaid debit for provider-specific MVR endpoints.
 
@@ -3071,8 +3197,25 @@ async def _run_mvr_and_debit(
             **_license_confirmation(license_confirmed),
         )
     except _LICENSE_MISMATCH_ERRORS as exc:
-        _raise_license_mismatch(exc)
+        await _raise_license_mismatch(
+            exc,
+            db=db,
+            candidate=candidate,
+            actor=current_user,
+            screening_type="mvr",
+            provider=provider,
+        )
     except DomainValidationError as exc:
+        # A provider-stage failure carries a tag from core (P4R-12); record it
+        # as ``screening_order_failed`` before answering the error. A plain
+        # validation error (consents, a missing field) carries none.
+        from src.services.order_failure_events import (
+            record_order_failed_from_exception,
+        )
+
+        await record_order_failed_from_exception(
+            db, exc, candidate, actor_user_id=current_user.id
+        )
         _raise_domain_error(exc)
     alert = None
     if charge:
@@ -6379,7 +6522,13 @@ async def run_psp(
                 confirmed=confirm_license_number,
             )
         except _LICENSE_MISMATCH_ERRORS as exc:
-            _raise_license_mismatch(exc)
+            await _raise_license_mismatch(
+                exc,
+                db=db,
+                candidate=candidate,
+                actor=current_user,
+                screening_type="psp",
+            )
 
     from fleetmule_core.services.psp_service import get_psp_service
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf

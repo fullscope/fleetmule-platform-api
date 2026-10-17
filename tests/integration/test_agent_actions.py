@@ -1011,6 +1011,17 @@ class TestDeciding:
             statements: list[str] = []
 
             def record(conn, cursor, statement, *args) -> None:
+                # Transaction control is not a round trip this test is about:
+                # the ``db`` fixture's SAVEPOINTs come and go with session
+                # commits, so counting them would make the number depend on
+                # where the session happened to be in its transaction.
+                if statement.split(None, 1)[0].upper() in {
+                    "BEGIN",
+                    "SAVEPOINT",
+                    "RELEASE",
+                    "ROLLBACK",
+                }:
+                    return
                 statements.append(statement)
 
             event.listen(engine.sync_engine, "before_cursor_execute", record)

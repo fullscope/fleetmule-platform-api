@@ -300,11 +300,18 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
     await db.refresh(user)
     await db.commit()
 
-    logger.info("initial_admin_created", email=email)
-    # Print to stdout only — structured log aggregators (CloudWatch, Datadog) must
-    # NOT receive plaintext credentials. ECS log drivers forward stderr/stdout
-    # separately from structured JSON, giving ops one-time visibility at deploy time.
-    print(f"[INITIAL ADMIN] Created super_admin for {email} — password: {raw_password}")  # noqa: T201
+    # SEC-02: the generated password is never printed or logged. stdout is
+    # captured by CloudWatch just like structured logs, so printing it there
+    # left a super_admin credential in the log store. It is not stored anywhere
+    # retrievable: the account is reached through Google sign-in with this
+    # email, or a password is set via ``POST /admin/users/{id}/reset-password``
+    # by another super_admin.
+    logger.info(
+        "initial_admin_created",
+        email=email,
+        password_generated=True,
+        recovery="google_sign_in_or_admin_reset_password",
+    )
 
 
 async def ensure_system_automations_for_existing_carriers(db: AsyncSession) -> None:
