@@ -188,7 +188,7 @@ class TestEventHandlers:
             "order_failed_task",
             db,
             carrier,
-            event_type="mvr_completed",
+            event_type="screening_order_failed",
             entity_type="driver",
             entity_id=driver.id,
             payload={"screening_type": "mvr", "reason_code": "bad_license"},
