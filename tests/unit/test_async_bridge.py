@@ -143,6 +143,30 @@ class TestCreateWorkerEngine:
         assert mock_create.called
 
 
+class TestWorkerEngineKeepsBoundValuesOutOfErrors:
+    """A failed statement's error text carries the SQL, not its values."""
+
+    async def test_a_secret_bound_to_a_failing_statement_is_not_in_the_error(self):
+        from sqlalchemy import text
+        from sqlalchemy.exc import DBAPIError
+
+        from src.settings import get_settings
+
+        assert get_settings().DB_ENGINE_OPTIONS["hide_parameters"] is True
+        engine = bridge._create_worker_engine()
+        try:
+            async with engine.connect() as conn:
+                with pytest.raises(DBAPIError) as exc:
+                    await conn.execute(
+                        text("INSERT INTO no_such_table (password) VALUES (:pw)"),
+                        {"pw": "PORTAL-PASSWORD-1"},
+                    )
+        finally:
+            await engine.dispose()
+        assert "no_such_table" in str(exc.value)
+        assert "PORTAL-PASSWORD-1" not in str(exc.value)
+
+
 class TestGetAsyncDb:
     """Tests for the get_async_db context manager."""
 

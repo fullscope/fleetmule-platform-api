@@ -17,6 +17,10 @@ class RDBSettings(BaseSettings):
         """Set default settings for each RDB type."""
         options: dict[str, Any] = {
             "future": True,
+            # Keep bound values out of SQLAlchemy's error text, which reaches
+            # Logfire through every ``error=str(exc)``: they are portal
+            # passwords, 2FA seeds and drivers' details. The statement stays.
+            "hide_parameters": True,
         }
 
         # 1. SQLite

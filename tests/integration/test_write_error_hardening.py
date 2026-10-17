@@ -1060,12 +1060,14 @@ class TestErrorDetailDoesNotLeakStatementText:
 
     Every handler above turns an unexpected exception into a 500 with a
     ``detail``. Building that ``detail`` from ``str(exc)`` is the natural way to
-    write it and is a data leak: ``DB_ENGINE_OPTIONS`` never sets
-    ``hide_parameters``, so SQLAlchemy renders the SQL *and its bound values*
-    into ``str`` — a driver's name and email on ``create_driver``, a portal
-    password on ``create_credential``. ``logger.exception(..., error=str(exc))``
-    already keeps all of it for operators, so the response costs nothing by
-    being generic.
+    write it and is a data leak: SQLAlchemy renders the SQL into ``str``, and
+    on an engine built without ``hide_parameters`` (the way ``_db_error``
+    builds its exception) the bound values too — a driver's name and email on
+    ``create_driver``, a portal password on ``create_credential``. The
+    workers' engine sets it (``DB_ENGINE_OPTIONS``; the API's engine is
+    fleetmule-core's to configure), and ``logger.exception(..., error=str(exc))``
+    keeps the statement for operators, so the response costs nothing by being
+    generic.
 
     The exception is built the way SQLAlchemy builds one rather than as a
     hand-written string, because the rendering is the thing under test: a test
