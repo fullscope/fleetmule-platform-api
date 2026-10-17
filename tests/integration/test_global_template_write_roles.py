@@ -62,7 +62,9 @@ async def manager_token(db: AsyncSession) -> str:
         is_active=True,
     )
     await manager.save(db)
-    return create_access_token(subject=manager.id, expires_delta=timedelta(hours=1))
+    return create_access_token(
+        token_version=0, subject=manager.id, expires_delta=timedelta(hours=1)
+    )
 
 
 class TestManagerCannotWriteTheLibrary:

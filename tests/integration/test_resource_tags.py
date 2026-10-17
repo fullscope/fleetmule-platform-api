@@ -83,7 +83,9 @@ async def _member(
     await assign_carrier_role(
         db, user=user, carrier_id=carrier.id, role_name=role, actor=admin_user
     )
-    return create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    return create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+    )
 
 
 async def _tag(client, url: str, token: str, *pairs) -> object:

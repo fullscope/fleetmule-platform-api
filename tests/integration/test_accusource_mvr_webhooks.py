@@ -279,7 +279,9 @@ async def _refresh(client: AsyncClient, db: AsyncSession, accusource: MagicMock)
     ):
         resp = await client.post(
             f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/refresh-mvr",
-            headers={"Authorization": f"Bearer {create_access_token(owner.id)}"},
+            headers={
+                "Authorization": f"Bearer {create_access_token(owner.id, token_version=0)}"
+            },
         )
     assert resp.status_code == 200, resp.text
     await db.refresh(driver)

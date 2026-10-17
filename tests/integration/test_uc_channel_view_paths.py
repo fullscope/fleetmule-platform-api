@@ -61,7 +61,9 @@ async def _user(db: AsyncSession, email: str) -> User:
 
 
 def _auth(user: User) -> dict[str, str]:
-    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    token = create_access_token(
+        token_version=0, subject=user.id, expires_delta=timedelta(hours=1)
+    )
     return {"Authorization": f"Bearer {token}"}
 
 

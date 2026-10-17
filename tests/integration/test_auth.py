@@ -386,7 +386,7 @@ class TestPasswordComplexity:
             is_active=True,
         )
         await google_only.save(db)
-        token = create_access_token(subject=google_only.id)
+        token = create_access_token(token_version=0, subject=google_only.id)
 
         response = await client.patch(
             "/api/v1/users/me",
