@@ -33,9 +33,10 @@ from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.schemas.driver import CDLScanResult, DriverCreate
+from fleetmule_core.services.notification_service import notify_document_uploaded
 from httpx import ASGITransport, AsyncClient
 from moto import mock_aws
-from sqlalchemy import JSON
+from sqlalchemy import JSON, event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -178,6 +179,17 @@ ENG907_IN_CORE = not DriverCreate.model_fields["email"].is_required()
 requires_eng907_core = pytest.mark.skipif(
     not ENG907_IN_CORE,
     reason="fleetmule-core pin predates ENG-907's release",
+)
+
+#: Whether the pinned ``fleetmule-core`` puts ``document_type`` / ``document_id``
+#: and the stage codes on the ``document_uploaded`` / ``candidate_stage_changed``
+#: events, and records a licence-mismatch refusal as ``screening_order_refused``
+#: (P4R-13). Keyed on the ``notify_document_uploaded`` signature. Delete it in
+#: the commit that moves the pin past that release.
+P4R13_IN_CORE = "document_id" in inspect.signature(notify_document_uploaded).parameters
+requires_p4r13_core = pytest.mark.skipif(
+    not P4R13_IN_CORE,
+    reason="fleetmule-core pin predates P4R-13's event payload enrichment",
 )
 
 #: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which
@@ -533,6 +545,20 @@ async def engine(test_settings: Settings):
     engine = create_async_engine(
         test_settings.DATABASE_URL, connect_args={"check_same_thread": False}
     )
+
+    # pysqlite's legacy transaction handling never emits BEGIN itself, so a
+    # SAVEPOINT (what the ``db`` fixture's ``create_savepoint`` mode relies on)
+    # is not honoured and a session rollback ends up escaping the test's outer
+    # transaction. The documented workaround: take transaction control away
+    # from the driver and emit BEGIN ourselves.
+    @event.listens_for(engine.sync_engine, "connect")
+    def _sqlite_disable_driver_transactions(dbapi_connection, _record):
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine.sync_engine, "begin")
+    def _sqlite_emit_begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
 
@@ -554,9 +580,16 @@ async def db(engine: AsyncEngine):
     async with engine.connect() as connection:
         transaction = await connection.begin()
 
+        # "create_savepoint": the session's own commit()/rollback() only
+        # release or roll back a SAVEPOINT inside the outer transaction. With
+        # the default mode a session.rollback() (production code does one before
+        # recording an order failure) ends the *outer* transaction, the next
+        # commit() then persists for real into the shared in-memory SQLite, and
+        # the rows leak into whatever test runs next.
         async_session = AsyncSession(
             bind=connection,
             expire_on_commit=False,
+            join_transaction_mode="create_savepoint",
         )
 
         yield async_session

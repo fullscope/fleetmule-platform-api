@@ -55,6 +55,7 @@ already exists for the conversation. This also makes Celery retries safe.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -84,9 +85,8 @@ from fleetmule_core.services import (
     carrier_memory_service,
     driver_service,
     hiring_service,
-    notification_service,
 )
-from sqlalchemy.exc import IntegrityError
+from fleetmule_core.services.assignee_resolver import Capability, resolve_assignee
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -223,6 +223,12 @@ def _task_key(conversation_id: int, key: str | None) -> str:
     prefix = f"c{conversation_id}:"
     slug = (key or "").strip().lower().removeprefix(prefix)
     return f"{prefix}{slug}"[:_TASK_KEY_MAX_LENGTH] if slug else ""
+
+
+def _fallback_task_key(conversation_id: int, title: str) -> str:
+    """A stable key for a task the model gave no slug: one per conversation and title."""
+    digest = hashlib.sha1(title.strip().lower().encode()).hexdigest()[:16]  # noqa: S324
+    return f"c{conversation_id}:t-{digest}"[:_TASK_KEY_MAX_LENGTH]
 
 
 def _task_slug(conversation_id: int, key: str | None) -> str:
@@ -1225,6 +1231,23 @@ class ConversationAnalysisService:
             where = self._chat_label(conversation, conversation_kind)
             due_days = VOICE_SAFETY_REVIEW_DUE_DAYS if safety else VOICE_REVIEW_DUE_DAYS
             linked_type, linked_id = self._driver_link(driver)
+            # Only a real owner is assigned (and so told). A review with no
+            # owner stays unassigned, as before P4R-11: this producer raises
+            # hundreds of tasks a day at a busy carrier, and handing those to
+            # the resolver's fallback (the inbox admin, the owner) would page
+            # one person with all of them.
+            assignment = (
+                await resolve_assignee(
+                    self.db,
+                    carrier_id=carrier_id,
+                    entity_type=linked_type,
+                    entity_id=linked_id,
+                    capability=Capability.inbox,
+                    explicit_owner_ids=[assignee_id],
+                )
+                if assignee_id is not None
+                else None
+            )
             task, created = await agent_task_service.create_or_touch(
                 self.db,
                 client_id=carrier_id,
@@ -1238,7 +1261,7 @@ class ConversationAnalysisService:
                 due_date=datetime.now(UTC).date() + timedelta(days=due_days),
                 linked_entity_type=linked_type,
                 linked_entity_id=linked_id,
-                assignee_ids=[assignee_id] if assignee_id is not None else [],
+                assignment=assignment,
                 source_row=f"uc_message:{m.id}",
             )
             # ``create_or_touch`` takes no origin, and the origin is the point:
@@ -1262,10 +1285,9 @@ class ConversationAnalysisService:
                 safety_concern=safety,
                 status=record.get("status"),
                 clarity=record.get("clarity"),
-                assignee_id=assignee_id,
+                assignee_ids=task.assignee_ids,
+                assignment_reason=task.assignment_reason,
             )
-            if assignee_id is not None:
-                await self._notify_assigned(task, carrier_id, assignee_id)
         return raised
 
     @staticmethod
@@ -1324,29 +1346,6 @@ class ConversationAnalysisService:
             note = record.get("safety_note") or "no detail given"
             lines.append(f"Possible safety concern: {note}")
         return "\n".join(lines)
-
-    async def _notify_assigned(
-        self, task: Task, carrier_id: int, assignee_id: int
-    ) -> None:
-        """Tell the assignee Molly gave them a task — best-effort."""
-        try:
-            await notification_service.notify_task_assigned(
-                client_id=carrier_id,
-                task_id=task.id,
-                # ``entity_name`` is VARCHAR(255); task titles allow 500.
-                task_title=task.title[:255],
-                assignee_id=assignee_id,
-                assigner_name=_AI_ACTOR_NAME,
-                db=self.db,
-            )
-            await self.db.commit()
-        except Exception:
-            logger.warning(
-                "conversation_analysis_task_assigned_notify_failed",
-                task_id=task.id,
-                assignee_id=assignee_id,
-                exc_info=True,
-            )
 
     def _build_transcript(
         self,
@@ -1506,70 +1505,65 @@ class ConversationAnalysisService:
                 proposed_source_message_id=source_message_id,
             )
             source_message_id = None
-        task = Task(
-            client_id=carrier_id,
-            title=proposed.title,
-            description=proposed.description,
-            notes=proposed.notes,
-            priority=proposed.priority,
-            status=TaskStatus.todo,
-            due_date=due_date,
-            module="unifiedchat",
-            linked_entity_type=proposed.linked_entity_type,
-            linked_entity_id=proposed.linked_entity_id,
-            assignee_ids=[assignee_id] if assignee_id is not None else [],
-            created_by=None,
-            created_source=TaskCreatedSource.ai_agent,
-            source_conversation_id=conversation_id,
-            source_message_id=source_message_id,
-            ai_dedup_key=dedup_key or None,
-        )
         # The key is scoped to this conversation, so the only open task that
-        # can already hold it is one a concurrent pass over the same messages
-        # just created: that is this task, and the loser skips it.
-        await self.db.flush()
-        try:
-            async with self.db.begin_nested():
-                self.db.add(task)
-                await self.db.flush()
-        except IntegrityError:
-            holder = await self._open_ai_task_with_key(carrier_id, dedup_key)
-            if holder is None:
-                raise
+        # can already hold it is one an earlier or concurrent pass of the same
+        # messages created: ``create_or_touch`` returns it uncreated and this
+        # pass skips it. A model that gave no slug still gets a stable key, so
+        # a retry of the same proposal is not a second task.
+        key = dedup_key or _fallback_task_key(conversation_id, proposed.title)
+        entity_type = proposed.linked_entity_type
+        entity_id = proposed.linked_entity_id
+        # The member the model proposed (already constrained to the
+        # conversation's members, or its assignee) is the owner, and the only
+        # one: a task with nobody behind it stays unassigned and tells nobody,
+        # as before P4R-11. This is the platform's highest-volume producer (up
+        # to ~400 tasks a carrier a day), so the resolver's fallback (the inbox
+        # admin, the carrier owner) would page one person with all of them.
+        # Giving these an owner is a product decision of its own.
+        assignment = (
+            await resolve_assignee(
+                self.db,
+                carrier_id=carrier_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                capability=Capability.inbox,
+                explicit_owner_ids=[assignee_id],
+            )
+            if assignee_id is not None
+            else None
+        )
+        task, created = await agent_task_service.create_or_touch(
+            self.db,
+            client_id=carrier_id,
+            dedup_key=key,
+            title=proposed.title,
+            description=proposed.description or "",
+            module="unifiedchat",
+            priority=proposed.priority,
+            due_date=due_date,
+            linked_entity_type=entity_type,
+            linked_entity_id=entity_id,
+            assignment=assignment,
+            source_row=f"uc_conversation:{conversation_id}",
+        )
+        if not created:
             logger.info(
                 "conversation_analysis_task_lost_race",
                 conversation_id=conversation_id,
-                dedup_key=dedup_key,
-                task_id=holder,
+                dedup_key=key,
+                task_id=task.id,
             )
             return None
+        # ``create_or_touch`` takes no notes or origin; both are set on the row
+        # it just created and committed with it. It also audited the creation
+        # (``task.auto_created``, with the assignment reason) and told the
+        # assignee once, so neither is repeated here.
+        task.notes = proposed.notes
+        task.source_conversation_id = conversation_id
+        task.source_message_id = source_message_id
+        self.db.add(task)
         await self.db.commit()
         await self.db.refresh(task)
-
-        # Record provenance in the task history so it reads "Molly (AI Assistant)
-        # created this task". Best-effort — a history write must not fail the run.
-        try:
-            await audit_service.record(
-                self.db,
-                actor=None,
-                actor_name=_AI_ACTOR_NAME,
-                action="task.created",
-                target_type="task",
-                target_id=task.id,
-                client_id=carrier_id,
-                metadata={
-                    "source_conversation_id": conversation_id,
-                    "dedup_key": dedup_key or None,
-                    "assignee_id": assignee_id,
-                    "created_source": TaskCreatedSource.ai_agent.value,
-                },
-            )
-        except Exception:
-            logger.warning(
-                "conversation_analysis_task_created_audit_failed",
-                task_id=task.id,
-                exc_info=True,
-            )
 
         for idx, sub in enumerate(proposed.subtasks):
             subtask = Subtask(
@@ -1598,26 +1592,7 @@ class ConversationAnalysisService:
                 attachment_ref=att.attachment_ref,
             )
 
-        # Molly picked the owner — without this the assignee has no way of
-        # learning the task exists short of opening the board.
-        if assignee_id is not None:
-            await self._notify_assigned(task, carrier_id, assignee_id)
-
         return task
-
-    async def _open_ai_task_with_key(
-        self, carrier_id: int, dedup_key: str | None
-    ) -> int | None:
-        """Id of the carrier's open task holding *dedup_key*, if any."""
-        if not dedup_key:
-            return None
-        result = await self.db.exec(
-            select(Task.id)
-            .where(Task.client_id == carrier_id)
-            .where(Task.ai_dedup_key == dedup_key)
-            .where(Task.status.in_(_OPEN_STATUSES))  # type: ignore[attr-defined]
-        )
-        return result.first()
 
     async def _track_usage(
         self,

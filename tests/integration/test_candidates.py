@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import get_password_hash
-from tests.conftest import requires_eng907_core
+from tests.conftest import requires_eng907_core, requires_p4r13_core
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -3354,3 +3354,42 @@ class TestCandidateReadsNeedHiringView:
         assert r.status_code == 200
         r = await client.get(f"{base}/{cand.id}", headers=_bearer_for(rec))
         assert r.status_code == 200
+
+
+class TestStageChangedEventPayload:
+    """P4R-13: a manual stage change records the status codes on its event."""
+
+    @requires_p4r13_core
+    @pytest.mark.asyncio
+    async def test_advance_event_carries_old_and_new_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from fleetmule_core.models.domain_event import DomainEvent
+
+        c = await _make_client_with_membership(db, admin_user, usdot="CA100913")
+        candidate = await _make_candidate(
+            db, c.id, first_name="Stage", last_name="Event"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"stage": "background_check"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        events = (
+            await db.exec(
+                select(DomainEvent).where(
+                    DomainEvent.event_type == "candidate_stage_changed",
+                    DomainEvent.client_id == c.id,
+                )
+            )
+        ).all()
+        assert len(events) == 1
+        assert events[0].payload["new_status"] == "background_check"
+        assert events[0].payload["old_status"] == "lead"

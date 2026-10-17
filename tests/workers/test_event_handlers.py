@@ -413,11 +413,11 @@ class TestOrderFailedTask:
         event = await _event(
             db,
             carrier,
-            event_type="mvr_completed",
+            event_type="screening_order_failed",
             entity_type="driver",
             entity_id=driver.id,
             source="notify",
-            payload={"passed": False, "screening_type": "mvr", **payload},
+            payload={"screening_type": "mvr", **payload},
         )
         return await event_handlers.order_failed_task(
             db, await _ctx(db, carrier, event)

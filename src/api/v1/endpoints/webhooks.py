@@ -402,6 +402,23 @@ async def _process_tazworks_order_completed(
                 passed=False,
                 db=db,
             )
+            # The honest event, alongside the notification (which keeps its
+            # wording for now): the order failed, no result is coming. Keyed on
+            # the provider's order id so a redelivered webhook is one event.
+            from src.services.order_failure_events import record_order_failed
+
+            await record_order_failed(
+                db,
+                driver,
+                screening_type="mvr",
+                reason_code=(
+                    "cancelled"
+                    if normalized_status == "cancelled"
+                    else "provider_error"
+                ),
+                provider=driver.mvr_provider or "tazworks",
+                order_ref=order_guid,
+            )
 
         # Insurance auto-send + stage auto-advance are pipeline decisions, so
         # they only fire while this result is still the live hiring signal. A

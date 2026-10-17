@@ -353,6 +353,60 @@ class TestMemberManagement:
         assert "recruiter" in data["roles"]
 
     @pytest.mark.asyncio
+    async def test_invite_new_member_never_logs_temporary_password(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """SEC-02: the temporary password goes to the email only, never a log."""
+        from unittest.mock import MagicMock
+
+        sentinel = "Sentinel-Temp-Pw-9f3a!"
+        owner = await _make_user(
+            db, email="owner-log@example.com", role=SystemRoleEnum.user
+        )
+        carrier = await _make_carrier(db, name="Invite Log Carrier")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await db.commit()
+        token = _token_for(owner)
+
+        fake_log = MagicMock()
+        fake_email = MagicMock()
+        with (
+            patch("src.api.v1.endpoints.carriers.log", fake_log),
+            patch(
+                "src.api.v1.endpoints.carriers.generate_password",
+                return_value=sentinel,
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=fake_email,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/members/invite",
+                json={
+                    "email": "invited-log@example.com",
+                    "carrier_role_name": "recruiter",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 201
+        # The password still reaches the invitee by email...
+        fake_email.send_user_invite.assert_called_once()
+        assert (
+            fake_email.send_user_invite.call_args.kwargs["temporary_password"]
+            == sentinel
+        )
+        # ...but is in no log call, under any key, and is not in the response.
+        assert fake_log.info.called
+        logged = repr(fake_log.mock_calls)
+        assert sentinel not in logged
+        assert "temporary_password" not in logged
+        assert sentinel not in response.text
+
+    @pytest.mark.asyncio
     async def test_assign_role_to_existing_member(
         self,
         client: AsyncClient,

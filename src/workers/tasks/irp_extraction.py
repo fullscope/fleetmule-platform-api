@@ -263,13 +263,30 @@ async def _fetch_document_bytes(document) -> tuple[bytes, str]:
 
 async def _create_review_task(db, irp_data, extraction_error: str | None) -> None:
     """Create an ops task so a human reviews the low-confidence extraction."""
-    from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
+    from fleetmule_core.models.task import TaskPriority
 
     error_note = f"\nExtraction error: {extraction_error}" if extraction_error else ""
     confidence_pct = int((irp_data.extraction_confidence or 0.0) * 100)
 
-    task = Task(
+    from fleetmule_core.services import agent_task_service
+    from fleetmule_core.services.assignee_resolver import (
+        Capability,
+        resolve_assignee,
+    )
+
+    assignment = await resolve_assignee(
+        db,
+        carrier_id=irp_data.client_id,
+        entity_type="vehicle",
+        entity_id=irp_data.vehicle_id,
+        capability=Capability.permits,
+    )
+    # One review task per IRP record: a retried extraction that is again low
+    # confidence is the same fact.
+    task, _ = await agent_task_service.create_or_touch(
+        db,
         client_id=irp_data.client_id,
+        dedup_key=f"irp_review:{irp_data.id}",
         title=f"IRP extraction review required — vehicle #{irp_data.vehicle_id}",
         description=(
             f"AI extraction returned low confidence ({confidence_pct}%) "
@@ -277,13 +294,14 @@ async def _create_review_task(db, irp_data, extraction_error: str | None) -> Non
             f"IRP data record id: {irp_data.id}{error_note}\n"
             "Please review and correct the extracted fields manually."
         ),
-        priority=TaskPriority.medium,
-        status=TaskStatus.todo,
         module="permits",
         linked_entity_type="vehicle",
         linked_entity_id=irp_data.vehicle_id,
+        assignment=assignment,
+        priority=TaskPriority.normal,
+        source_row=f"vehicle_irp_data:{irp_data.id}",
     )
-    await task.save(db)
+    await db.commit()
 
     logger.info(
         "irp_extraction_review_task_created",

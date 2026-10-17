@@ -30,13 +30,16 @@ import structlog
 from fleetmule_core.models.candidate_step_state import CandidateStepState
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.domain_event import DomainEvent
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, DriverStatus
 from fleetmule_core.models.scheduled_task import ScheduledTask
 from fleetmule_core.schemas.candidate_readiness import next_action_for
 from fleetmule_core.schemas.pipeline import STEP_LABELS
 from fleetmule_core.services import agent_task_service, notification_service
+from fleetmule_core.services.assignee_resolver import Capability, resolve_assignee
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
+
+from src.services import agent_work
 
 logger = structlog.get_logger()
 
@@ -61,6 +64,10 @@ class HandlerContext:
         self.event = event
         self.task = task
         self.carrier = carrier
+
+
+#: The only event that means "the order itself did not go through" (P4R-12 emits it).
+ORDER_FAILED_EVENT_TYPE = "screening_order_failed"
 
 
 async def _candidate(db: AsyncSession, event: DomainEvent) -> Driver | None:
@@ -94,6 +101,10 @@ async def readiness_recompute(db: AsyncSession, ctx: HandlerContext) -> HandlerR
     driver = await _candidate(db, ctx.event)
     if driver is None:
         return HandlerResult(transitions=0, skipped="no candidate")
+    if driver.status == DriverStatus.archived:
+        # An archived row is out of the pipeline: recomputing would write
+        # readiness for someone nobody is working on (P4R-09).
+        return HandlerResult(transitions=0, skipped="archived")
 
     transitions = await sync_readiness(db, candidate=driver, carrier=ctx.carrier)
     return HandlerResult(
@@ -151,6 +162,7 @@ async def hiring_step_blocked_post(
         db=db,
     )
 
+    assignment = await agent_work.candidate_assignment(db, driver=driver)
     _task, created = await agent_task_service.create_or_touch(
         db,
         client_id=ctx.event.client_id,
@@ -160,6 +172,7 @@ async def hiring_step_blocked_post(
         module="hiring",
         linked_entity_type="driver",
         linked_entity_id=driver.id,
+        assignment=assignment,
         source_row=f"domain_event:{ctx.event.id}",
     )
 
@@ -187,6 +200,13 @@ async def document_renewal_task(db: AsyncSession, ctx: HandlerContext) -> Handle
         return HandlerResult(created=0, skipped="not a document event")
 
     label = ctx.event.entity_name or f"Document #{document_id}"
+    assignment = await resolve_assignee(
+        db,
+        carrier_id=ctx.event.client_id,
+        entity_type="document",
+        entity_id=document_id,
+        capability=Capability.documents,
+    )
     _task, created = await agent_task_service.create_or_touch(
         db,
         client_id=ctx.event.client_id,
@@ -199,6 +219,7 @@ async def document_renewal_task(db: AsyncSession, ctx: HandlerContext) -> Handle
         module="documents",
         linked_entity_type="document",
         linked_entity_id=document_id,
+        assignment=assignment,
         source_row=f"domain_event:{ctx.event.id}",
     )
     return HandlerResult(created=int(created))
@@ -223,6 +244,7 @@ async def candidate_stall_task(db: AsyncSession, ctx: HandlerContext) -> Handler
     step_label = STEP_LABELS.get(step_id, step_id.replace("_", " ").title())
 
     year, week, _ = _occurred(ctx.event).isocalendar()
+    assignment = await agent_work.candidate_assignment(db, driver=driver)
     _task, created = await agent_task_service.create_or_touch(
         db,
         client_id=ctx.event.client_id,
@@ -236,6 +258,7 @@ async def candidate_stall_task(db: AsyncSession, ctx: HandlerContext) -> Handler
         module="hiring",
         linked_entity_type="driver",
         linked_entity_id=driver.id,
+        assignment=assignment,
         source_row=f"domain_event:{ctx.event.id}",
     )
     return HandlerResult(created=int(created))
@@ -247,7 +270,24 @@ async def order_failed_task(db: AsyncSession, ctx: HandlerContext) -> HandlerRes
     Carries the provider's own reason where the event has one: "the MVR order
     failed" sends somebody looking, and "the MVR order failed: invalid license
     number" tells them what to fix.
+
+    Acts **only** on ``screening_order_failed``. The ``*_completed`` events this
+    trigger was first subscribed to carry ``passed=False`` for a *flagged*
+    result (MVR "consider", Clearinghouse "prohibited") — the order succeeded
+    and ``screening_ai_review`` owns the review task — so treating them as a
+    failed order told recruiters to re-run an order that had worked (P4R-02).
+    P4R-12 emits that event for the real failures (MVR webhook cancelled/error
+    and poll error, Starpoint TTL expiry, a PSP error, a Clearinghouse check
+    that errored out, a provider-stage failure on the order routes), and those
+    open the task. The cancelled/expired ones still also send the old "flagged"
+    bell for now. The ENG-952 licence-mismatch refusal is a separate case
+    (``screening_order_refused``, H-062) and is not handled here.
     """
+    if ctx.event.event_type != ORDER_FAILED_EVENT_TYPE:
+        return HandlerResult(
+            created=0, skipped="screening result event, not an order failure"
+        )
+
     driver = await _candidate(db, ctx.event)
     if driver is None:
         return HandlerResult(created=0, skipped="no candidate")
@@ -263,6 +303,7 @@ async def order_failed_task(db: AsyncSession, ctx: HandlerContext) -> HandlerRes
     # is how the screen and the task start disagreeing.
     detail = next_action_for(reason) if reason else ""
 
+    assignment = await agent_work.candidate_assignment(db, driver=driver)
     _task, created = await agent_task_service.create_or_touch(
         db,
         client_id=ctx.event.client_id,
@@ -281,6 +322,7 @@ async def order_failed_task(db: AsyncSession, ctx: HandlerContext) -> HandlerRes
         module="hiring",
         linked_entity_type="driver",
         linked_entity_id=driver.id,
+        assignment=assignment,
         source_row=f"domain_event:{ctx.event.id}",
     )
     return HandlerResult(created=int(created))
