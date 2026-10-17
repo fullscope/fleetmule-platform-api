@@ -8,7 +8,7 @@ from typing import Any
 
 import sqlalchemy as sa
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.fmcsa import (
@@ -95,6 +95,7 @@ from src.schemas.compliance import (
     InspectionLinkAcknowledgement,
     InspectionLinkAcknowledgementResult,
     InspectionRead,
+    InspectionScanResult,
     InspectionUpdate,
     InspectionVehicleAssign,
     InsuranceRecordRead,
@@ -107,6 +108,7 @@ from src.schemas.compliance import (
     ViolationRead,
     ViolationWithBasic,
 )
+from src.utils.uploads import read_upload, require_scannable
 
 logger = structlog.get_logger(__name__)
 
@@ -1984,6 +1986,86 @@ async def get_inspections(
         enriched.append(read)
 
     return enriched
+
+
+@router.post(
+    "/inspections/scan",
+    response_model=InspectionScanResult,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="scan_inspection_documents",
+    openapi_extra=agent_action(
+        NO_SIDE_EFFECT,
+        brief="Reads an inspection report and/or traffic tickets (images/PDFs, up to 5) with AI and suggests the fields. Saves nothing; confirm, then create_manual_inspection.",
+    ),
+)
+async def scan_inspection_documents(
+    client: ClientDep,
+    current_user: CurrentUser,
+    files: list[UploadFile] = File(
+        ...,
+        description="Pages of one inspection report and/or its tickets (image or PDF)",
+    ),
+) -> Any:
+    """Read an inspection report and its tickets for the manual-entry form.
+
+    No DB writes. Violation codes are the report's own, BASIC and severity come
+    from SMS Appendix A, and ``usdot_mismatch`` flags documents naming another
+    carrier's USDOT number.
+    """
+    from src.services.inspection_scan import (
+        MAX_SCAN_FILE_BYTES,
+        MAX_SCAN_FILES,
+        SCAN_TIMEOUT_SECONDS,
+        build_scan_result,
+        extract_inspection_documents,
+        prepare_for_reading,
+    )
+
+    if len(files) > MAX_SCAN_FILES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Scan up to {MAX_SCAN_FILES} files at a time",
+        )
+    contents: list[bytes] = []
+    for upload in files:
+        content = await read_upload(
+            upload,
+            max_bytes=MAX_SCAN_FILE_BYTES,
+            too_large_detail="File too large (max 10 MB)",
+        )
+        require_scannable(
+            content,
+            upload.content_type,
+            detail="Upload a photo, scan or PDF of the inspection report or ticket",
+        )
+        contents.append(content)
+
+    # Read before the call: nothing below touches the session, but a logged
+    # attribute must never be a reload.
+    client_id, carrier_usdot = client.id, client.usdot_number
+    try:
+        async with asyncio.timeout(SCAN_TIMEOUT_SECONDS):
+            # A 10 MB resize on the event loop stalls every other request here.
+            pages = [
+                await asyncio.to_thread(prepare_for_reading, content)
+                for content in contents
+            ]
+            extracted = await extract_inspection_documents(pages)
+    except Exception as exc:
+        # A cancelled call's str() is empty, so the type has to carry it.
+        logger.warning(
+            "inspection_scan_failed",
+            client_id=client_id,
+            files=len(contents),
+            error_type=type(exc).__name__,
+            error=str(exc) or None,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not read those documents — enter the details by hand",
+        ) from None
+
+    return build_scan_result(extracted, carrier_usdot=carrier_usdot)
 
 
 @router.post(
