@@ -354,3 +354,62 @@ class TestRequestDocumentsEndpoint:
             "updated_at",
         }
         assert required_fields.issubset(set(data.keys()))
+
+    # ------------------------------------------------------------------
+    # 400 — a closed record is not sent a link (ENG-1106)
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "merged", "message"),
+        [
+            (DriverStatus.archived, False, "archived"),
+            (DriverStatus.terminated, False, "terminated"),
+            (DriverStatus.inactive, False, "inactive"),
+            (DriverStatus.archived, True, "merged into record"),
+        ],
+    )
+    async def test_request_documents_from_a_closed_record_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        status: DriverStatus,
+        merged: bool,
+        message: str,
+    ):
+        """No request row, no send, and the record's dead link stays dead."""
+        from datetime import UTC, datetime, timedelta
+
+        carrier = await _make_carrier(db, usdot="9900900")
+        survivor = await _make_driver(db, carrier.id, email="kept@example.com")
+        expired = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=1)
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Closed",
+            last_name="Record",
+            email="closed@example.com",
+            status=status,
+            merged_into_driver_id=survivor.id if merged else None,
+            application_token_expires_at=expired,
+        )
+        await driver.save(db)
+        _, token = await _make_user_with_carrier_owner(
+            db, carrier, email="staff900@example.com"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/documents/request",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"driver_id": driver.id, "document_types": ["CDL"]},
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert message in resp.json()["detail"]
+        await db.refresh(driver)
+        assert driver.application_token_expires_at == expired
+        requests = (
+            await db.exec(
+                select(DocumentRequest).where(DocumentRequest.driver_id == driver.id)
+            )
+        ).all()
+        assert requests == []

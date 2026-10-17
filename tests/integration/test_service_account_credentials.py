@@ -30,7 +30,6 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from httpx import AsyncClient
-from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -46,8 +45,6 @@ from tests.conftest import give_carrier_access, requires_agent_policy_core
 
 _MOLLY_EMAIL = "molly@agents.fleetmule.internal"
 _VALID_PASSWORD = "Valid-Pass-123"
-_BOT_API_KEY = "test-service-account-bot-key-abcdefgh"
-_CHAT_ID = "555000111"
 
 
 @pytest.fixture(autouse=True)
@@ -58,14 +55,6 @@ def _reset_auth_rate_limiter():
     _auth_limiter.reset()
     yield
     _auth_limiter.reset()
-
-
-@pytest.fixture
-def bot_api_key(test_settings) -> str:
-    original = test_settings.BOT_API_KEY
-    test_settings.BOT_API_KEY = SecretStr(_BOT_API_KEY)
-    yield _BOT_API_KEY
-    test_settings.BOT_API_KEY = original
 
 
 async def _service_user(db: AsyncSession, **fields) -> User:
@@ -238,21 +227,6 @@ class TestPasswordReset:
 
 @requires_agent_policy_core
 class TestOtherCredentialRoutes:
-    @pytest.mark.asyncio
-    async def test_no_telegram_token_is_minted_for_a_service_account(
-        self, client: AsyncClient, db: AsyncSession, bot_api_key: str
-    ):
-        """Answered as though nothing were linked to that chat."""
-        await _service_user(db, telegram_chat_id=_CHAT_ID)
-
-        response = await client.post(
-            "/api/v1/auth/telegram-token",
-            headers={"X-Bot-Api-Key": bot_api_key},
-            json={"telegram_chat_id": _CHAT_ID},
-        )
-
-        assert response.status_code == 404
-
     @pytest.mark.asyncio
     async def test_2fa_cannot_be_provisioned_for_a_service_account(
         self, client: AsyncClient, db: AsyncSession

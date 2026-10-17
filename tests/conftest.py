@@ -268,6 +268,21 @@ requires_screening_accounts_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the screening-account vault",
 )
 
+#: Whether the installed ``fleetmule-core`` carries ENG-776's acknowledgment
+#: rules (dispatch-blocking alerts, the 7-day hide window, re-acknowledging with
+#: the last note). Derived here rather than imported from
+#: ``src.schemas.compliance`` (``ACK_RULES_IN_CORE``, the identical check) for
+#: the same import-order reason as ``ENG809_IN_CORE`` above. Delete both with
+#: the pin bump past that release.
+ENG776_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.compliance_service"),
+    "reacknowledge_alert",
+)
+requires_eng776_core = pytest.mark.skipif(
+    not ENG776_IN_CORE,
+    reason="fleetmule-core pin predates ENG-776's acknowledgment rules",
+)
+
 #: Whether the installed ``fleetmule-core`` carries the driver record merge
 #: (``driver_merge_service`` — the duplicate banner's merge button).
 #: ``src/api/v1/api.py`` mounts the merge routes on the identical check.
@@ -278,6 +293,20 @@ DRIVER_MERGE_IN_CORE = (
 requires_driver_merge_core = pytest.mark.skipif(
     not DRIVER_MERGE_IN_CORE,
     reason="fleetmule-core pin predates the driver record merge",
+)
+
+#: Whether the installed ``fleetmule-core`` carries inspection link
+#: acknowledgement. It adds no module, so this is keyed on the function, as
+#: ``INSPECTION_LINK_ACK_IN_CORE`` in ``endpoints/compliance.py`` is (derived
+#: here rather than imported, for the import-order reason above). Delete both
+#: with the pin bump past that release.
+INSPECTION_LINK_ACK_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.fleet_service"),
+    "set_inspection_link_acknowledgement",
+)
+requires_inspection_link_ack_core = pytest.mark.skipif(
+    not INSPECTION_LINK_ACK_IN_CORE,
+    reason="fleetmule-core pin predates inspection link acknowledgement",
 )
 
 
@@ -534,6 +563,72 @@ async def db(engine: AsyncEngine):
 
         await async_session.close()
         await transaction.rollback()
+
+
+class _InMemoryLoginThrottleRedis:
+    """Just enough Redis for ``src.services.login_throttle``.
+
+    Time does not pass: a TTL stays what it was set to. ``eval`` runs the one
+    script that module sends — INCR, EXPIRE on the first count or on a key
+    without an expiry, return ``[count, ttl]`` — rather than interpreting Lua.
+    """
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self.ttls: dict[str, int] = {}
+
+    async def eval(self, script, numkeys, key, window):
+        self.counts[key] = self.counts.get(key, 0) + 1
+        if self.counts[key] == 1 or key not in self.ttls:
+            self.ttls[key] = int(window)
+        return [self.counts[key], self.ttls[key]]
+
+    async def delete(self, key):
+        self.counts.pop(key, None)
+        self.ttls.pop(key, None)
+
+
+@pytest.fixture(autouse=True)
+def login_throttle_store():
+    """Keep the sign-in attempt counter off any Redis the developer has running.
+
+    Same reason as ``_no_real_portal_claims`` below: real keys outlive the
+    test, and a run that failed ten logins for ``test@example.com`` would lock
+    that address for the next quarter hour of runs. Yields the store so a test
+    can read or seed the counts.
+    """
+    store = _InMemoryLoginThrottleRedis()
+    with patch("src.services.login_throttle._redis", return_value=store):
+        yield store
+
+
+class _InMemoryReplayRedis:
+    """Just enough Redis for ``src.utils.webhook_replay``: SET NX and DELETE."""
+
+    def __init__(self) -> None:
+        self.keys: set[str] = set()
+
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.keys:
+            return None
+        self.keys.add(key)
+        return True
+
+    async def delete(self, key):
+        self.keys.discard(key)
+
+
+@pytest.fixture(autouse=True)
+def webhook_replay_store():
+    """Keep webhook delivery claims off any Redis the developer has running.
+
+    A claim lives a week, so a real key would make the next run's identical
+    test delivery a "repeat" and process nothing. Yields the store so a test
+    can read the claims.
+    """
+    store = _InMemoryReplayRedis()
+    with patch("src.utils.webhook_replay._redis", return_value=store):
+        yield store
 
 
 @pytest.fixture(autouse=True)

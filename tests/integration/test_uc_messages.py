@@ -579,7 +579,8 @@ class TestSendFlattensComposerMarkup:
                     "content": _COMPOSER_MARKUP,
                     "channel_type": "sms",
                     "include_sender_name": True,
-                    "sender_name": "Jireh",
+                    # The signature names the caller; any other name is refused.
+                    "sender_name": "Admin User",
                     "sender_role": "Recruiter",
                 },
                 headers={"Authorization": f"Bearer {token}"},
@@ -587,7 +588,7 @@ class TestSendFlattensComposerMarkup:
 
         assert response.status_code == 201, response.text
         assert twilio.send_sms.await_args.kwargs["body"] == (
-            f"{_COMPOSER_TEXT}\n\nJireh\nRecruiter"
+            f"{_COMPOSER_TEXT}\n\nAdmin User\nRecruiter"
         )
         (stored,) = await self._stored(db, conversation)
         assert stored.content == _COMPOSER_TEXT

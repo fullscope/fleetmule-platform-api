@@ -352,8 +352,11 @@ async def run_query(
 
 
 def _export_out(request: QueryRequest) -> ExportOut:
-    """The spreadsheet the caller builds from ``rows``: ``<entity>-<date>.xlsx``."""
-    stamp = datetime.now(UTC).date().isoformat()
+    """The spreadsheet the caller builds from ``rows``:
+    ``<entity>-<date>-<HHMM>.xlsx`` (UTC). The caller adds the scope (which
+    company, or all of them) when it knows it. The time is in the name so two
+    exports on one day do not collide."""
+    stamp = datetime.now(UTC).strftime("%Y-%m-%d-%H%M")
     return ExportOut(status="ready", file_name=f"{request.entity}-{stamp}.xlsx")
 
 

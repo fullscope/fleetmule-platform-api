@@ -45,6 +45,21 @@ try:
 except ModuleNotFoundError:
     DEFAULT_READ_ALL_MESSAGES = True
 
+# The engagement scale (ENG-1160) arrives in a core release later still, into a
+# module the pin already has — so ``ImportError``, the name is what is missing.
+# Same literals as core; ``_resolve_telegram_bot_settings`` in
+# ``api/v1/endpoints/carriers.py`` is the other half of this shim.
+try:
+    from fleetmule_core.services.telegram_bot_settings import (
+        DEFAULT_ENGAGEMENT_LEVEL,
+        MAX_ENGAGEMENT_LEVEL,
+        MIN_ENGAGEMENT_LEVEL,
+    )
+except ImportError:
+    MIN_ENGAGEMENT_LEVEL = 0
+    MAX_ENGAGEMENT_LEVEL = 5
+    DEFAULT_ENGAGEMENT_LEVEL = MAX_ENGAGEMENT_LEVEL
+
 
 class ClientCreate(SQLModel):
     name: str
@@ -156,6 +171,15 @@ class TelegramBotSettings(SQLModel):
     # ``{"telegram_bot": {}}`` stores an empty block — which resolves back to
     # this value anyway.
     read_all_messages: bool = DEFAULT_READ_ALL_MESSAGES
+    # How readily Molly answers group messages that do not address her, 0-5
+    # (ENG-1160). It replaced ``read_all_messages`` as the setting; the switch
+    # stays in the contract as ``engagement_level > 0`` for the callers that
+    # still read or send it, and the settings PATCH keeps the two in step.
+    engagement_level: int = Field(
+        default=DEFAULT_ENGAGEMENT_LEVEL,
+        ge=MIN_ENGAGEMENT_LEVEL,
+        le=MAX_ENGAGEMENT_LEVEL,
+    )
 
 
 class AssistantSettings(SQLModel):

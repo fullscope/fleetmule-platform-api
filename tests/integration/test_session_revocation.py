@@ -325,9 +325,10 @@ class TestWhatEndsASession:
         assert response.json()["access_token"] is None
         assert await _signed_in(client, headers)
 
-    async def test_changing_the_email_ends_every_session(
+    async def test_a_refused_email_change_ends_nothing(
         self, client: AsyncClient, db: AsyncSession
     ):
+        """Support changes the address; this route refuses a new one."""
         user = await _user(db, "change-email@example.com")
         this_tab, other_device = _bearer(user), _bearer(user)
 
@@ -337,11 +338,9 @@ class TestWhatEndsASession:
             headers=this_tab,
         )
 
-        assert response.status_code == 200, response.text
-        assert not await _signed_in(client, other_device)
-        assert not await _signed_in(client, this_tab)
-        fresh = {"Authorization": f"Bearer {response.json()['access_token']}"}
-        assert await _signed_in(client, fresh)
+        assert response.status_code == 400, response.text
+        assert await _signed_in(client, other_device)
+        assert await _signed_in(client, this_tab)
 
     async def test_the_form_resending_the_same_email_ends_nothing(
         self, client: AsyncClient, db: AsyncSession

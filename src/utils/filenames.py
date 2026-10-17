@@ -15,6 +15,7 @@ from fleetmule_core.utils.html_documents import (
 
 __all__ = [
     "HTML_CONTENT_TYPE",
+    "content_disposition_filename",
     "detect_content_type",
     "is_inline_unsafe",
     "is_markup_content_type",
@@ -142,4 +143,86 @@ def sanitize_filename(filename: str, *, fallback: str = "untitled") -> str:
     # Strip leading/trailing dots and whitespace (prevent hidden files)
     filename = filename.strip(". _")
 
+    filename = _truncate_keeping_extension(filename, MAX_FILENAME_BYTES)
     return filename if filename else fallback
+
+
+# What a stored name has to fit: every attachment table's ``filename`` column is
+# VARCHAR(255) and ``mime_type`` VARCHAR(100) (fleetmule-core models), and the
+# whole S3 key is at most 1024 bytes, prefix included. A longer value used to
+# fail the INSERT after the object was already written: an unhandled 500 and an
+# orphaned object (ENG-1041). Bytes rather than characters, because one emoji is
+# four of them in a key.
+MAX_FILENAME_BYTES = 200
+MAX_MIME_TYPE_LENGTH = 100
+
+# An extension longer than this is treated as part of the name when truncating.
+_MAX_EXTENSION_BYTES = 16
+
+
+def _truncate_keeping_extension(name: str, max_bytes: int) -> str:
+    """*name* cut to *max_bytes* of UTF-8, keeping a short extension whole."""
+    if len(name.encode()) <= max_bytes:
+        return name
+    stem, ext = os.path.splitext(name)
+    if len(ext.encode()) > _MAX_EXTENSION_BYTES:
+        stem, ext = name, ""
+    budget = max_bytes - len(ext.encode())
+    # ``ignore`` drops a multi-byte character the cut landed inside.
+    stem = stem.encode()[:budget].decode(errors="ignore").rstrip(". _")
+    return f"{stem}{ext}"
+
+
+def storable_mime_type(content_type: str | None) -> str:
+    """*content_type* if it fits the ``mime_type`` column, else a generic type.
+
+    Only a client's header can be this long; every type detected from bytes is
+    short. The generic type is never served inline, so nothing that relied on
+    the header is lost.
+    """
+    if content_type and len(content_type) <= MAX_MIME_TYPE_LENGTH:
+        return content_type
+    return "application/octet-stream"
+
+
+# Typographic punctuation NFKD leaves alone, mapped to its ASCII look-alike so
+# "Contract — Solo" downloads as "Contract - Solo" rather than "Contract  Solo".
+_ASCII_PUNCTUATION = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201a": "'",
+        "\u201b": "'",
+        "\u201c": "'",
+        "\u201d": "'",
+        "\u201e": "'",
+        "\u2026": "...",
+    }
+)
+
+
+def content_disposition_filename(filename: str, *, fallback: str) -> str:
+    """An ASCII-only filename safe for a presigned URL's Content-Disposition.
+
+    The filename becomes S3's ``response-content-disposition`` parameter, and S3
+    rejects the GET with a 400 ("Header value cannot be represented using
+    ISO-8859-1") when it holds a character outside Latin-1, such as the em dash
+    in a template named "FM Contract — Owner-Operator [Solo]". The browser then
+    shows "Unable to display PDF" / "Download failed" although the object is
+    there. Quotes and backslashes are dropped too: they would end the quoted
+    ``filename="..."`` value early.
+    """
+    value = unicodedata.normalize("NFKD", filename.translate(_ASCII_PUNCTUATION))
+    value = value.encode("ascii", "ignore").decode()
+    value = re.sub(r'["\\\x00-\x1f\x7f]', "", value)
+    value = re.sub(r"\s+", " ", value).strip().rstrip(".")
+    # A name made only of dropped characters leaves just ".pdf" behind.
+    stem = value.rsplit(".", 1)[0]
+    return value if stem.strip(". _-") else fallback

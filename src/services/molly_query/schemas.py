@@ -6,7 +6,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-INLINE_ROW_CAP = 50
+INLINE_ROW_CAP = 50  # the default page
+INLINE_MAX_LIMIT = 200  # most rows one inline page may ask for
 EXPORT_ROW_CAP = 10_000
 CROSS_COMPANY_CAP = 50
 
@@ -93,7 +94,7 @@ class QueryRequest(_Strict):
     group_by: list[str | TimeBucket] = Field(default_factory=list)
     aggregates: list[Aggregate] = Field(default_factory=list)
     order_by: list[OrderBy] = Field(default_factory=list)
-    limit: int = Field(default=INLINE_ROW_CAP, ge=1, le=INLINE_ROW_CAP)
+    limit: int = Field(default=INLINE_ROW_CAP, ge=1, le=INLINE_MAX_LIMIT)
     offset: int = Field(default=0, ge=0)
     export: bool = (
         False  # up to EXPORT_ROW_CAP rows for a spreadsheet; limit/offset ignored

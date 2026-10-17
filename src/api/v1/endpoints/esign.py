@@ -43,6 +43,8 @@ from fleetmule_core.models.esign import (
     EsignTemplatePackageItem,
     RendererType,
 )
+from fleetmule_core.models.user import User
+from fleetmule_core.services import audit_service
 from fleetmule_core.services.docs.esign import (
     build_sample_values,
     compile_esign_html,
@@ -55,6 +57,7 @@ from fleetmule_core.services.docs.pdf.utils import format_field_label
 from PIL import Image
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
 from starlette.responses import StreamingResponse
@@ -64,6 +67,7 @@ from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
+    get_admin_user,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission, require_system_permission
@@ -113,8 +117,10 @@ from src.services.esign_package_turns import (
     waiting_recipients,
 )
 from src.services.esign_storage_keys import (
+    GLOBAL_TEMPLATE_PREFIX,
     TemplateFileCopyError,
     copy_template_file_for_carrier,
+    is_readable_key,
     require_own_key,
     require_own_template_keys,
     safe_attachments,
@@ -122,11 +128,13 @@ from src.services.esign_storage_keys import (
 )
 from src.settings import settings
 from src.utils.filenames import (
+    content_disposition_filename,
     detect_content_type,
     sanitize_filename,
     sanitize_s3_segment,
 )
 from src.utils.search_terms import match_all_terms
+from src.utils.uploads import read_upload
 
 # Content types an e-sign attachment may actually be, checked against the
 # bytes rather than the client-supplied header.
@@ -145,8 +153,9 @@ logger = structlog.get_logger()
 global_router = APIRouter()
 # Routes kept off the agent:* surface. Designer page insert/delete: overlay
 # page remapping lives in the browser, and a model that called this then saved
-# the new s3_key would silently shift every later placement. Package download:
-# it returns a zip, which the agent REST transport would read as text.
+# the new s3_key would silently shift every later placement. Package download
+# and template preview: they return a zip and a PDF, which the agent REST
+# transport would read as text.
 pages_router = APIRouter()
 
 # "Notify Again" reminder emails are rate-limited to once per this window,
@@ -434,7 +443,9 @@ def _mutate_template_pdf_sync(
         url = s3_service.get_presigned_download_url(
             object_name=new_s3_key,
             expiration=3600,
-            filename=original_name,
+            filename=content_disposition_filename(
+                original_name, fallback="template.pdf"
+            ),
             disposition="inline",
             content_type="application/pdf",
         )
@@ -473,10 +484,40 @@ class EsignTemplatePreviewResponse(SQLModel):
 router = APIRouter()
 
 
+# Global templates are the platform's library carriers import from. Their
+# reads stay on ``system.audit.view``; every write is ``admin``/``super_admin``
+# only, as the admin pages are. ``system.audit.view`` is also held by
+# ``manager``, so as a write gate it let a retired staff role rewrite the
+# library.
+#
+# /esign is outside /api/v1/carriers, so AuditMiddleware never sees these
+# writes: each records its own entry, which commits the change with it.
+
+
+async def _audit_global_template(
+    db: AsyncSession,
+    actor: User,
+    template: EsignTemplate,
+    action: str,
+    metadata: dict | None = None,
+) -> None:
+    db.add(template)
+    await db.flush()
+    await audit_service.record(
+        db,
+        actor=actor,
+        action=f"esign_global_template.{action}",
+        target_type="esign_template",
+        target_id=template.id,
+        metadata={"name": template.name, **(metadata or {})},
+    )
+    await db.refresh(template)
+
+
 @global_router.post(
     "/global-templates/upload",
     operation_id="upload_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def upload_global_template_pdf(
     current_user: CurrentUser,
@@ -494,14 +535,7 @@ async def upload_global_template_pdf(
         )
 
     s3_service = get_s3_service()
-    file_bytes = await file.read()
-
-    MAX_TEMPLATE_FILE_SIZE = 50 * 1024 * 1024  # 50MB
-    if len(file_bytes) > MAX_TEMPLATE_FILE_SIZE:
-        raise HTTPException(
-            status_code=413,
-            detail=f"File size exceeds maximum allowed size of {MAX_TEMPLATE_FILE_SIZE // (1024 * 1024)}MB",
-        )
+    file_bytes = await read_upload(file, max_bytes=50 * 1024 * 1024)
 
     safe_name = sanitize_filename(file.filename or "template.pdf")
     s3_key = f"esign/templates/global/{uuid4()}/{safe_name}"
@@ -545,7 +579,7 @@ async def get_global_template(
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="create_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def create_global_template(
     db: AsyncSessionDep,
@@ -567,7 +601,7 @@ async def create_global_template(
         is_global=True,
         **template_in.model_dump(exclude={"is_global"}),
     )
-    await template.save(db)
+    await _audit_global_template(db, current_user, template, "created")
     return template
 
 
@@ -575,7 +609,7 @@ async def create_global_template(
     "/global-templates/{template_id}",
     response_model=EsignTemplateRead,
     operation_id="update_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def update_global_template(
     db: AsyncSessionDep,
@@ -594,9 +628,17 @@ async def update_global_template(
             status_code=status.HTTP_409_CONFLICT,
             detail="Template is locked and cannot be modified. Copy it first to make changes.",
         )
+    changed = []
     for key, value in template_in.model_dump(exclude_unset=True).items():
+        if getattr(template, key) != value:
+            changed.append(key)
         setattr(template, key, value)
-    await template.save(db)
+    if changed:
+        await _audit_global_template(
+            db, current_user, template, "updated", {"fields": sorted(changed)}
+        )
+    else:
+        await template.save(db)
     return template
 
 
@@ -604,7 +646,7 @@ async def update_global_template(
     "/global-templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     operation_id="delete_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def delete_global_template(
     db: AsyncSessionDep,
@@ -617,8 +659,9 @@ async def delete_global_template(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Global template not found"
         )
-    template.status = EsignStatus.archived
-    await template.save(db)
+    if template.status != EsignStatus.archived:
+        template.status = EsignStatus.archived
+        await _audit_global_template(db, current_user, template, "archived")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -626,7 +669,7 @@ async def delete_global_template(
     "/global-templates/{template_id}/lock",
     response_model=EsignTemplateRead,
     operation_id="lock_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def lock_global_template(
     db: AsyncSessionDep,
@@ -642,7 +685,7 @@ async def lock_global_template(
     if template.locked_at is None:
         template.locked_at = datetime.now(UTC)
         template.locked_by_id = current_user.id
-        await template.save(db)
+        await _audit_global_template(db, current_user, template, "locked")
     return template
 
 
@@ -651,7 +694,7 @@ async def lock_global_template(
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="copy_global_esign_template",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def copy_global_template(
     db: AsyncSessionDep,
@@ -681,7 +724,9 @@ async def copy_global_template(
         locked_at=None,
         locked_by_id=None,
     )
-    await new_template.save(db)
+    await _audit_global_template(
+        db, current_user, new_template, "copied", {"source_template_id": template.id}
+    )
     return new_template
 
 
@@ -721,7 +766,9 @@ async def download_global_template(
     url = s3_service.get_presigned_download_url(
         object_name=template.s3_key,
         expiration=3600,
-        filename=f"{template.name}.pdf",
+        filename=content_disposition_filename(
+            f"{template.name}.pdf", fallback=f"template-{template.id}.pdf"
+        ),
     )
 
     if not url:
@@ -801,7 +848,7 @@ async def global_get_overlay_ai_config() -> OverlayAIConfigResponse:
     "/global-templates/pdf-pages",
     response_model=TemplatePdfPagesResponse,
     operation_id="mutate_global_esign_template_pdf_pages",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def mutate_global_template_pdf_pages(
     request: TemplatePdfPagesRequest,
@@ -833,7 +880,7 @@ async def mutate_global_template_pdf_pages(
             "fields_definition": "Optional hint: the template's fields_definition (signer roles, sections with field ids and labels) so detected boxes are matched to those fields. Omit to let the AI name them.",
         },
     ),
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
     tags=["agent:esign"],
 )
 async def global_ai_detect_overlay_fields(
@@ -864,6 +911,9 @@ async def global_ai_detect_overlay_fields(
             user_id=current_user.id,
             client_id=0,
             background_tasks=background_tasks,
+            # The detected fields are read off the file, so the global library's
+            # files only; a carrier's PDF goes through that carrier's route.
+            tenant_prefixes=(GLOBAL_TEMPLATE_PREFIX,),
         )
     except OverlayAiJobError as exc:
         raise _overlay_ai_http_error(exc) from exc
@@ -908,18 +958,48 @@ async def global_get_ai_detect_overlay_job(
 @global_router.post(
     "/preview-pdf",
     operation_id="preview_esign_pdf",
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def preview_pdf(
     request: EsignPreviewPdfRequest,
     current_user: CurrentUser,
 ) -> Response:
-    """Generate a preview PDF for the template editor.
+    """Generate a preview PDF for the global template editor (platform admins).
+
+    A base PDF named by ``s3_key`` must be a global template's file; a
+    carrier's template previews through ``preview_carrier_esign_pdf``.
+    """
+    return await _render_preview_pdf(request, client_id=None)
+
+
+@pages_router.post(
+    "/preview-pdf",
+    operation_id="preview_carrier_esign_pdf",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def preview_carrier_pdf(
+    request: EsignPreviewPdfRequest,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Response:
+    """Generate a preview PDF for a carrier's template editor.
+
+    A base PDF named by ``s3_key`` must be the carrier's own file or a global
+    template's file, the rule template downloads apply.
+    """
+    return await _render_preview_pdf(request, client_id=client.id)
+
+
+async def _render_preview_pdf(
+    request: EsignPreviewPdfRequest, *, client_id: int | None
+) -> Response:
+    """Compile the editor's template with sample values and render it as a PDF.
 
     Compiles the provided HTML with sample field values built from
     ``fields_definition``, replaces any remaining ``{{...}}`` placeholders
     with readable labels, and delegates to ``pdf_service.generate_preview_pdf``
-    which builds mock signers internally.
+    which builds mock signers internally. ``client_id`` is the carrier whose
+    files ``s3_key`` may name; ``None`` admits global template files only.
     """
     import asyncio
     import re as _re
@@ -928,6 +1008,7 @@ async def preview_pdf(
 
     logger.info(
         "esign_preview_pdf_request",
+        client_id=client_id,
         renderer_type=str(request.renderer_type),
         has_overlay_config=request.overlay_config is not None,
         overlay_config_keys=list(request.overlay_config.keys())
@@ -987,14 +1068,12 @@ async def preview_pdf(
 
         base_pdf_bytes = None
         if request.s3_key:
-            # Platform-staff endpoint (system permission, no carrier): any
-            # esign/ or clients/ key is allowed, traversal is not.
-            _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
-            if ".." in request.s3_key or not request.s3_key.startswith(
-                _ALLOWED_S3_PREFIXES
-            ):
+            # The bytes come back in the response, so the key is held to the
+            # same read rule as a template download: no other carrier's file.
+            if not is_readable_key(request.s3_key, client_id):
                 logger.warning(
                     "esign_preview_pdf_invalid_s3_key",
+                    client_id=client_id,
                     s3_key=request.s3_key,
                 )
                 raise HTTPException(
@@ -1171,13 +1250,13 @@ async def upload_esign_attachment(
 
         from fleetmule_core.integrations.s3 import get_s3_service
 
-        max_size = 10 * 1024 * 1024  # 10MB
-        content = await file.read()
-        if len(content) > max_size:
-            raise HTTPException(
-                status_code=413,
-                detail="File too large. Maximum size is 10MB.",
-            )
+        # An empty file is refused by the magic-byte check below.
+        content = await read_upload(
+            file,
+            max_bytes=10 * 1024 * 1024,
+            too_large_detail="File too large. Maximum size is 10MB.",
+            allow_empty=True,
+        )
 
         # Validate file magic bytes — Content-Type header is client-controlled and
         # cannot be trusted for security enforcement.
@@ -1237,7 +1316,7 @@ async def upload_esign_attachment(
         logger.exception("upload_esign_attachment_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to upload esign attachment: {exc}",
+            detail="Failed to upload esign attachment",
         ) from exc
 
 
@@ -1307,7 +1386,7 @@ async def list_templates(
         logger.exception("list_templates_failed", client_id=client.id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load templates: {exc}",
+            detail="Failed to load templates",
         ) from exc
 
 
@@ -1438,7 +1517,7 @@ async def get_template(
         logger.exception("get_template_failed", template_id=template_id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load template: {exc}",
+            detail="Failed to load template",
         ) from exc
 
 
@@ -1505,7 +1584,7 @@ async def create_template(
         logger.exception("create_template_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create template: {exc}",
+            detail="Failed to create template",
         ) from exc
 
 
@@ -1576,7 +1655,7 @@ async def update_template(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update template: {exc}",
+            detail="Failed to update template",
         ) from exc
 
 
@@ -1604,11 +1683,6 @@ async def download_template(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
         )
 
-    if not template.s3_key:
-        raise HTTPException(
-            status_code=404, detail="Template has no downloadable PDF file"
-        )
-
     # A row saved before the key check may hold another company's key. Answer
     # exactly as for a missing file, before any storage call, so the response
     # never shows whether that key exists.
@@ -1632,7 +1706,9 @@ async def download_template(
     url = s3_service.get_presigned_download_url(
         object_name=safe_key,
         expiration=3600,
-        filename=f"{template.name}.pdf",
+        filename=content_disposition_filename(
+            f"{template.name}.pdf", fallback=f"template-{template.id}.pdf"
+        ),
     )
 
     if not url:
@@ -1708,7 +1784,7 @@ async def preview_template(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to preview template: {exc}",
+            detail="Failed to preview template",
         ) from exc
 
 
@@ -1749,7 +1825,7 @@ async def delete_template(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete template: {exc}",
+            detail="Failed to delete template",
         ) from exc
 
 
@@ -1797,7 +1873,7 @@ async def lock_template(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to lock template: {exc}",
+            detail="Failed to lock template",
         ) from exc
 
 
@@ -1892,7 +1968,7 @@ async def copy_template(
         logger.exception("copy_template_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to copy template: {exc}",
+            detail="Failed to copy template",
         ) from exc
 
 
@@ -2114,7 +2190,7 @@ async def import_global_template(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to import global template: {exc}",
+            detail="Failed to import global template",
         ) from exc
 
 
@@ -2293,7 +2369,7 @@ async def create_template_package(
         logger.exception("create_template_package_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create template package: {exc}",
+            detail="Failed to create template package",
         ) from exc
 
 
@@ -2362,7 +2438,7 @@ async def list_template_packages(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load template packages: {exc}",
+            detail="Failed to load template packages",
         ) from exc
 
 
@@ -2473,7 +2549,7 @@ async def update_template_package(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update template package: {exc}",
+            detail="Failed to update template package",
         ) from exc
 
 
@@ -2526,7 +2602,7 @@ async def archive_template_package(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete template package: {exc}",
+            detail="Failed to delete template package",
         ) from exc
 
 
@@ -2965,7 +3041,7 @@ async def create_agreement(
         logger.exception("create_agreement_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create agreement: {exc}",
+            detail="Failed to create agreement",
         ) from exc
 
 
@@ -3017,7 +3093,7 @@ async def get_agreement(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load agreement: {exc}",
+            detail="Failed to load agreement",
         ) from exc
 
 
@@ -3083,7 +3159,7 @@ async def void_agreement(
         logger.exception("void_agreement_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to void agreement: {exc}",
+            detail="Failed to void agreement",
         ) from exc
 
 
@@ -3245,7 +3321,7 @@ async def notify_esign_agreement(
         logger.exception("notify_agreement_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to notify agreement: {exc}",
+            detail="Failed to notify agreement",
         ) from exc
 
 
@@ -3308,7 +3384,11 @@ async def download_agreement(
     url = s3_service.get_presigned_download_url(
         object_name=artifact.s3_key,
         expiration=3600,
-        filename=artifact.filename or f"agreement-{agreement.uuid}.pdf",
+        # Sanitized here, not where the artifact is written, so agreements
+        # completed before this fix download too.
+        filename=content_disposition_filename(
+            artifact.filename or "", fallback=f"agreement-{agreement.uuid}.pdf"
+        ),
     )
 
     if not url:
@@ -3661,7 +3741,7 @@ async def link_agreement_to_entity(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to link agreement to entity: {exc}",
+            detail="Failed to link agreement to entity",
         ) from exc
 
 
@@ -3773,7 +3853,7 @@ async def link_package_to_entity(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to link package to entity: {exc}",
+            detail="Failed to link package to entity",
         ) from exc
 
 
@@ -3813,7 +3893,7 @@ async def delete_agreement(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete agreement: {exc}",
+            detail="Failed to delete agreement",
         ) from exc
 
 
@@ -3860,7 +3940,7 @@ async def archive_agreement(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to archive agreement: {exc}",
+            detail="Failed to archive agreement",
         ) from exc
 
 
@@ -3907,7 +3987,7 @@ async def restore_agreement(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to restore agreement: {exc}",
+            detail="Failed to restore agreement",
         ) from exc
 
 
@@ -3969,7 +4049,7 @@ async def update_agreement(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update agreement: {exc}",
+            detail="Failed to update agreement",
         ) from exc
 
 
@@ -4445,7 +4525,7 @@ async def create_package(
         logger.exception("create_package_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create package: {exc}",
+            detail="Failed to create package",
         ) from exc
 
 
@@ -4515,7 +4595,7 @@ async def list_packages(
         logger.exception("list_packages_failed", client_id=client.id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load packages: {exc}",
+            detail="Failed to load packages",
         ) from exc
 
 
@@ -4846,7 +4926,7 @@ async def notify_esign_package(
         logger.exception("notify_package_failed", package_id=package_id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to notify package: {exc}",
+            detail="Failed to notify package",
         ) from exc
 
 
@@ -4909,7 +4989,7 @@ async def void_package(
         logger.exception("void_package_failed", package_id=package_id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to void package: {exc}",
+            detail="Failed to void package",
         ) from exc
 
 
@@ -4952,7 +5032,7 @@ async def delete_package(
         logger.exception("delete_package_failed", package_id=package_id, error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete package: {exc}",
+            detail="Failed to delete package",
         ) from exc
 
 
@@ -5012,7 +5092,7 @@ async def archive_package(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to archive package: {exc}",
+            detail="Failed to archive package",
         ) from exc
 
 
@@ -5071,7 +5151,7 @@ async def restore_package(
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to restore package: {exc}",
+            detail="Failed to restore package",
         ) from exc
 
 
@@ -5133,7 +5213,7 @@ async def ai_detect_overlay_fields(
         logger.exception("ai_detect_overlay_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to detect overlay fields: {exc}",
+            detail="Failed to detect overlay fields",
         ) from exc
     return OverlayAIDetectJobStatus.model_validate(public_job(job))
 

@@ -1,6 +1,6 @@
 import html as html_module
 import re
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -19,6 +19,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fleetmule_core.constants.required_documents import CDL_FRONT_DOC_TYPE
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.searchmule import search_employer_carriers
 from fleetmule_core.models.application import ApplicationSignature
@@ -30,12 +31,15 @@ from fleetmule_core.models.document import (
     EntityDocumentFile,
     EntityType,
 )
+from fleetmule_core.models.document_request import (
+    DocumentRequest,
+    DocumentRequestStatus,
+)
 from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
     Driver,
     DriverStatus,
-    HiringSource,
 )
 from fleetmule_core.models.esign import (
     EsignAgreement,
@@ -49,7 +53,7 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
     RendererType,
 )
-from fleetmule_core.services import driver_archive, referral_service
+from fleetmule_core.services import driver_archive
 from fleetmule_core.services.docs.esign import (
     apply_signed_dates,
     is_signature_date_field,
@@ -85,7 +89,6 @@ from src.api.v1.endpoints.auth import limiter
 from src.schemas.application import ApplicationSignatureCreate
 from src.schemas.application_link import (
     PublicApplyConfig,
-    UniversalApplicationStart,
     UniversalLandingInfo,
 )
 from src.schemas.driver_application import (
@@ -105,6 +108,7 @@ from src.schemas.esign import (
     PublicPreviewPdfRequest,
 )
 from src.schemas.research import CarrierSuggestion
+from src.services.application_progress import persist_progress as _persist_progress
 from src.services.esign_package_turns import (
     package_signing_url,
     recipient_documents,
@@ -117,7 +121,12 @@ from src.services.esign_storage_keys import (
 )
 from src.settings import get_settings
 from src.utils.address import build_client_full_address
-from src.utils.filenames import sanitize_filename
+from src.utils.filenames import (
+    HTML_CONTENT_TYPE,
+    content_disposition_filename,
+    sanitize_filename,
+)
+from src.utils.uploads import SCAN_MEDIA_TYPES, read_upload, require_scannable
 
 if TYPE_CHECKING:
     from fleetmule_core.services.docs.documents import (
@@ -127,8 +136,6 @@ if TYPE_CHECKING:
 
 router = APIRouter()
 logger = structlog.get_logger()
-
-MAX_MEDIA_SIZE = 25 * 1024 * 1024  # 25 MB
 
 # Matches ISO 8601 date strings produced by HTML date inputs (YYYY-MM-DD).
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
@@ -150,6 +157,16 @@ def _token_is_expired(expires_at: datetime | None) -> bool:
     )
     return expires_naive < now_naive
 
+
+#: A record in one of these is no longer reached by its own link. ``archived``
+#: was missing: an archived candidate could still sign consents and upload,
+#: and a duplicate merged away could take a signature meant for the record
+#: that survived it. The status is checked as well as the token's expiry
+#: because records archived before archiving expired the token still hold a
+#: live one.
+_LINK_CLOSED_STATUSES = frozenset(
+    {DriverStatus.terminated, DriverStatus.inactive, DriverStatus.archived}
+)
 
 MAX_CHAT_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
@@ -188,13 +205,33 @@ class ConsentType(StrEnum):
 # ──────────────────────────────────────────────
 
 
-async def _get_carrier_by_public_token(db: AsyncSession, carrier_token: str) -> Carrier:
-    """Look up a carrier by its public_application_token.
+async def _require_live_carrier(db: AsyncSession, driver: Driver) -> None:
+    """410 when the record's carrier has been archived or deleted.
 
-    Raises 404 if not found, 403 if the link is disabled.
+    The per-candidate links — consent requests, document requests — belong to
+    a carrier, and leaving the platform closes none of them: a driver could
+    still sign consents and upload documents into a tenant nobody opens. Same
+    rule as the carrier's own apply link (``_get_carrier_by_public_token``).
+    """
+    deleted_at = (
+        await db.exec(select(Carrier.deleted_at).where(Carrier.id == driver.client_id))
+    ).first()
+    if deleted_at is not None:
+        raise HTTPException(status_code=410, detail="This link is no longer available.")
+
+
+async def _get_carrier_by_public_token(db: AsyncSession, carrier_token: str) -> Carrier:
+    """Look up a live carrier by its public_application_token.
+
+    Raises 404 if not found, 403 if the link is disabled. A carrier that was
+    archived or deleted is not found: leaving the platform does not switch
+    its link off, so the lookup has to.
     """
     result = await db.exec(
-        select(Carrier).where(Carrier.public_application_token == carrier_token)
+        select(Carrier).where(
+            Carrier.public_application_token == carrier_token,
+            Carrier.deleted_at.is_(None),
+        )
     )
     carrier = result.one_or_none()
     if not carrier:
@@ -240,201 +277,31 @@ async def get_universal_application_landing(
     return UniversalLandingInfo(client_name=carrier.name)
 
 
-@router.post("/apply/start/{carrier_token}", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/apply/start/{carrier_token}",
+    status_code=status.HTTP_410_GONE,
+    include_in_schema=False,
+)
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
-async def start_universal_application(
-    request: Request,
-    db: AsyncSessionDep,
-    carrier_token: str,
-    body: UniversalApplicationStart,
-) -> Any:
-    """Create a new lead via the universal application link.
+async def start_universal_application(request: Request, carrier_token: str) -> Any:
+    """Retired: applications start on the driver portal.
 
-    Creates a Driver in the ``lead`` stage tagged ``source=universal_link``,
-    sets the fields required for the existing ``GET /apply/{token}`` gate to
-    pass, checks for duplicates, and returns the driver's application_token
-    so the frontend can redirect into the standard application flow.
+    This used to create a lead from a name and an email or phone that nobody
+    had verified, and hand back an application token for it. The carrier app
+    stopped calling it when ``/apply/start/<token>`` became a forward to the
+    portal, where a driver signs in before anything is created, but the route
+    stayed open to anyone holding a carrier's public link: leads no person
+    stood behind, each with a token that could fill, sign and submit an
+    application without the portal's checks. Answered rather than removed so
+    a stale client is told where applications went.
     """
-    carrier = await _get_carrier_by_public_token(db, carrier_token)
-
-    now = datetime.now(UTC)
-    notes_lines: list[str] = []
-
-    # ── Duplicate detection ──────────────────────────────────────────────
-    active_hiring_stages = {
-        DriverStatus.lead,
-        DriverStatus.screening,
-        DriverStatus.background_check,
-        DriverStatus.offer,
-        DriverStatus.onboarding,
-    }
-
-    duplicate_ids: list[int] = []
-    if body.email:
-        result = await db.exec(
-            select(Driver).where(
-                Driver.client_id == carrier.id,
-                Driver.email == body.email,
-                Driver.status.in_(active_hiring_stages),  # type: ignore[attr-defined]
-            )
-        )
-        for dup in result.all():
-            if dup.id not in duplicate_ids:
-                duplicate_ids.append(dup.id)
-
-    if body.phone:
-        result = await db.exec(
-            select(Driver).where(
-                Driver.client_id == carrier.id,
-                Driver.phone == body.phone,
-                Driver.status.in_(active_hiring_stages),  # type: ignore[attr-defined]
-            )
-        )
-        for dup in result.all():
-            if dup.id not in duplicate_ids:
-                duplicate_ids.append(dup.id)
-
-    if duplicate_ids:
-        ids_str = ", ".join(f"#{did}" for did in duplicate_ids)
-        notes_lines.append(
-            f"Possible duplicate of candidate {ids_str} (email/phone match)"
-        )
-
-    # ── Create the new lead ──────────────────────────────────────────────
-    driver = Driver(
-        client_id=carrier.id,
-        first_name=body.first_name,
-        last_name=body.last_name,
-        email=body.email,
-        phone=body.phone,
-        status=DriverStatus.lead,
-        source=HiringSource.universal_link,
-        application_status=ApplicationStatus.not_started,
-        application_token_expires_at=now + timedelta(days=30),
-        application_link_last_sent_at=now,
-        application_link_sent_count=1,
-        application_link_last_sent_via="universal_link",
-        notes="\n".join(notes_lines) if notes_lines else None,
-    )
-
-    # Where they came from, as the link said. Stamped before the first save so
-    # it lands in the same row rather than as a follow-up write, and so the
-    # coarse ``source`` bucket above is corrected from `universal_link` to
-    # `job_board`/`referral` where the tags say so.
-    attribution = await referral_service.resolve_attribution(
-        db, body.attribution_params()
-    )
-    referral_service.stamp(driver, attribution)
-
-    # Handle IntegrityError on the unique application_token defensively:
-    # regenerate and retry once.
-    import secrets
-
-    for attempt in range(2):
-        try:
-            await driver.save(db)
-            break
-        except IntegrityError:
-            await db.rollback()
-            if attempt == 0:
-                driver.application_token = secrets.token_urlsafe(32)
-            else:
-                raise HTTPException(
-                    status_code=500,
-                    detail="Failed to generate a unique application token. Please try again.",
-                ) from None
-
-    # ── Activity: applied via universal link ──────────────────────────────
-    safe_first = html_module.escape(driver.first_name)
-    safe_last = html_module.escape(driver.last_name)
-
-    candidate_activity = CandidateActivity(
-        driver_id=driver.id,
-        type="applied_via_universal_link",
-        description=(
-            f"Applied via universal application link: <b>{safe_first} {safe_last}</b>"
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail=(
+            "Applications are no longer started here. Open the carrier's "
+            "application link to apply through the driver portal."
         ),
-        metadata_={
-            "source": "universal_link",
-            "carrier_token": carrier_token,
-            "email": body.email,
-            "phone": body.phone,
-            "sms_consent": body.sms_consent,
-        },
     )
-    await candidate_activity.save(db)
-
-    # Client-wide activity
-    client_activity = Activity(
-        client_id=carrier.id,
-        text=(f"New application via universal link: {safe_first} {safe_last}"),
-        type="universal_link_application",
-        category="hiring",
-        severity=AlertSeverity.info,
-        entity_type="driver",
-        entity_id=driver.id,
-        entity_name=f"{safe_first} {safe_last}",
-        metadata_={
-            "source": "universal_link",
-            "email": body.email,
-            "phone": body.phone,
-        },
-    )
-    await client_activity.save(db)
-
-    # ── Duplicate flag activity ──────────────────────────────────────────
-    if duplicate_ids:
-        ids_str = ", ".join(f"#{did}" for did in duplicate_ids)
-        dup_activity = CandidateActivity(
-            driver_id=driver.id,
-            type="possible_duplicate_detected",
-            description=(
-                f"Possible duplicate of candidate {ids_str} "
-                f"(email/phone match via universal link)"
-            ),
-            metadata_={
-                "duplicate_candidate_ids": duplicate_ids,
-                "match_type": "email/phone",
-            },
-        )
-        await dup_activity.save(db)
-
-    await _announce_new_lead(db, driver)
-
-    return {"application_token": driver.application_token}
-
-
-async def _announce_new_lead(db: AsyncSession, driver: Driver) -> None:
-    """Tell the carrier's hiring team a lead started an application.
-
-    Best-effort, after the lead has committed, and in a savepoint: the lead
-    exists whatever happens here, and a failed notice rolls back only itself —
-    it must neither 500 the request nor take anything else with it.
-    """
-    from fleetmule_core.services import notification_service
-
-    driver_id = driver.id
-    client_id = driver.client_id
-    try:
-        async with db.begin_nested():
-            await notification_service.notify_lead_created(
-                client_id=client_id,
-                candidate_id=driver_id,
-                candidate_name=f"{driver.first_name} {driver.last_name}",
-                db=db,
-                intake="universal_link",
-                # This form asks no pre-qualification questions.
-                prequal_summary=None,
-                prequal_mismatch_count=None,
-            )
-        await db.commit()
-    except Exception:
-        logger.warning(
-            "lead_created_notification_failed",
-            driver_id=driver_id,
-            client_id=client_id,
-            exc_info=True,
-        )
 
 
 @router.get("/apply/{token}")
@@ -461,8 +328,9 @@ async def get_application(
         raise HTTPException(status_code=404, detail="Application not found")
 
     # Only block if driver is truly invalid
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -513,8 +381,9 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -523,16 +392,167 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
     return driver
 
 
-def _application_documents_open(driver: Driver) -> bool:
-    """Whether an application link reaches the record's documents: only while
-    the record is a candidate.
+#: What the recruiter's "Request documents" dialog calls a document, and the
+#: name its upload is filed under so it lands in that document's own slot on
+#: the Documents tab instead of "Other". Ids not listed are filed as sent.
+_REQUESTED_DOC_TYPE_NAMES: dict[str, str] = {
+    "cdl": CDL_FRONT_DOC_TYPE,
+    "medical_card": "Medical card",
+    "w9": "W-9 tax form",
+    "road_test": "Road Test Certificate",
+}
 
-    A candidate's documents are filed under ``driver`` with everything else
-    about the person (ENG-947), so after hire the same rows are the driver's
-    compliance file, which a link that never expires on hire must not reach —
-    the old ``candidate`` filter kept it out the same way.
+#: ``entity_documents.document_type`` is fifty characters wide.
+_DOCUMENT_TYPE_MAX_LENGTH = 50
+
+
+def _filed_document_type(document_type: str) -> str:
+    """The name a document of this type is stored under."""
+    from fleetmule_core.constants.required_documents import APPLICATION_DOC_TYPE_MAP
+
+    key = document_type.strip()
+    return _REQUESTED_DOC_TYPE_NAMES.get(
+        key.lower(), APPLICATION_DOC_TYPE_MAP.get(key, key)
+    )
+
+
+async def _live_document_requests(
+    db: AsyncSession, driver: Driver
+) -> list[DocumentRequest]:
+    """The carrier's document requests this link still answers.
+
+    A completed one stays on the list: the driver who has just sent the last
+    document still sees what was asked for and can replace a wrong file.
     """
-    return driver.status in driver_archive.HIRING_STATUSES
+    now = datetime.now(UTC).replace(tzinfo=None)
+    rows = (
+        await db.exec(
+            select(DocumentRequest)
+            .where(
+                DocumentRequest.driver_id == driver.id,
+                DocumentRequest.client_id == driver.client_id,
+                DocumentRequest.status != DocumentRequestStatus.cancelled,
+            )
+            .order_by(DocumentRequest.id)
+        )
+    ).all()
+    return [
+        row
+        for row in rows
+        if row.expires_at is None or row.expires_at.replace(tzinfo=None) > now
+    ]
+
+
+def _documents_open(driver: Driver, requests: list[DocumentRequest]) -> bool:
+    """Whether this link reaches the record's documents at all.
+
+    While the record is a candidate — the application's own uploads — or while
+    the carrier has asked for documents through it. A candidate's documents
+    are filed under ``driver`` with everything else about the person
+    (ENG-947), so after hire the same rows are the driver's compliance file,
+    which a link that does not expire on hire must not reach unasked.
+
+    Upload and scan used to skip this and take a file for any record the
+    token resolved to.
+    """
+    return driver.status in driver_archive.HIRING_STATUSES or bool(requests)
+
+
+def _is_applicants_upload(doc: EntityDocument) -> bool:
+    """A file that came in through the link, not one the carrier filed.
+
+    Nobody on the carrier's side uploaded it, and it is either still waiting
+    for review or a person has reviewed it. That last part is what tells it
+    from a form the system generated — a signed consent, a screening report —
+    which is born valid with no reviewer and no uploader either.
+    """
+    if any(f.uploaded_by_id is not None for f in doc.files):
+        return False
+    return doc.status == DocumentStatus.pending_review or bool(doc.reviewed_by_id)
+
+
+async def _applicants_uploads(db: AsyncSession, driver: Driver) -> list[EntityDocument]:
+    result = await db.execute(
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == driver.client_id,
+            EntityDocument.entity_type == EntityType.driver,
+            EntityDocument.entity_id == driver.id,
+        )
+        .options(selectinload(EntityDocument.files))
+        .order_by(EntityDocument.created_at.desc())
+    )
+    return [doc for doc in result.scalars().all() if _is_applicants_upload(doc)]
+
+
+def _arrived_for(request: DocumentRequest, uploads: list[EntityDocument]) -> set[str]:
+    """The filed document types ``request`` has received.
+
+    Only an upload made after the request counts toward it, and not one the
+    carrier has rejected: asking again for a CDL they turned down, or for a
+    medical card that has since expired, is asking for a new file. The one
+    rule behind both a request's status and what the upload page shows as
+    received, so the two cannot disagree.
+    """
+    asked_at = request.created_at.replace(tzinfo=None)
+    return {
+        doc.document_type
+        for doc in uploads
+        if doc.status != DocumentStatus.rejected
+        and doc.created_at.replace(tzinfo=None) >= asked_at
+    }
+
+
+def _received_document_types(
+    requests: list[DocumentRequest], uploads: list[EntityDocument]
+) -> list[str]:
+    """The requested types every request asking for them has received.
+
+    Named as the requests named them, in the order they were asked for.
+    """
+    arrived = {request.id: _arrived_for(request, uploads) for request in requests}
+    received: list[str] = []
+    for request in requests:
+        for document_type in request.document_types:
+            if not document_type or document_type in received:
+                continue
+            filed = _filed_document_type(document_type)
+            if all(
+                filed in arrived[other.id]
+                for other in requests
+                if document_type in other.document_types
+            ):
+                received.append(document_type)
+    return received
+
+
+async def _settle_document_requests(db: AsyncSession, driver: Driver) -> None:
+    """Mark each request completed once everything it asked for has arrived.
+
+    Nothing did this: a request stayed "sent" however many files the driver
+    uploaded. What counts as arrived is :func:`_arrived_for`, and a request
+    whose upload the driver has since removed goes back to open.
+    """
+    requests = await _live_document_requests(db, driver)
+    if not requests:
+        return
+    uploads = await _applicants_uploads(db, driver)
+    now = datetime.now(UTC)
+    for request in requests:
+        wanted = {_filed_document_type(t) for t in request.document_types if t}
+        complete = bool(wanted) and wanted <= _arrived_for(request, uploads)
+        if complete and request.status != DocumentRequestStatus.completed:
+            request.status = DocumentRequestStatus.completed
+            request.completed_at = now
+            await request.save(db)
+        elif not complete and request.status == DocumentRequestStatus.completed:
+            request.status = (
+                DocumentRequestStatus.sent
+                if request.sent_at
+                else DocumentRequestStatus.pending
+            )
+            request.completed_at = None
+            await request.save(db)
 
 
 async def _get_app_by_token(db: AsyncSessionDep, token):
@@ -708,11 +728,35 @@ def _build_app_response(driver, app):
     return res
 
 
-async def _persist_progress(driver, app, db: AsyncSession) -> None:
-    """Recalculate application progress and persist it on the driver."""
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+#: The consents the screening orders wait on — what candidate readiness
+#: (``fleetmule_core.services.candidate_readiness_service``) and the driver
+#: portal's submit read as "consents signed".
+_SCREENING_CONSENT_FIELDS = ("fcra_consent", "psp_consent", "drug_alcohol_consent")
+
+
+def _consents_are_signed(app) -> bool:
+    """The application carries a signature and the screening consents."""
+    return bool(
+        app.signature_name
+        and app.signature_name.strip()
+        and all(getattr(app, name) is True for name in _SCREENING_CONSENT_FIELDS)
+    )
+
+
+def _require_consent_request_standing(driver: Driver) -> None:
+    """410 once the carrier has withdrawn the consent request.
+
+    Withdrawing set a status nothing here read: the link still opened, and
+    signing it set the consents back to submitted. It stays closed until the
+    carrier sends the request again, which is what re-opens it.
+    """
+    if driver.application_consent_status == ApplicationConsentStatus.withdrawn:
+        raise HTTPException(
+            status_code=410,
+            detail=(
+                "This consent request has been withdrawn. Please contact the carrier."
+            ),
+        )
 
 
 @router.get("/apply/{token}/consents")
@@ -738,8 +782,10 @@ async def get_consent_info(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
+    await _require_live_carrier(db, driver)
+    _require_consent_request_standing(driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -778,8 +824,10 @@ async def get_consent_values(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
+    await _require_live_carrier(db, driver)
+    _require_consent_request_standing(driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -823,6 +871,25 @@ async def get_consent_values(
     }
 
 
+def _consent_values(driver: Driver, app) -> dict:
+    """What ``PATCH /apply/{token}/consents`` answers with."""
+    return {
+        "fcra_consent": app.fcra_consent,
+        "psp_consent": app.psp_consent,
+        "drug_alcohol_consent": app.drug_alcohol_consent,
+        "clearinghouse_consent": app.clearinghouse_consent,
+        "electronic_signature_consent": app.electronic_signature_consent,
+        "mvr_release_consent": app.mvr_release_consent,
+        "license_compliance_consent": app.license_compliance_consent,
+        "other_compensated_work_consent": app.other_compensated_work_consent,
+        "investigation_release_consent": app.investigation_release_consent,
+        "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
+        "sms_consent": app.sms_consent,
+        "signature_name": app.signature_name,
+        "phone": driver.phone or app.phone,
+    }
+
+
 @router.patch("/apply/{token}/consents")
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def patch_consents(
@@ -843,8 +910,10 @@ async def patch_consents(
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Consent link expired")
+    await _require_live_carrier(db, driver)
+    _require_consent_request_standing(driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -887,6 +956,11 @@ async def patch_consents(
         )
 
     for field, value in data.items():
+        # A null is a field left out, not an answer. Written through, it
+        # cleared a consent already given — the one thing the rule below
+        # exists to prevent — or blanked the signature.
+        if value is None:
+            continue
         if field in CONSENT_FIELDS and getattr(app, field) is True and value is False:
             continue  # irrevocable: True cannot go back to False
         setattr(app, field, value)
@@ -896,11 +970,17 @@ async def patch_consents(
     _was_consents_submitted = (
         driver.application_consent_status == ApplicationConsentStatus.submitted
     )
-    driver.application_consent_status = ApplicationConsentStatus.submitted
+    # "Submitted" tells the recruiter the consents are signed, notifies them
+    # and can advance the candidate's stage. It used to be set on any request
+    # that reached this line, an empty body included.
+    signed = _consents_are_signed(app)
+    if signed:
+        driver.application_consent_status = ApplicationConsentStatus.submitted
     await _persist_progress(driver, app, db)
+    newly_signed = signed and not _was_consents_submitted
 
     # --- Notification: Consents Completed (only on first submission) ---
-    if not _was_consents_submitted:
+    if newly_signed:
         try:
             from fleetmule_core.services.notification_service import (
                 notify_consents_completed,
@@ -919,7 +999,7 @@ async def patch_consents(
             )
 
     # Auto-advance stage after consent submitted (only on first submission)
-    if not _was_consents_submitted:
+    if newly_signed:
         try:
             from fleetmule_core.services import hiring_service as _hiring_service
 
@@ -1108,21 +1188,7 @@ async def patch_consents(
 
     background_tasks.add_task(_upload_consent_documents)
 
-    return {
-        "fcra_consent": app.fcra_consent,
-        "psp_consent": app.psp_consent,
-        "drug_alcohol_consent": app.drug_alcohol_consent,
-        "clearinghouse_consent": app.clearinghouse_consent,
-        "electronic_signature_consent": app.electronic_signature_consent,
-        "mvr_release_consent": app.mvr_release_consent,
-        "license_compliance_consent": app.license_compliance_consent,
-        "other_compensated_work_consent": app.other_compensated_work_consent,
-        "investigation_release_consent": app.investigation_release_consent,
-        "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
-        "sms_consent": app.sms_consent,
-        "signature_name": app.signature_name,
-        "phone": driver.phone or app.phone,
-    }
+    return _consent_values(driver, app)
 
 
 @router.patch("/apply/{token}/application")
@@ -2339,10 +2405,24 @@ def _filter_sections_for_signer(
     return filtered
 
 
-def _signature_img_html(sig_data: str) -> str:
+class _SignatureHtml(str):
+    """Signature markup built by this module, as opposed to a stored value.
+
+    Field values hold what signers typed and an earlier signer's text reaches the
+    next signer's page, so no value is trusted for what it looks like. Only a
+    ``_SignatureHtml`` (never produced by JSON, the database or a request body)
+    is passed through unescaped, and only in a signature/initials field.
+    """
+
+    __slots__ = ()
+
+
+def _signature_img_html(sig_data: str) -> _SignatureHtml:
     """Inline ``<img>`` for a ``data:image/`` signature (caller checks prefix)."""
     safe_sig_data = html_module.escape(sig_data, quote=True)
-    return f'<img src="{safe_sig_data}" style="max-height: 50px; max-width: 200px;" />'
+    return _SignatureHtml(
+        f'<img src="{safe_sig_data}" style="max-height: 50px; max-width: 200px;" />'
+    )
 
 
 def _compile_esign_html_public(
@@ -2423,16 +2503,14 @@ def _compile_esign_html_public(
         val_str = str(value)
         if key in sender_signature_ids and val_str.startswith("data:image/"):
             return _signature_img_html(val_str)
-        if val_str.startswith("<img"):
+        if isinstance(value, _SignatureHtml) and field_type in (
+            "signature",
+            "initials",
+        ):
             return val_str
         return html_module.escape(val_str)
 
     return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
-
-
-def _signature_img_html(data_url: str) -> str:
-    safe = html_module.escape(data_url, quote=True)
-    return f'<img src="{safe}" style="max-height: 50px; max-width: 200px;" />'
 
 
 def _wrap_signature_image_values(
@@ -2513,9 +2591,10 @@ def _inject_signature_field_values(
                 img_html = _signature_img_html(sig_data)
                 date_str = dates.get(fid)
                 if date_str and field.get("type") != "initials":
-                    img_html += (
-                        f'<div style="font-size: 9pt; margin-top: 2px;">'
-                        f"{html_module.escape(date_str)}</div>"
+                    img_html = _SignatureHtml(
+                        img_html
+                        + '<div style="font-size: 9pt; margin-top: 2px;">'
+                        + f"{html_module.escape(date_str)}</div>"
                     )
                 field_values[fid] = img_html
 
@@ -3007,7 +3086,9 @@ async def get_esign_document(
         download_url = s3_service.get_presigned_download_url(
             object_name=template_key,
             expiration=3600,
-            filename=f"{template.name}.pdf",
+            filename=content_disposition_filename(
+                f"{template.name}.pdf", fallback=f"template-{template.id}.pdf"
+            ),
         )
         # Inline preview URL (no Content-Disposition: attachment)
         preview_url = s3_service.get_presigned_download_url(
@@ -4093,6 +4174,12 @@ async def sign_esign_document(
             pev_req = pev_result.first()
             if pev_req and signed_pdf_bytes:
                 employer_name = pev_req.employer_name or "employer"
+                # The S3 key is built from this filename, so it must name the
+                # signed agreement: two PEVs to one employer name (a driver who
+                # worked there twice), or a re-sent form, otherwise land on one
+                # key and the later PDF overwrites the earlier signed one
+                # under every document that points at it (B5-14).
+                safe_employer = employer_name.replace(" ", "_")
                 async with db.begin_nested():
                     await upload_system_document(
                         db,
@@ -4101,7 +4188,7 @@ async def sign_esign_document(
                         entity_id=pev_req.driver_id,
                         document_type="Pre-employment verification",
                         pdf_bytes=signed_pdf_bytes,
-                        filename=f"PEV_{employer_name.replace(' ', '_')}.pdf",
+                        filename=f"PEV_{safe_employer}_{agreement.id}.pdf",
                         notes=f"Auto-generated PEV from {employer_name}",
                         commit=False,
                     )
@@ -4335,131 +4422,6 @@ async def sign_esign_document(
     return {"status": "success"}
 
 
-@router.post("/process-media")
-@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
-async def process_media_endpoint(
-    request: Request,
-    file: UploadFile = File(...),
-) -> Any:
-    """Unified endpoint for processing documents and audio transcription."""
-    from fleetmule_core.services.docs.documents import (
-        process_document,
-        transcribe_audio,
-    )
-
-    try:
-        file_bytes = await file.read()
-        if len(file_bytes) > MAX_MEDIA_SIZE:
-            raise HTTPException(status_code=413, detail="File too large (max 25 MB)")
-
-        # Sniff magic bytes for audio
-        header = file_bytes[:12]
-        is_audio_magic = False
-        sniffed_mime = None
-
-        if header.startswith(b"OggS"):
-            is_audio_magic = True
-            sniffed_mime = "audio/ogg"
-        elif (
-            header.startswith(b"ID3")
-            or header.startswith(b"\xff\xfb")
-            or header.startswith(b"\xff\xf3")
-            or header.startswith(b"\xff\xf2")
-        ):
-            is_audio_magic = True
-            sniffed_mime = "audio/mpeg"
-        elif b"ftyp" in header[4:12]:
-            is_audio_magic = True
-            sniffed_mime = "audio/mp4"
-        elif header.startswith(b"RIFF") and header[8:12] == b"WAVE":
-            is_audio_magic = True
-            sniffed_mime = "audio/wav"
-
-        content_type = file.content_type or ""
-        is_audio_mime = any(
-            t in content_type.lower()
-            for t in [
-                "audio/ogg",
-                "audio/mpeg",
-                "audio/mp4",
-                "audio/wav",
-                "audio/x-wav",
-            ]
-        )
-
-        is_audio = is_audio_mime or is_audio_magic
-
-        if is_audio:
-            # Use sniffed mime if available, else content_type, fallback to ogg
-            audio_mime = sniffed_mime or (
-                content_type if is_audio_mime else "audio/ogg"
-            )
-            transcript = await transcribe_audio(file_bytes, media_type=audio_mime)
-            if transcript:
-                return {
-                    "extracted_text": f"[Voice Transcription]: {transcript}",
-                    "media_type": "audio",
-                    "document_type": "audio",
-                }
-            return {
-                "extracted_text": "",
-                "media_type": "audio",
-                "document_type": "audio",
-            }
-
-        # Handle as document
-        result = await process_document(file_bytes)
-
-        if isinstance(result, dict) and "error" in result:
-            return {
-                "extracted_text": "",
-                "media_type": "document",
-                "document_type": "unknown",
-                "error": result.get("error", "Unknown error"),
-            }
-
-        extracted_data = {}
-        document_type = "unknown"
-
-        if hasattr(result, "model_dump"):
-            extracted_data = result.model_dump(exclude_none=True)
-            raw_doc_type = result.__class__.__name__.replace("Extracted", "").replace(
-                "Data", ""
-            )
-            # Map to contracted values: CDL | Passport | unknown
-            if raw_doc_type in ["CDL", "Passport"]:
-                document_type = raw_doc_type
-            else:
-                document_type = "unknown"
-        elif isinstance(result, dict):
-            extracted_data = result
-
-        extracted_text = ", ".join(
-            [
-                f"{k}: {v}"
-                for k, v in extracted_data.items()
-                if v is not None
-                and k != "confidence_score"
-                and str(k).find("confidence") == -1
-            ]
-        )
-
-        return {
-            "extracted_text": f"I have uploaded a document. Extracted data: {extracted_text}",
-            "media_type": "document",
-            "document_type": document_type,
-        }
-
-    except Exception:
-        logger.exception("process_media_failed")
-        return {
-            "extracted_text": "",
-            "media_type": "unknown",
-            "document_type": "unknown",
-            "error": "Processing failed",
-        }
-
-
 # --- Chat Agent & Telegram ---
 
 
@@ -4485,8 +4447,9 @@ async def chat_with_agent(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -4513,12 +4476,11 @@ async def chat_with_agent(
     if files:
         for f in files:
             filename = sanitize_filename(f.filename or "", fallback="document")
-            file_bytes = await f.read()
-            if len(file_bytes) > MAX_CHAT_FILE_SIZE:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"File '{filename}' too large (max 10 MB)",
-                )
+            file_bytes = await read_upload(
+                f,
+                max_bytes=MAX_CHAT_FILE_SIZE,
+                too_large_detail=f"File '{filename}' too large (max 10 MB)",
+            )
             res = await process_document(file_bytes)
 
             extracted_data = {}
@@ -4580,8 +4542,9 @@ async def link_telegram_account(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -4630,8 +4593,9 @@ async def export_public_consent_pdf(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.status in {DriverStatus.terminated, DriverStatus.inactive}:
+    if driver.status in _LINK_CLOSED_STATUSES:
         raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
 
     # Check token expiry
     if _token_is_expired(driver.application_token_expires_at):
@@ -4857,6 +4821,56 @@ async def export_public_application_pdf(
     )
 
 
+@router.get("/apply/{token}/documents/request")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
+async def get_document_request(
+    request: Request,
+    token: str,
+    db: AsyncSessionDep,
+) -> dict:
+    """What the carrier has asked this driver to upload.
+
+    Read by the upload page a document request links to. ``uploads_open`` is
+    false when nothing is being asked for through this link — the page says
+    so instead of offering an upload the API would refuse.
+
+    ``received_document_types`` is which of them have arrived, by the rule
+    that completes a request (:func:`_arrived_for`). The page reads it rather
+    than working it out from the list of uploads: that list also holds files
+    from before the request and ones the carrier rejected, and a page that
+    counted those told a driver asked for their CDL again that everything
+    had been received.
+    """
+    result = await db.exec(
+        select(Driver)
+        .where(Driver.application_token == token)
+        .options(selectinload(Driver.client))
+    )
+    driver = result.one_or_none()
+    if not driver:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if driver.status in _LINK_CLOSED_STATUSES:
+        raise HTTPException(status_code=410, detail="Application link expired")
+    await _require_live_carrier(db, driver)
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
+
+    requests = await _live_document_requests(db, driver)
+    requested: list[str] = []
+    for row in requests:
+        for document_type in row.document_types:
+            if document_type and document_type not in requested:
+                requested.append(document_type)
+    uploads = await _applicants_uploads(db, driver) if requests else []
+    return {
+        "driver_name": f"{driver.first_name} {driver.last_name}".strip(),
+        "client_name": driver.client.name if driver.client else "",
+        "requested_document_types": requested,
+        "received_document_types": _received_document_types(requests, uploads),
+        "uploads_open": _documents_open(driver, requests),
+    }
+
+
 @router.get("/apply/{token}/documents")
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def list_application_documents(
@@ -4864,32 +4878,42 @@ async def list_application_documents(
     token: str,
     db: AsyncSessionDep,
 ) -> list[dict]:
-    """List documents attached to an application."""
+    """List the documents sent in through this link.
+
+    Only those: the record's other documents are the carrier's — screening
+    reports, signed forms, a returning driver's file — and this used to list
+    every one of them, with the carrier's notes. A requested document is
+    named the way the request named it, so the page can tick it off.
+    """
     driver = await _get_driver_by_token(db, token)
-    if not _application_documents_open(driver):
+    requests = await _live_document_requests(db, driver)
+    if not _documents_open(driver, requests):
         return []
-    result = await db.execute(
-        select(EntityDocument)
-        .where(
-            EntityDocument.client_id == driver.client_id,
-            EntityDocument.entity_type == EntityType.driver,
-            EntityDocument.entity_id == driver.id,
-        )
-        .options(selectinload(EntityDocument.files))
-        .order_by(EntityDocument.created_at.desc())
-    )
-    docs = result.scalars().all()
+    requested_as = {
+        _filed_document_type(t): t for row in requests for t in row.document_types if t
+    }
     return [
         {
             "id": d.id,
-            "document_type": d.document_type,
-            "notes": d.notes,
+            "document_type": requested_as.get(d.document_type, d.document_type),
             "status": d.status,
             "created_at": d.created_at.isoformat(),
             "filename": d.files[0].filename if d.files else None,
+            # What DELETE below will accept: once someone has reviewed a
+            # file it is the carrier's record of what was sent.
+            "can_remove": d.status == DocumentStatus.pending_review,
         }
-        for d in docs
+        for d in await _applicants_uploads(db, driver)
     ]
+
+
+async def _require_documents_open(db: AsyncSession, driver: Driver) -> None:
+    """403 unless this link is taking documents (see ``_documents_open``)."""
+    if not _documents_open(driver, await _live_document_requests(db, driver)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No documents are being requested through this link right now.",
+        )
 
 
 async def _store_application_document(
@@ -4903,13 +4927,12 @@ async def _store_application_document(
 ) -> EntityDocument:
     """Persist an applicant-uploaded file to S3 and record it as a candidate
     document. Returns the created EntityDocument (with its file)."""
-    from fleetmule_core.constants.required_documents import APPLICATION_DOC_TYPE_MAP
-
     # Translate the application form's short codes (mvr/psp/clearinghouse_query)
-    # into the canonical required-document type names so the file lands in its
-    # proper tab on the driver profile instead of "Other". Unknown
-    # values (e.g. "other") pass through unchanged.
-    document_type = APPLICATION_DOC_TYPE_MAP.get(document_type, document_type)
+    # and the request dialog's ids (cdl/medical_card/…) into the canonical
+    # required-document type names so the file lands in its proper tab on the
+    # driver profile instead of "Other". Unknown values (e.g. "other") pass
+    # through unchanged.
+    document_type = _filed_document_type(document_type)
 
     safe_filename = sanitize_filename(filename or "upload")
     safe_doc_type = re.sub(r"[^\w-]", "_", document_type.strip().lower())
@@ -4963,6 +4986,10 @@ async def _store_application_document(
     return doc
 
 
+# The applicant scan also takes an HTML print-out, which it renders to PDF.
+_APPLICANT_SCAN_TYPES = SCAN_MEDIA_TYPES | {HTML_CONTENT_TYPE}
+
+
 @router.post("/apply/{token}/documents", status_code=201)
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def upload_application_document(
@@ -4970,23 +4997,28 @@ async def upload_application_document(
     token: str,
     db: AsyncSessionDep,
     file: UploadFile = File(...),
-    document_type: str = Form("other"),
+    # ``entity_documents.document_type`` is VARCHAR(50).
+    document_type: str = Form("other", max_length=50),
 ) -> dict:
-    """Upload a document for an application."""
+    """Upload a document for an application or a document request."""
     driver = await _get_driver_by_token(db, token)
-
-    MAX_BYTES = 25 * 1024 * 1024  # 25 MB
-    file_content = await file.read()
-    if len(file_content) > MAX_BYTES:
+    await _require_documents_open(db, driver)
+    if len(_filed_document_type(document_type)) > _DOCUMENT_TYPE_MAX_LENGTH:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="File too large (max 25 MB)",
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"document_type is longer than {_DOCUMENT_TYPE_MAX_LENGTH} characters",
         )
 
-    from src.utils.filenames import resolve_content_type
+    file_content = await read_upload(
+        file, max_bytes=25 * 1024 * 1024, too_large_detail="File too large (max 25 MB)"
+    )
 
-    content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream", file.filename
+    from src.utils.filenames import resolve_content_type, storable_mime_type
+
+    content_type = storable_mime_type(
+        resolve_content_type(
+            file_content, file.content_type or "application/octet-stream", file.filename
+        )
     )
 
     doc = await _store_application_document(
@@ -4997,6 +5029,7 @@ async def upload_application_document(
         content_type,
         document_type,
     )
+    await _settle_document_requests(db, driver)
 
     return {
         "id": doc.id,
@@ -5088,6 +5121,7 @@ async def scan_application_document(
     pre-fills them for the applicant to confirm.
     """
     driver = await _get_driver_by_token(db, token)
+    await _require_documents_open(db, driver)
 
     if doc_kind not in ("cdl", "medical_card"):
         raise HTTPException(
@@ -5106,17 +5140,14 @@ async def scan_application_document(
     from src.utils.filenames import resolve_content_type
 
     MAX_SCAN_BYTES = 10 * 1024 * 1024  # 10 MB
-    front_bytes = await file.read()
-    if not front_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
-    if len(front_bytes) > MAX_SCAN_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="File too large (max 10 MB)",
-        )
+    front_bytes = await read_upload(
+        file, max_bytes=MAX_SCAN_BYTES, too_large_detail="File too large (max 10 MB)"
+    )
     content_type = resolve_content_type(
         front_bytes, file.content_type or "application/octet-stream", file.filename
     )
+    # HTML is rendered to PDF below, so it is scannable here too.
+    require_scannable(front_bytes, content_type, allowed=_APPLICANT_SCAN_TYPES)
 
     # Vision extraction reads PDFs and images only, so an HTML upload (a state
     # portal print-out saved as ``.html``) is sanitized and rendered to PDF
@@ -5137,18 +5168,21 @@ async def scan_application_document(
         front_doc_type = "CDL Front"
         extracted = await extract_cdl_data(processed_front)
         if back is not None:
-            raw_back = await back.read()
-            if len(raw_back) > MAX_SCAN_BYTES:
-                raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail="File too large (max 10 MB)",
-                )
+            raw_back = await read_upload(
+                back,
+                max_bytes=MAX_SCAN_BYTES,
+                too_large_detail="File too large (max 10 MB)",
+                allow_empty=True,
+            )
             if raw_back:
                 back_bytes = raw_back
                 back_content_type = resolve_content_type(
                     raw_back,
                     back.content_type or "application/octet-stream",
                     back.filename,
+                )
+                require_scannable(
+                    raw_back, back_content_type, allowed=_APPLICANT_SCAN_TYPES
                 )
                 processed_back = preprocess_image(
                     await coerce_html_to_pdf(raw_back, back_content_type)
@@ -5217,6 +5251,7 @@ async def scan_application_document(
             back_content_type or "application/octet-stream",
             "CDL Back",
         )
+    await _settle_document_requests(db, driver)
 
     return ApplicationScanResult(
         document_id=doc.id,
@@ -5251,7 +5286,7 @@ async def delete_application_document(
     ).scalar_one_or_none()
     if (
         not doc
-        or not _application_documents_open(driver)
+        or not _documents_open(driver, await _live_document_requests(db, driver))
         or doc.entity_type != EntityType.driver
         or doc.entity_id != driver.id
         or doc.client_id != driver.client_id
@@ -5263,4 +5298,5 @@ async def delete_application_document(
             detail="Document not found",
         )
     await doc.delete(db)
+    await _settle_document_requests(db, driver)
     return {"status": "ok"}

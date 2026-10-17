@@ -456,6 +456,21 @@ class TestInboxWs:
         """Return a patch context manager for get_settings."""
         return patch(f"{_MODULE}.get_settings", return_value=_mock_settings())
 
+    @pytest.fixture(autouse=True)
+    def _every_channel_viewable(self):
+        """These tests are about carrier scope; per-role channel access has
+        its own tests (``test_uc_ws_channel_visibility.py``)."""
+
+        class _AllowAll:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def allows(self, _channel, _data):
+                return True
+
+        with patch(f"{_MODULE}.ChannelVisibility", _AllowAll):
+            yield
+
     # ------------------------------------------------------------------
     # Auth failures before user resolution
     # ------------------------------------------------------------------
@@ -616,6 +631,51 @@ class TestInboxWs:
         # for carrier 99 must have been dropped).
         assert event["data"]["carrier_id"] == 10
         assert event["data"]["conv_id"] == 2
+
+    def test_events_on_a_channel_the_role_cannot_view_are_dropped(self):
+        """The per-role channel check runs on every event that passed the
+        carrier scope; a refused one is never sent."""
+        mock_user = _mock_user(user_id=2, role=SystemRoleEnum.user)
+        hidden = {
+            "type": "message",
+            "channel": UcEventType.MESSAGE_CREATED.value,
+            "data": json.dumps({"carrier_id": 10, "channel_type": "email"}),
+        }
+        shown = {
+            "type": "message",
+            "channel": UcEventType.MESSAGE_CREATED.value,
+            "data": json.dumps({"carrier_id": 10, "channel_type": "telegram"}),
+        }
+        pubsub = _make_redis_pubsub([hidden, shown])
+        app = _build_app(redis=_make_redis(pubsub))
+        asked: list[tuple[str, dict]] = []
+
+        class _TelegramOnly:
+            def __init__(self, _session_factory, user):
+                assert user is mock_user
+
+            async def allows(self, channel, data):
+                asked.append((channel, data))
+                return data.get("channel_type") == "telegram"
+
+        with (
+            self._settings_patch(),
+            patch(
+                f"{_MODULE}._resolve_ws_user",
+                new=AsyncMock(return_value=(mock_user, {10}, False)),
+            ),
+            patch(f"{_MODULE}.ChannelVisibility", _TelegramOnly),
+        ):
+            with TestClient(app, raise_server_exceptions=False) as client:
+                with client.websocket_connect("/ws") as ws:
+                    ws.send_text(json.dumps({"token": _make_token(user_id=2)}))
+                    event = ws.receive_json()
+
+        assert event["data"]["channel_type"] == "telegram"
+        assert asked[0] == (
+            UcEventType.MESSAGE_CREATED.value,
+            {"carrier_id": 10, "channel_type": "email"},
+        )
 
     def test_admin_does_not_see_unmembered_carrier_events(self):
         """

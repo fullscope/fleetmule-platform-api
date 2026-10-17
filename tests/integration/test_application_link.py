@@ -565,451 +565,85 @@ class TestPublicGetUniversalLanding:
         resp = await client.get("/api/v1/public/apply/start/disabled-token-1")
         assert resp.status_code == 403
 
-
-# ---------------------------------------------------------------------------
-# Public endpoints: POST /public/apply/start/{carrier_token}
-# ---------------------------------------------------------------------------
-
-
-class TestPublicStartUniversalApplication:
-    """Tests for POST /api/v1/public/apply/start/{carrier_token}"""
-
     @pytest.mark.asyncio
-    async def test_start_creates_lead_driver(
+    @pytest.mark.parametrize("left", ["archived", "deleted"])
+    async def test_landing_for_a_carrier_that_left_returns_404(
         self,
         client: AsyncClient,
         db: AsyncSession,
+        left: str,
     ):
-        carrier = await _make_carrier(db, usdot="PUB200001", name="Acme Trucking Co")
+        """ENG-1110: its link is still switched on, so the lookup says no."""
+        from datetime import UTC, datetime
+
+        now = datetime.now(UTC)
+        carrier = await _make_carrier(db, usdot="PUB100003")
         carrier.public_application_enabled = True
+        carrier.public_application_token = "gone-carrier-token"
+        carrier.deleted_at = now
+        carrier.archived_at = now if left == "archived" else None
+        await carrier.save(db)
+
+        resp = await client.get("/api/v1/public/apply/start/gone-carrier-token")
+
+        assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Public endpoints: POST /public/apply/start/{carrier_token} — retired
+# ---------------------------------------------------------------------------
+
+
+class TestPublicStartUniversalApplicationIsRetired:
+    """ENG-1108: nobody starts an application here any more.
+
+    The route created a lead from an unverified name and contact and returned
+    a token for it. Applications start on the driver portal, behind a sign-in.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [True, False])
+    async def test_start_answers_gone_and_creates_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        enabled: bool,
+    ):
+        carrier = await _make_carrier(db, usdot="PUB200001")
+        carrier.public_application_enabled = enabled
         carrier.public_application_token = "start-token-1"
         await carrier.save(db)
 
         resp = await client.post(
             "/api/v1/public/apply/start/start-token-1",
             json={
-                "first_name": "John",
-                "last_name": "Doe",
-                "email": "john.doe@example.com",
-                "phone": "+15551234567",
-            },
-        )
-
-        assert resp.status_code == 201
-        data = resp.json()
-        assert "application_token" in data
-
-        # Verify the driver was created correctly
-        result = await db.exec(
-            select(Driver).where(Driver.application_token == data["application_token"])
-        )
-        driver = result.one_or_none()
-        assert driver is not None
-        assert driver.first_name == "John"
-        assert driver.last_name == "Doe"
-        assert driver.email == "john.doe@example.com"
-        assert driver.phone == "+15551234567"
-        assert driver.status == DriverStatus.lead
-        assert driver.source == HiringSource.universal_link
-        assert driver.client_id == carrier.id
-        assert driver.application_link_last_sent_at is not None
-        assert driver.application_link_sent_count == 1
-        assert driver.application_link_last_sent_via == "universal_link"
-        assert driver.application_token_expires_at is not None
-
-    @pytest.mark.asyncio
-    async def test_start_disabled_link_returns_403_and_no_driver(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        carrier = await _make_carrier(db, usdot="PUB200002")
-        carrier.public_application_enabled = False
-        carrier.public_application_token = "disabled-start-token"
-        await carrier.save(db)
-
-        resp = await client.post(
-            "/api/v1/public/apply/start/disabled-start-token",
-            json={
                 "first_name": "Jane",
-                "last_name": "Smith",
-                "email": "jane@example.com",
+                "last_name": "Doe",
+                "email": "jane.doe@example.com",
+                "utm_source": "indeed",
             },
         )
 
-        assert resp.status_code == 403
-
-        # Verify no driver was created
-        result = await db.exec(
-            select(Driver).where(
-                Driver.client_id == carrier.id,
-                Driver.email == "jane@example.com",
-            )
-        )
-        assert result.one_or_none() is None
+        assert resp.status_code == 410
+        assert "driver portal" in resp.json()["detail"]
+        assert "application_token" not in resp.text
+        drivers = (
+            await db.exec(select(Driver).where(Driver.client_id == carrier.id))
+        ).all()
+        assert drivers == []
 
     @pytest.mark.asyncio
-    async def test_start_requires_email_or_phone(
+    async def test_start_says_nothing_about_which_tokens_exist(
         self,
         client: AsyncClient,
         db: AsyncSession,
-    ):
-        carrier = await _make_carrier(db, usdot="PUB200003")
-        carrier.public_application_enabled = True
-        carrier.public_application_token = "validation-token"
-        await carrier.save(db)
-
-        resp = await client.post(
-            "/api/v1/public/apply/start/validation-token",
-            json={
-                "first_name": "Missing",
-                "last_name": "Contact",
-            },
-        )
-
-        assert resp.status_code == 422  # Validation error
-
-    @pytest.mark.asyncio
-    async def test_returned_application_token_works_with_existing_apply_flow(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        """The returned application_token should pass the GET /apply/{token} gate."""
-        carrier = await _make_carrier(db, usdot="PUB200004", name="Gate Test Co")
-        carrier.public_application_enabled = True
-        carrier.public_application_token = "gate-test-token"
-        await carrier.save(db)
-
-        # Start application
-        resp = await client.post(
-            "/api/v1/public/apply/start/gate-test-token",
-            json={
-                "first_name": "Alice",
-                "last_name": "Gate",
-                "email": "alice.gate@example.com",
-            },
-        )
-
-        assert resp.status_code == 201
-        app_token = resp.json()["application_token"]
-
-        # The existing GET /apply/{token} should return 200 (not 404)
-        # because application_link_last_sent_at is set
-        resp2 = await client.get(f"/api/v1/public/apply/{app_token}")
-        assert resp2.status_code == 200
-        data = resp2.json()
-        assert data["client_name"] == "Gate Test Co"
-        assert data["application_link_sent"] is True
-
-    @pytest.mark.asyncio
-    async def test_start_with_duplicate_email_creates_lead_with_note(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        carrier = await _make_carrier(db, usdot="PUB200005")
-        carrier.public_application_enabled = True
-        carrier.public_application_token = "dup-test-token"
-        await carrier.save(db)
-
-        # Create an existing driver with the same email
-        existing = Driver(
-            client_id=carrier.id,
-            first_name="Existing",
-            last_name="Candidate",
-            email="dup@example.com",
-            status=DriverStatus.screening,
-        )
-        await existing.save(db)
-
-        # Now apply with the same email
-        resp = await client.post(
-            "/api/v1/public/apply/start/dup-test-token",
-            json={
-                "first_name": "Duplicate",
-                "last_name": "Applicant",
-                "email": "dup@example.com",
-            },
-        )
-
-        assert resp.status_code == 201
-        app_token = resp.json()["application_token"]
-
-        # The new driver should have a duplicate note
-        result = await db.exec(
-            select(Driver).where(Driver.application_token == app_token)
-        )
-        new_driver = result.one()
-        assert new_driver.notes is not None
-        assert f"#{existing.id}" in new_driver.notes
-        assert "Possible duplicate" in new_driver.notes
-
-        # A duplicate activity should be recorded
-        result = await db.exec(
-            select(CandidateActivity).where(
-                CandidateActivity.driver_id == new_driver.id,
-                CandidateActivity.type == "possible_duplicate_detected",
-            )
-        )
-        dup_activity = result.one_or_none()
-        assert dup_activity is not None
-
-    @pytest.mark.asyncio
-    async def test_start_creates_candidate_and_client_activities(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        carrier = await _make_carrier(db, usdot="PUB200006")
-        carrier.public_application_enabled = True
-        carrier.public_application_token = "activity-token"
-        await carrier.save(db)
-
-        resp = await client.post(
-            "/api/v1/public/apply/start/activity-token",
-            json={
-                "first_name": "ActivityTest",
-                "last_name": "User",
-                "phone": "+15559999999",
-            },
-        )
-
-        assert resp.status_code == 201
-        app_token = resp.json()["application_token"]
-
-        # Fetch the created driver
-        result = await db.exec(
-            select(Driver).where(Driver.application_token == app_token)
-        )
-        driver = result.one()
-
-        # Check candidate activity exists
-        result = await db.exec(
-            select(CandidateActivity).where(
-                CandidateActivity.driver_id == driver.id,
-                CandidateActivity.type == "applied_via_universal_link",
-            )
-        )
-        activity = result.one_or_none()
-        assert activity is not None
-        assert "universal application link" in activity.description
-
-    @pytest.mark.asyncio
-    async def test_start_bad_token_returns_404(
-        self,
-        client: AsyncClient,
     ):
         resp = await client.post(
             "/api/v1/public/apply/start/totally-bad-token",
-            json={
-                "first_name": "Nobody",
-                "last_name": "Cares",
-                "email": "nobody@example.com",
-            },
-        )
-        assert resp.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_start_with_sms_consent(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        carrier = await _make_carrier(db, usdot="PUB200007")
-        carrier.public_application_enabled = True
-        carrier.public_application_token = "sms-consent-token"
-        await carrier.save(db)
-
-        resp = await client.post(
-            "/api/v1/public/apply/start/sms-consent-token",
-            json={
-                "first_name": "Consent",
-                "last_name": "Tester",
-                "phone": "+15558887777",
-                "sms_consent": True,
-            },
+            json={"first_name": "Jane", "last_name": "Doe", "phone": "5551234567"},
         )
 
-        assert resp.status_code == 201
-        app_token = resp.json()["application_token"]
-
-        # Check activity metadata includes sms_consent
-        result = await db.exec(
-            select(Driver).where(Driver.application_token == app_token)
-        )
-        driver = result.one()
-
-        result = await db.exec(
-            select(CandidateActivity).where(
-                CandidateActivity.driver_id == driver.id,
-                CandidateActivity.type == "applied_via_universal_link",
-            )
-        )
-        activity = result.one()
-        assert activity.metadata_["sms_consent"] is True
-
-    # -- Attribution ----------------------------------------------------
-    #
-    # The tags ride in the POST body rather than the query string: this app's
-    # intake form reads them off its own URL and forwards them. That makes the
-    # body the one internet-facing write path where an unauthenticated caller
-    # chooses what lands in the attribution columns, so it is asserted here
-    # rather than only in the driver portal's own apply tests, which exercise
-    # a different handler.
-
-    @pytest.mark.asyncio
-    async def test_start_stamps_utm_tags_and_rebuckets_the_source(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        """A tagged link lands on the candidate and corrects `source`."""
-        carrier = await _make_carrier(db, usdot="PUB200008")
-        carrier.public_application_enabled = True
-        carrier.public_application_token = "utm-start-token"
-        await carrier.save(db)
-
-        resp = await client.post(
-            "/api/v1/public/apply/start/utm-start-token",
-            json={
-                "first_name": "Tagged",
-                "last_name": "Applicant",
-                "email": "tagged@example.com",
-                "utm_source": "Indeed",
-                "utm_medium": "cpc",
-                "utm_campaign": "spring-2026",
-            },
-        )
-
-        assert resp.status_code == 201
-        result = await db.exec(
-            select(Driver).where(
-                Driver.application_token == resp.json()["application_token"]
-            )
-        )
-        driver = result.one()
-        assert driver.utm_source == "Indeed"
-        assert driver.utm_medium == "cpc"
-        assert driver.utm_campaign == "spring-2026"
-        # The coarse bucket is corrected off the tag: the row was built as
-        # `universal_link` before attribution was resolved.
-        assert driver.source == HiringSource.job_board
-
-    @pytest.mark.asyncio
-    async def test_start_resolves_a_referring_driver_account(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        """`ref` carries the referrer's account uuid, never their id."""
-        carrier = await _make_carrier(db, usdot="PUB200009")
-        carrier.public_application_enabled = True
-        carrier.public_application_token = "ref-start-token"
-        await carrier.save(db)
-
-        referrer = DriverAccount(email="ramirez-ref@example.com", email_verified=True)
-        await referrer.save(db)
-
-        resp = await client.post(
-            "/api/v1/public/apply/start/ref-start-token",
-            json={
-                "first_name": "Referred",
-                "last_name": "Friend",
-                "email": "friend@example.com",
-                "ref": str(referrer.uuid),
-            },
-        )
-
-        assert resp.status_code == 201
-        result = await db.exec(
-            select(Driver).where(
-                Driver.application_token == resp.json()["application_token"]
-            )
-        )
-        driver = result.one()
-        assert driver.referrer_driver_account_id == referrer.id
-        assert driver.source == HiringSource.referral
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("bad_ref", "usdot", "token"),
-        [
-            ("not-a-uuid", "PUB200010", "bad-ref-malformed"),
-            (str(uuid4()), "PUB200011", "bad-ref-unknown"),
-        ],
-        ids=["malformed", "unknown_account"],
-    )
-    async def test_start_with_an_unresolvable_ref_still_creates_the_lead(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        bad_ref: str,
-        usdot: str,
-        token: str,
-    ):
-        """A mistyped or stale referral link must still let someone apply.
-
-        The documented degrade: attribution is dropped, the application is not.
-        """
-        carrier = await _make_carrier(db, usdot=usdot)
-        carrier.public_application_enabled = True
-        carrier.public_application_token = token
-        await carrier.save(db)
-
-        resp = await client.post(
-            f"/api/v1/public/apply/start/{token}",
-            json={
-                "first_name": "Undeterred",
-                "last_name": "Applicant",
-                "email": "undeterred@example.com",
-                "ref": bad_ref,
-            },
-        )
-
-        assert resp.status_code == 201
-        result = await db.exec(
-            select(Driver).where(
-                Driver.application_token == resp.json()["application_token"]
-            )
-        )
-        driver = result.one()
-        assert driver.referrer_driver_account_id is None
-        # Nothing was attributable, so the bucket the row was built with stands.
-        assert driver.source == HiringSource.universal_link
-
-    @pytest.mark.asyncio
-    async def test_start_rejects_an_over_length_utm_tag(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        """The schema 422s rather than the service silently truncating.
-
-        These columns are written by an unauthenticated caller, so the ceiling
-        belongs at the edge: a 422 tells the caller their link is malformed,
-        where a silent trim would store a tag that no longer matches the one
-        the carrier is counting.
-        """
-        carrier = await _make_carrier(db, usdot="PUB200012")
-        carrier.public_application_enabled = True
-        carrier.public_application_token = "long-utm-token"
-        await carrier.save(db)
-
-        resp = await client.post(
-            "/api/v1/public/apply/start/long-utm-token",
-            json={
-                "first_name": "Too",
-                "last_name": "Long",
-                "email": "toolong@example.com",
-                "utm_source": "x" * 101,
-            },
-        )
-
-        assert resp.status_code == 422
-
-        result = await db.exec(select(Driver).where(Driver.client_id == carrier.id))
-        assert result.all() == []
+        assert resp.status_code == 410
 
 
 class TestApplicationLinkCustomSources:

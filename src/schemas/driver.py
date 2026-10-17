@@ -19,6 +19,7 @@ from src.schemas.application_question import (
     CandidateReferralRead,
 )
 from src.schemas.billing import BalanceAlert
+from src.schemas.resource_tag import TagRead
 
 
 class ScreeningRunResult(DriverRead):
@@ -51,6 +52,9 @@ class DriverDetailRead(DriverRead):
     #: Recent activity log, newest first, capped (a hired driver keeps the
     #: log their candidate record gathered).
     activities: list[CandidateActivityRead] = Field(default_factory=list)
+    #: The driver's tags, alphabetical by key. Null where the route did not
+    #: look them up, so it never reads as "no tags".
+    tags: list[TagRead] | None = None
 
 
 class PossibleDuplicateRead(BaseModel):

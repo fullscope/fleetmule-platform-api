@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlmodel import SQLModel
 
 
@@ -102,12 +102,34 @@ class AutoTopupUpdate(BaseModel):
     False they may be omitted (the rule simply won't fire).  ``threshold_cents``
     is the balance at/below which a top-up triggers; ``amount_cents`` is how much
     to add and must clear the platform minimum.
+
+    Turning the rule **off** must always work.  The settings card sends whatever
+    is in its fields along with the switch, and a half-typed amount (0, or a
+    negative threshold) used to be refused with a 422 — leaving auto top-up on
+    while the switch showed off.  So the numbers are only held to their ranges
+    when enabling; when disabling, a value out of range is dropped instead.
     """
 
     enabled: bool
-    threshold_cents: int | None = Field(default=None, ge=0)
-    amount_cents: int | None = Field(default=None, gt=0)
+    threshold_cents: int | None = None
+    amount_cents: int | None = None
     payment_method_id: str | None = Field(default=None, max_length=255)
+
+    @model_validator(mode="after")
+    def _ranges_apply_when_enabling(self) -> AutoTopupUpdate:
+        threshold_ok = self.threshold_cents is None or self.threshold_cents >= 0
+        amount_ok = self.amount_cents is None or self.amount_cents > 0
+        if self.enabled:
+            if not threshold_ok:
+                raise ValueError("threshold_cents must be 0 or more")
+            if not amount_ok:
+                raise ValueError("amount_cents must be greater than 0")
+        else:
+            if not threshold_ok:
+                self.threshold_cents = None
+            if not amount_ok:
+                self.amount_cents = None
+        return self
 
 
 class LedgerEntryRead(SQLModel):

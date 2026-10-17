@@ -14,6 +14,13 @@ import structlog
 from fleetmule_agents import Done, NeedsHuman, Proposed, UnattendedRequest
 from fleetmule_agents.unattended import kind_of
 
+from src.services.personal_schedule_service import (
+    INCOMPLETE_MARKER,
+    PERSONAL_RUN_METADATA_KEY,
+    PERSONAL_SCOPE,
+    build_personal_instructions,
+    reminder_text,
+)
 from src.workers.agent_support import ensure_worker_agents_configured
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -23,7 +30,9 @@ from src.workers.headless_run import (
     build_headless_deps,
     close_run_while_paused,
     preflight_headless_run,
+    preflight_personal_run,
     resolve_molly_actor,
+    user_carrier_summaries,
 )
 from src.workers.tasks.automation_runner import _ZOMBIE_THRESHOLD_SECONDS
 from src.workers.unattended_run import (
@@ -64,6 +73,108 @@ def _build_cron_prompt_prefix(client_name: str, client_id: int) -> str:
         "details. If no issues are found, say so concisely — don't fabricate "
         "problems.\n\n"
     )
+
+
+async def _run_personal(db, task, run) -> None:
+    """Run a personal schedule: the owner's own Molly turn, with no carrier.
+
+    Same ``run_unattended`` path as a carrier automation, with three
+    differences: the run acts as the owner (never Molly's service user, which
+    holds a role per carrier), has no active carrier (it reaches the owner's
+    companies the way a web chat that started without one does), and bills the
+    owner with carrier NULL. The personal rules go in as ``instructions``; a
+    ``NeedsHuman`` is just the message, with no board task opened.
+
+    Sets the outcome on *run*; the caller commits and delivers.
+    """
+    from fleetmule_core.models.scheduled_task import RunStatus  # noqa: PLC0415
+    from fleetmule_core.models.user import User  # noqa: PLC0415
+
+    owner = await preflight_personal_run(
+        db, user=await db.get(User, task.created_by) if task.created_by else None
+    )
+
+    # "Remind me to X": the user wrote the text, so deliver it. No model call.
+    text = reminder_text(task.agent_prompt, task.schedule_type)
+    if text is not None:
+        run.status = RunStatus.success
+        run.output_text = text
+        run.output_data = {**(run.output_data or {}), "outcome": "reminder"}
+        run.input_tokens = 0
+        run.output_tokens = 0
+        return
+
+    ensure_worker_agents_configured()
+    carriers = await user_carrier_summaries(db, owner.id)
+    full_name = " ".join(
+        part for part in (owner.first_name, owner.last_name) if part
+    ).strip()
+    end = await get_unattended_molly("cron_agent").run_unattended(
+        UnattendedRequest(
+            task=task.agent_prompt or "Generate a report.",
+            instructions=build_personal_instructions(
+                user_name=full_name or owner.email,
+                user_id=owner.id,
+                timezone=task.timezone,
+                carriers=[(cid, name) for cid, name, _roles in carriers],
+            ),
+            deps=build_headless_deps(
+                user=owner,
+                client_id=None,
+                db=db,
+                surface_name="cron_agent",
+                metadata={
+                    "scheduled_task_id": task.id,
+                    "run_id": run.id,
+                    "requested_by_user_id": owner.id,
+                    # Tells fleetmule-agents this is a personal run: nothing is
+                    # proposed for approval and critical actions are refused.
+                    PERSONAL_RUN_METADATA_KEY: True,
+                },
+                available_carriers=carriers,
+            ),
+            budget_seconds=RUN_BUDGET_SECONDS,
+            usage_metadata={
+                "scheduled_task_id": task.id,
+                "run_id": run.id,
+                "scope": PERSONAL_SCOPE,
+                BILLED_USER_KEY: owner.id,
+            },
+            conversation_key=f"run:{run.id}",
+        )
+    )
+    if not isinstance(end, Done):
+        raise UnattendedRunFailed(failure_message(end))
+    outcome = end.output
+    kind = kind_of(outcome)
+    logger.info(
+        "personal_run_outcome",
+        outcome=kind,
+        stopped_at_budget=end.stopped_at_budget,
+        task_id=task.id,
+        run_id=run.id,
+    )
+    output_data = {**(run.output_data or {}), "outcome": kind}
+    if end.stopped_at_budget:
+        output_data["stopped_at_budget"] = True
+    text = end.reply
+    if isinstance(outcome, Proposed):
+        # No approvals in a personal run. If the agents package still produced
+        # cards, the work they stand for is not done: say so in the report.
+        output_data["action_ids"] = outcome.action_ids
+        output_data["held"] = list(outcome.held)
+        text = (
+            f"{INCOMPLETE_MARKER}: some actions needed approval, which a personal "
+            "schedule cannot ask for, so they were not done."
+            "\n\n"
+        ) + (text or "")
+    # NeedsHuman needs nothing more: its question is the message, delivered to
+    # the owner like any report. No carrier board task is opened for it.
+    run.status = RunStatus.success
+    run.output_text = text
+    run.output_data = output_data
+    run.input_tokens = end.usage.input_tokens or 0
+    run.output_tokens = end.usage.output_tokens or 0
 
 
 @app.task(
@@ -216,7 +327,11 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
         # nothing, books no usage row and delivers nothing. The scheduler holds
         # her due runs while she is paused; this is one queued just before the
         # pause, or started by hand during it.
-        if await close_run_while_paused(db, run, client_id=task.client_id):
+        personal = getattr(task, "scope", None) == PERSONAL_SCOPE
+        # A personal schedule has no carrier, so no carrier pause applies to it.
+        if not personal and await close_run_while_paused(
+            db, run, client_id=task.client_id
+        ):
             return
 
         run.status = RunStatus.running
@@ -230,124 +345,131 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
         await db.commit()
 
         try:
-            # ── Preflight: fleetmule_agents configured on this worker ──────
-            ensure_worker_agents_configured()
+            if personal:
+                await _run_personal(db, task, run)
+            else:
+                # ── Preflight: fleetmule_agents configured on this worker ──────
+                ensure_worker_agents_configured()
 
-            client = await db.get(Client, task.client_id)
-            client_name = client.name if client else "Unknown"
+                client = await db.get(Client, task.client_id)
+                client_name = client.name if client else "Unknown"
 
-            # ── Preflight: identity, membership, credit ────────────────────
-            # Membership and credit are shared with the event-driven runner —
-            # "may this run at all" is an authority question and two answers is
-            # one too many. *Who* it runs as is not shared, and deliberately:
-            # a scheduled automation runs as its author, and nobody else. The
-            # event path's ``resolve_system_run_identity`` falls back to an
-            # active ``carrier_owner``, which is right for a platform-seeded
-            # trigger that never had an author and wrong for one whose author
-            # is gone — that would hand the run access nobody granted, quietly.
-            from fleetmule_core.models.user import User  # noqa: PLC0415
+                # ── Preflight: identity, membership, credit ────────────────────
+                # Membership and credit are shared with the event-driven runner —
+                # "may this run at all" is an authority question and two answers is
+                # one too many. *Who* it runs as is not shared, and deliberately:
+                # a scheduled automation runs as its author, and nobody else. The
+                # event path's ``resolve_system_run_identity`` falls back to an
+                # active ``carrier_owner``, which is right for a platform-seeded
+                # trigger that never had an author and wrong for one whose author
+                # is gone — that would hand the run access nobody granted, quietly.
+                from fleetmule_core.models.user import User  # noqa: PLC0415
 
-            creator = await db.get(User, task.created_by) if task.created_by else None
-            if creator is None:
-                # Worded here rather than in the preflight because only this
-                # caller knows the identity it was looking for was an author.
-                raise HeadlessPreflightError(
-                    "This automation's creator is missing or deactivated — "
-                    "re-save the automation as an active user to run it."
+                creator = (
+                    await db.get(User, task.created_by) if task.created_by else None
                 )
-            user = await preflight_headless_run(
-                db,
-                client_id=task.client_id,
-                user=creator,
-                charge_credits=True,
-            )
+                if creator is None:
+                    # Worded here rather than in the preflight because only this
+                    # caller knows the identity it was looking for was an author.
+                    raise HeadlessPreflightError(
+                        "This automation's creator is missing or deactivated — "
+                        "re-save the automation as an active user to run it."
+                    )
+                user = await preflight_headless_run(
+                    db,
+                    client_id=task.client_id,
+                    user=creator,
+                    charge_credits=True,
+                )
 
-            # ── Who this run acts as ───────────────────────────────────────
-            # Historically: the automation's *creator*. An owner who saved an
-            # automation in March was lending Molly owner-level authority,
-            # unattended, indefinitely. Where the carrier has enabled the
-            # autonomy policy, Molly acts as herself instead and the creator
-            # becomes ``requested_by_user_id`` — intent, not authority.
-            #
-            # ``build_headless_deps`` takes both ``user`` and ``external_user_id``
-            # from it, and ``external_user_id`` is the half that actually changes
-            # anything: it is what the Tier-2 REST tools send back to the API,
-            # and what the bot-auth middleware turns into the JWT every
-            # permission check then reads.
-            acting_user = user
-            requested_by_user_id: int | None = None
-            molly = await resolve_molly_actor(db, task.client_id)
-            if molly is not None:
-                acting_user = molly
-                requested_by_user_id = task.created_by
+                # ── Who this run acts as ───────────────────────────────────────
+                # Historically: the automation's *creator*. An owner who saved an
+                # automation in March was lending Molly owner-level authority,
+                # unattended, indefinitely. Where the carrier has enabled the
+                # autonomy policy, Molly acts as herself instead and the creator
+                # becomes ``requested_by_user_id`` — intent, not authority.
+                #
+                # ``build_headless_deps`` takes both ``user`` and ``external_user_id``
+                # from it, and ``external_user_id`` is the half that actually changes
+                # anything: it is what the Tier-2 REST tools send back to the API,
+                # and what the bot-auth middleware turns into the JWT every
+                # permission check then reads.
+                acting_user = user
+                requested_by_user_id: int | None = None
+                molly = await resolve_molly_actor(db, task.client_id)
+                if molly is not None:
+                    acting_user = molly
+                    requested_by_user_id = task.created_by
 
-            # ── Run it: one Molly call ──────────────────────────────────────
-            # The usage row is the turn's own (``UnattendedUsageSink``), booked
-            # to the automation's author whoever the run acted as.
-            end = await get_unattended_molly("cron_agent").run_unattended(
-                UnattendedRequest(
-                    task=task.agent_prompt or "Generate a report.",
-                    instructions=_build_cron_prompt_prefix(client_name, task.client_id),
-                    deps=build_headless_deps(
-                        user=acting_user,
-                        client_id=task.client_id,
-                        db=db,
-                        surface_name="cron_agent",
-                        metadata={
+                # ── Run it: one Molly call ──────────────────────────────────────
+                # The usage row is the turn's own (``UnattendedUsageSink``), booked
+                # to the automation's author whoever the run acted as.
+                end = await get_unattended_molly("cron_agent").run_unattended(
+                    UnattendedRequest(
+                        task=task.agent_prompt or "Generate a report.",
+                        instructions=_build_cron_prompt_prefix(
+                            client_name, task.client_id
+                        ),
+                        deps=build_headless_deps(
+                            user=acting_user,
+                            client_id=task.client_id,
+                            db=db,
+                            surface_name="cron_agent",
+                            metadata={
+                                "scheduled_task_id": task.id,
+                                "run_id": run.id,
+                                "requested_by_user_id": requested_by_user_id,
+                            },
+                        ),
+                        budget_seconds=RUN_BUDGET_SECONDS,
+                        usage_metadata={
                             "scheduled_task_id": task.id,
                             "run_id": run.id,
-                            "requested_by_user_id": requested_by_user_id,
+                            BILLED_USER_KEY: task.created_by,
                         },
-                    ),
-                    budget_seconds=RUN_BUDGET_SECONDS,
-                    usage_metadata={
-                        "scheduled_task_id": task.id,
-                        "run_id": run.id,
-                        BILLED_USER_KEY: task.created_by,
-                    },
-                    conversation_key=f"run:{run.id}",
+                        conversation_key=f"run:{run.id}",
+                    )
                 )
-            )
-            if not isinstance(end, Done):  # a ``Failed``: no outcome to record
-                raise UnattendedRunFailed(failure_message(end))
-            outcome = end.output
-            kind = kind_of(outcome)
-            logger.info(
-                "headless_run_outcome",
-                outcome=kind,
-                stopped_at_budget=end.stopped_at_budget,
-                task_id=task_id,
-                run_id=run_id,
-            )
-
-            output_data = {**(run.output_data or {}), "outcome": kind}
-            if end.stopped_at_budget:
-                # Delivered as a partial report (marked in its text); flagged
-                # here so the automations UI and reports can tell it apart.
-                output_data["stopped_at_budget"] = True
-            if isinstance(outcome, NeedsHuman):
-                # The question is delivered like any report, and is also owned
-                # work for a person — flushed here, committed with the run.
-                question_task_id = await open_question_task(
-                    db,
-                    outcome=outcome,
-                    client_id=task.client_id,
-                    automation_id=task.id,
-                    run_id=run.id,
-                    source="cron_agent",
+                if not isinstance(end, Done):  # a ``Failed``: no outcome to record
+                    raise UnattendedRunFailed(failure_message(end))
+                outcome = end.output
+                kind = kind_of(outcome)
+                logger.info(
+                    "headless_run_outcome",
+                    outcome=kind,
+                    stopped_at_budget=end.stopped_at_budget,
+                    task_id=task_id,
+                    run_id=run_id,
                 )
-                output_data["task_id"] = question_task_id
-            elif isinstance(outcome, Proposed):
-                output_data["action_ids"] = outcome.action_ids
-                # Paid orders an unattended run was refused (SR-02): shown to the
-                # person who reads the run, who has to place them.
-                output_data["held"] = list(outcome.held)
 
-            run.status = RunStatus.success
-            run.output_text = end.reply
-            run.output_data = output_data
-            run.input_tokens = end.usage.input_tokens or 0
-            run.output_tokens = end.usage.output_tokens or 0
+                output_data = {**(run.output_data or {}), "outcome": kind}
+                if end.stopped_at_budget:
+                    # Delivered as a partial report (marked in its text); flagged
+                    # here so the automations UI and reports can tell it apart.
+                    output_data["stopped_at_budget"] = True
+                if isinstance(outcome, NeedsHuman):
+                    # The question is delivered like any report, and is also owned
+                    # work for a person — flushed here, committed with the run.
+                    question_task_id = await open_question_task(
+                        db,
+                        outcome=outcome,
+                        client_id=task.client_id,
+                        automation_id=task.id,
+                        run_id=run.id,
+                        source="cron_agent",
+                    )
+                    output_data["task_id"] = question_task_id
+                elif isinstance(outcome, Proposed):
+                    output_data["action_ids"] = outcome.action_ids
+                    # Paid orders an unattended run was refused (SR-02): shown to the
+                    # person who reads the run, who has to place them.
+                    output_data["held"] = list(outcome.held)
+
+                run.status = RunStatus.success
+                run.output_text = end.reply
+                run.output_data = output_data
+                run.input_tokens = end.usage.input_tokens or 0
+                run.output_tokens = end.usage.output_tokens or 0
 
         except Exception as exc:
             logger.error(

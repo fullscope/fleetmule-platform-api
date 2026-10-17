@@ -140,14 +140,11 @@ async def _resolve_inbox(db, chat_id: str, chat_type: str):
     from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
     from sqlmodel import select
 
-    inbox = (
-        await db.exec(
-            select(UcInbox).where(
-                UcInbox.telegram_id == chat_id,
-                UcInbox.type == UcInboxType.custom,
-            )
-        )
-    ).first()
+    from src.services.unifiedchat_service.inbox_identifiers import first_inbox_where
+
+    inbox = await first_inbox_where(
+        db, UcInbox.telegram_id == chat_id, UcInbox.type == UcInboxType.custom
+    )
 
     if not inbox and chat_type == "private":
         inbox = (

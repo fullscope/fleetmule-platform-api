@@ -25,6 +25,7 @@ from src.services.unifiedchat_service.providers.twilio_provider import (
 )
 from src.services.unifiedchat_service.sms.media import upload_outbound_mms_file
 from src.services.unifiedchat_service.usage_tracking import track_sms_outgoing
+from src.utils.filenames import resolve_content_type, storable_mime_type
 
 logger = structlog.get_logger(__name__)
 
@@ -85,9 +86,10 @@ class SendSmsService:
                 f"Invalid or unreachable phone number '{to_phone}'",
             ) from exc
         except TwilioDeliveryError as exc:
+            logger.warning("twilio_delivery_failed", exc_info=True)
             raise HTTPException(
                 status.HTTP_502_BAD_GATEWAY,
-                f"Twilio delivery error: {exc}",
+                "The text message could not be delivered",
             ) from exc
 
         logger.info(
@@ -152,7 +154,15 @@ class SendSmsService:
                 inbox_id=self.inbox.id,
                 filename=f.filename or "attachment",
                 content=content,
-                content_type=f.content_type or "application/octet-stream",
+                # Typed from the bytes: stored with the object and served by
+                # the attachment proxy under this type.
+                content_type=storable_mime_type(
+                    resolve_content_type(
+                        content,
+                        f.content_type or "application/octet-stream",
+                        f.filename,
+                    )
+                ),
             )
             if result is None:
                 raise HTTPException(
@@ -192,8 +202,9 @@ class SendSmsService:
                 f"Invalid or unreachable phone number '{to_phone}'",
             ) from exc
         except TwilioDeliveryError as exc:
+            logger.warning("twilio_delivery_failed", exc_info=True)
             raise HTTPException(
-                status.HTTP_502_BAD_GATEWAY, f"Twilio delivery error: {exc}"
+                status.HTTP_502_BAD_GATEWAY, "The text message could not be delivered"
             ) from exc
 
         logger.info(

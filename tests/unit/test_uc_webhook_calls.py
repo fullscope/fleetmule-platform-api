@@ -137,6 +137,13 @@ def _stub_inbox_lookup():
             "find_inbox_ids_routing_through_primary_voice",
             new=AsyncMock(return_value=[]),
         ),
+        # Every seeded identity's user is a member; the membership filter has
+        # its own tests against a real database.
+        patch.object(
+            uc_webhook_calls,
+            "drop_non_member_identities",
+            new=AsyncMock(side_effect=lambda _db, identities: identities),
+        ),
     ):
         yield
 
@@ -479,6 +486,44 @@ class TestInboundVoiceCall:
         assert "<Dial" in body
         assert "<Client>operator-1-7-aabbccdd</Client>" not in body
         assert "<Client>operator-2-7-11223344</Client>" in body
+
+    def test_non_members_neither_ring_nor_make_the_inbox_busy(
+        self, client: TestClient, fake_redis: AsyncMock
+    ):
+        """A removed member's Device (or an identity naming an inbox its user
+        never belonged to) is dropped before the fan-out: it does not ring,
+        and being busy it cannot turn a voicemail into "all busy"."""
+        fake_redis.sets.presence[:] = [
+            "operator-1-7-aabbccdd",  # member
+            "operator-9-7-forged00",  # not a member, busy
+        ]
+        fake_redis.sets.busy[:] = ["operator-9-7-forged00"]
+        celery_mock = MagicMock()
+        form = {
+            "CallSid": "CAabc",
+            "From": "+15551234567",
+            "To": "+15550000000",
+            "CallStatus": "ringing",
+            "Direction": "inbound",
+        }
+        with patch.object(
+            uc_webhook_calls,
+            "drop_non_member_identities",
+            new=AsyncMock(
+                side_effect=lambda _db, ids: [i for i in ids if "-9-" not in i]
+            ),
+        ):
+            resp = self._post(client, form, celery_mock)
+            body = resp.text
+            assert "<Client>operator-1-7-aabbccdd</Client>" in body
+            assert "operator-9-7-forged00" not in body
+
+            fake_redis.sets.presence[:] = ["operator-9-7-forged00"]
+            resp = self._post(client, form, celery_mock)
+
+        body = resp.text
+        assert "All operators are busy" not in body
+        assert "<Record" in body
 
     def test_inbound_all_busy_returns_busy_say_and_hangup(
         self, client: TestClient, fake_redis: AsyncMock

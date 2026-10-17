@@ -121,7 +121,9 @@ class TelegramIncomingMessageService:
                 sender, contact_telegram_id, contact_source_id
             )
 
-        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+        record_inbox = await resolve_record_inbox(
+            self.db, self.inbox, contact, "telegram"
+        )
 
         # Step 2: find or create conversation
         # For groups, key the conversation by the group chat_id so all
@@ -232,10 +234,9 @@ class TelegramIncomingMessageService:
         # assign them as a member of the conversation. Unmatched senders are
         # external contacts and add no member.
         if self.is_group:
-            # Shared lookup: ``users.telegram_chat_id`` has no unique
-            # constraint, so a re-linked account matches twice, and the
-            # lookup prefers the live row rather than seating whichever one
-            # came back first.
+            # Shared lookup: fleetmule-core decides which user a Telegram id
+            # names — one holder per id from ENG-1016, the live row before —
+            # rather than seating whichever row came back first.
             staff_user = await user_service.find_by_telegram_id(self.db, sender_id_str)
             if staff_user is not None:
                 await add_member(self.db, conversation.id, staff_user.id)

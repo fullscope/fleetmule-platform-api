@@ -67,6 +67,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import generate_password, get_password_hash
+from src.db.crud.user import find_user_by_email
+from src.utils.email_address import normalize_email
 
 logger = structlog.get_logger()
 
@@ -278,8 +280,8 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
     """Ensure a super_admin user exists for the given email. Idempotent."""
     from src.core.security import generate_password
 
-    result = await db.exec(select(User).where(User.email == email))
-    existing = result.one_or_none()
+    email = normalize_email(email)
+    existing = await find_user_by_email(db, email)
     if existing:
         logger.info("initial_admin_exists", email=email)
         return

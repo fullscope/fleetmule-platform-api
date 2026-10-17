@@ -33,6 +33,7 @@ from src.schemas.two_factor import (
 )
 from src.schemas.user import UserPublic, UserPublicUpdated, UserUpdate
 from src.settings import get_settings
+from src.utils.email_address import normalize_email
 
 router = APIRouter()  # Self-management (write) — UNTAGGED for agents
 context_router = APIRouter()  # Context-only (read) — agent:hiring tagged
@@ -157,15 +158,43 @@ async def update_user_me(
     """
     Update own user profile.
 
-    A new password or email ends every session the account has, this one
-    included, and the response carries this device's new ``access_token``.
+    The email address and the Telegram chat id are not changed here: a request
+    naming a different one is refused with 400, and one repeating the stored
+    value is accepted and changes nothing. ``telegram_chat_id: null``
+    disconnects Telegram, as ``DELETE /users/me/telegram`` does.
+
+    A new password ends every session the account has, this one included, and
+    the response carries this device's new ``access_token``.
     """
     update_data = user_in.model_dump(exclude_unset=True)
-    # A client re-sending the profile it loaded sends the same address back,
-    # so only a different one counts; sign-in matches it regardless of case.
-    email_changed = "email" in update_data and not _same_email(
-        update_data["email"], current_user.email
-    )
+
+    # Both identify the account to something outside it, so a session alone
+    # cannot move them. An email is the sign-in and reset address, nothing here
+    # proves the new one belongs to whoever is signed in, and no other route
+    # changes it, so support does (ENG-1017). A chat id set here skipped
+    # fleetmule-core's link flow — the token proving the Telegram account opened
+    # it, the move off any other holder, the dead-link marker — so any chat id
+    # could be attached to any account (ENG-1016). Removing one's own link
+    # needs no proof. A form re-sending the stored value is not a change.
+    if "email" in update_data:
+        sent = update_data.pop("email")
+        if sent is None or normalize_email(sent) != normalize_email(current_user.email):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Your email address can't be changed here. "
+                "Contact Fleetmule support to change it.",
+            )
+    disconnect_telegram = False
+    if "telegram_chat_id" in update_data:
+        sent = update_data.pop("telegram_chat_id")
+        if sent is None:
+            disconnect_telegram = current_user.telegram_chat_id is not None
+        elif sent != current_user.telegram_chat_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Telegram can't be connected here. Use Settings > "
+                "Integrations to connect it.",
+            )
 
     if "password" in update_data:
         if not update_data.get("current_password"):
@@ -189,35 +218,19 @@ async def update_user_me(
             ) from exc
         current_user.hashed_password = get_password_hash(update_data["password"])
 
-    previous_telegram_chat_id = current_user.telegram_chat_id
+    # After every refusal above, since it commits: a request refused for its
+    # password must not have disconnected anything.
+    if disconnect_telegram:
+        await user_service.disconnect_telegram(db, current_user)
 
     for field, value in update_data.items():
         if field not in ["password", "current_password"]:
             setattr(current_user, field, value)
 
-    # The deep-link flow clears the dead-link marker in
-    # ``user_service.consume_telegram_link_token``; this is the other writer of
-    # ``telegram_chat_id``, so it has to clear it too — otherwise a chat id
-    # entered here comes back reported as disconnected and nothing sends to it.
-    #
-    # On a *changed* id only. ``exclude_unset`` drops the keys the client never
-    # sent, not the ones it re-sent unchanged, and a partial-update client has
-    # no single request shape: a form that reloads the profile and PUTs it back
-    # re-sends the same dead id, which would clear the marker and start
-    # notifications firing at the dead chat again until the next failure
-    # re-marks it — ENG-850's loop, reopened by a write that changed nothing.
-    if (
-        "telegram_chat_id" in update_data
-        and update_data["telegram_chat_id"] != previous_telegram_chat_id
-    ):
-        current_user.telegram_disconnected_at = None
-        current_user.telegram_disconnected_reason = None
-
-    # A new password or sign-in address is a credential change: every other
-    # session ends, and this device carries on with the token returned
-    # (CASA 2.2.2, ENG-1070).
+    # A new password is a credential change: every other session ends, and
+    # this device carries on with the token returned (CASA 2.2.2, ENG-1070).
     access_token = None
-    if "password" in update_data or email_changed:
+    if "password" in update_data:
         access_token = await sessions.end_sessions_keeping_this_one(db, current_user)
 
     await current_user.save(db)
@@ -225,10 +238,6 @@ async def update_user_me(
     response = await _build_user_response(current_user, db)
     response["access_token"] = access_token
     return response
-
-
-def _same_email(new: str | None, old: str | None) -> bool:
-    return (new or "").strip().lower() == (old or "").strip().lower()
 
 
 class TelegramLinkResponse(BaseModel):
