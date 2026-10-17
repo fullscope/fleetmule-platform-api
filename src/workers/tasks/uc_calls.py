@@ -297,9 +297,8 @@ async def _process_call_recording_url_async(payload: dict):
     writes to the ``call_recording_url`` / ``call_recording_duration`` fields
     so the dial recording is kept distinct from voicemail audio. Also auto-
     enqueues ``process_call_transcription`` once a Voice Intelligence-eligible
-    recording SID is attached, so the transcript is ready by the time an
-    operator opens the call bubble. The AI summary is **not** triggered here;
-    it runs on-demand when the operator opens the Call Summary tab.
+    recording SID is attached; the AI summary follows once the transcript
+    lands (``queue_summary_for_transcript``).
     """
     call_sid = payload.get("CallSid")
     recording_url = payload.get("RecordingUrl")
@@ -346,12 +345,10 @@ async def _process_call_recording_url_async(payload: dict):
             message_id=message.id,
         )
 
-        # Auto-kick transcription so the dialogue is ready by the time an
-        # operator opens the call. Requires the Voice Intelligence-eligible
-        # ``RecordingSid`` — without it ``CallTranscriptionService`` would
-        # immediately mark the transcript failed. The summary is *not*
-        # auto-run; it fires on-demand when the operator opens the Call
-        # Summary tab.
+        # Auto-kick transcription; the summary is queued when it completes.
+        # Requires the Voice Intelligence-eligible ``RecordingSid`` — without
+        # it ``CallTranscriptionService`` would immediately mark the
+        # transcript failed.
         if recording_sid:
             app.send_task(
                 "src.workers.tasks.uc_calls.process_call_transcription",

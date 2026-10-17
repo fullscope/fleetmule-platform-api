@@ -914,9 +914,10 @@ async def trigger_call_summary(
 ):
     """Enqueue AI-summary generation for a call whose transcript is ready.
 
-    Fires on-demand when an operator opens the Call Summary tab — the
-    transcript itself auto-runs when Twilio finishes the recording, but the
-    summary's Gemini cost is only paid when the operator actually looks at it.
+    A new call is summarised without this route: its transcript task queues
+    the summary when the dialogue lands. The inbox calls it for a call
+    transcribed before that, the first time the call is shown with a
+    transcript and no summary.
 
     Returns ``409`` if the transcript isn't ready yet (no dialogue to feed
     the model). Idempotent for in-flight or completed summaries unless

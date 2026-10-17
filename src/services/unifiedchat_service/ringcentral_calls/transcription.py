@@ -6,7 +6,8 @@ recording with no channel split, so we download the audio and run the same
 Gemini audio-transcription helper used nowhere else, normalising the result
 into the exact ``transcript`` shape the call bubble modal expects
 (``status="ready"`` + ``dialogue``). From there the provider-agnostic
-``CallSummaryService`` takes over unchanged.
+``CallSummaryService`` takes over unchanged, queued the moment the dialogue
+is saved.
 
 The lifecycle (processing → ready/failed marker, MESSAGE_UPDATED dispatch,
 usage tracking) mirrors ``CallTranscriptionService`` so the frontend treats
@@ -30,6 +31,9 @@ from src.events.types import UcEventType
 from src.services.unifiedchat_service.calls.audio_transcription import (
     TRANSCRIPTION_MODEL_SPEC,
     transcribe_audio,
+)
+from src.services.unifiedchat_service.calls.summary_service import (
+    queue_summary_for_transcript,
 )
 from src.services.unifiedchat_service.calls.transcription import (
     CallTranscriptionService,
@@ -152,6 +156,8 @@ class RingCentralTranscriptionService:
                 dialogue_chars=len(dialogue),
                 model_spec=TRANSCRIPTION_MODEL_SPEC,
             )
+
+            queue_summary_for_transcript(message)
         except Exception as exc:
             logger.exception("rc_call_transcript_processing_error", call_sid=call_sid)
             try:

@@ -1,10 +1,8 @@
 """Helper that summarises a call transcript and suggests follow-up actions.
 
 This is a pure LLM helper — no DB, no event dispatch, no Celery. It is
-called inline by ``CallTranscriptionService`` once the dialogue is ready,
-so the operator gets transcript + summary from a single
-``POST /voice/calls/{call_sid}/transcribe`` request and a single
-``MESSAGE_UPDATED`` websocket event.
+called by ``CallSummaryService``, which every recorded call reaches once its
+transcript lands (see ``queue_summary_for_transcript``).
 
 Suggested actions are constrained to
 ``fleetmule_core.constants.call_summary_actions.CALL_SUMMARY_ACTIONS`` —
@@ -65,6 +63,13 @@ class SuggestedAction(BaseModel):
 
 
 class CallSummaryOutput(BaseModel):
+    headline: str = Field(
+        description=(
+            "What the call was about in 3-7 words, no trailing period — the "
+            "label the inbox shows under the call, e.g. 'Road test set for "
+            "Monday' or 'Driver asked about home time'."
+        )
+    )
     summary: str = Field(description="2-4 sentence narrative summary of the call.")
     key_points: list[str] = Field(
         default_factory=list,
@@ -86,9 +91,13 @@ def _create_summary_agent() -> Agent[None, CallSummaryOutput]:
         system_prompt=(
             "You are an analyst summarising a recorded phone call between a "
             "trucking operator and an outside party (typically a candidate, "
-            "driver, or contact). Produce a concise, neutral summary, the "
-            "most important factual points raised, and follow-up actions "
-            "the operator should take.\n\n"
+            "driver, or contact). Produce a very short headline, a concise, "
+            "neutral summary, the most important factual points raised, and "
+            "follow-up actions the operator should take.\n\n"
+            "If nothing of substance was said — only a voicemail greeting, "
+            "silence, or a line that dropped before anyone spoke — leave "
+            "headline, summary and key_points empty rather than describing "
+            "the empty call.\n\n"
             "Hard rules for suggested_actions:\n"
             "1. The 'code' field MUST be one of the action codes provided "
             "in the user message. Do NOT invent codes.\n"
@@ -179,6 +188,7 @@ async def summarise_dialogue(dialogue: str) -> tuple[dict, dict]:
 
         {
             "status": "ready",
+            "headline": str,
             "summary": str,
             "key_points": list[str],
             "suggested_actions": [{code, label, domain, rationale, score, parameters}],
@@ -213,7 +223,8 @@ async def summarise_dialogue(dialogue: str) -> tuple[dict, dict]:
 
     blob = {
         "status": "ready",
-        "summary": output.summary,
+        "headline": output.headline.strip(),
+        "summary": output.summary.strip(),
         "key_points": list(output.key_points),
         "suggested_actions": _coerce_actions(output.suggested_actions),
         "completed_at": datetime.now(UTC).isoformat(),

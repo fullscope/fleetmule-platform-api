@@ -1,15 +1,15 @@
-"""On-demand AI summary for a call transcript.
+"""AI summary for a call transcript.
 
 This is the DB-bound counterpart to ``summary.summarise_dialogue`` (which is
 the pure LLM helper). It owns the persistence + event-dispatch + usage-
 tracking lifecycle so the endpoint and Celery task are thin shells.
 
-The summary used to be generated inline by ``CallTranscriptCompletedService``,
-but operators rarely need it on every recorded call. We split it out so:
-
-- The Gemini cost is paid on actual demand, not on every recorded call.
-- The Call Summary tab can show its own ``processing`` spinner independent of
-  the transcript state — the modal no longer has to overload one status field.
+Every recorded call is summarised as soon as its transcript lands
+(``queue_summary_for_transcript``, called by both providers' transcript
+services): the inbox shows the summary under the call bubble, with a
+headline as its label, without anyone asking for it (ENG-1183). It is still
+its own task, not part of the transcript write, so a summary failure never
+marks a good transcript failed.
 """
 
 from datetime import UTC, datetime
@@ -29,6 +29,50 @@ from src.services.unifiedchat_service.usage_tracking import (
 )
 
 logger = structlog.get_logger(__name__)
+
+SUMMARY_TASK_NAME = "src.workers.tasks.uc_calls.process_call_summary"
+
+
+def queue_summary_for_transcript(message: UcMessage) -> bool:
+    """Queue the AI summary for a call whose transcript was just written.
+
+    Nothing is queued when there is no dialogue to summarise, or when a
+    summary is already attached or being written: a redelivered transcript
+    webhook, or a transcript re-run on the same recording, must not pay for a
+    second. Returns whether a task was sent.
+
+    A failure to enqueue is logged, never raised — the caller has just saved
+    a good transcript and must not mark it failed over the summary. The inbox
+    asks for a missing summary itself when it shows the call.
+    """
+    data = (message.content_attributes or {}).get("data") or {}
+    transcript = data.get("transcript") or {}
+    if transcript.get("status") != "ready":
+        return False
+    if not (transcript.get("dialogue") or "").strip():
+        return False
+    if (data.get("summary") or {}).get("status") in ("ready", "processing"):
+        return False
+
+    try:
+        # Imported here so the service module does not load Celery on import.
+        from src.workers.celery_app import app as celery_app
+
+        celery_app.send_task(SUMMARY_TASK_NAME, args=[{"CallSid": message.source_id}])
+    except Exception:
+        logger.exception(
+            "call_summary_auto_enqueue_failed",
+            call_sid=message.source_id,
+            message_id=message.id,
+        )
+        return False
+
+    logger.info(
+        "call_summary_auto_enqueued",
+        call_sid=message.source_id,
+        message_id=message.id,
+    )
+    return True
 
 
 class CallSummaryService:

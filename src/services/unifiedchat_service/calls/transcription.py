@@ -15,10 +15,9 @@ This module has two halves:
    deterministic from call direction, not voice characteristics), and
    persists the dialogue.
 
-The AI summary is **not** generated here — it's split off into
-``CallSummaryService`` (in ``summary_service.py``) and only runs when the
-operator opens the Call Summary tab. That keeps Gemini work off the hot
-post-call path and lets us bill summaries against actual operator demand.
+The AI summary is **not** generated here — once the dialogue is saved, the
+completion handler queues ``CallSummaryService`` (in ``summary_service.py``)
+as its own task, so a summary failure never marks the transcript failed.
 """
 
 import asyncio
@@ -36,6 +35,9 @@ from twilio.base.exceptions import TwilioRestException
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
+from src.services.unifiedchat_service.calls.summary_service import (
+    queue_summary_for_transcript,
+)
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
 from src.services.unifiedchat_service.providers.twilio_provider import (
     build_twilio_client_for_inbox,
@@ -532,8 +534,7 @@ class CallTranscriptCompletedService:
 
             # Usage tracking — duration covers the recording the transcript
             # ran on (uses the call_duration captured by the status webhook).
-            # Summary tokens are tracked separately in CallSummaryService when
-            # an operator actually requests the AI summary.
+            # Summary tokens are tracked separately in CallSummaryService.
             duration_seconds = 0
             try:
                 duration_seconds = int(data.get("call_duration") or 0)
@@ -558,6 +559,8 @@ class CallTranscriptCompletedService:
                 dialogue_chars=len(dialogue),
                 sentence_count=len(sentences),
             )
+
+            queue_summary_for_transcript(message)
         except Exception as exc:
             logger.exception(
                 "call_transcript_completion_error",

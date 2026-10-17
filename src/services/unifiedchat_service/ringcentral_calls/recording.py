@@ -95,9 +95,9 @@ class RingCentralRecordingService:
         # handler. RingCentral has no out-of-band transcription product we can
         # rely on, so we transcribe the recording audio with Gemini in a
         # Celery task (it downloads the media, which needs an RC OAuth token).
-        # The summary stays on-demand, generated when the operator opens the
-        # Call Summary tab. Enqueued lazily to avoid importing Celery at the
-        # service module's import time.
+        # The summary is queued by that task once the dialogue is saved.
+        # Enqueued lazily to avoid importing Celery at the service module's
+        # import time.
         from src.workers.celery_app import app as celery_app
 
         celery_app.send_task(
