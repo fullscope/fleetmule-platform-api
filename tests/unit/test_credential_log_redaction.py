@@ -14,7 +14,6 @@ import logging
 from urllib.parse import parse_qs
 
 import httpx
-import httpx2
 import pytest
 import structlog
 
@@ -72,16 +71,21 @@ def test_the_url_logging_libraries_are_held_at_warning(configure_logging, debug)
     assert set(_LIBRARIES) == set(app_logging._URL_LOGGING_LIBRARIES)
 
 
-async def test_an_outbound_request_logs_no_credential(configure_logging):
+# httpx2 arrives only through fleetmule-agents' dependencies; if that chain
+# drops it, its own case skips by name rather than the module failing collection.
+@pytest.mark.parametrize("transport_module", ["httpx", "httpx2"])
+async def test_an_outbound_request_logs_no_credential(
+    configure_logging, transport_module
+):
+    module = pytest.importorskip(transport_module)
     output = configure_logging(debug=False)
     # The capture is live, and a line the app writes is redacted too.
     logging.getLogger("src.probe").warning("probe %s", _URLS[0])
 
-    for module in (httpx, httpx2):
-        transport = module.MockTransport(lambda request, m=module: m.Response(200))
-        async with module.AsyncClient(transport=transport) as client:
-            for url in _URLS:
-                await client.get(url)
+    transport = module.MockTransport(lambda request: module.Response(200))
+    async with module.AsyncClient(transport=transport) as client:
+        for url in _URLS:
+            await client.get(url)
 
     out = output()
     assert "probe https://api.telegram.org/bot<redacted>/sendMessage" in out
