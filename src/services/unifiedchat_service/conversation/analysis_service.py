@@ -1231,13 +1231,22 @@ class ConversationAnalysisService:
             where = self._chat_label(conversation, conversation_kind)
             due_days = VOICE_SAFETY_REVIEW_DUE_DAYS if safety else VOICE_REVIEW_DUE_DAYS
             linked_type, linked_id = self._driver_link(driver)
-            assignment = await resolve_assignee(
-                self.db,
-                carrier_id=carrier_id,
-                entity_type=linked_type,
-                entity_id=linked_id,
-                capability=Capability.inbox,
-                explicit_owner_ids=[assignee_id] if assignee_id is not None else None,
+            # Only a real owner is assigned (and so told). A review with no
+            # owner stays unassigned, as before P4R-11: this producer raises
+            # hundreds of tasks a day at a busy carrier, and handing those to
+            # the resolver's fallback (the inbox admin, the owner) would page
+            # one person with all of them.
+            assignment = (
+                await resolve_assignee(
+                    self.db,
+                    carrier_id=carrier_id,
+                    entity_type=linked_type,
+                    entity_id=linked_id,
+                    capability=Capability.inbox,
+                    explicit_owner_ids=[assignee_id],
+                )
+                if assignee_id is not None
+                else None
             )
             task, created = await agent_task_service.create_or_touch(
                 self.db,
@@ -1505,16 +1514,23 @@ class ConversationAnalysisService:
         entity_type = proposed.linked_entity_type
         entity_id = proposed.linked_entity_id
         # The member the model proposed (already constrained to the
-        # conversation's members, or its assignee) is the explicit owner; when
-        # that is nobody the resolver takes over (last actor on the entity, the
-        # inbox's admin, the carrier owner) so the task is never left unowned.
-        assignment = await resolve_assignee(
-            self.db,
-            carrier_id=carrier_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            capability=Capability.inbox,
-            explicit_owner_ids=[assignee_id] if assignee_id is not None else None,
+        # conversation's members, or its assignee) is the owner, and the only
+        # one: a task with nobody behind it stays unassigned and tells nobody,
+        # as before P4R-11. This is the platform's highest-volume producer (up
+        # to ~400 tasks a carrier a day), so the resolver's fallback (the inbox
+        # admin, the carrier owner) would page one person with all of them.
+        # Giving these an owner is a product decision of its own.
+        assignment = (
+            await resolve_assignee(
+                self.db,
+                carrier_id=carrier_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                capability=Capability.inbox,
+                explicit_owner_ids=[assignee_id],
+            )
+            if assignee_id is not None
+            else None
         )
         task, created = await agent_task_service.create_or_touch(
             self.db,

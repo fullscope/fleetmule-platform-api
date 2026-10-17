@@ -1355,6 +1355,36 @@ class TestAssigneeSelection:
         ).one()
         assert task.assignee_ids == [bob.id]
 
+    async def test_an_ownerless_task_is_not_handed_to_the_carrier_owner(
+        self, db: AsyncSession
+    ):
+        """No member and no conversation assignee: the task stays unassigned and
+        nobody is told, even though the carrier has an owner the assignee
+        resolver would fall back to. This producer raises hundreds of tasks a
+        day at a busy carrier; routing the ownerless ones to one person is the
+        notification flood P4R-11 must not ship."""
+        conv, msg = await _make_conversation_with_message(db)
+        owner = await _make_user(db, email="owner-fallback@co.com", first_name="Olive")
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(title="Follow up", dedup_key="ownerless")
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == []
+        assert task.assignment_reason is None
+        notices = (
+            await db.exec(
+                select(UserNotification).where(UserNotification.user_id == owner.id)
+            )
+        ).all()
+        assert notices == []
+
     async def test_group_with_no_members_creates_task_unassigned(
         self, db: AsyncSession
     ):
