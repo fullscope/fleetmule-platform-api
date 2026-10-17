@@ -31,6 +31,7 @@ DOCUMENTED_CALLBACKS = [
     "https://chatgpt.com/connector/oauth/cb-123",
     "http://localhost:3118/callback",
     "http://127.0.0.1:55454/callback",
+    "http://[::1]:55455/callback",
 ]
 
 

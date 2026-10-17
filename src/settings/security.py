@@ -43,7 +43,8 @@ class SecuritySettings(BaseSettings):
     #   - Claude web, Desktop and mobile: claude.ai, with claude.com announced
     #     as its future host;
     #   - ChatGPT: the stable redirect and the per-connector callback form;
-    #   - Claude Code and other native clients: RFC 8252 loopback, any port.
+    #   - Claude Code and other native clients: RFC 8252 loopback, any port,
+    #     IPv4 and IPv6 (RFC 8252 section 7.3 names both literals).
     #
     # Env var (JSON list): APP_MCP_ALLOWED_CLIENT_REDIRECT_URIS. An empty list
     # rejects every client.
@@ -55,6 +56,7 @@ class SecuritySettings(BaseSettings):
             "https://chatgpt.com/connector/oauth/*",
             "http://localhost:*",
             "http://127.0.0.1:*",
+            "http://[::1]:*",
         ]
     )
 
@@ -253,6 +255,11 @@ class SecuritySettings(BaseSettings):
     # expected MCP audience (typically the MCP base URL).
     #
     # Modes: off | log_only (default) | enforce
+    #
+    # Production runs enforce (APP_MCP_STRICT_AUD, ENG-1065): in the 14 days to
+    # 2026-10-17, log_only saw 14,355 tokens and every aud matched. The default
+    # stays log_only because the expected audience comes from MCP_BASE_URL, and
+    # without one (local, tests) enforce would refuse every request.
     MCP_STRICT_AUD: Literal["off", "log_only", "enforce"] = "log_only"
     # Expected audience value for MCP OAuth tokens (e.g. the MCP base URL).
     # Leave as None to log without matching in log_only mode.
@@ -282,6 +289,11 @@ class SecuritySettings(BaseSettings):
     #                Too Many Requests and a ``Retry-After`` header.
     #
     # Env var: APP_MCP_RATE_LIMIT_MODE=enforce
+    #
+    # Production runs enforce (ENG-1065): in the 14 days to 2026-10-17 log_only
+    # logged no would-block hit. The count is per task (the limiter starts on
+    # its in-memory backend in production), so the real ceiling is this limit
+    # times the task count. The default stays log_only for local runs.
     MCP_RATE_LIMIT_MODE: Literal["off", "log_only", "enforce"] = "log_only"
 
     # Rate limit string in ``limits`` library format, e.g. ``"100/minute"`` or
