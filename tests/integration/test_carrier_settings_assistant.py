@@ -22,6 +22,8 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from src.services.system_automations import seed_system_automations
+
 # The event-agent half of this file needs a ``fleetmule-core`` newer than the
 # pin. Skipped rather than imported at module scope: a name that is not there
 # yet raises ``ImportError`` while the file is being collected, and pytest
@@ -264,9 +266,11 @@ class TestSeedingTheEventTriggerCatalog:
         assert _assistant_settings.is_event_agents_enabled(carrier.settings) is False
 
     @pytest.mark.asyncio
-    async def test_the_triggers_are_seeded_on_a_settings_save(
+    async def test_a_settings_save_no_longer_seeds_the_triggers(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
+        """P4R-04: one call site. ``seed_system_automations`` seeds them for
+        every carrier; the PATCH must not be a second, partial one."""
         carrier = await _make_carrier(db, usdot="8891010")
         await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
 
@@ -282,22 +286,20 @@ class TestSeedingTheEventTriggerCatalog:
                 )
             )
         ).all()
-        assert seeded, "no event triggers were seeded"
+        assert seeded == []
 
     @pytest.mark.asyncio
-    async def test_a_core_without_the_catalog_does_not_break_the_save(
-        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    async def test_a_core_without_the_catalog_does_not_break_seeding(
+        self, db: AsyncSession
     ):
         """The exempt side: an absent catalog is skipped, not raised.
 
-        Letting it propagate would turn saving *any* carrier setting into a 500
-        for the length of the pin window — over an automation the person
-        saving never asked about.
+        Letting it propagate would turn creating or updating *any* carrier into
+        a 500 for the length of the pin window.
         """
         import builtins
 
         carrier = await _make_carrier(db, usdot="8891011")
-        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
 
         real_import = builtins.__import__
 
@@ -307,15 +309,8 @@ class TestSeedingTheEventTriggerCatalog:
             return real_import(name, *args, **kwargs)
 
         with patch.object(builtins, "__import__", _no_catalog):
-            resp = await client.patch(
-                f"/api/v1/carriers/{carrier.id}/settings",
-                json={"assistant": {"event_agents_enabled": True}},
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
+            await seed_system_automations(db, carrier.id)
 
-        assert resp.status_code == 200
-        # The setting itself still saved — only the seeding was skipped.
-        assert resp.json()["assistant"]["event_agents_enabled"] is True
         seeded = (
             await db.exec(
                 select(ScheduledTask).where(
@@ -338,13 +333,10 @@ class TestManagingASeededEventTrigger:
     """
 
     @staticmethod
-    async def _seed(client: AsyncClient, token: str, carrier_id: int) -> None:
-        resp = await client.patch(
-            f"/api/v1/carriers/{carrier_id}/settings",
-            json={"assistant": {"event_agents_enabled": True}},
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert resp.status_code == 200
+    async def _seed(db: AsyncSession, carrier_id: int) -> None:
+        # Seeding moved off the settings PATCH onto the shared carrier seeding
+        # call site (P4R-04), which is what create/update/backfill all run.
+        await seed_system_automations(db, carrier_id)
 
     async def _triggers(self, db: AsyncSession, carrier_id: int):
         return (
@@ -377,7 +369,7 @@ class TestManagingASeededEventTrigger:
         """
         carrier = await _make_carrier(db, usdot="8891020")
         await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
-        await self._seed(client, admin_token, carrier.id)
+        await self._seed(db, carrier.id)
 
         paused = [
             t
@@ -411,7 +403,7 @@ class TestManagingASeededEventTrigger:
         """The other side of the same switch."""
         carrier = await _make_carrier(db, usdot="8891021")
         await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
-        await self._seed(client, admin_token, carrier.id)
+        await self._seed(db, carrier.id)
 
         active = next(
             t
@@ -441,7 +433,7 @@ class TestManagingASeededEventTrigger:
         """
         carrier = await _make_carrier(db, usdot="8891022")
         await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
-        await self._seed(client, admin_token, carrier.id)
+        await self._seed(db, carrier.id)
 
         task = (await self._triggers(db, carrier.id))[0]
         before = dict(task.config)
@@ -468,7 +460,7 @@ class TestManagingASeededEventTrigger:
         """
         carrier = await _make_carrier(db, usdot="8891023")
         await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
-        await self._seed(client, admin_token, carrier.id)
+        await self._seed(db, carrier.id)
 
         task = (await self._triggers(db, carrier.id))[0]
         resp = await client.post(

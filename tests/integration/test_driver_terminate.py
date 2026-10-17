@@ -607,15 +607,18 @@ class TestDriverTerminateFollowupTasks:
         assert len(tasks) == 2, f"Expected 2 follow-up tasks, got {len(tasks)}"
 
     @pytest.mark.asyncio
-    async def test_terminate_followup_tasks_linked_to_actor(
+    async def test_terminate_followup_tasks_assigned_to_actor_and_notified(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Follow-up tasks are created with actor_id as created_by."""
-        from fleetmule_core.models.task import Task
+        """P4R-06: both tasks are assigned to the terminating user, who gets one
+        ``task_assigned`` notification per task. The label is unchanged in R0
+        (``ai_agent``, ``created_by`` None: see the ticket)."""
+        from fleetmule_core.models.notification import UserNotification
+        from fleetmule_core.models.task import Task, TaskCreatedSource
         from sqlmodel import select
 
         carrier = await _make_client(db, admin_user, "9900023")
@@ -634,11 +637,51 @@ class TestDriverTerminateFollowupTasks:
             Task.linked_entity_type == "driver",
             Task.linked_entity_id == driver.id,
         )
-        result = await db.exec(stmt)
-        tasks = result.all()
-
+        tasks = (await db.exec(stmt)).all()
+        assert len(tasks) == 2
         for task in tasks:
-            assert task.created_by == admin_user.id
+            assert task.assignee_ids == [admin_user.id]
+            assert task.created_by is None
+            assert task.created_source == TaskCreatedSource.ai_agent
+
+        notes = (
+            await db.exec(
+                select(UserNotification).where(
+                    UserNotification.user_id == admin_user.id,
+                    UserNotification.client_id == carrier.id,
+                    UserNotification.dedup_key.like("task_assigned:%"),
+                )
+            )
+        ).all()
+        assert sorted(n.dedup_key for n in notes) == sorted(
+            f"task_assigned:{carrier.id}:{t.id}:{admin_user.id}" for t in tasks
+        )
+
+    @pytest.mark.asyncio
+    async def test_actor_who_is_not_a_member_leaves_the_tasks_with_the_owners(
+        self,
+        db: AsyncSession,
+        admin_user: User,
+        test_user: User,
+    ):
+        """An actor with no role on the carrier is not assigned: the owners are."""
+        from fleetmule_core.models.task import Task
+        from sqlmodel import select
+
+        from src.services.termination_followup_service import (
+            create_termination_followup_tasks,
+        )
+
+        carrier = await _make_client(db, admin_user, "9900024")
+        driver = await _make_driver(db, carrier.id)
+
+        await create_termination_followup_tasks(
+            db, driver=driver, actor_id=test_user.id
+        )
+
+        tasks = (await db.exec(select(Task).where(Task.client_id == carrier.id))).all()
+        assert len(tasks) == 2
+        assert all(t.assignee_ids == [admin_user.id] for t in tasks)
 
 
 # ===========================================================================
@@ -703,6 +746,18 @@ class TestDriverTerminateFollowupIdempotency:
         assert len(tasks) == 2, (
             f"Expected 2 follow-up tasks after 2 terminations, got {len(tasks)}"
         )
+
+        from fleetmule_core.models.notification import UserNotification
+
+        notes = (
+            await db.exec(
+                select(UserNotification).where(
+                    UserNotification.user_id == admin_user.id,
+                    UserNotification.dedup_key.like("task_assigned:%"),
+                )
+            )
+        ).all()
+        assert len(notes) == 2, "re-terminating must not notify again"
 
 
 # ===========================================================================

@@ -212,6 +212,19 @@ async def lifespan(app: FastAPI):
 
             await ensure_system_automations_for_existing_carriers(db)
 
+            # P4R-02: close "order failed" tasks opened for flagged (not failed)
+            # screening results. Idempotent; a failure must not block startup.
+            from src.services.order_failed_cleanup import (
+                close_misfired_order_failed_tasks,
+            )
+
+            try:
+                await close_misfired_order_failed_tasks(db)
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                logger.warning("order_failed_cleanup_failed", exc_info=True)
+
             # Close "fetch inventory" runs nothing is executing any more. A
             # deploy both creates them (workers are killed mid-run) and is when
             # an operator expects a stuck portal to come back: until the run is

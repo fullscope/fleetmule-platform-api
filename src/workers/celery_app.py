@@ -92,6 +92,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.automation_runner.reap_zombie_runs",
         "schedule": 300.0,  # every 5 minutes
     },
+    "sweep-stale-pending-automation-runs": {
+        # Close `pending` runs nothing will ever execute (publish failed,
+        # message lost in an outage). The zombie reaper above only sees
+        # `running`. Same default queue, same reason (P4R-08).
+        "task": "src.workers.tasks.automation_runner.sweep_stale_pending_runs",
+        "schedule": 300.0,  # every 5 minutes
+    },
     "process-pev-retries": {
         "task": "src.workers.tasks.pev_retry.process_pev_retries",
         "schedule": 300.0,  # every 5 minutes
@@ -114,6 +121,13 @@ app.conf.beat_schedule = {
         # that hides the failures it exists to catch.
         "task": "src.workers.tasks.agent_work_sweep.sweep_agent_work",
         "schedule": crontab(hour=7, minute=30),
+    },
+    "prune-domain-events": {
+        # Retention for domain_events and event-triggered runs (P4R-12). A
+        # ``crontab`` for the reason given above: a 24h float restarts its
+        # countdown with every deploy. Default queue - DB-only batched deletes.
+        "task": "src.workers.tasks.domain_event_relay.prune_domain_events",
+        "schedule": crontab(hour=3, minute=40),
     },
     "scan-permit-renewals-daily": {
         "task": "src.workers.tasks.permit_renewal.scan_and_process_renewals",
@@ -536,6 +550,12 @@ app.conf.task_routes = {
     **{name: {"queue": "celery"} for name in AGENT_QUEUE_EXCEPTIONS},
     **{glob: {"queue": settings.AGENT_QUEUE_NAME} for glob in AGENT_TASK_GLOBS},
 }
+
+
+# Warn at worker start when AGENT_QUEUE_NAME names a queue nobody consumes (P4R-14).
+from src.workers import agent_queue_guard  # noqa: E402
+
+agent_queue_guard.register(app)
 
 
 @setup_logging.connect

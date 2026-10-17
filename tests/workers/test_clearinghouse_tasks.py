@@ -10,6 +10,35 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_result_followup():
+    """P4R-25 follow-ups (task, notification, review enqueue, Redis claim) are
+    covered in test_clearinghouse_browser_followup.py; here the DB is a mock."""
+    base = "src.services.clearinghouse_result_followup"
+    with (
+        patch(
+            "src.workers.tasks.clearinghouse_browser._follow_up_completed",
+            new=AsyncMock(),
+        ),
+        patch(
+            "src.workers.tasks.clearinghouse_browser._notify_not_completed",
+            new=AsyncMock(),
+        ),
+        patch(f"{base}.claim_result_once", return_value=True),
+        patch(f"{base}.handle_prohibited_result", new=AsyncMock()),
+        patch(f"{base}.handle_not_completed", new=AsyncMock()),
+        patch("src.workers.tasks.screening_ai_review.run_screening_ai_review.delay"),
+        patch(
+            "fleetmule_core.services.notification_service.notify_screening_complete",
+            new=AsyncMock(),
+        ),
+    ):
+        yield
+
+
 # ---------------------------------------------------------------------------
 # clearinghouse_browser — run_clearinghouse_check
 # ---------------------------------------------------------------------------
@@ -990,6 +1019,30 @@ class TestConsentPollTerminalNoResult(ConsentPollFakes):
             await _poll_clearinghouse_consents()
 
         return mock_auto_advance, mock_activity
+
+    @pytest.mark.parametrize(
+        ("portal_result", "reason"),
+        [("consent_refused", "consent_refused"), ("cancelled", "query_cancelled")],
+    )
+    async def test_refused_or_cancelled_consent_opens_task_and_notice(
+        self, portal_result, reason
+    ):
+        """H-035: a query that ends without a result needs a human decision."""
+        driver = self._make_driver("q-h035")
+        pending = self._pending_result(
+            "q-h035", resolved=True, result=portal_result, screenshot_bytes=None
+        )
+        handler = AsyncMock()
+
+        with patch(
+            "src.services.clearinghouse_result_followup.handle_not_completed",
+            new=handler,
+        ):
+            await self._run(driver, pending, MagicMock())
+
+        handler.assert_awaited_once()
+        assert handler.await_args.kwargs["reason"] == reason
+        assert handler.await_args.kwargs["driver"] is driver
 
     async def test_consent_refused_resolves_driver_out_of_consent_requested(self):
         from fleetmule_core.models.driver import (

@@ -354,6 +354,36 @@ async def _reap_zombie_runs_async() -> None:
             )
 
 
+@app.task(
+    name="src.workers.tasks.automation_runner.sweep_stale_pending_runs",
+    soft_time_limit=60,
+    time_limit=90,
+    max_retries=0,
+)
+def sweep_stale_pending_runs():
+    """Periodic beat task: close ``pending`` runs nothing will ever execute.
+
+    ``reap_zombie_runs`` only looks at ``running``. A run left ``pending`` for
+    longer than ``STALE_PENDING_RUN_HOURS`` (default 6 h, above the 1 h
+    coalesce countdown plus queue delay) never started: mark it failed so the
+    automations page and run metrics stay truthful. Default queue on purpose:
+    see the routing comment in ``celery_app.py``.
+    """
+    run_async(_sweep_stale_pending_runs_async())
+
+
+async def _sweep_stale_pending_runs_async() -> list[int]:
+    from src.services.stale_pending_runs import close_stale_pending_runs
+
+    async with get_async_db() as db:
+        closed = await close_stale_pending_runs(
+            db, older_than=timedelta(hours=settings.STALE_PENDING_RUN_HOURS)
+        )
+        if closed:
+            await db.commit()
+        return closed
+
+
 async def _mark_run_timeout(run_id: int) -> None:
     """Best-effort: mark a run as timed-out after SoftTimeLimitExceeded."""
     from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskRun

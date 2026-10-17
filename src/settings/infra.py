@@ -3,6 +3,12 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings
 
+#: Floor, in hours, for how old a pending scheduled run must be before it may be
+#: closed as stale. Above the 1 h LLM coalesce countdown plus queueing delay.
+#: Shared by the ``STALE_PENDING_RUN_HOURS`` setting and
+#: ``scripts/close_stale_pending_runs.py`` so the two cannot drift.
+MIN_STALE_PENDING_RUN_HOURS = 1.5
+
 
 class FmcsaClearinghouseServiceSettings(BaseModel):
     headless: bool = True
@@ -93,6 +99,43 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
         description=(
             "Queue name for agent task families. Only change this once a "
             "worker consuming that queue is running in the environment."
+        ),
+    )
+
+    # A `scheduled_task_runs` row still `pending` this long after creation will
+    # never start (message never published, or lost in an outage). Must stay
+    # above the longest legitimate countdown (LLM coalesce, 3600 s) plus Celery
+    # queueing delay. See sweep_stale_pending_runs (P4R-08).
+    STALE_PENDING_RUN_HOURS: float = Field(
+        default=6.0,
+        ge=MIN_STALE_PENDING_RUN_HOURS,
+        description=(
+            "Age in hours after which a still-pending scheduled run is closed "
+            "as failed by the pending sweeper."
+        ),
+    )
+
+    # Retention for the event pipeline's tables (P4R-12). ``domain_events``
+    # grows ~1k rows a day; event-triggered ``scheduled_task_runs`` with it.
+    # Published events are history once every subscriber has run, so 90 days;
+    # dead letters are kept twice as long because they are the evidence for a
+    # replay after a fix ships. See ``prune_domain_events``.
+    DOMAIN_EVENT_RETENTION_DAYS: int = Field(
+        default=90,
+        ge=1,
+        description="Delete published domain events older than this many days.",
+    )
+    DOMAIN_EVENT_DEAD_LETTER_RETENTION_DAYS: int = Field(
+        default=180,
+        ge=1,
+        description="Delete dead-lettered domain events older than this many days.",
+    )
+    EVENT_RUN_RETENTION_DAYS: int = Field(
+        default=90,
+        ge=1,
+        description=(
+            "Delete finished (success/failed) event-triggered scheduled runs "
+            "older than this many days."
         ),
     )
 

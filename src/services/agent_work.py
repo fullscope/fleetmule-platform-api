@@ -12,16 +12,18 @@ changes nothing.
 from __future__ import annotations
 
 import structlog
-from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.driver import Driver
-from fleetmule_core.models.user_carrier_role import UserCarrierRole
-from fleetmule_core.rbac.carrier_role_service import carrier_owner_ids
 from fleetmule_core.schemas.candidate_readiness import ReadinessReason
 from fleetmule_core.services import agent_task_service, candidate_readiness_service
+from fleetmule_core.services.assignee_resolver import (
+    Assignment,
+    capability_for_driver,
+    resolve_assignee,
+)
 from fleetmule_core.services.assistant_settings import is_agent_tasks_enabled
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col, desc, select
+from sqlmodel import col
 
 logger = structlog.get_logger(__name__)
 
@@ -35,114 +37,29 @@ _ASSIGNABLE_OWNER = "carrier"
 #: as a past-due balance. Fixed rather than derived, so the key is stable.
 _CARRIER_LEVEL_STEP = "carrier"
 
-#: How far back to look for a human to hand the work to. Bounded because the
-#: answer is "who last dealt with this person", not "who ever touched them" —
-#: and a candidate with a long history should not cost a long scan to answer it.
-_RECENT_ACTORS_CONSIDERED = 10
-
 _BLOCKED_TASK_MODULE = "hiring"
 _SCREENING_TASK_MODULE = "hiring"
 
 
-async def resolve_assignee_ids(
-    db: AsyncSession,
-    *,
-    driver: Driver,
-    carrier: Carrier,
-    owner_ids: list[int] | None = None,
-) -> list[int]:
-    """Who should own work about this candidate.
+async def candidate_assignment(db: AsyncSession, *, driver: Driver) -> Assignment:
+    """Who owns work about this candidate: the core resolver's answer (P4R-11).
 
-    The last human to act on the candidate, when they still hold a role on this
-    carrier; otherwise whoever holds ``carrier_owner`` there. An unassigned task
-    is the "reminder #19 with no owner" this whole workstream exists to stop, so
-    the fallback matters as much as the preference.
-
-    The fallback resolves through ``carrier_owner_ids``, which reads the
-    **role**. ``Carrier.owner_id`` is only written by an ownership *transfer*;
-    the seed path behind ``POST /carriers`` writes the role row and leaves that
-    column NULL, so most carriers have an owner by role and no ``owner_id`` at
-    all. Reading the column alone would leave their work unassigned while
-    looking correct.
-
-    *owner_ids* lets a caller that already resolved the carrier's owners pass
-    them in; a sweep would otherwise repeat that query for every candidate whose
-    last actor no longer qualifies.
-
-    Two details about the activity row this reads, both of which make the naive
-    version wrong. ``CandidateActivity.actor_id`` is a **string** column, not a
-    user foreign key — it holds ``str(user.id)`` for human actions and ``None``
-    for the assistant's own, so it needs parsing and cannot be trusted to be
-    numeric. And the row carries no ``client_id``: it is scoped only through the
-    driver, so the membership check below is what stops work being assigned to
-    somebody who has since left this carrier — or never belonged to it.
+    The candidate's recruiter is the explicit owner while still an eligible
+    member; otherwise the resolver walks last human actor, the hiring owner
+    role (``recruiter``), ``carrier_admin`` and ``carrier_owner``. This replaces
+    the module's own last-actor-or-owner rule: there is one rule now, in core,
+    and it records why it chose (``Task.assignment_reason``).
     """
-    if driver.id is not None:
-        result = await db.exec(
-            select(CandidateActivity.actor_id)
-            .where(
-                CandidateActivity.driver_id == driver.id,
-                col(CandidateActivity.actor_id).is_not(None),
-            )
-            .order_by(desc(CandidateActivity.created_at), desc(CandidateActivity.id))
-            .limit(_RECENT_ACTORS_CONSIDERED)
-        )
-        # Parse first, then check membership for all of them in one query.
-        # Checking as we go would be a query per actor, inside a loop that is
-        # itself per candidate — up to eleven round trips to answer "who?" for
-        # one person.
-        recent = list(dict.fromkeys(filter(None, map(_as_user_id, result.all()))))
-        if recent:
-            members = await _members_among(db, user_ids=recent, carrier_id=carrier.id)
-            for user_id in recent:
-                if user_id in members:
-                    return [user_id]
-
-    owners = (
-        owner_ids if owner_ids is not None else await carrier_owner_ids(db, carrier.id)
+    return await resolve_assignee(
+        db,
+        carrier_id=driver.client_id,
+        entity_type="candidate",
+        entity_id=driver.id,
+        capability=await capability_for_driver(db, driver),
+        explicit_owner_ids=(
+            [driver.recruiter_user_id] if driver.recruiter_user_id is not None else None
+        ),
     )
-    if owners:
-        return list(owners)
-
-    if carrier.owner_id is not None:
-        return [carrier.owner_id]
-
-    logger.warning(
-        "agent_work.no_assignee",
-        client_id=carrier.id,
-        driver_id=driver.id,
-        reason="no recent member acted on this candidate and the carrier has no owner",
-    )
-    return []
-
-
-def _as_user_id(raw: str | None) -> int | None:
-    """Parse an activity actor into a user id, or ``None`` when it is not one.
-
-    Non-numeric values are not a crash: the column is free text and has held
-    other things. A value that is not a user id simply is not an assignee.
-    """
-    if not raw:
-        return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return None
-
-
-async def _members_among(
-    db: AsyncSession, *, user_ids: list[int], carrier_id: int
-) -> set[int]:
-    """Which of *user_ids* still hold any role on *carrier_id*."""
-    if not user_ids:
-        return set()
-    result = await db.exec(
-        select(UserCarrierRole.user_id).where(
-            col(UserCarrierRole.user_id).in_(user_ids),
-            UserCarrierRole.carrier_id == carrier_id,
-        )
-    )
-    return set(result.all())
 
 
 async def sync_blocked_candidate_tasks(
@@ -227,16 +144,6 @@ async def sync_blocked_candidate_tasks(
             db, client_id=carrier_id, driver_ids=[c.id for c in candidates if c.id]
         )
 
-        # Who owns work here when the candidate has no recent human actor. One
-        # lookup for the carrier, not one per candidate that falls back to it.
-        owner_ids = await carrier_owner_ids(db, carrier_id)
-        if not owner_ids:
-            logger.warning(
-                "agent_work.no_carrier_owner",
-                client_id=carrier_id,
-                reason="carrier has no carrier_owner; work falls back to unassigned",
-            )
-
     for candidate in candidates:
         if candidate.id is None:
             continue
@@ -275,9 +182,7 @@ async def sync_blocked_candidate_tasks(
             capped += len(missing)
             continue
 
-        assignee_ids = await resolve_assignee_ids(
-            db, driver=candidate, carrier=carrier, owner_ids=owner_ids
-        )
+        assignment = await candidate_assignment(db, driver=candidate)
         for key in missing:
             if created >= cap:
                 capped += 1
@@ -292,7 +197,7 @@ async def sync_blocked_candidate_tasks(
                 module=_BLOCKED_TASK_MODULE,
                 linked_entity_type="driver",
                 linked_entity_id=candidate.id,
-                assignee_ids=assignee_ids,
+                assignment=assignment,
                 source_row=f"driver:{candidate.id}",
             )
             if was_created:
@@ -370,7 +275,7 @@ async def create_flagged_screening_task(
     if carrier is None or not is_agent_tasks_enabled(carrier.settings):
         return False
 
-    assignee_ids = await resolve_assignee_ids(db, driver=driver, carrier=carrier)
+    assignment = await candidate_assignment(db, driver=driver)
     _, created = await agent_task_service.create_or_touch(
         db,
         client_id=driver.client_id,
@@ -385,7 +290,7 @@ async def create_flagged_screening_task(
         module=_SCREENING_TASK_MODULE,
         linked_entity_type="driver",
         linked_entity_id=driver.id,
-        assignee_ids=assignee_ids,
+        assignment=assignment,
         source_row=f"document:{document_id}",
     )
     return created
