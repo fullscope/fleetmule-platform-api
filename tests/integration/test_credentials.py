@@ -11,7 +11,10 @@ from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from tests.conftest import requires_eng1082_core
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -374,6 +377,67 @@ class TestCreateCredential:
         assert response.status_code == 422
 
     @pytest.mark.asyncio
+    async def test_create_credential_password_over_the_cap_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The column is encrypted and unbounded, so the request bounds it."""
+        carrier = await _create_client_with_membership(db, admin_user, "9200007")
+        url = f"/api/v1/carriers/{carrier.id}/credentials/"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        base = {"portal_name": "Oregon", "username": "u"}
+
+        too_long = await client.post(
+            url, headers=headers, json={**base, "password": "p" * 501}
+        )
+        assert too_long.status_code == 422
+        at_cap = await client.post(
+            url, headers=headers, json={**base, "password": "p" * 500}
+        )
+        assert at_cap.status_code == 201
+
+    @requires_eng1082_core
+    @pytest.mark.asyncio
+    async def test_create_credential_stores_its_secrets_encrypted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """What the table holds is ciphertext; what the API returns is not."""
+        carrier = await _create_client_with_membership(db, admin_user, "9200008")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/credentials/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "portal_name": "New Mexico TAP",
+                "username": "u",
+                "password": "P@ssw0rd!",
+                "totp_secret": "JBSWY3DPEHPK3PXP",
+                "mfa_backup_codes": "code1 code2",
+            },
+        )
+        assert response.status_code == 201
+        assert response.json()["password"] == "P@ssw0rd!"
+
+        stored = (
+            await db.execute(
+                text(
+                    "SELECT password, totp_secret, mfa_backup_codes"
+                    " FROM client_credentials WHERE id = :id"
+                ),
+                {"id": response.json()["id"]},
+            )
+        ).one()
+        for value in stored:
+            assert value.startswith("gAAAAA")
+        assert "P@ssw0rd!" not in stored.password
+
+    @pytest.mark.asyncio
     async def test_create_credential_requires_authentication(
         self,
         client: AsyncClient,
@@ -631,6 +695,24 @@ class TestUpdateCredential:
         assert data["username"] == "new_user"
         # Untouched fields remain intact
         assert data["password"] == "old_pass"
+
+    @pytest.mark.asyncio
+    async def test_update_credential_password_over_the_cap_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_client_with_membership(db, admin_user, "9400007")
+        credential = await _create_credential(db, carrier.id, password="old_pass")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"password": "p" * 501},
+        )
+        assert response.status_code == 422
 
     @pytest.mark.asyncio
     async def test_update_credential_verified_status_sets_verified_by_and_at(

@@ -2,8 +2,9 @@ from datetime import datetime
 
 from fleetmule_core.models.credential import CredentialStatus
 from fleetmule_core.models.permit import PermitType
+from fleetmule_core.services.portal_login_service import MAX_SECRET_LENGTH
 from pydantic import ConfigDict, field_validator
-from sqlmodel import SQLModel
+from sqlmodel import Field, SQLModel
 
 
 class ClientCredentialCreate(SQLModel):
@@ -15,7 +16,8 @@ class ClientCredentialCreate(SQLModel):
     portal_url: str | None = None
     username: str
     secondary_identifier: str | None = None
-    password: str
+    # The column is encrypted and unbounded, so the plaintext is bounded here.
+    password: str = Field(max_length=MAX_SECRET_LENGTH)
     totp_secret: str | None = None
     mfa_backup_codes: str | None = None
     notes: str | None = None
@@ -35,7 +37,7 @@ class ClientCredentialUpdate(SQLModel):
     portal_url: str | None = None
     username: str | None = None
     secondary_identifier: str | None = None
-    password: str | None = None
+    password: str | None = Field(default=None, max_length=MAX_SECRET_LENGTH)
     totp_secret: str | None = None
     mfa_backup_codes: str | None = None
     notes: str | None = None

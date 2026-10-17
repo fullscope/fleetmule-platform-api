@@ -274,6 +274,25 @@ requires_eng776_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates ENG-776's acknowledgment rules",
 )
 
+#: Whether the installed ``fleetmule-core`` stores the portal-login secrets and
+#: the 2FA seed encrypted (ENG-1082): the vault's password column is typed
+#: ``EncryptedString``. Not "any ``TypeDecorator``" — SQLModel's plain
+#: ``AutoString`` is one. fm-core's ``tests/test_encrypted_columns.py`` pins
+#: which columns carry the type. Delete it with the pin bump past that release.
+_ENCRYPTED_STRING = getattr(
+    importlib.import_module("fleetmule_core.db.encryption"), "EncryptedString", None
+)
+ENG1082_IN_CORE = _ENCRYPTED_STRING is not None and isinstance(
+    importlib.import_module(
+        "fleetmule_core.models.credential"
+    ).ClientCredential.__table__.c.password.type,
+    _ENCRYPTED_STRING,
+)
+requires_eng1082_core = pytest.mark.skipif(
+    not ENG1082_IN_CORE,
+    reason="fleetmule-core pin predates ENG-1082's encrypted columns",
+)
+
 #: Whether the installed ``fleetmule-core`` carries the driver record merge
 #: (``driver_merge_service`` — the duplicate banner's merge button).
 #: ``src/api/v1/api.py`` mounts the merge routes on the identical check.

@@ -7,9 +7,21 @@ import pyotp
 import pytest
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.v1.endpoints.auth import limiter as _auth_limiter
 from src.core import security, two_factor
+from tests.conftest import requires_eng1082_core
+
+
+@pytest.fixture(autouse=True)
+def _reset_auth_rate_limiter():
+    # The login limiter is module-level: without a reset, the logins in this
+    # file add up to 429s that depend on test order.
+    _auth_limiter.reset()
+    yield
+    _auth_limiter.reset()
 
 
 def _auth(token: str) -> dict:
@@ -177,6 +189,37 @@ class TestTwoFactorLoginFlow:
         verify = await client.post(
             "/api/v1/auth/login/verify",
             json={"mfa_token": body["mfa_token"], "code": pyotp.TOTP(secret).now()},
+        )
+        assert verify.status_code == 200
+        assert "access_token" in verify.json()
+
+    @requires_eng1082_core
+    @pytest.mark.asyncio
+    async def test_the_seed_is_stored_encrypted_and_login_still_verifies(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        secret, _ = await _setup_and_enable(client, test_token)
+
+        stored = (
+            await db.execute(
+                text("SELECT totp_secret FROM users WHERE id = :id"),
+                {"id": test_user.id},
+            )
+        ).scalar_one()
+        assert stored.startswith("gAAAAA")
+        assert secret not in stored
+
+        first = await client.post(
+            "/api/v1/auth/login",
+            data={"username": test_user.email, "password": "test_password_123"},
+        )
+        assert first.json()["mfa_required"] is True
+        verify = await client.post(
+            "/api/v1/auth/login/verify",
+            json={
+                "mfa_token": first.json()["mfa_token"],
+                "code": pyotp.TOTP(secret).now(),
+            },
         )
         assert verify.status_code == 200
         assert "access_token" in verify.json()
