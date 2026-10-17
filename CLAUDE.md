@@ -1185,7 +1185,7 @@ path is one forgotten check away from the same:
 ### MCP Server (src/mcp/)
 
 A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's tool-eligible routes as MCP tools via `FastMCP.from_fastapi`. Two auth paths:
-- **OAuth 2.1 (Claude Desktop)** — enabled when `MCP_BASE_URL` is set; `GoogleProvider` with JWT signing key = `SECRET_KEY`.
+- **OAuth 2.1 (Claude, ChatGPT)** — enabled when `MCP_BASE_URL` is set; `GoogleProvider` with JWT signing key = `SECRET_KEY`. An authorization code goes only to a redirect URI matching `MCP_ALLOWED_CLIENT_REDIRECT_URIS` (Claude's and ChatGPT's callbacks, loopback for native clients), checked at `/register`, at `/authorize`, and for clients that skip registration. A new MCP client is refused at `/register` (`invalid_redirect_uri`) or `/authorize` (`invalid_request`) until its callback is added there (ENG-1065).
 - **Bot API key (`fleetmule-agent-tgbot`)** — `BotApiKeyAuthMiddleware` converts `X-Bot-Api-Key` + `X-Telegram-User-Id` headers into signed synthetic JWTs that `BotTokenVerifier` accepts via FastMCP `MultiAuth`.
 
 Middleware stack (outermost → innermost): `MCPRateLimitMiddleware` → `MCPOriginMiddleware` → `AudBindingMiddleware` → `BotApiKeyAuthMiddleware` → `MCPSessionClientBindingMiddleware` → MCP app. Ordering is load-bearing — see the comment block in `src/main.py:~400`. `aud` is inspected *before* bot_auth replaces the Authorization header with a synthetic JWT. Origin/aud/rate-limit/session-binding all have `off | log_only | enforce` modes gated by settings. RFC 8414/9728 `/.well-known/*` routes are inserted at the root of the parent app.
