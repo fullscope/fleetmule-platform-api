@@ -18,6 +18,7 @@ from fleetmule_core.integrations import nrcme
 from src.services import examiner_verification as service
 from src.services import nrcme as nrcme_service
 from src.workers.tasks import examiner_verification as task_module
+from tests.conftest import requires_registry_correction_core
 from tests.integration.test_document_examiner_verification import (  # noqa: F401
     NR,
     _document,
@@ -137,6 +138,25 @@ class TestVerifyBody:
         assert result == {"status": "skipped"}
         assert lookups == []
         assert await _rows(db, carrier) == []
+
+    @requires_registry_correction_core
+    async def test_low_confidence_card_is_skipped_without_lookup(
+        self, db, admin_user, s3, lookups
+    ):
+        carrier, _driver, card = await _setup(db, admin_user, "9530007", s3)
+        card.extracted_data = {
+            "registry_number": NR,
+            "exam_date": "2026-03-01",
+            "registry_number_confidence": 0.4,
+        }
+        await card.save(db)
+
+        result = await task_module._verify(card.id, carrier.id, "upload")
+
+        assert result == {"status": "skipped"}
+        assert lookups == []
+        assert await _rows(db, carrier) == []
+        assert await _registry_docs(db, carrier) == []
 
     async def test_registry_failure_propagates_and_persists_nothing(
         self, db, admin_user, s3, monkeypatch

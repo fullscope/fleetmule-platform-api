@@ -25,7 +25,7 @@ from fleetmule_core.services.docs.documents import (
 
 from src.services import examiner_verification as service
 from src.workers.tasks import examiner_verification as task_module
-from tests.conftest import give_carrier_access
+from tests.conftest import give_carrier_access, requires_registry_correction_core
 from tests.integration.test_document_examiner_verification import (  # noqa: F401
     NR,
     _document,
@@ -366,6 +366,120 @@ class TestApplicationScanHook:
         resp = await self._scan(client, db, candidate, "medical_card", self._med(NR))
 
         assert resp.status_code == 201, resp.text
+
+
+class TestLowConfidenceGate:
+    """A number read with confidence under 0.7 is never looked up on its own."""
+
+    @requires_registry_correction_core
+    @pytest.mark.usefixtures("broker_dispatch_inline")
+    async def test_low_confidence_upload_is_not_queued(
+        self, client, db, admin_user, admin_token, delay
+    ):
+        carrier, candidate = await _carrier_and_candidate(db, admin_user, "9540301")
+        extracted = {"registry_number": NR, "registry_number_confidence": 0.69}
+        with (
+            patch(f"{DOCS}.extract_document_data", new=_extracting(extracted)),
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=MagicMock(upload_file=MagicMock(return_value=True)),
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("card.jpg", b"fakejpeg", "image/jpeg")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(candidate.id),
+                    "document_type": "Medical Card",
+                    "use_ai": "true",
+                },
+            )
+
+        assert resp.status_code == 201, resp.text
+        delay.assert_not_called()
+
+    @requires_registry_correction_core
+    @pytest.mark.usefixtures("broker_dispatch_inline")
+    async def test_low_confidence_extract_is_not_queued(
+        self, client, db, admin_user, admin_token, s3, delay
+    ):
+        carrier, candidate = await _carrier_and_candidate(db, admin_user, "9540302")
+        doc = await _document(db, carrier, candidate, s3)
+
+        resp = await TestExtractHook()._extract(
+            client,
+            admin_token,
+            carrier,
+            doc,
+            {"registry_number": NR, "registry_number_confidence": 0.3},
+        )
+
+        assert resp.status_code == 200, resp.text
+        delay.assert_not_called()
+
+    @requires_registry_correction_core
+    @pytest.mark.usefixtures("broker_dispatch_inline")
+    async def test_low_overall_confidence_without_field_is_not_queued(
+        self, client, db, admin_user, admin_token, s3, delay
+    ):
+        carrier, candidate = await _carrier_and_candidate(db, admin_user, "9540303")
+        doc = await _document(db, carrier, candidate, s3)
+
+        resp = await TestExtractHook()._extract(
+            client,
+            admin_token,
+            carrier,
+            doc,
+            {"registry_number": NR, "confidence_score": 0.5},
+        )
+
+        assert resp.status_code == 200, resp.text
+        delay.assert_not_called()
+
+    @requires_registry_correction_core
+    async def test_low_confidence_backfill_is_not_queued(
+        self, db, admin_user, s3, delay
+    ):
+        carrier, candidate = await _carrier_and_candidate(db, admin_user, "9540304")
+        doc = await _document(db, carrier, candidate, s3)
+
+        result = await TestBackfillHook()._run(
+            db, carrier, doc, {"registry_number": NR, "registry_number_confidence": 0.1}
+        )
+
+        assert result["status"] == "success"
+        delay.assert_not_called()
+
+    @requires_registry_correction_core
+    async def test_corrected_card_is_queued(self, db, admin_user, s3, delay):
+        carrier, candidate = await _carrier_and_candidate(db, admin_user, "9540305")
+        doc = await _document(db, carrier, candidate, s3)
+        extracted = {
+            "registry_number": NR,
+            "registry_number_confidence": 0.2,
+            "registry_number_corrected": {
+                "previous": None,
+                "previous_exam_date": None,
+                "by_user_id": admin_user.id,
+                "at": "2026-03-02T00:00:00+00:00",
+            },
+        }
+
+        await TestBackfillHook()._run(db, carrier, doc, extracted)
+
+        delay.assert_called_once_with(doc.id, carrier.id, "backfill")
+
+    async def test_card_without_any_confidence_is_still_queued(
+        self, db, admin_user, s3, delay
+    ):
+        carrier, candidate = await _carrier_and_candidate(db, admin_user, "9540306")
+        doc = await _document(db, carrier, candidate, s3)
+
+        await TestBackfillHook()._run(db, carrier, doc, {"registry_number": NR})
+
+        delay.assert_called_once_with(doc.id, carrier.id, "backfill")
 
 
 class TestEligibility:
