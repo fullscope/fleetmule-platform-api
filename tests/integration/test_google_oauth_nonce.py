@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.responses import RedirectResponse
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
 
 import src.api.v1.endpoints.auth as auth_module
@@ -35,9 +35,12 @@ def stub_google():
     auth_module.oauth.google = original
 
 
-def _signed_in_as(user: User, *, totp: bool = False):
+def _signed_in_as(
+    user: User, *, totp: bool = False, role: SystemRoleEnum = SystemRoleEnum.user
+):
     resolved = types.SimpleNamespace(
         id=user.id,
+        role=role,
         is_active=True,
         totp_enabled=totp,
         totp_secret="JBSWY3DPEHPK3PXP" if totp else None,
@@ -70,6 +73,23 @@ async def test_callback_echoes_the_nonce_beside_the_token(
         fragment = await _callback_fragment(client)
 
     assert set(fragment) == {"token", "nonce"}
+    assert fragment["nonce"] == NONCE
+
+
+@pytest.mark.asyncio
+async def test_callback_echoes_the_nonce_beside_the_enrollment_token(
+    client: AsyncClient, test_user: User, stub_google
+):
+    # An admin without 2FA is sent to enrol rather than signed in; that exit
+    # carries the nonce like the other two.
+    await client.get(
+        "/api/v1/auth/google/login", params={"nonce": NONCE}, follow_redirects=False
+    )
+
+    with _signed_in_as(test_user, role=SystemRoleEnum.admin):
+        fragment = await _callback_fragment(client)
+
+    assert set(fragment) == {"mfa_enrollment_token", "nonce"}
     assert fragment["nonce"] == NONCE
 
 

@@ -427,10 +427,7 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
         logger.info("oauth_callback_mfa_enrollment_required", user_id=user.id)
         enrollment_token = security.create_mfa_enrollment_token(subject=user.id)
         return RedirectResponse(
-            url=(
-                f"{settings.FRONTEND_BASE_URL}/auth/callback"
-                f"#mfa_enrollment_token={enrollment_token}"
-            )
+            url=_spa_callback_url({"mfa_enrollment_token": enrollment_token}, spa_nonce)
         )
 
     jwt_token = security.create_access_token(subject=user.id, mfa=False)
