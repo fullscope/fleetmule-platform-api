@@ -430,7 +430,7 @@ class TestInviteClientUserEndpoint:
         db: AsyncSession,
         inviter_role: str,
     ):
-        """SEC-03: ownership is transfer-only; no user/membership is created."""
+        """SEC-03: ownership is transfer-only; no invite, user or membership."""
         inviter = await _make_user(db, email=f"{inviter_role}-inv@carrier.com")
         carrier = await _make_client_with_membership(
             db, inviter, "8200090", carrier_role=inviter_role
@@ -447,11 +447,15 @@ class TestInviteClientUserEndpoint:
         )
 
         assert response.status_code == 400
-        assert "Transfer Ownership" in response.json()["detail"]
+        assert "ownership transfer" in response.json()["detail"]
         created = await db.exec(
             select(User).where(User.email == "wannabe-owner@carrier.com")
         )
         assert created.one_or_none() is None
+        invites = await db.exec(
+            select(CarrierInvite).where(CarrierInvite.carrier_id == carrier.id)
+        )
+        assert invites.all() == []
 
     @pytest.mark.asyncio
     async def test_invite_existing_user_as_owner_is_refused(
@@ -509,12 +513,17 @@ class TestInviteClientUserEndpoint:
             },
         )
 
-        assert response.status_code == 400
-        assert "Unknown carrier role" in response.json()["detail"]
+        # An unknown role is a 422 on both invite routes (``send_invite``).
+        assert response.status_code == 422
+        assert "other_custom" in response.json()["detail"]
         created = await db.exec(
             select(User).where(User.email == "xcarrier@carrier.com")
         )
         assert created.one_or_none() is None
+        invites = await db.exec(
+            select(CarrierInvite).where(CarrierInvite.carrier_id == carrier.id)
+        )
+        assert invites.all() == []
 
     @pytest.mark.asyncio
     async def test_invite_with_this_carriers_custom_role_succeeds(
@@ -544,14 +553,15 @@ class TestInviteClientUserEndpoint:
         )
 
         assert response.status_code == 201
-        user = (await db.exec(select(User).where(User.email == "dl@carrier.com"))).one()
-        ucr = (
+        # The role is granted when the invite is accepted; until then it is
+        # the invite's.
+        invite = (
             await db.exec(
-                select(UserCarrierRole).where(UserCarrierRole.user_id == user.id)
+                select(CarrierInvite).where(CarrierInvite.email == "dl@carrier.com")
             )
         ).one()
-        assert ucr.carrier_role_id == custom.id
-        assert ucr.carrier_id == carrier.id
+        assert invite.carrier_role_id == custom.id
+        assert invite.carrier_id == carrier.id
 
     @pytest.mark.asyncio
     async def test_invite_same_named_custom_roles_in_two_carriers_resolves_own(
@@ -584,15 +594,12 @@ class TestInviteClientUserEndpoint:
         )
 
         assert response.status_code == 201
-        user = (
-            await db.exec(select(User).where(User.email == "dup@carrier.com"))
-        ).one()
-        ucr = (
+        invite = (
             await db.exec(
-                select(UserCarrierRole).where(UserCarrierRole.user_id == user.id)
+                select(CarrierInvite).where(CarrierInvite.email == "dup@carrier.com")
             )
         ).one()
-        assert ucr.carrier_role_id == mine.id
+        assert invite.carrier_role_id == mine.id
 
     @pytest.mark.asyncio
     async def test_invite_requires_authentication(
