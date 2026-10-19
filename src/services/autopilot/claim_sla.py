@@ -37,6 +37,17 @@ Run from Celery beat. Each pass:
    not alert on every pass.
 
 Policy is resolved per carrier, once, and reused for that carrier's claims.
+
+Before any of that, the sweep makes sure every open claim with a deadline has
+its response task (``ensure_response_tasks``): a claim's deadline is a task,
+not an alert, and the overdue task list shows it from there. That pass is not
+gated on the pilot or the carrier's switches, on purpose. It sends nothing
+outside the carrier — the task goes onto the carrier's own list, and its
+assignee is told the way anyone is told of a task assigned to them — and the
+date is the carrier's own, as above. It
+only ever *creates*: a claim whose task was completed or deleted is left alone,
+and an open task's due date is moved where the deadline is written (the claim
+autopilot), never here, so somebody who rescheduled it keeps their date.
 """
 
 from __future__ import annotations
@@ -44,7 +55,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+import sqlalchemy as sa
 import structlog
+from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.autopilot import CarrierAutopilotConfig
 from fleetmule_core.models.incident import (
     ClaimEvent,
@@ -53,12 +66,22 @@ from fleetmule_core.models.incident import (
     IncidentStatus,
 )
 from fleetmule_core.models.task import Task, TaskStatus
+from fleetmule_core.services import agent_task_service
+from fleetmule_core.services.assignee_resolver import Capability, resolve_assignee
 from fleetmule_core.services.autopilot import config_service
 from fleetmule_core.services.autopilot.config_service import AutopilotPolicy
 from sqlmodel import col, desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.autopilot import pilot
+from src.services.autopilot.claim_autopilot import (
+    RESPONSE_TASK_KEY_PREFIX,
+    response_task_deadline_note,
+    response_task_due,
+    response_task_key,
+    response_task_priority,
+    response_task_title,
+)
 from src.services.autopilot.escalation import escalate_claim_deadline
 
 logger = structlog.get_logger(__name__)
@@ -84,6 +107,7 @@ class SlaSweepResult:
     escalated: int = 0
     skipped_recent_activity: int = 0
     skipped_recent_alert: int = 0
+    tasks_created: int = 0
 
 
 async def sweep_claim_deadlines(db: AsyncSession) -> SlaSweepResult:
@@ -93,6 +117,7 @@ async def sweep_claim_deadlines(db: AsyncSession) -> SlaSweepResult:
     """
     result = SlaSweepResult()
     now = datetime.now(UTC)
+    result.tasks_created = await ensure_response_tasks(db, now=now)
 
     # The widest window any carrier could configure bounds the candidate query;
     # each carrier's own window is applied after its policy is resolved.
@@ -204,8 +229,109 @@ async def sweep_claim_deadlines(db: AsyncSession) -> SlaSweepResult:
         escalated=result.escalated,
         skipped_recent_activity=result.skipped_recent_activity,
         skipped_recent_alert=result.skipped_recent_alert,
+        tasks_created=result.tasks_created,
     )
     return result
+
+
+async def ensure_response_tasks(db: AsyncSession, *, now: datetime) -> int:
+    """Create the response task of every open claim with a deadline that never
+    had one. Returns how many it created.
+
+    Every carrier, whatever its autopilot switches — see the module docstring.
+    A claim whose task exists in any state, or was deleted (the delete route
+    keeps the key on its ``task.deleted`` audit entry), is skipped: finishing
+    or deleting that task was a person's decision about it.
+    """
+    floor = now - timedelta(days=_OVERDUE_GRACE_DAYS)
+    # A claim whose task exists in any state is excluded in the SQL, not after
+    # it: nearly every claim with a deadline has its task, and counted against
+    # the cap they would fill it on every pass and starve the ones without.
+    has_task = (
+        select(Task.id)
+        .where(
+            Task.client_id == Incident.client_id,
+            Task.ai_dedup_key
+            == sa.literal(f"{RESPONSE_TASK_KEY_PREFIX}-")
+            + sa.cast(IncidentClaim.id, sa.String),
+        )
+        .exists()
+    )
+    rows = await db.exec(
+        select(IncidentClaim, Incident)
+        .join(Incident, Incident.id == IncidentClaim.incident_id)
+        .where(
+            Incident.status == IncidentStatus.open,
+            IncidentClaim.response_deadline.is_not(None),
+            IncidentClaim.response_deadline >= floor,
+            # NOT NULL with a default; see the same filter in the sweep above.
+            col(IncidentClaim.stage).notin_(_TERMINAL_STAGES),
+            ~has_task,
+        )
+        .order_by(IncidentClaim.response_deadline)
+        .limit(MAX_CLAIMS_PER_SWEEP + 1)
+    )
+    candidates = list(rows.all())
+    if len(candidates) > MAX_CLAIMS_PER_SWEEP:
+        logger.warning(
+            "claim_response_task_sweep_truncated",
+            examined=MAX_CLAIMS_PER_SWEEP,
+            dropped=len(candidates) - MAX_CLAIMS_PER_SWEEP,
+        )
+        candidates = candidates[:MAX_CLAIMS_PER_SWEEP]
+    if not candidates:
+        return 0
+
+    # A deleted task leaves no row, only its key on the audit entry.
+    keys = [response_task_key(claim.id) for claim, _ in candidates]
+    deleted_key = AuditLog.metadata_["ai_dedup_key"].as_string()
+    deleted_keys = await db.exec(
+        select(AuditLog.client_id, deleted_key).where(
+            AuditLog.action == "task.deleted",
+            col(AuditLog.client_id).in_({i.client_id for _, i in candidates}),
+            deleted_key.in_(keys),
+        )
+    )
+    handled = {(c, k) for c, k in deleted_keys.all()}
+
+    created = 0
+    policies: dict[int, AutopilotPolicy] = {}
+    for claim, incident in candidates:
+        carrier_id = incident.client_id
+        key = response_task_key(claim.id)
+        if (carrier_id, key) in handled:
+            continue
+        deadline = _aware(claim.response_deadline)
+        if deadline is None:
+            continue
+        policy = policies.get(carrier_id)
+        if policy is None:
+            policy = await config_service.resolve(db, carrier_id)
+            policies[carrier_id] = policy
+        assignment = await resolve_assignee(
+            db,
+            carrier_id=carrier_id,
+            entity_type="incident",
+            entity_id=incident.id,
+            capability=Capability.inbox,
+        )
+        _, was_created = await agent_task_service.create_or_touch(
+            db,
+            client_id=carrier_id,
+            dedup_key=key,
+            title=response_task_title(claim, deadline),
+            description=response_task_deadline_note(deadline, policy),
+            module="claims",
+            linked_entity_type="incident",
+            linked_entity_id=incident.id,
+            assignment=assignment,
+            due_date=response_task_due(deadline, policy),
+            priority=response_task_priority(deadline, policy),
+            source_row=f"incident_claim:{claim.id}",
+        )
+        if was_created:
+            created += 1
+    return created
 
 
 async def _has_moved_since(
@@ -243,7 +369,7 @@ async def _has_moved_since(
     task_result = await db.exec(
         select(Task)
         .where(
-            Task.ai_dedup_key == f"claim-response-{claim.id}",
+            Task.ai_dedup_key == response_task_key(claim.id),
             Task.status == TaskStatus.done,
         )
         .limit(1)

@@ -11630,7 +11630,7 @@
       "agent_domains": [
         "compliance"
       ],
-      "brief": "Counts the carrier's ACTIVE compliance alerts by severity and by driver/vehicle/carrier, plus how many are acknowledged. Counts only, not the alerts themselves.",
+      "brief": "Counts the carrier's ACTIVE compliance alerts by severity and by driver/vehicle/carrier/inspection, plus how many are acknowledged. Counts, not alerts.",
       "method": "GET",
       "operation_id": "get_alerts_summary",
       "parameters_json_schema": {

@@ -119,7 +119,8 @@ class AlertSummary(SQLModel):
     warning: int = 0
     info: int = 0
     acknowledged: int = 0
-    # entity_type ("driver" | "vehicle" | "carrier") -> count of active alerts.
+    # entity_type ("driver" | "vehicle" | "carrier" | "inspection") -> count of
+    # active alerts.
     by_entity_type: dict[str, int] = {}
 
 

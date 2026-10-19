@@ -9,6 +9,9 @@ from celery.exceptions import SoftTimeLimitExceeded
 from fleetmule_core.models.carrier import (
     CDL_CATEGORY,
     DOC_CATEGORY_PREFIX,
+    INSPECTION_REPAIR_CERT_CATEGORY,
+    INSPECTION_UNLINKED_CLEAN_CATEGORY,
+    INSPECTION_UNLINKED_DRIVER_CATEGORY,
     MEDICAL_EXAMINER_ALERT_CATEGORY,
     UNASSIGNED_VEHICLE_CATEGORY,
 )
@@ -436,6 +439,9 @@ _CATEGORY_LABELS: dict[str, str] = {
     CDL_CATEGORY: "CDL",
     MEDICAL_EXAMINER_ALERT_CATEGORY: "Medical examiner",
     UNASSIGNED_VEHICLE_CATEGORY: "No vehicle assigned",
+    INSPECTION_UNLINKED_DRIVER_CATEGORY: "Inspection without a driver",
+    INSPECTION_UNLINKED_CLEAN_CATEGORY: "Clean inspections without a driver",
+    INSPECTION_REPAIR_CERT_CATEGORY: "Repair certification",
 }
 
 

@@ -17,7 +17,12 @@ from fleetmule_core.integrations.fmcsa import (
     get_socrata_service,
 )
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
-from fleetmule_core.models.carrier import Alert, AlertSeverity, AlertStatus
+from fleetmule_core.models.carrier import (
+    INSPECTION_ALERT_ENTITY_TYPE,
+    Alert,
+    AlertSeverity,
+    AlertStatus,
+)
 from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
 from fleetmule_core.models.document import EntityDocument, EntityType
 from fleetmule_core.models.driver import Driver, Vehicle
@@ -107,6 +112,7 @@ from src.schemas.compliance import (
     ViolationRead,
     ViolationWithBasic,
 )
+from src.services.compliance_rescan import dispatch_compliance_rescan
 
 logger = structlog.get_logger(__name__)
 
@@ -443,19 +449,22 @@ async def _with_carrierok_sms_overlay(
 # ---------- Alerts ----------
 
 # Alerts carry two independent "type" axes: `entity_type` (which side of the
-# fleet the alert is about — driver / vehicle / company) and `category` (the
-# specific check: "cdl" or "doc:<Document Type>"). `category` is an open set,
-# since required-document types are configured per carrier.
-ALERT_ENTITY_TYPES = ("driver", "vehicle", "carrier")
+# fleet the alert is about — driver / vehicle / company / inspection, the last
+# being the web app's Compliance tab) and `category` (the specific check:
+# "cdl", "doc:<Document Type>", an inspection check). `category` is an open
+# set, since required-document types are configured per carrier.
+ALERT_ENTITY_TYPES = ("driver", "vehicle", "carrier", INSPECTION_ALERT_ENTITY_TYPE)
 
 # Alphabetical order on entity_type would read "carrier, driver, vehicle",
 # which is not how an operator thinks about a fleet. Rank explicitly so
-# ?sort_by=type groups drivers, then vehicles, then company-level alerts.
+# ?sort_by=type groups drivers, then vehicles, then company-level alerts, then
+# inspections.
 _ENTITY_TYPE_RANK = sa.case(
     (Alert.entity_type == "driver", 0),
     (Alert.entity_type == "vehicle", 1),
     (Alert.entity_type == "carrier", 2),
-    else_=3,
+    (Alert.entity_type == INSPECTION_ALERT_ENTITY_TYPE, 3),
+    else_=4,
 )
 
 _SEVERITY_RANK = sa.case(
@@ -530,7 +539,11 @@ async def list_alerts(
     category: str | None = None,
     entity_type: str | None = Query(
         None,
-        description="Filter by alert type: driver, vehicle, or carrier (company-level).",
+        description=(
+            "Filter by alert type: driver, vehicle, carrier (company-level), or "
+            "inspection (roadside inspections: missing driver link or repair "
+            "certification)."
+        ),
     ),
 ) -> Any:
     """List alerts for a client, with optional filters.
@@ -539,7 +552,8 @@ async def list_alerts(
     first, so the most urgent alerts always appear on page 1 even when
     there are thousands.  Callers can override via ``?sort_by=created_at``
     to get pure chronological order, or ``?sort_by=type`` to group by
-    driver / vehicle / company-level with severity as the tiebreaker.
+    driver / vehicle / company-level / inspection with severity as the
+    tiebreaker.
 
     Filtering by ``entity_type`` must happen here rather than in the client:
     the response is paginated, so a client-side type filter would only ever
@@ -651,7 +665,7 @@ async def trigger_alert_generation(
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_alerts_summary",
     openapi_extra=agent_brief(
-        "Counts the carrier's ACTIVE compliance alerts by severity and by driver/vehicle/carrier, plus how many are acknowledged. Counts only, not the alerts themselves.",
+        "Counts the carrier's ACTIVE compliance alerts by severity and by driver/vehicle/carrier/inspection, plus how many are acknowledged. Counts, not alerts.",
     ),
 )
 async def alerts_summary(
@@ -2148,6 +2162,9 @@ async def create_manual_inspection(
                 inspection_id=inspection.id,
                 exc_info=True,
             )
+    # An inspection with violations and no driver, or with vehicle violations,
+    # is an inspection alert from the next scan.
+    dispatch_compliance_rescan(client.id)
 
     return _enrich_inspection(
         inspection,
@@ -2345,6 +2362,8 @@ async def link_driver_to_inspection(
             inspection_id=inspection_id,
             exc_info=True,
         )
+    # Linking a driver resolves the inspection's "no driver linked" alert.
+    dispatch_compliance_rescan(client.id)
 
     return _enrich_inspection(
         inspection,
@@ -2414,6 +2433,7 @@ async def unlink_driver_from_inspection(
                 inspection_id=inspection_id,
                 exc_info=True,
             )
+    dispatch_compliance_rescan(client.id)
 
     return _enrich_inspection(inspection)
 
@@ -2558,6 +2578,7 @@ async def relink_inspection(
     )
     # The linker only flushes and get_db never commits.
     await db.commit()
+    dispatch_compliance_rescan(client.id)
     return result
 
 
@@ -2593,6 +2614,8 @@ async def _set_link_acknowledgement(
     # fleet_service leaves the commit to its caller and get_db never commits.
     # Today the service's audit write commits anyway; this does not rely on it.
     await db.commit()
+    # An inspection accepted as staying unlinked leaves the inspection alerts.
+    dispatch_compliance_rescan(client.id)
     return InspectionLinkAcknowledgementResult(
         inspection_ids=[insp.id for insp in inspections],
         acknowledged=acknowledged,

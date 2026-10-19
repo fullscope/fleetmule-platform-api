@@ -2096,6 +2096,77 @@ class TestLinkDriverToInspection:
         assert driver.status == driver_status
 
 
+class TestInspectionLinkChangesRescan:
+    """A driver link decides the inspection alerts, so a change rescans."""
+
+    @pytest.fixture
+    def rescans(self, monkeypatch) -> list[int]:
+        seen: list[int] = []
+        monkeypatch.setattr(
+            "src.api.v1.endpoints.compliance.dispatch_compliance_rescan", seen.append
+        )
+        return seen
+
+    async def _setup(self, db, admin_user, usdot):
+        carrier = await _make_client_with_dot(db, usdot=usdot)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number=f"RPT-{usdot}")
+        driver = await _make_driver(db, carrier.id)
+        return carrier, insp, driver
+
+    @pytest.mark.asyncio
+    async def test_linking_unlinking_relinking_and_acknowledging_rescan(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        rescans: list[int],
+    ):
+        carrier, insp, driver = await self._setup(db, admin_user, "7400090")
+        base = f"/api/v1/carriers/{carrier.id}/compliance/inspections"
+        auth = {"Authorization": f"Bearer {admin_token}"}
+
+        calls = [
+            client.post(
+                f"{base}/{insp.id}/link-driver",
+                json={"driver_id": driver.id},
+                headers=auth,
+            ),
+            client.delete(f"{base}/{insp.id}/link-driver", headers=auth),
+            client.post(f"{base}/{insp.id}/relink", headers=auth),
+            client.post(
+                f"{base}/link-acknowledgements",
+                json={"inspection_ids": [insp.id]},
+                headers=auth,
+            ),
+        ]
+        for i, call in enumerate(calls, start=1):
+            response = await call
+            assert response.status_code == 200, response.text
+            assert rescans == [carrier.id] * i
+
+    @pytest.mark.asyncio
+    async def test_a_refused_link_does_not_rescan(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        rescans: list[int],
+    ):
+        carrier, _, driver = await self._setup(db, admin_user, "7400091")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/99999/link-driver",
+            json={"driver_id": driver.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+        assert rescans == []
+
+
 # ---------------------------------------------------------------------------
 # DELETE /inspections/{id}/link-driver
 # ---------------------------------------------------------------------------
@@ -2694,7 +2765,7 @@ async def _make_alert_row(
     *,
     category: str,
     entity_type: str,
-    entity_id: int,
+    entity_id: int | None,
     severity: AlertSeverity = AlertSeverity.warning,
     status: AlertStatus = AlertStatus.active,
 ) -> Alert:
@@ -2749,6 +2820,48 @@ class TestAlertTypeFiltering:
         assert items[0]["entity_type"] == "vehicle"
 
     @pytest.mark.asyncio
+    async def test_filter_by_inspection_type_returns_the_compliance_alerts(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7710005")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await _make_alert_row(
+            db, carrier, category="cdl", entity_type="driver", entity_id=1
+        )
+        await _make_alert_row(
+            db,
+            carrier,
+            category="inspection_repair_certification",
+            entity_type="inspection",
+            entity_id=41,
+        )
+        # The clean-inspection roll-up counts many inspections and names none.
+        await _make_alert_row(
+            db,
+            carrier,
+            category="inspection_unlinked_clean",
+            entity_type="inspection",
+            entity_id=None,
+            severity=AlertSeverity.info,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts?entity_type=inspection",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        assert {(i["category"], i["entity_id"]) for i in items} == {
+            ("inspection_repair_certification", 41),
+            ("inspection_unlinked_clean", None),
+        }
+
+    @pytest.mark.asyncio
     async def test_invalid_entity_type_rejected(
         self,
         client: AsyncClient,
@@ -2767,7 +2880,7 @@ class TestAlertTypeFiltering:
         assert response.status_code == 400
 
     @pytest.mark.asyncio
-    async def test_sort_by_type_groups_driver_vehicle_carrier(
+    async def test_sort_by_type_groups_driver_vehicle_carrier_inspection(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -2788,6 +2901,13 @@ class TestAlertTypeFiltering:
             db, carrier, category="doc:Registration", entity_type="vehicle", entity_id=2
         )
         await _make_alert_row(
+            db,
+            carrier,
+            category="inspection_unlinked_driver",
+            entity_type="inspection",
+            entity_id=7,
+        )
+        await _make_alert_row(
             db, carrier, category="cdl", entity_type="driver", entity_id=1
         )
 
@@ -2798,7 +2918,7 @@ class TestAlertTypeFiltering:
 
         assert response.status_code == 200
         types = [i["entity_type"] for i in response.json()["items"]]
-        assert types == ["driver", "vehicle", "carrier"]
+        assert types == ["driver", "vehicle", "carrier", "inspection"]
 
     @pytest.mark.asyncio
     async def test_summary_reports_type_breakdown_and_acknowledged(
@@ -2821,6 +2941,13 @@ class TestAlertTypeFiltering:
             entity_id=2,
             status=AlertStatus.acknowledged,
         )
+        await _make_alert_row(
+            db,
+            carrier,
+            category="inspection_unlinked_driver",
+            entity_type="inspection",
+            entity_id=9,
+        )
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/alerts/summary",
@@ -2830,8 +2957,8 @@ class TestAlertTypeFiltering:
         assert response.status_code == 200
         body = response.json()
         # Acknowledged alerts are excluded from the active totals.
-        assert body["total"] == 1
-        assert body["by_entity_type"] == {"driver": 1}
+        assert body["total"] == 2
+        assert body["by_entity_type"] == {"driver": 1, "inspection": 1}
         assert body["acknowledged"] == 1
 
 

@@ -411,6 +411,17 @@ whoever opened the claim, and suppressing the alert would let it pass in
 silence. Any third path that runs per carrier needs the same question asked of
 it.
 
+The sweep's first pass, `ensure_response_tasks`, was asked it and answers no
+(ENG-625: a claim's deadline is a task, not an alert). It creates the
+`claim-response-{id}` task of every open claim with a deadline that never had
+one, on every carrier: it sends nothing outside the carrier, and the overdue
+task list (`GET /tasks?overdue=true`) shows the claim from there. It only
+creates. A task completed or deleted (the key read off the `task.deleted`
+audit entry) stays gone, and an open one's due date moves only where the
+deadline is written, in the claim autopilot, so a person's reschedule holds.
+Title, due date and priority come from `claim_autopilot.response_task_*`, the
+autopilot's own rule.
+
 `APP_AUTOPILOT_LIVE_CARRIERS` decides what happens *after* a read, and **shadow
 is the default**: an allowlisted carrier not named there classifies, records
 what Molly would have done as a `suggested` action event, and stops. That
@@ -582,6 +593,13 @@ one-click re-acknowledgment with that note, untagged like the single
 acknowledge: it copies somebody's note under the clicker's name. All of it is
 behind `ACK_RULES_IN_CORE` until the pin carries the release; at the pin bump,
 regenerate `docs/molly-query/COLUMN-REVIEW.md` (two new columns).
+
+Inspection alerts (ENG-625, the web app's Compliance tab) are `entity_type =
+"inspection"`, accepted by the `list_alerts` filter and ranked last by
+`sort_by=type`; the clean-inspection roll-up has `entity_id` null. Every route
+that changes an inspection's driver link, or records one by hand, dispatches a
+compliance rescan, so the alert resolves within the scan rather than the next
+six-hourly one.
 
 Pre-qualification questions (`/carriers/{client_id}/lead-prequal`) are
 untagged: the wording every applicant is asked is a recruiter's call, and Molly

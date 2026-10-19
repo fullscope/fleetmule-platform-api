@@ -103,7 +103,8 @@ AI_ACTOR_NAME = incident_activity.AI_ACTOR_NAME
 
 #: Stable dedup key prefix for the response task, so a claim never accumulates
 #: three "respond to this claim" tasks as follow-ups arrive.
-_RESPONSE_TASK_KEY_PREFIX = "claim-response"
+#: Prefix of the claim response task's ``ai_dedup_key``; see ``response_task_key``.
+RESPONSE_TASK_KEY_PREFIX = "claim-response"
 _RESOLUTION_TASK_KEY_PREFIX = "claim-resolution-confirm"
 
 #: When a claim notice states no deadline at all, assume this many days. A claim
@@ -1199,6 +1200,44 @@ async def _prepare_resolution(
 # ──────────────────────────────────────────────
 
 
+def response_task_key(claim_id: int) -> str:
+    """The claim's response task's ``ai_dedup_key`` — one per claim."""
+    return f"{RESPONSE_TASK_KEY_PREFIX}-{claim_id}"
+
+
+def response_task_due(deadline: datetime, policy: AutopilotPolicy) -> date:
+    """The response task's due date: the carrier's buffer before *deadline*.
+
+    Never in the past — a notice that arrives with two days left should be due
+    today, not last week.
+    """
+    due = _subtract_business_days(deadline.date(), policy.claim_deadline_buffer_days)
+    return max(due, date.today())
+
+
+def response_task_title(claim: IncidentClaim, deadline: datetime) -> str:
+    return (
+        f"Respond to claim {claim.claim_number or f'#{claim.id}'} by "
+        f"{deadline.date().isoformat()}"
+    )
+
+
+def response_task_deadline_note(deadline: datetime, policy: AutopilotPolicy) -> str:
+    return (
+        f"External response deadline: {deadline.date().isoformat()}. "
+        f"This task is due {policy.claim_deadline_buffer_days} business "
+        f"day(s) earlier so there is room to prepare."
+    )
+
+
+def response_task_priority(deadline: datetime, policy: AutopilotPolicy) -> TaskPriority:
+    return (
+        TaskPriority.urgent
+        if _hours_until(deadline) <= policy.escalation_window_hours
+        else TaskPriority.high
+    )
+
+
 async def _ensure_response_task(
     db: AsyncSession,
     *,
@@ -1217,10 +1256,7 @@ async def _ensure_response_task(
     task's due date instead of stacking a second "respond to this claim" on the
     same desk.
     """
-    due = _subtract_business_days(deadline.date(), policy.claim_deadline_buffer_days)
-    # Never schedule the internal deadline in the past — a notice that arrives
-    # with two days left should be due today, not last week.
-    due = max(due, date.today())
+    due = response_task_due(deadline, policy)
 
     task, created = await _upsert_task(
         db,
@@ -1228,21 +1264,14 @@ async def _ensure_response_task(
         claim=claim,
         conversation=conversation,
         message=message,
-        dedup_key=f"{_RESPONSE_TASK_KEY_PREFIX}-{claim.id}",
-        title=(
-            f"Respond to claim {claim.claim_number or f'#{claim.id}'} by "
-            f"{deadline.date().isoformat()}"
-        ),
+        dedup_key=response_task_key(claim.id),
+        title=response_task_title(claim, deadline),
         description=(
             f"{_summary_of(classification)}\n\n"
-            f"External response deadline: {deadline.date().isoformat()}. "
-            f"This task is due {policy.claim_deadline_buffer_days} business "
-            f"day(s) earlier so there is room to prepare."
+            f"{response_task_deadline_note(deadline, policy)}"
         ),
         due_date=due,
-        priority=TaskPriority.urgent
-        if _hours_until(deadline) <= policy.escalation_window_hours
-        else TaskPriority.high,
+        priority=response_task_priority(deadline, policy),
     )
     result.task_id = task.id
     if created:
