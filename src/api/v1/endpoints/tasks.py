@@ -8,6 +8,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
+from fleetmule_core.models.carrier import Alert
 from fleetmule_core.models.dispute import Dispute, Lawyer
 from fleetmule_core.models.document import normalize_entity_type
 from fleetmule_core.models.driver import Driver
@@ -91,33 +92,59 @@ async def _inject_subtask_counts(db: AsyncSessionDep, task: Task) -> None:
 LINKED_DISPUTE = "dispute"
 # A candidate is linked as a driver — candidates are drivers in a hiring stage.
 LINKED_DRIVER = "driver"
+# A compliance alert: the task, and the Inbox message it came from, join the
+# alert's history (ENG-628).
+LINKED_ALERT = "alert"
+
+#: Linked types whose row must belong to the task's carrier, with the noun a
+#: refusal names.
+_OWNED_LINKS: dict[str, tuple[type, str]] = {
+    LINKED_DISPUTE: (Dispute, "Dispute"),
+    LINKED_ALERT: (Alert, "Alert"),
+}
 
 
-async def _assert_dispute_link_owned(
+async def _link_owned(
+    db: AsyncSessionDep,
+    client_id: int,
+    linked_entity_type: str | None,
+    linked_entity_id: int | None,
+) -> bool:
+    """Whether a link to a carrier-owned type names a row of *client_id*.
+
+    True for types this module does not check and for an empty link.
+    """
+    owned = _OWNED_LINKS.get(linked_entity_type or "")
+    if owned is None or linked_entity_id is None:
+        return True
+    model, _noun = owned
+    result = await db.exec(
+        select(model.id).where(
+            model.id == linked_entity_id,
+            model.client_id == client_id,
+        )
+    )
+    return result.first() is not None
+
+
+async def _assert_link_owned(
     db: AsyncSessionDep,
     client_id: int,
     linked_entity_type: str | None,
     linked_entity_id: int | None,
 ) -> None:
-    """Reject a dispute link that points outside this carrier.
+    """Reject a link that points at another carrier's dispute or alert.
 
     ``linked_entity_*`` is polymorphic and unconstrained by a foreign key, so
-    without this check a caller could store any carrier's dispute id on their
-    own task. Reads are already tenant-scoped, so this only stops the bad
+    without this check a caller could store any carrier's id on their own
+    task. Reads are already tenant-scoped, so this only stops the bad
     reference from being persisted in the first place.
     """
-    if linked_entity_type != LINKED_DISPUTE or linked_entity_id is None:
-        return
-    result = await db.exec(
-        select(Dispute.id).where(
-            Dispute.id == linked_entity_id,
-            Dispute.client_id == client_id,
-        )
-    )
-    if result.first() is None:
+    if not await _link_owned(db, client_id, linked_entity_type, linked_entity_id):
+        _model, noun = _OWNED_LINKS[linked_entity_type or ""]
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Dispute not found for this carrier",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"{noun} not found for this carrier",
         )
 
 
@@ -176,9 +203,9 @@ async def _inject_linked_entity_labels(
     what they would search for.
 
     Batched by type: one query for every driver across the whole page, one for
-    every dispute, rather than a lookup per task. A candidate is linked as a
-    driver (candidates are drivers in a hiring stage), so driver links
-    resolve against ``drivers`` whatever the status.
+    every dispute, one for every alert, rather than a lookup per task. A
+    candidate is linked as a driver (candidates are drivers in a hiring stage),
+    so driver links resolve against ``drivers`` whatever the status.
 
     Every query is scoped by ``client_id`` for the same reason
     ``_inject_dispute_summaries`` is: a task carrying a foreign id must not be
@@ -210,6 +237,21 @@ async def _inject_linked_entity_labels(
             if name:
                 driver_names[did] = name
 
+    alert_ids = {
+        t.linked_entity_id
+        for t in tasks
+        if t.linked_entity_type == LINKED_ALERT and t.linked_entity_id is not None
+    }
+    alert_labels: dict[int, str] = {}
+    if alert_ids:
+        rows = await db.execute(
+            select(Alert.id, Alert.title).where(
+                Alert.client_id == client_id,
+                Alert.id.in_(alert_ids),
+            )
+        )
+        alert_labels = {aid: title for aid, title in rows.all() if aid and title}
+
     dispute_labels: dict[int, str] = {}
     if dispute_ids:
         rows = await db.execute(
@@ -229,6 +271,8 @@ async def _inject_linked_entity_labels(
             label = driver_names.get(task.linked_entity_id)
         elif task.linked_entity_type == LINKED_DISPUTE:
             label = dispute_labels.get(task.linked_entity_id)
+        elif task.linked_entity_type == LINKED_ALERT:
+            label = alert_labels.get(task.linked_entity_id)
         else:
             label = None
         if label:
@@ -431,7 +475,7 @@ async def _ensure_task_visible(
             "priority": "Only tasks of this priority: low, normal, high or urgent.",
             "assignee_id": "Only tasks this user is assigned to; a user id from list_carrier_users.",
             "module": "Only tasks of this area, e.g. 'general' (manual tasks), 'hiring' or 'compliance'.",
-            "linked_entity_type": "Only tasks linked to this kind of record: driver, candidate, dispute, pev_request or insurance_notification. Pair with linked_entity_id.",
+            "linked_entity_type": "Only tasks linked to this kind of record: driver, candidate, dispute, alert, pev_request or insurance_notification. Pair with linked_entity_id.",
             "linked_entity_id": "Only tasks linked to this record id; use with linked_entity_type.",
             "overdue": "true returns only open tasks (todo or in_progress) whose due_date has passed.",
             "today": "The caller's local date, YYYY-MM-DD, that overdue compares due dates against; default today's UTC date.",
@@ -559,7 +603,7 @@ async def list_tasks(
             "assignee_ids": "User ids of the carrier members who own the task (several allowed); ids come from list_carrier_users. Omit for unassigned.",
             "due_date": "Due date as ISO YYYY-MM-DD (no time).",
             "module": "Area the task belongs to, up to 50 characters: 'general' (default), 'hiring', 'compliance', ...",
-            "linked_entity_type": "Kind of record the task is about: driver, candidate (a candidate id is a driver id), dispute, pev_request or insurance_notification. Pair with linked_entity_id.",
+            "linked_entity_type": "Kind of record the task is about: driver, candidate (a candidate id is a driver id), dispute, alert (a compliance alert id), pev_request or insurance_notification. Pair with linked_entity_id.",
             "linked_entity_id": "Id of the record named by linked_entity_type (driver or candidate id, dispute id, ...).",
             "notes": "Working notes kept apart from the description, free text.",
         },
@@ -573,7 +617,7 @@ async def create_task(
 ) -> Any:
     """Create a new task under this client."""
     try:
-        await _assert_dispute_link_owned(
+        await _assert_link_owned(
             db, client.id, task_in.linked_entity_type, task_in.linked_entity_id
         )
         task = Task(
@@ -761,7 +805,7 @@ async def get_task(
             "assignee_ids": "Full replacement list of assignee user ids (from list_carrier_users), not an addition. Only users newly added are notified.",
             "due_date": "New due date as ISO YYYY-MM-DD.",
             "module": "New area, up to 50 characters, e.g. 'general', 'hiring', 'compliance'.",
-            "linked_entity_type": "Kind of record the task is about: driver, candidate (a candidate id is a driver id), dispute, pev_request or insurance_notification. Pair with linked_entity_id.",
+            "linked_entity_type": "Kind of record the task is about: driver, candidate (a candidate id is a driver id), dispute, alert (a compliance alert id), pev_request or insurance_notification. Pair with linked_entity_id.",
             "linked_entity_id": "Id of the record named by linked_entity_type (driver or candidate id, dispute id, ...).",
             "notes": "New working notes; replaces the old text.",
         },
@@ -780,7 +824,7 @@ async def update_task(
     # Only when the caller touches the link — validating on every edit would
     # block unrelated changes to rows that predate this check.
     if "linked_entity_type" in update_data or "linked_entity_id" in update_data:
-        await _assert_dispute_link_owned(
+        await _assert_link_owned(
             db,
             client.id,
             update_data.get("linked_entity_type", task.linked_entity_type),

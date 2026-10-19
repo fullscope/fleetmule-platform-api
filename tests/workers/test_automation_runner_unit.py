@@ -1337,14 +1337,15 @@ def _savepoint_db() -> AsyncMock:
     return db
 
 
-def _sweeps(stalled=0, expiring=0, due_soon=0):
-    """Patch the scan's three sweeps with doubles returning these counts, so a
+def _sweeps(stalled=0, expiring=0, due_soon=0, overdue_disputes=0):
+    """Patch the scan's four sweeps with doubles returning these counts, so a
     test reads what the sweeps reported rather than a failure the scan
     swallowed. Returns the patches and the doubles, by sweep name."""
     doubles = {
         "emit_stalled_candidates": AsyncMock(return_value=stalled),
         "notify_expiring_documents": AsyncMock(return_value=expiring),
         "notify_tasks_due_soon": AsyncMock(return_value=due_soon),
+        "follow_up_overdue_disputes": AsyncMock(return_value=overdue_disputes),
     }
     patches = [
         # ``create``: the pinned fleetmule-core may predate a sweep.
@@ -1366,7 +1367,9 @@ class TestComplianceScanHandler:
             "auto_resolved": 0,
             "total_active": 4,
         }
-        sweep_patches, sweeps = _sweeps(stalled=2, expiring=5, due_soon=1)
+        sweep_patches, sweeps = _sweeps(
+            stalled=2, expiring=5, due_soon=1, overdue_disputes=3
+        )
 
         with (
             patch(
@@ -1377,6 +1380,7 @@ class TestComplianceScanHandler:
             sweep_patches[0],
             sweep_patches[1],
             sweep_patches[2],
+            sweep_patches[3],
         ):
             from src.workers.tasks.automation_runner import _handle_compliance_scan
 
@@ -1393,10 +1397,12 @@ class TestComplianceScanHandler:
             "stalled_candidates": 2,
             "expiring_documents": 5,
             "tasks_due_soon": 1,
+            "overdue_disputes": 3,
         }
         for double in sweeps.values():
             double.assert_awaited_once_with(mock_db, mock_task.client_id)
-        assert mock_db.begin_nested.call_count == 3
+        # One savepoint per sweep.
+        assert mock_db.begin_nested.call_count == 4
 
     async def test_system_task_runs_the_task_due_soon_sweep(self):
         """task_due_soon has no producer but this sweep, so the scan must run it."""
@@ -1413,6 +1419,7 @@ class TestComplianceScanHandler:
             sweep_patches[0],
             sweep_patches[1],
             sweep_patches[2],
+            sweep_patches[3],
         ):
             from src.workers.tasks.automation_runner import _handle_compliance_scan
 
@@ -1436,6 +1443,7 @@ class TestComplianceScanHandler:
             sweep_patches[0],
             sweep_patches[1],
             sweep_patches[2],
+            sweep_patches[3],
         ):
             from src.workers.tasks.automation_runner import _handle_compliance_scan
 

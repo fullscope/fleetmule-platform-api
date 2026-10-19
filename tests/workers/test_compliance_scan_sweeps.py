@@ -227,3 +227,60 @@ class TestASweepThatFails:
         assert titles == ["CDL expiring", "after the failure"]
         assert run.status == RunStatus.success, run.error_message
         assert run.output_data["expiring_documents"] == 4
+
+
+class TestTheOverdueDisputeSweep:
+    """ENG-628: past-due disputes ride along with the scan like the others."""
+
+    async def test_it_runs_with_the_scan_and_its_count_is_reported(self, engine):
+        client_id, task_id, run_id = await _scan_task(engine)
+        overdue = AsyncMock(return_value=3)
+
+        # ``create=True``: the pin may predate the sweep, which the scan resolves
+        # by ``getattr`` and skips; patched in, it is what a released core runs.
+        with patch(
+            "fleetmule_core.services.readiness_sweeps.follow_up_overdue_disputes",
+            overdue,
+            create=True,
+        ):
+            await _run(
+                engine,
+                task_id,
+                run_id,
+                stalled=AsyncMock(return_value=0),
+                expiring=AsyncMock(return_value=0),
+            )
+
+        overdue.assert_awaited_once()
+        assert overdue.await_args.args[1] == client_id
+        async with _session(engine) as db:
+            run = await db.get(ScheduledTaskRun, run_id)
+        assert run.status == RunStatus.success, run.error_message
+        assert run.output_data["overdue_disputes"] == 3
+
+    async def test_its_failure_spares_the_scan_and_the_other_sweeps(self, engine):
+        client_id, task_id, run_id = await _scan_task(engine)
+        expiring = AsyncMock(return_value=1)
+
+        with patch(
+            "fleetmule_core.services.readiness_sweeps.follow_up_overdue_disputes",
+            AsyncMock(side_effect=RuntimeError("sweep broke")),
+            create=True,
+        ):
+            logs = await _run(
+                engine,
+                task_id,
+                run_id,
+                stalled=AsyncMock(return_value=0),
+                expiring=expiring,
+            )
+
+        async with _session(engine) as db:
+            run = await db.get(ScheduledTaskRun, run_id)
+        assert run.status == RunStatus.success, run.error_message
+        assert run.output_data["overdue_disputes"] == 0
+        assert run.output_data["expiring_documents"] == 1
+        failures = [e for e in logs if e["event"] == "compliance_scan_sweeps_failed"]
+        assert [(e["client_id"], e["sweep"]) for e in failures] == [
+            (client_id, "overdue_disputes")
+        ]

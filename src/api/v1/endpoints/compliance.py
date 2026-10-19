@@ -29,6 +29,7 @@ from fleetmule_core.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services import compliance_service, fleet_service
 from fleetmule_core.services.basic_measure_service import (
     compute_inspection_total_severity_weight,
@@ -61,12 +62,15 @@ from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.compliance import (
     ACK_RULES_IN_CORE,
+    ALERT_HISTORY_IN_CORE,
     AlertAcknowledge,
     AlertAcknowledgmentRead,
     AlertBulkAcknowledge,
     AlertBulkAcknowledgeResponse,
     AlertComment,
     AlertGenerateResponse,
+    AlertHistoryEntryRead,
+    AlertHistoryRead,
     AlertRead,
     AlertReopen,
     AlertSummary,
@@ -937,7 +941,7 @@ async def acknowledge_alerts_bulk(
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_alert_acknowledgments",
     openapi_extra=agent_brief(
-        "Shows the history of one compliance alert: acknowledgments, reopens and comments, oldest first, with who and when. Alert counts: get_alerts_summary.",
+        "One alert's acknowledgments, reopens and comments, oldest first, with who and when. With its tasks, messages and documents too: get_alert_history.",
         params={
             "alert_id": "Id of the compliance alert.",
         },
@@ -952,6 +956,66 @@ async def get_alert_acknowledgments(
     """Full acknowledge / reopen / comment history for an alert, oldest first."""
     await _get_alert_or_404(db, alert_id, client.id)
     return await compliance_service.list_alert_acknowledgments(db, alert_id=alert_id)
+
+
+@alerts_router.get(
+    "/alerts/{alert_id}/history",
+    response_model=AlertHistoryRead,
+    tags=["agent:compliance"],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_alert_history",
+    openapi_extra=agent_brief(
+        "One alert's whole history, oldest first: acknowledgments, comments, scan changes, linked tasks, their Inbox messages, document requests and uploads.",
+        params={
+            "alert_id": "Id of the compliance alert.",
+        },
+    ),
+)
+async def get_alert_history(
+    alert_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Everything recorded about one alert that you may see, oldest first.
+
+    Tasks appear only with tasks.view, and without tasks.delete only the ones
+    you created or are assigned to; an Inbox message appears with the task it
+    is linked to. Document requests and uploads need documents.view.
+    ``truncated`` true means some part of the history was longer than was
+    read, so the list is not all of it.
+    """
+    if not ALERT_HISTORY_IN_CORE:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Alert history is not available yet",
+        )
+    from fleetmule_core.services import alert_history_service  # noqa: PLC0415
+
+    alert = await _get_alert_or_404(db, alert_id, client.id)
+    can_view_tasks = await has_carrier_permission(
+        db, current_user, client.id, "tasks.view"
+    )
+    sees_every_task = can_view_tasks and await has_carrier_permission(
+        db, current_user, client.id, "tasks.delete"
+    )
+    scope = alert_history_service.HistoryScope(
+        tasks=can_view_tasks,
+        # The task list's own rule (``tasks.list_tasks``).
+        task_reader_id=None if sees_every_task else current_user.id,
+        documents=await has_carrier_permission(
+            db, current_user, client.id, "documents.view"
+        ),
+    )
+    history = await alert_history_service.build_alert_history(db, alert, scope=scope)
+    return AlertHistoryRead(
+        alert_id=alert_id,
+        entries=[
+            AlertHistoryEntryRead.model_validate(e, from_attributes=True)
+            for e in history.entries
+        ],
+        truncated=history.truncated,
+    )
 
 
 @alerts_router.post(

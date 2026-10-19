@@ -10,6 +10,7 @@ existing compliance routes. Covers:
 """
 
 import uuid
+from dataclasses import asdict
 from typing import Any
 
 import structlog
@@ -32,6 +33,7 @@ from fleetmule_core.models.dispute import (
     Lawyer,
 )
 from fleetmule_core.models.fmcsa import FmcsaInspection, FmcsaViolation
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.dispute import (
     DisputeCreate,
     DisputeDetailRead,
@@ -432,7 +434,7 @@ async def open_dispute(
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
     operation_id="get_dispute",
     openapi_extra=agent_brief(
-        "One dispute in full: status, resolution, lawyer, linked violation and inspection, event history and documents. Many at once: list_disputes.",
+        "One dispute in full: status, lawyer, violation, inspection, history, documents, and open tasks whose due date should move with it. Many: list_disputes.",
         params={
             "dispute_id": "Id of the dispute; find it with list_disputes.",
         },
@@ -487,6 +489,24 @@ async def get_dispute(
         )
         inspection = inspection_result.one_or_none()
 
+    # Tasks whose date no longer matches the dispute's (ENG-628): advice for the
+    # person, never applied here, and only tasks the task list would show
+    # them. ``getattr`` because the pin may predate it; until then the field
+    # is absent from the schema and nothing is suggested.
+    suggest = getattr(dispute_service, "task_date_suggestions", None)
+    suggestions = []
+    if suggest is not None and await has_carrier_permission(
+        db, current_user, client.id, "tasks.view"
+    ):
+        sees_every_task = await has_carrier_permission(
+            db, current_user, client.id, "tasks.delete"
+        )
+        suggestions = await suggest(
+            db,
+            dispute,
+            task_reader_id=None if sees_every_task else current_user.id,
+        )
+
     dispute_data = DisputeRead.model_validate(
         dispute, from_attributes=True
     ).model_dump()
@@ -514,6 +534,11 @@ async def get_dispute(
         inspection=FmcsaInspectionRead.model_validate(inspection, from_attributes=True)
         if inspection
         else None,
+        **(
+            {"task_date_suggestions": [asdict(s) for s in suggestions]}
+            if suggestions
+            else {}
+        ),
     )
 
 
@@ -524,7 +549,7 @@ async def get_dispute(
     operation_id="update_dispute",
     openapi_extra=agent_action(
         "other",
-        brief="Edits a dispute's status, summary or due date, or adds a history note; sends nothing. Closing with an outcome: resolve_dispute. Lawyer: escalate_dispute.",
+        brief="Edits a dispute's status, summary or due date, or adds a note; sends nothing. A finished status closes its follow-up task. Outcome: resolve_dispute.",
         params={
             "dispute_id": "Id of the dispute; find it with list_disputes.",
             "status": "New status: open, under_review, awaiting_response, escalated, resolved, rejected or withdrawn. Moving off resolved clears the recorded resolution.",
@@ -619,7 +644,7 @@ async def escalate_dispute(
     operation_id="resolve_dispute",
     openapi_extra=agent_action(
         "other",
-        brief="Closes a dispute with an outcome (removed, modified, upheld, partially_removed); sends nothing. Reopen: update_dispute with a new status. Not for escalation.",
+        brief="Closes a dispute and its follow-up task with an outcome (removed, modified, upheld, partially_removed); sends nothing. Reopen: update_dispute with a new status.",
         params={
             "dispute_id": "Id of the dispute; find it with list_disputes.",
             "resolution": "Outcome: removed, modified, upheld or partially_removed.",

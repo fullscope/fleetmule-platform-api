@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from importlib.util import find_spec
 from typing import Literal, Self
 
 from fleetmule_core.integrations.fmcsa.fmcsa_constants import get_violation_description
@@ -23,6 +24,14 @@ from sqlmodel import SQLModel
 #: ``docs/molly-query/COLUMN-REVIEW.md``, which gains the two note-date columns.
 ACK_RULES_IN_CORE = hasattr(compliance_service, "reacknowledge_alert")
 
+#: Whether the installed ``fleetmule-core`` carries ENG-628's
+#: ``alert_history_service``. Before it, ``GET /alerts/{id}/history`` answers
+#: 503. Delete it, and ``requires_eng628_core`` in ``tests/conftest.py``, with
+#: the pin bump past that release.
+ALERT_HISTORY_IN_CORE = (
+    find_spec("fleetmule_core.services.alert_history_service") is not None
+)
+
 
 def _clean_note(value: str | None) -> str | None:
     """Strip a note, so whitespace alone counts as no note."""
@@ -43,6 +52,42 @@ class AlertAcknowledgmentRead(SQLModel):
     actor_name: str | None = None
     severity_at_action: AlertSeverity | None = None
     created_at: datetime | None = None
+
+
+class AlertHistoryEntryRead(SQLModel):
+    """One thing recorded about an alert. See ``alert_history_service``."""
+
+    kind: Literal[
+        "acknowledgment",
+        "alert",
+        "task",
+        "inbox_message",
+        "document_request",
+        "document",
+    ]
+    #: What happened within the kind: acknowledged, reopened, comment; raised,
+    #: raised_again, severity_changed, resolved; created, completed, removed;
+    #: received, sent; requested; uploaded.
+    action: str
+    at: datetime
+    summary: str
+    note: str | None = None
+    actor_name: str | None = None
+    #: What to link to: task, conversation, document_request or document.
+    ref_type: str | None = None
+    ref_id: int | None = None
+    status: str | None = None
+    severity: str | None = None
+    #: On an acknowledgment, when its note was first written; earlier than
+    #: ``at`` when a one-click re-acknowledgment reused it.
+    note_written_at: datetime | None = None
+
+
+class AlertHistoryRead(SQLModel):
+    alert_id: int
+    entries: list[AlertHistoryEntryRead]
+    #: Some source had more rows than were read; the list is not all of it.
+    truncated: bool
 
 
 class AlertRead(SQLModel):

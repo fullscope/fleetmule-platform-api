@@ -583,6 +583,20 @@ acknowledge: it copies somebody's note under the clicker's name. All of it is
 behind `ACK_RULES_IN_CORE` until the pin carries the release; at the pin bump,
 regenerate `docs/molly-query/COLUMN-REVIEW.md` (two new columns).
 
+An alert's whole history is `GET /alerts/{id}/history` (ENG-628, tagged
+`agent:compliance`): fleetmule-core's `alert_history_service` joins the
+acknowledgments, the scan's changes, its tasks, the Inbox message each task
+came from and the slot's document requests and uploads. The route builds the
+reader's `HistoryScope` from `tasks.view` / `tasks.delete` (the task list's
+own visibility rule) and `documents.view`; a message is seen with its task.
+A task joins an alert by `linked_entity_type="alert"`, ownership-checked like
+a dispute link. `get_dispute` carries `task_date_suggestions`, the open tasks
+whose date should move with the dispute's — advice the person applies with a
+task update. The compliance scan runs core's `follow_up_overdue_disputes`
+among its sweeps. Until the pin carries that release, `ALERT_HISTORY_IN_CORE`
+makes the history route answer 503, the sweep and the suggestions are
+resolved by `getattr` and skipped, and the tests carry `requires_eng628_core`.
+
 Pre-qualification questions (`/carriers/{client_id}/lead-prequal`) are
 untagged: the wording every applicant is asked is a recruiter's call, and Molly
 reads the answers on the candidate reads. `POST /public/apply/start` announces

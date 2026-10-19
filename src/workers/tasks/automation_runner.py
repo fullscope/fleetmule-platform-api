@@ -597,10 +597,20 @@ async def _compliance_scan_system(db, task):
         due_soon = getattr(readiness_sweeps, "notify_tasks_due_soon", None)
         if due_soon is not None:
             sweeps.append(("tasks_due_soon", due_soon))
+        # Past-due disputes onto their owner's list (ENG-628). Same arrangement:
+        # skipped until the pin carries it.
+        overdue_disputes = getattr(readiness_sweeps, "follow_up_overdue_disputes", None)
+        if overdue_disputes is not None:
+            sweeps.append(("overdue_disputes", overdue_disputes))
     except ImportError:
         logger.exception("compliance_scan_sweeps_failed", client_id=client_id)
 
-    counts = {"stalled_candidates": 0, "expiring_documents": 0, "tasks_due_soon": 0}
+    counts = {
+        "stalled_candidates": 0,
+        "expiring_documents": 0,
+        "tasks_due_soon": 0,
+        "overdue_disputes": 0,
+    }
     for name, sweep in sweeps:
         counts[name] = await _run_scan_sweep(db, client_id, name, sweep)
     await db.commit()
