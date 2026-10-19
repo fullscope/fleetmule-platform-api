@@ -135,7 +135,19 @@ class TestInspectionFields:
 
     @pytest.mark.parametrize(
         ("printed", "expected"),
-        [("Idaho", "ID"), ("ny", "NY"), ("Baja California", None), (None, None)],
+        [
+            ("Idaho", "ID"),
+            ("ny", "NY"),
+            ("DC", "DC"),
+            ("Baja California", None),
+            (None, None),
+            # Two letters are not a state: normalize_permit_state hands these
+            # back as they came, and its own set holds provinces too.
+            ("ZZ", None),
+            ("QX", None),
+            ("AB", None),  # Alberta: not on the form's state picker
+            ("PR", None),
+        ],
     )
     def test_state_is_a_two_letter_code_or_nothing(self, printed, expected):
         result = build_scan_result(
@@ -339,9 +351,83 @@ class TestReportNumber:
         assert result.report_number == expected
         assert result.quality_issues == []
 
+    def test_a_whole_barcode_caption_gives_up_its_report_number(self):
+        # Caption reads "<USDOT> <state> <report number>".
+        result = build_scan_result(
+            ExtractedInspectionDocuments(
+                report_number="AR8040001532",
+                barcode_report_number="3452424 AR AR8040001532",
+            ),
+            carrier_usdot=CARRIER_USDOT,
+        )
+
+        assert result.report_number == "AR8040001532"
+        assert result.quality_issues == []
+
+    @pytest.mark.parametrize(
+        "misread",
+        [
+            "3452424ARAR8040001532",
+            "01Q20003K",
+            "AR12",
+            # A letter-prefixed ticket number whose letters are no state.
+            "ZZ12345678",
+            "AB12345678",
+        ],
+    )
+    def test_what_cannot_be_a_report_number_is_set_aside(self, misread):
+        result = build_scan_result(
+            ExtractedInspectionDocuments(
+                report_number="AR8040001532", barcode_report_number=misread
+            ),
+            carrier_usdot=CARRIER_USDOT,
+        )
+
+        assert result.report_number == "AR8040001532"
+        assert result.quality_issues == []
+
+    def test_the_state_falls_back_to_the_report_numbers_prefix(self):
+        result = build_scan_result(
+            ExtractedInspectionDocuments(report_number="NY8L46000109", state=None),
+            carrier_usdot=CARRIER_USDOT,
+        )
+
+        assert result.state == "NY"
+
 
 class TestCombineReadings:
     """Each file is read on its own; the readings become one."""
+
+    def test_a_report_supplies_the_header_even_when_its_ticket_came_first(self):
+        ticket = ExtractedInspectionDocuments(
+            inspection_date=date(2026, 5, 15),  # a ticket's own date, read as one
+            state="NV",
+            usdot_number="9999999",
+            citations=[ExtractedCitation(citation_number="01Q20003K")],
+        )
+
+        combined = combine_readings([ticket, _california_report()])
+
+        assert combined.report_number == "CANC2K010401"
+        assert combined.inspection_date == date(2026, 5, 14)
+        assert combined.state == "CA"
+        assert combined.usdot_number == "3452424"
+        # Rows and tickets keep upload order; only the header prefers the report.
+        assert [c.citation_number for c in combined.citations] == ["01Q20003K"]
+
+    def test_a_ticket_still_supplies_what_no_report_has(self):
+        combined = combine_readings(
+            [
+                ExtractedInspectionDocuments(
+                    inspection_date=date(2026, 5, 5), state="GA"
+                ),
+                ExtractedInspectionDocuments(
+                    citations=[ExtractedCitation(citation_number="E05978688")]
+                ),
+            ]
+        )
+
+        assert (combined.inspection_date, combined.state) == (date(2026, 5, 5), "GA")
 
     def test_a_report_and_its_ticket(self):
         report = _california_report()
@@ -406,39 +492,6 @@ class TestCombineReadings:
         )
 
         assert combined.hazmat is True
-
-    def test_a_whole_barcode_caption_gives_up_its_report_number(self):
-        # Caption reads "<USDOT> <state> <report number>".
-        result = build_scan_result(
-            ExtractedInspectionDocuments(
-                report_number="AR8040001532",
-                barcode_report_number="3452424 AR AR8040001532",
-            ),
-            carrier_usdot=CARRIER_USDOT,
-        )
-
-        assert result.report_number == "AR8040001532"
-        assert result.quality_issues == []
-
-    @pytest.mark.parametrize("misread", ["3452424ARAR8040001532", "01Q20003K", "AR12"])
-    def test_what_cannot_be_a_report_number_is_set_aside(self, misread):
-        result = build_scan_result(
-            ExtractedInspectionDocuments(
-                report_number="AR8040001532", barcode_report_number=misread
-            ),
-            carrier_usdot=CARRIER_USDOT,
-        )
-
-        assert result.report_number == "AR8040001532"
-        assert result.quality_issues == []
-
-    def test_the_state_falls_back_to_the_report_numbers_prefix(self):
-        result = build_scan_result(
-            ExtractedInspectionDocuments(report_number="NY8L46000109", state=None),
-            carrier_usdot=CARRIER_USDOT,
-        )
-
-        assert result.state == "NY"
 
 
 class TestATicketReadAsAReport:

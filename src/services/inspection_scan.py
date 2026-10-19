@@ -1,11 +1,12 @@
 """AI extraction for the Add Manual Inspection dialog's scan & auto-fill.
 
 Reads roadside inspection reports (the Driver/Vehicle Examination Report a
-state agency hands the driver) and traffic citations, in one model call over
-every page uploaded. The model is asked only for what is printed; turning that
-into form values — which column is the violation code, what "D" in the unit
-column means, a Roman-numeral level, the BASIC and severity — is done here in
-code, where it is deterministic and tested.
+state agency hands the driver) and traffic citations: one model call per
+uploaded file, run concurrently, and the readings combined. The model is
+asked only for what is printed; turning that into form values — which
+column is the violation code, what "D" in the unit column means, a
+Roman-numeral level, the BASIC and severity — is done here in code, where it
+is deterministic and tested.
 
 Runs on ``document_vision`` (through core's shared ``vision_agent``): these
 documents carry a driver's name, date of birth, licence number and address,
@@ -31,13 +32,15 @@ from src.schemas.compliance import (
     ScannedCitation,
     ScannedViolation,
 )
+from src.utils.us_states import US_STATE_CODES
 
 logger = structlog.get_logger()
 
 # A report photographed page by page, plus the tickets that go with it.
 MAX_SCAN_FILES = 5
 MAX_SCAN_FILE_BYTES = 10 * 1024 * 1024  # each; the same cap as the other scans
-# One model call over every page; the registration scan allows 60 s for one.
+# For the whole scan: the files are read concurrently, one model call each, and
+# a slow call fails the scan. The registration scan allows 60 s for one call.
 SCAN_TIMEOUT_SECONDS = 90.0
 # Photos narrower than this are enlarged to it before reading. Report numbers
 # are small print, and at a forwarded photo's ~1000 px the model read the 8 of
@@ -334,17 +337,22 @@ def combine_readings(
 ) -> ExtractedInspectionDocuments:
     """One reading from several files: the pages of a report and its tickets.
 
-    Header fields come from the first file that has them (a report's later
-    pages carry none); rows and tickets are collected from all of them, a row
-    read twice kept once. Files naming two different reports are combined all
-    the same, and the person is told to scan one report at a time.
+    Header fields come from the first file that has them, reports before
+    anything else: a ticket uploaded first would otherwise date, place and
+    attribute the inspection, and nothing tells the model to leave those
+    empty for a ticket (a report's later pages carry none). Rows and tickets
+    are collected from all files in upload order, a row read twice kept once.
+    Files naming two different reports are combined all the same, and the
+    person is told to scan one report at a time.
     """
     if len(readings) == 1:
         return readings[0]
 
+    reports_first = sorted(readings, key=lambda r: _report_number_of(r) is None)
+
     def first(field: str):
         return next(
-            (getattr(r, field) for r in readings if getattr(r, field) is not None),
+            (getattr(r, field) for r in reports_first if getattr(r, field) is not None),
             None,
         )
 
@@ -356,14 +364,7 @@ def combine_readings(
         return seen
 
     report_numbers = unique(
-        [
-            number
-            for r in readings
-            if (
-                number := _report_number_reading(r.barcode_report_number, caption=True)
-                or _report_number_reading(r.report_number)
-            )
-        ]
+        [number for r in readings if (number := _report_number_of(r))]
     )
     quality_issues = [issue for r in readings for issue in r.quality_issues]
     if len(report_numbers) > 1:
@@ -401,9 +402,14 @@ def _text(value: str | None) -> str | None:
 
 
 def _state(value: str | None) -> str | None:
-    """Two-letter state, or None for anything that does not resolve to one."""
+    """Two-letter state, or None for anything that does not resolve to one.
+
+    Membership, not shape: ``normalize_permit_state`` hands an unrecognised
+    value back cleaned (``"ZZ"`` stays ``"ZZ"``), so a two-letter answer
+    proves nothing. The report-number check leans on this too.
+    """
     code = normalize_permit_state(value)
-    return code if len(code) == 2 and code.isalpha() else None
+    return code if code in US_STATE_CODES else None
 
 
 def _digits(value: str | None) -> str | None:
@@ -510,6 +516,13 @@ def _report_number_reading(value: str | None, *, caption: bool = False) -> str |
     if len(number) < 8 or not number.isalnum() or not _state(number[:2]):
         return None
     return number
+
+
+def _report_number_of(reading: ExtractedInspectionDocuments) -> str | None:
+    """The report number a reading names, if it names one that can be."""
+    return _report_number_reading(
+        reading.barcode_report_number, caption=True
+    ) or _report_number_reading(reading.report_number)
 
 
 def _report_number(
