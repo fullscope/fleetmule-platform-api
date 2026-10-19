@@ -312,6 +312,21 @@ requires_inspection_link_ack_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates inspection link acknowledgement",
 )
 
+#: Whether the installed ``fleetmule-core`` carries NRCME-CORR-01 (registry
+#: number confidence + correction). Same module at both pins, so the attribute
+#: decides, as ``src/services/examiner_verification.py`` does. Delete both with
+#: the pin bump past that release.
+REGISTRY_CORRECTION_IN_CORE = hasattr(
+    importlib.import_module(
+        "fleetmule_core.services.medical_examiner_verification_service"
+    ),
+    "correct_registry_number",
+)
+requires_registry_correction_core = pytest.mark.skipif(
+    not REGISTRY_CORRECTION_IN_CORE,
+    reason="fleetmule-core pin predates NRCME-CORR-01",
+)
+
 
 def telegram_send_outcome(
     *, delivered: bool = True, status_code: int | None = None, kind=None, reason=None
