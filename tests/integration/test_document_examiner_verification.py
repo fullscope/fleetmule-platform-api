@@ -38,7 +38,7 @@ from sqlmodel import select
 
 from src.services import examiner_verification as service
 from src.services import nrcme as nrcme_service
-from tests.conftest import give_carrier_access
+from tests.conftest import give_carrier_access, requires_registry_correction_core
 
 NR = "1623249899"
 OTHER_NR = "1111111111"
@@ -1082,3 +1082,263 @@ class TestAlertSyncFailure:
         assert copy.checked_at is not None
         assert len(await _rows(db, carrier)) == 2
         assert len(await _registry_docs(db, carrier)) == 1
+
+
+THIRD_NR = "2222222222"
+LOW_CONFIDENCE = 0.4
+NEEDS_REVIEW_DETAIL = (
+    "The National Registry number on this card couldn't be read clearly. "
+    "Check the card and enter it below."
+)
+
+
+async def _card_data(client: AsyncClient, token: str, carrier, card) -> dict:
+    r = await client.get(
+        f"/api/v1/carriers/{carrier.id}/documents/{card.id}", headers=_auth(token)
+    )
+    assert r.status_code == 200, r.text
+    return r.json()["extracted_data"]
+
+
+async def _post(client: AsyncClient, token: str, carrier, card, body=None):
+    return await client.post(_url(carrier, card), json=body, headers=_auth(token))
+
+
+async def _make_low_confidence(db, card, **extra) -> None:
+    card.extracted_data = {
+        "registry_number": NR,
+        "exam_date": "2026-03-01",
+        "registry_number_confidence": LOW_CONFIDENCE,
+        **extra,
+    }
+    await card.save(db)
+
+
+@requires_registry_correction_core
+class TestRegistryNumberCorrection:
+    async def test_override_writes_back_number_date_confidence_and_marker(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8480001", s3)
+        r = await _post(
+            client,
+            admin_token,
+            carrier,
+            card,
+            {"registry_number": f" {OTHER_NR} ", "exam_date": "2025-01-02"},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["registry_number"] == OTHER_NR
+        assert lookups == [(OTHER_NR, date(2025, 1, 2))]
+
+        data = await _card_data(client, admin_token, carrier, card)
+        assert data["registry_number"] == OTHER_NR
+        assert data["exam_date"] == "2025-01-02"
+        assert data["registry_number_confidence"] == 1.0
+        marker = data["registry_number_corrected"]
+        assert marker["previous"] == NR
+        assert marker["previous_exam_date"] == "2026-03-01"
+        assert marker["by_user_id"] == admin_user.id
+        assert datetime.fromisoformat(marker["at"]).tzinfo is not None
+
+    async def test_exam_date_only_override_is_written_back(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8480002", s3)
+        r = await _post(client, admin_token, carrier, card, {"exam_date": "2025-05-05"})
+        assert r.status_code == 200, r.text
+        assert lookups == [(NR, date(2025, 5, 5))]
+
+        data = await _card_data(client, admin_token, carrier, card)
+        assert data["registry_number"] == NR
+        assert data["exam_date"] == "2025-05-05"
+        assert data["registry_number_corrected"]["previous"] == NR
+        assert data["registry_number_corrected"]["previous_exam_date"] == "2026-03-01"
+
+    async def test_second_correction_keeps_the_models_reading(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8480003", s3)
+        for number in (OTHER_NR, THIRD_NR):
+            r = await _post(
+                client, admin_token, carrier, card, {"registry_number": number}
+            )
+            assert r.status_code == 200, r.text
+
+        data = await _card_data(client, admin_token, carrier, card)
+        assert data["registry_number"] == THIRD_NR
+        assert data["registry_number_corrected"]["previous"] == NR
+        assert data["registry_number_corrected"]["previous_exam_date"] == "2026-03-01"
+
+    async def test_same_values_on_a_confident_card_write_nothing(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8480004", s3)
+        r = await _post(
+            client,
+            admin_token,
+            carrier,
+            card,
+            {"registry_number": NR, "exam_date": "2026-03-01"},
+        )
+        assert r.status_code == 200, r.text
+        assert lookups == [(NR, date(2026, 3, 1))]
+
+        data = await _card_data(client, admin_token, carrier, card)
+        assert "registry_number_corrected" not in data
+        assert "registry_number_confidence" not in data
+
+    async def test_confirming_a_low_confidence_reading_marks_it(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8480005", s3)
+        await _make_low_confidence(db, card)
+        r = await _post(client, admin_token, carrier, card, {"registry_number": NR})
+        assert r.status_code == 200, r.text
+        assert lookups == [(NR, date(2026, 3, 1))]
+
+        data = await _card_data(client, admin_token, carrier, card)
+        assert data["registry_number"] == NR
+        assert data["registry_number_confidence"] == 1.0
+        assert data["registry_number_corrected"]["previous"] == NR
+
+    async def test_typed_number_bypasses_the_low_confidence_gate(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8480006", s3)
+        await _make_low_confidence(db, card)
+        r = await _post(
+            client, admin_token, carrier, card, {"registry_number": OTHER_NR}
+        )
+        assert r.status_code == 200, r.text
+        assert lookups == [(OTHER_NR, date(2026, 3, 1))]
+
+    async def test_no_number_on_a_low_confidence_card_is_422_without_lookup(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8480007", s3)
+        await _make_low_confidence(db, card)
+        for body in (None, {"exam_date": "2025-05-05"}):
+            r = await _post(client, admin_token, carrier, card, body)
+            assert r.status_code == 422, r.text
+            assert r.json()["detail"] == NEEDS_REVIEW_DETAIL
+
+        assert lookups == []
+        assert await _rows(db, carrier) == []
+        data = await _card_data(client, admin_token, carrier, card)
+        assert "registry_number_corrected" not in data
+        assert data["exam_date"] == "2026-03-01"
+
+    async def test_invalid_override_is_422_and_writes_nothing(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8480008", s3)
+        before = await _card_data(client, admin_token, carrier, card)
+        r = await _post(
+            client,
+            admin_token,
+            carrier,
+            card,
+            {"registry_number": "12345", "exam_date": "2025-05-05"},
+        )
+        assert r.status_code == 422, r.text
+        assert lookups == []
+        assert await _card_data(client, admin_token, carrier, card) == before
+
+    async def test_registry_failure_keeps_the_correction_and_stores_no_row(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, monkeypatch, rescans
+    ):
+        async def failing(registry_number, *, exam_date=None):
+            raise nrcme.NrcmeUnavailableError(detail="503")
+
+        monkeypatch.setattr(nrcme_service, "verify_examiner", failing)
+        carrier, _, card = await _setup(db, admin_user, "8480009", s3)
+        r = await _post(
+            client, admin_token, carrier, card, {"registry_number": OTHER_NR}
+        )
+        assert r.status_code == 502, r.text
+
+        data = await _card_data(client, admin_token, carrier, card)
+        assert data["registry_number"] == OTHER_NR
+        assert data["registry_number_corrected"]["previous"] == NR
+        assert await _rows(db, carrier) == []
+
+    async def test_earlier_row_is_kept_and_latest_wins(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8480010", s3)
+        first = await _post(client, admin_token, carrier, card)
+        assert first.status_code == 200, first.text
+        second = await _post(
+            client, admin_token, carrier, card, {"registry_number": OTHER_NR}
+        )
+        assert second.status_code == 200, second.text
+
+        assert {r.registry_number for r in await _rows(db, carrier)} == {NR, OTHER_NR}
+        latest = await client.get(_url(carrier, card), headers=_auth(admin_token))
+        assert latest.json()["id"] == second.json()["id"]
+        assert latest.json()["registry_number"] == OTHER_NR
+
+
+@requires_registry_correction_core
+class TestCorrectionReadContract:
+    async def test_document_get_returns_confidence_and_marker(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, _, card = await _setup(db, admin_user, "8490001", s3)
+        await _make_low_confidence(db, card)
+        before = await _card_data(client, admin_token, carrier, card)
+        assert before["registry_number_confidence"] == LOW_CONFIDENCE
+        assert "registry_number_corrected" not in before
+
+        await _post(client, admin_token, carrier, card, {"registry_number": OTHER_NR})
+        after = await _card_data(client, admin_token, carrier, card)
+        assert after["registry_number_confidence"] == 1.0
+        assert after["registry_number_corrected"]["previous"] == NR
+
+    async def test_medical_card_list_returns_confidence_marker_and_verification(
+        self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
+    ):
+        carrier, driver, card = await _setup(db, admin_user, "8490002", s3)
+        await _document(db, carrier, driver, s3, document_type="CDL Front")
+        await _make_low_confidence(db, card)
+        await _post(client, admin_token, carrier, card, {"registry_number": OTHER_NR})
+
+        r = await client.get(
+            f"/api/v1/carriers/{carrier.id}/documents/"
+            "?entity_type=driver&document_type=Medical%20card",
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200, r.text
+        items = r.json()["items"]
+        assert [i["id"] for i in items] == [card.id]
+        row = items[0]
+        assert row["extracted_data"]["registry_number_confidence"] == 1.0
+        assert row["extracted_data"]["registry_number_corrected"]["previous"] == NR
+        assert row["examiner_verification"]["registry_number"] == OTHER_NR
+
+
+class TestOlderCore:
+    async def test_without_core_helpers_override_stays_one_shot(
+        self,
+        client: AsyncClient,
+        db,
+        admin_user,
+        admin_token,
+        s3,
+        lookups,
+        rescans,
+        monkeypatch,
+    ):
+        for name in ("registry_number_needs_review", "correct_registry_number"):
+            monkeypatch.delattr(service.store, name, raising=False)
+        carrier, _, card = await _setup(db, admin_user, "8490003", s3)
+        r = await _post(
+            client, admin_token, carrier, card, {"registry_number": OTHER_NR}
+        )
+        assert r.status_code == 200, r.text
+        assert lookups == [(OTHER_NR, date(2026, 3, 1))]
+
+        data = await _card_data(client, admin_token, carrier, card)
+        assert data["registry_number"] == NR
+        assert "registry_number_corrected" not in data
