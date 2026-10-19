@@ -63,6 +63,38 @@ class TestEveryStatusAnswersCodeAndMessage:
         assert exc.detail == {"code": summary.category, "message": _folded(summary)}
         assert summary.suggested_action in exc.detail["message"]
 
+    def test_no_card_on_file_is_400_telling_the_carrier_to_add_a_card(self):
+        """A StarPoint account with no credit card saved cannot order: only
+        the account owner can fix that, in the portal, so it is a caller
+        error like ``invalid_credentials`` — never a 502, which the web
+        client shows as a gateway failure to retry. Built by hand so the
+        contract holds at a pin that predates core's builder."""
+        summary = failures.starpoint_failure(
+            title="Your StarPoint account has no card on file",
+            detail="This StarPoint account does not have a card saved.",
+            category="no_card_on_file",
+            suggested_action="Add a credit card to your StarPoint account.",
+            retry_eligible=False,
+        )
+
+        exc = _raised(summary)
+
+        assert exc.status_code == 400
+        assert exc.detail == {"code": "no_card_on_file", "message": _folded(summary)}
+
+    @pytest.mark.skipif(
+        not hasattr(failures, "no_card_on_file_failure"),
+        reason="fleetmule-core at this pin predates no_card_on_file",
+    )
+    def test_core_no_card_on_file_builder_is_400(self):
+        summary = failures.no_card_on_file_failure()
+
+        exc = _raised(summary)
+
+        assert exc.status_code == 400
+        assert exc.detail["code"] == "no_card_on_file"
+        assert exc.detail["message"] == _folded(summary)
+
     @pytest.mark.parametrize(
         "summary",
         [

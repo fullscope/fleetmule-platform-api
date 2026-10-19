@@ -457,7 +457,8 @@ def _raise_starpoint_operation_error(exc: Exception) -> Never:
     Every status answers ``detail={"code": <category>, "message": <text>}``
     (see ``_starpoint_error_detail``): 429 ``login_cooldown`` (with
     ``Retry-After`` when core knows it); 400 ``invalid_credentials`` /
-    ``validation_error`` / ``order_not_found``; 409 ``already_ordered`` /
+    ``validation_error`` / ``order_not_found`` / ``no_card_on_file``; 409
+    ``already_ordered`` /
     ``order_outcome_unknown`` / ``already_in_flight``; 502 for every other
     category, including ones a newer core adds, such as
     ``portal_error_page``. ``message`` carries the suggested action for every
@@ -501,6 +502,10 @@ def _raise_starpoint_operation_error(exc: Exception) -> Never:
         "invalid_credentials",
         "validation_error",
         "order_not_found",
+        # The carrier's StarPoint account has no credit card saved (a newer
+        # core's category): the owner adds one in the portal — their fix,
+        # not a gateway fault, so never a 502.
+        "no_card_on_file",
     ):
         raise HTTPException(status_code=400, detail=detail) from exc
     if summary.category in (
