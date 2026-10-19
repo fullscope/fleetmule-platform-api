@@ -22,24 +22,27 @@ from src.workers.celery_app import init_worker_logging
 # ---------------------------------------------------------------------------
 
 
+_URL_LOGGERS = ("httpx", "httpcore", "httpx2", "httpcore2")
+
+
 class TestInitWorkerLogging:
-    def test_silences_httpx_logger(self):
+    def test_silences_the_request_url_loggers(self):
         # Reset levels to a different state before testing
-        logging.getLogger("httpx").setLevel(logging.DEBUG)
-        logging.getLogger("httpcore").setLevel(logging.DEBUG)
+        for name in _URL_LOGGERS:
+            logging.getLogger(name).setLevel(logging.DEBUG)
 
         init_worker_logging()
 
-        assert logging.getLogger("httpx").level == logging.WARNING
-        assert logging.getLogger("httpcore").level == logging.WARNING
+        for name in _URL_LOGGERS:
+            assert logging.getLogger(name).level == logging.WARNING, name
 
     def test_idempotent_when_called_twice(self):
         """Calling the function twice should not raise and should leave WARNING."""
         init_worker_logging()
         init_worker_logging()
 
-        assert logging.getLogger("httpx").level == logging.WARNING
-        assert logging.getLogger("httpcore").level == logging.WARNING
+        for name in _URL_LOGGERS:
+            assert logging.getLogger(name).level == logging.WARNING, name
 
 
 # ---------------------------------------------------------------------------

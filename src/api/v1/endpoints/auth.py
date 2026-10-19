@@ -12,6 +12,7 @@ from fastapi import (
     BackgroundTasks,
     Depends,
     HTTPException,
+    Query,
     Request,
     status,
 )
@@ -337,12 +338,44 @@ async def login_enroll(
     )
 
 
+# The SPA's half of the Google sign-in binding (ENG-1071). fm-web stores a random
+# nonce before it sends the browser here, and accepts the token the callback
+# hands back only when the same nonce comes back with it. Without that, a
+# callback URL carrying one person's token signs in whoever opens it (login
+# CSRF). The nonce rides in the signed session cookie beside authlib's ``state``
+# and is echoed, never checked, here: whoever starts a flow may pick any nonce,
+# so only the browser that stored it can tell its own callback from a planted
+# one. Base64url, so echoing it cannot add a parameter to the fragment.
+_SPA_NONCE_SESSION_KEY = "fm_spa_nonce"
+_SPA_NONCE_PATTERN = r"^[A-Za-z0-9_-]{22,128}$"
+
+
 @router.get("/google/login")
 @limiter.limit(lambda: settings.AUTH_RATE_LIMIT_OAUTH)
-async def google_login(request: Request):
+async def google_login(
+    request: Request,
+    nonce: Annotated[
+        str | None, Query(pattern=_SPA_NONCE_PATTERN, max_length=128)
+    ] = None,
+):
     """Initiate Google OAuth login flow."""
+    # Set or cleared on every start, so a nonce from an abandoned attempt is
+    # never echoed into a later one.
+    if nonce:
+        request.session[_SPA_NONCE_SESSION_KEY] = nonce
+    else:
+        request.session.pop(_SPA_NONCE_SESSION_KEY, None)
     redirect_uri = request.url_for("auth_callback")
     return await oauth.google.authorize_redirect(request, redirect_uri)
+
+
+def _spa_callback_url(fragment: dict[str, str], nonce: str | None) -> str:
+    """``/auth/callback#…`` carrying *fragment*, plus the SPA's nonce if it sent one."""
+    if nonce:
+        fragment = {**fragment, "nonce": nonce}
+    return (
+        f"{settings.FRONTEND_BASE_URL}/auth/callback#{urllib.parse.urlencode(fragment)}"
+    )
 
 
 @router.get("/google/callback", name="auth_callback")
@@ -360,6 +393,7 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
 
     user = await sync_user_with_db(db, user_info)
 
+    spa_nonce = request.session.get(_SPA_NONCE_SESSION_KEY)
     request.session.clear()
 
     # Auto-provisioning is disabled. Unknown emails or deactivated accounts
@@ -385,10 +419,9 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
     if user.totp_enabled and user.totp_secret:
         logger.info("oauth_callback_mfa_required", user_id=user.id)
         mfa_token = security.create_mfa_token(subject=user.id)
-        frontend_url = (
-            f"{settings.FRONTEND_BASE_URL}/auth/callback#mfa_token={mfa_token}"
+        return RedirectResponse(
+            url=_spa_callback_url({"mfa_token": mfa_token}, spa_nonce)
         )
-        return RedirectResponse(url=frontend_url)
 
     if user.role in PLATFORM_ADMIN_ROLES:
         logger.info("oauth_callback_mfa_enrollment_required", user_id=user.id)
@@ -404,8 +437,7 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
 
     # Use URL fragment (#) instead of query parameter (?) to avoid leaking
     # the JWT in server logs, referrer headers, and browser history (issue #3).
-    frontend_url = f"{settings.FRONTEND_BASE_URL}/auth/callback#token={jwt_token}"
-    return RedirectResponse(url=frontend_url)
+    return RedirectResponse(url=_spa_callback_url({"token": jwt_token}, spa_nonce))
 
 
 # Self-service password reset.  Distinct from POST /admin/users/{id}/reset-password,

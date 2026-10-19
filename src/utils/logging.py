@@ -1,6 +1,7 @@
 # src/utils/logging.py
 import logging
 import os
+import re
 import sys
 from logging.handlers import RotatingFileHandler
 
@@ -68,6 +69,68 @@ def silence_core_diagnostics():
         target.addFilter(DropEventFilter({"missing_doc_type_mismatch"}))
 
 
+#: Libraries that log every outbound request's full URL at INFO. A URL here can
+#: be a credential: the Telegram Bot API carries the bot token in its path, the
+#: FMCSA QCMobile API its ``webKey`` in the query. Held at WARNING whatever
+#: ``DEBUG`` says (ENG-1076). The 2.x transport pydantic-ai sends through is a
+#: separate package with logger names of its own, not a child of ``httpx``.
+_URL_LOGGING_LIBRARIES = ("httpx", "httpcore", "httpx2", "httpcore2")
+
+_REDACTED = "<redacted>"
+
+#: A Telegram bot token as a Bot API URL carries it: ``/bot<id>:<secret>/``.
+_BOT_TOKEN_RE = re.compile(r"\bbot\d+:[A-Za-z0-9_-]+")
+
+#: Query parameters whose value is a credential, matched by exact name so that
+#: ``size=``, ``search=`` and ``keyword=`` keep their values.
+_CREDENTIAL_PARAMS = (
+    "access_token",
+    "api_key",
+    "apikey",
+    "client_secret",
+    "id_token",
+    "key",
+    "password",
+    "refresh_token",
+    "secret",
+    "token",
+    "webkey",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "x-amz-signature",
+    "x-goog-credential",
+    "x-goog-signature",
+)
+# The value stops at a quote or backslash as well as at the URL's own
+# delimiters, so a line already rendered as JSON stays valid JSON.
+_CREDENTIAL_PARAM_RE = re.compile(
+    r"([?&](?:" + "|".join(map(re.escape, _CREDENTIAL_PARAMS)) + r")=)"
+    r"[^&\s\"'#\\]+",
+    re.IGNORECASE,
+)
+
+
+def redact_credentials(text: str) -> str:
+    """*text* with bot tokens and credential query values replaced."""
+    text = _BOT_TOKEN_RE.sub(f"bot{_REDACTED}", text)
+    return _CREDENTIAL_PARAM_RE.sub(rf"\g<1>{_REDACTED}", text)
+
+
+class RedactingProcessorFormatter(structlog.stdlib.ProcessorFormatter):
+    """A ``ProcessorFormatter`` whose rendered line passes :func:`redact_credentials`.
+
+    Applied to the finished line, so a credential is caught wherever it sat: an
+    event field, a library's ``%s`` argument or the message of an exception in
+    a traceback. It guards the handlers this module installs. The Logfire
+    handler fleetmule-agents adds to the root logger renders records itself;
+    what keeps request URLs out of it is the level set on
+    ``_URL_LOGGING_LIBRARIES`` and that package's own logger denylist.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_credentials(super().format(record))
+
+
 def setup_global_logging():
     log_level_str = settings.LOG_LEVEL.upper()
     numeric_level = getattr(logging, log_level_str, logging.INFO)
@@ -114,14 +177,14 @@ def setup_global_logging():
         if settings.DEBUG
         else structlog.processors.JSONRenderer()
     )
-    stdout_formatter = structlog.stdlib.ProcessorFormatter(
+    stdout_formatter = RedactingProcessorFormatter(
         foreign_pre_chain=shared_processors,
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             stdout_renderer,
         ],
     )
-    json_formatter = structlog.stdlib.ProcessorFormatter(
+    json_formatter = RedactingProcessorFormatter(
         foreign_pre_chain=shared_processors,
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
@@ -138,6 +201,9 @@ def setup_global_logging():
     root_logger.handlers.clear()
     root_logger.setLevel(numeric_level)
     root_logger.addHandler(stdout_handler)
+
+    for logger_name in _URL_LOGGING_LIBRARIES:
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
 
     # ── Paths that libraries log themselves ──
     # AccessLogMiddleware redacts the credentials in a path it logs; uvicorn and
@@ -213,8 +279,6 @@ def setup_global_logging():
             "aiohttp.access",
             "aiohttp.client",
             "opentelemetry",
-            "httpcore",
-            "httpx",
             "asyncio",
             "watchfiles",
         ]
@@ -228,4 +292,4 @@ def get_debug_logger():
     return structlog.get_logger(settings.LOG_DEBUG_LOGGER_NAME)
 
 
-__all__ = ["setup_global_logging", "get_debug_logger"]
+__all__ = ["setup_global_logging", "get_debug_logger", "redact_credentials"]
