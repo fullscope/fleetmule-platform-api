@@ -1001,7 +1001,9 @@ async def get_alert_history(
     )
     scope = alert_history_service.HistoryScope(
         tasks=can_view_tasks,
-        # The task list's own rule (``tasks.list_tasks``).
+        # As on the task list: ``tasks.delete`` sees every task, anyone else what
+        # core's ``Task.visible_to`` shows them (``tasks._visible_to``'s rule,
+        # subtask holders included).
         task_reader_id=None if sees_every_task else current_user.id,
         documents=await has_carrier_permission(
             db, current_user, client.id, "documents.view"

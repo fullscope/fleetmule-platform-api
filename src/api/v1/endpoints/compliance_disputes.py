@@ -491,7 +491,7 @@ async def get_dispute(
 
     # Tasks whose date no longer matches the dispute's (ENG-628): advice for the
     # person, never applied here, and only tasks the task list would show
-    # them. ``getattr`` because the pin may predate it; until then the field
+    # them (core's ``Task.visible_to``). ``getattr`` because the pin may predate it; until then the field
     # is absent from the schema and nothing is suggested.
     suggest = getattr(dispute_service, "task_date_suggestions", None)
     suggestions = []
