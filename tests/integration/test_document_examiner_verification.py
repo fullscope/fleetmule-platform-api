@@ -1174,6 +1174,12 @@ class TestRegistryNumberCorrection:
         self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
     ):
         carrier, _, card = await _setup(db, admin_user, "8480004", s3)
+        card.extracted_data = {
+            "registry_number": NR,
+            "exam_date": "2026-03-01",
+            "registry_number_confidence": 0.95,
+        }
+        await card.save(db)
         r = await _post(
             client,
             admin_token,
@@ -1186,7 +1192,7 @@ class TestRegistryNumberCorrection:
 
         data = await _card_data(client, admin_token, carrier, card)
         assert "registry_number_corrected" not in data
-        assert "registry_number_confidence" not in data
+        assert data["registry_number_confidence"] == 0.95
 
     async def test_confirming_a_low_confidence_reading_marks_it(
         self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans
@@ -1253,15 +1259,24 @@ class TestRegistryNumberCorrection:
 
         monkeypatch.setattr(nrcme_service, "verify_examiner", failing)
         carrier, _, card = await _setup(db, admin_user, "8480009", s3)
+        carrier_id, card_id = carrier.id, card.id
         r = await _post(
             client, admin_token, carrier, card, {"registry_number": OTHER_NR}
         )
         assert r.status_code == 502, r.text
 
-        data = await _card_data(client, admin_token, carrier, card)
+        # Anything merely flushed would vanish here: only a commit survives.
+        await db.rollback()
+        stored = await EntityDocument.find(db, card_id)
+        data = stored.extracted_data
         assert data["registry_number"] == OTHER_NR
         assert data["registry_number_corrected"]["previous"] == NR
-        assert await _rows(db, carrier) == []
+        result = await db.exec(
+            select(MedicalExaminerVerificationRecord).where(
+                MedicalExaminerVerificationRecord.client_id == carrier_id
+            )
+        )
+        assert list(result.all()) == []
 
     async def test_earlier_row_is_kept_and_latest_wins(
         self, client: AsyncClient, db, admin_user, admin_token, s3, lookups, rescans

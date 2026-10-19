@@ -323,13 +323,14 @@ class TestApplicationScanHook:
                 files={"file": ("card.jpg", b"\xff\xd8fakejpeg", "image/jpeg")},
             )
 
-    def _med(self, registry_number):
+    def _med(self, registry_number, **extra):
         return ExtractedMedicalCardData(
             driver_name="Kevin Erhart",
             exam_date=date(2026, 1, 1),
             expiration_date=date(2028, 1, 1),
             registry_number=registry_number,
             confidence_score=0.9,
+            **extra,
         )
 
     @pytest.mark.usefixtures("broker_dispatch_inline")
@@ -352,6 +353,19 @@ class TestApplicationScanHook:
         _carrier, candidate = await _carrier_and_candidate(db, admin_user, "9540302")
 
         resp = await self._scan(client, db, candidate, "medical_card", self._med(None))
+
+        assert resp.status_code == 201, resp.text
+        delay.assert_not_called()
+
+    @requires_registry_correction_core
+    @pytest.mark.usefixtures("broker_dispatch_inline")
+    async def test_low_confidence_scan_is_not_queued(
+        self, client, db, admin_user, delay
+    ):
+        _carrier, candidate = await _carrier_and_candidate(db, admin_user, "9540304")
+        med = self._med(NR, registry_number_confidence=0.3)
+
+        resp = await self._scan(client, db, candidate, "medical_card", med)
 
         assert resp.status_code == 201, resp.text
         delay.assert_not_called()
