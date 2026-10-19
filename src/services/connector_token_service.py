@@ -359,8 +359,9 @@ async def revoke_refresh_token(refresh_token: str) -> bool:
     """
     try:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_SECONDS) as client:
+            # In the form body, never the query: the request URL is logged.
             response = await client.post(
-                GOOGLE_REVOKE_URL, params={"token": refresh_token}
+                GOOGLE_REVOKE_URL, data={"token": refresh_token}
             )
         if response.status_code == 200:
             return True

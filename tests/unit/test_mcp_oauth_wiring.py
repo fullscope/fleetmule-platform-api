@@ -17,12 +17,18 @@ from pydantic import SecretStr
 
 from src.main import _build_mcp_auth
 from src.mcp.bot_auth_middleware import BotTokenVerifier
+from src.settings.security import SecuritySettings
+
+DEFAULT_REDIRECT_URIS = SecuritySettings.model_fields[
+    "MCP_ALLOWED_CLIENT_REDIRECT_URIS"
+].default_factory()
 
 
 def _settings(**overrides):
     values = {
         "MCP_BASE_URL": "https://mcp.example.test",
         "MCP_PATH": "/mcp",
+        "MCP_ALLOWED_CLIENT_REDIRECT_URIS": DEFAULT_REDIRECT_URIS,
         "REDIS_URL": "redis://redis.invalid:6379/0",
         "GOOGLE_CLIENT_ID": "client-id.apps.googleusercontent.com",
         "GOOGLE_CLIENT_SECRET": SecretStr("google-secret"),

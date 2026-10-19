@@ -1098,6 +1098,14 @@ Google identity (`sub`) signs in to it (`db/crud/user.py::sync_user_with_db`,
 ENG-1022). Nothing in the app clears a stored `google_id`, so someone who
 replaces their Google account signs in with a password or a reset link.
 
+`/auth/google/login?nonce=` stores the SPA's nonce in the session cookie, and the
+callback echoes it into the `/auth/callback#…&nonce=` fragment beside `token` or
+`mfa_token` (ENG-1071). It is echoed, never checked: fm-web accepts the token only
+when the nonce matches the one it stored before the redirect, which is what stops
+a callback URL carrying someone else's token from signing in whoever opens it. A
+start without a nonce still signs in, so an older fm-web keeps working; the
+pattern is base64url so the echo cannot add a fragment parameter.
+
 `/auth/login/verify` refuses with `detail: {"code", "message"}`, and fm-web's 2FA
 step branches on the code: `invalid_code` keeps the user on the step,
 `mfa_session_expired` sends them back to the password. Renaming either moves
@@ -1185,7 +1193,7 @@ path is one forgotten check away from the same:
 ### MCP Server (src/mcp/)
 
 A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's tool-eligible routes as MCP tools via `FastMCP.from_fastapi`. Two auth paths:
-- **OAuth 2.1 (Claude Desktop)** — enabled when `MCP_BASE_URL` is set; `GoogleProvider` with JWT signing key = `SECRET_KEY`. Its state — client registrations, users' Google tokens, codes — lives in Redis so every task shares it, behind a `FernetEncryptionWrapper` keyed from `APP_ENCRYPTION_KEY` (`src/mcp/oauth_storage.py`, ENG-1082): FastMCP encrypts only a store it builds itself. Startup re-stores any plaintext entry through it. Rotating `APP_ENCRYPTION_KEY` makes the stored state unreadable; an entry that does not decrypt reads as missing (`raise_on_decryption_error=False`, as FastMCP's own store), so connectors register and sign in again instead of getting 500s.
+- **OAuth 2.1 (Claude, ChatGPT)** — enabled when `MCP_BASE_URL` is set; `GoogleProvider` with JWT signing key = `SECRET_KEY`. An authorization code goes only to a redirect URI matching `MCP_ALLOWED_CLIENT_REDIRECT_URIS` (Claude's and ChatGPT's callbacks, loopback for native clients), checked at `/register`, at `/authorize`, and for clients that skip registration. A new MCP client is refused at `/register` (`invalid_redirect_uri`) or `/authorize` (`invalid_request`) until its callback is added there (ENG-1065). Its state — client registrations, users' Google tokens, codes — lives in Redis so every task shares it, behind a `FernetEncryptionWrapper` keyed from `APP_ENCRYPTION_KEY` (`src/mcp/oauth_storage.py`, ENG-1082): FastMCP encrypts only a store it builds itself. Startup re-stores any plaintext entry through it. Rotating `APP_ENCRYPTION_KEY` makes the stored state unreadable; an entry that does not decrypt reads as missing (`raise_on_decryption_error=False`, as FastMCP's own store), so connectors register and sign in again instead of getting 500s.
 - **Bot API key (`fleetmule-agent-tgbot`)** — `BotApiKeyAuthMiddleware` converts `X-Bot-Api-Key` + `X-Telegram-User-Id` headers into signed synthetic JWTs that `BotTokenVerifier` accepts via FastMCP `MultiAuth`.
 
 Middleware stack (outermost → innermost): `MCPRateLimitMiddleware` → `MCPOriginMiddleware` → `AudBindingMiddleware` → `BotApiKeyAuthMiddleware` → `MCPSessionClientBindingMiddleware` → MCP app. Ordering is load-bearing — see the comment block in `src/main.py:~400`. `aud` is inspected *before* bot_auth replaces the Authorization header with a synthetic JWT. Origin/aud/rate-limit/session-binding all have `off | log_only | enforce` modes gated by settings. RFC 8414/9728 `/.well-known/*` routes are inserted at the root of the parent app.
@@ -1354,6 +1362,7 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 - A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. Logfire does not catch what this misses: `telemetry.logfire_defaults` exempts `path` from its scrubber in the API process (ENG-1034), so sign-in routes are readable there, and a bare path reaches it exactly as redacted here. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
 - That list has a second reader. `tests/unit/test_public_routes_are_keyed.py` treats a path `redact_path` redacts as a path carrying a credential, and so as proof that the public route holding it is reachable only by someone who has one. Every `/api/v1/public/` route must be either that or named in `_KEYED_ON_NOTHING` because it reads no stored record — `apply/config` and `process-media` are the two. Deleting a `_SECRET_PATH_SEGMENTS` entry therefore reds two tests, and the second one is the one that matters: `GET /public/telegram/session/{telegram_chat_id}` was keyed on a Telegram chat id and returned the driver's `application_token` to anyone who could name one (ENG-840).
 - uvicorn's access line and slowapi's rate-limit warning log the path through loggers of their own. `RedactLoggedPaths`, installed by `setup_global_logging`, redacts them the same way and withholds the query string; a library found logging a request path joins `_PATH_LOGGING_LIBRARIES`.
+- Outbound URLs are credentials too: the Telegram Bot API carries the bot token in its path and FMCSA its `webKey` in the query. `setup_global_logging` holds `_URL_LOGGING_LIBRARIES` (`httpx`, `httpcore` and the 2.x `httpx2` / `httpcore2`, which are not children of `httpx`) at WARNING in every environment, and every handler it installs renders through `RedactingProcessorFormatter`, which replaces bot tokens and the values of the credential query parameters in `_CREDENTIAL_PARAMS` in the finished line, tracebacks included. Send a secret in a header or form body, never a query string (ENG-1076).
 
 ### Comparing secrets
 

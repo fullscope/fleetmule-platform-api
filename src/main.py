@@ -534,6 +534,7 @@ def _build_mcp_auth(settings, storage: McpOAuthStorage | None = None):
         required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
         jwt_signing_key=settings.SECRET_KEY.get_secret_value(),
         require_authorization_consent=True,
+        allowed_client_redirect_uris=settings.MCP_ALLOWED_CLIENT_REDIRECT_URIS,
         client_storage=storage.store,
     )
     return MultiAuth(
