@@ -8,7 +8,6 @@ one. CIMD clients, which fetch a remote document, are not exercised here.
 
 from __future__ import annotations
 
-import key_value.aio.stores.redis as redis_store
 import pytest
 from fastmcp.server.auth.redirect_validation import matches_allowed_pattern
 from key_value.aio.stores.memory import MemoryStore
@@ -16,6 +15,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from src.main import _build_mcp_auth
+from src.mcp import oauth_storage
 
 from .test_mcp_oauth_wiring import DEFAULT_REDIRECT_URIS, _settings
 
@@ -42,10 +42,14 @@ def _client_for(**settings_overrides) -> TestClient:
 
 @pytest.fixture
 def client_store(monkeypatch) -> MemoryStore:
-    """One in-memory store behind every provider a test builds, as Redis is."""
+    """One in-memory store behind every provider a test builds, as Redis is.
+
+    Swapped where the encrypted storage builds it, so registrations still pass
+    through the encryption wrapper as they do in production.
+    """
     store = MemoryStore(default_collection="mcp_oauth_clients")
     monkeypatch.setattr(
-        redis_store, "RedisStore", lambda client, default_collection: store
+        oauth_storage, "RedisStore", lambda client, default_collection: store
     )
     return store
 
