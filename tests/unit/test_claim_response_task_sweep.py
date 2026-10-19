@@ -172,6 +172,32 @@ class TestResponseTaskSweep:
         assert result.tasks_created == 1
         assert len(await _tasks(db, second)) == 1
 
+    async def test_claims_whose_task_was_deleted_do_not_use_up_the_cap(
+        self, db: AsyncSession, monkeypatch
+    ):
+        monkeypatch.setattr("src.services.autopilot.claim_sla.MAX_CLAIMS_PER_SWEEP", 1)
+        first, _, _ = await _claim(db, deadline_in=timedelta(days=2))
+        await sweep_claim_deadlines(db)
+        (task,) = await _tasks(db, first)
+        db.add(
+            AuditLog(
+                client_id=first.id,
+                action="task.deleted",
+                target_type="task",
+                target_id=str(task.id),
+                metadata_={"title": task.title, "ai_dedup_key": task.ai_dedup_key},
+            )
+        )
+        await db.delete(task)
+        await db.flush()
+        second, _, _ = await _claim(db, deadline_in=timedelta(days=9))
+
+        result = await sweep_claim_deadlines(db)
+
+        assert result.tasks_created == 1
+        assert await _tasks(db, first) == []
+        assert len(await _tasks(db, second)) == 1
+
     async def test_a_rescheduled_task_keeps_its_date(self, db: AsyncSession):
         carrier, _, _ = await _claim(db)
         await sweep_claim_deadlines(db)

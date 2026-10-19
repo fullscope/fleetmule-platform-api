@@ -244,16 +244,25 @@ async def ensure_response_tasks(db: AsyncSession, *, now: datetime) -> int:
     or deleting that task was a person's decision about it.
     """
     floor = now - timedelta(days=_OVERDUE_GRACE_DAYS)
-    # A claim whose task exists in any state is excluded in the SQL, not after
-    # it: nearly every claim with a deadline has its task, and counted against
-    # the cap they would fill it on every pass and starve the ones without.
+    # A claim whose task exists in any state, or was deleted, is excluded in
+    # the SQL, not after it: nearly every claim with a deadline has its task,
+    # and counted against the cap they would fill it on every pass and starve
+    # the ones without. A deleted task leaves no row, only its key on the
+    # ``task.deleted`` audit entry.
+    key = sa.literal(f"{RESPONSE_TASK_KEY_PREFIX}-") + sa.cast(
+        IncidentClaim.id, sa.String
+    )
     has_task = (
         select(Task.id)
+        .where(Task.client_id == Incident.client_id, Task.ai_dedup_key == key)
+        .exists()
+    )
+    task_deleted = (
+        select(AuditLog.id)
         .where(
-            Task.client_id == Incident.client_id,
-            Task.ai_dedup_key
-            == sa.literal(f"{RESPONSE_TASK_KEY_PREFIX}-")
-            + sa.cast(IncidentClaim.id, sa.String),
+            AuditLog.action == "task.deleted",
+            AuditLog.client_id == Incident.client_id,
+            AuditLog.metadata_["ai_dedup_key"].as_string() == key,
         )
         .exists()
     )
@@ -267,6 +276,7 @@ async def ensure_response_tasks(db: AsyncSession, *, now: datetime) -> int:
             # NOT NULL with a default; see the same filter in the sweep above.
             col(IncidentClaim.stage).notin_(_TERMINAL_STAGES),
             ~has_task,
+            ~task_deleted,
         )
         .order_by(IncidentClaim.response_deadline)
         .limit(MAX_CLAIMS_PER_SWEEP + 1)
@@ -279,28 +289,11 @@ async def ensure_response_tasks(db: AsyncSession, *, now: datetime) -> int:
             dropped=len(candidates) - MAX_CLAIMS_PER_SWEEP,
         )
         candidates = candidates[:MAX_CLAIMS_PER_SWEEP]
-    if not candidates:
-        return 0
-
-    # A deleted task leaves no row, only its key on the audit entry.
-    keys = [response_task_key(claim.id) for claim, _ in candidates]
-    deleted_key = AuditLog.metadata_["ai_dedup_key"].as_string()
-    deleted_keys = await db.exec(
-        select(AuditLog.client_id, deleted_key).where(
-            AuditLog.action == "task.deleted",
-            col(AuditLog.client_id).in_({i.client_id for _, i in candidates}),
-            deleted_key.in_(keys),
-        )
-    )
-    handled = {(c, k) for c, k in deleted_keys.all()}
-
     created = 0
     policies: dict[int, AutopilotPolicy] = {}
     for claim, incident in candidates:
         carrier_id = incident.client_id
-        key = response_task_key(claim.id)
-        if (carrier_id, key) in handled:
-            continue
+        dedup_key = response_task_key(claim.id)
         deadline = _aware(claim.response_deadline)
         if deadline is None:
             continue
@@ -318,7 +311,7 @@ async def ensure_response_tasks(db: AsyncSession, *, now: datetime) -> int:
         _, was_created = await agent_task_service.create_or_touch(
             db,
             client_id=carrier_id,
-            dedup_key=key,
+            dedup_key=dedup_key,
             title=response_task_title(claim, deadline),
             description=response_task_deadline_note(deadline, policy),
             module="claims",
