@@ -1442,6 +1442,17 @@ class TestComplianceScanHandler:
             "cdl",
         }
 
+    async def test_every_named_category_is_humanized(self):
+        """A category with no display name reached the report as its raw slug."""
+        from src.workers.tasks.automation_runner import (
+            _CATEGORY_LABELS,
+            _humanize_category,
+        )
+
+        assert _humanize_category("unassigned_vehicle") == "No vehicle assigned"
+        for category, label in _CATEGORY_LABELS.items():
+            assert _humanize_category(category) == label != category
+
     async def test_alert_line_uses_category_name_when_due_date_present(self):
         """With a due date the line shows the category name — alert titles embed
         status wording ('Expiring in 6 Days') that duplicates the due phrase."""

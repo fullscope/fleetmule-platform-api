@@ -10,6 +10,7 @@ from fleetmule_core.models.carrier import (
     CDL_CATEGORY,
     DOC_CATEGORY_PREFIX,
     MEDICAL_EXAMINER_ALERT_CATEGORY,
+    UNASSIGNED_VEHICLE_CATEGORY,
 )
 from fleetmule_core.models.scheduled_task import ScheduledTaskType
 
@@ -429,14 +430,21 @@ def _severity_emoji(severity: str) -> str:
     return _SEVERITY_EMOJI.get(severity, _SEVERITY_UNKNOWN_EMOJI)
 
 
+#: Display names for the alert categories that are not a document type. One
+#: missing here reaches the report as its raw slug.
+_CATEGORY_LABELS: dict[str, str] = {
+    CDL_CATEGORY: "CDL",
+    MEDICAL_EXAMINER_ALERT_CATEGORY: "Medical examiner",
+    UNASSIGNED_VEHICLE_CATEGORY: "No vehicle assigned",
+}
+
+
 def _humanize_category(cat: str) -> str:
     """Turn a raw alert category string into a display-friendly label."""
-    if cat == CDL_CATEGORY:
-        return "CDL"
+    if cat in _CATEGORY_LABELS:
+        return _CATEGORY_LABELS[cat]
     if cat.startswith(DOC_CATEGORY_PREFIX):
         return cat[len(DOC_CATEGORY_PREFIX) :]
-    if cat == MEDICAL_EXAMINER_ALERT_CATEGORY:
-        return "Medical examiner"
     return cat
 
 
