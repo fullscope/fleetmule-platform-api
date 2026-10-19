@@ -585,22 +585,16 @@ def configure_celery_logging(**_kwargs):
 
 @worker_process_init.connect
 def init_worker_logging(**_kwargs):
-    """Re-apply logging in each worker process and silence noisy loggers.
+    """Re-apply logging in each worker process.
 
     Re-running ``setup_global_logging`` covers the ``spawn`` pool (which does not
     inherit the parent's config); it is a harmless no-op-equivalent under
-    ``fork``.
+    ``fork``. It also holds the request-URL loggers at WARNING, which is what
+    keeps a bot token out of a worker's logs.
     """
-    import logging
-
     from src.utils.logging import setup_global_logging
 
     setup_global_logging()
-
-    # Extra hardening (kept even when setup_global_logging's DEBUG-only silencing
-    # is off): never let httpx/httpcore log request URLs that carry bot tokens.
-    for name in ("httpx", "httpcore"):
-        logging.getLogger(name).setLevel(logging.WARNING)
 
     # Telemetry goes last, in this same handler (PAI-B6): configure_observability
     # attaches a root-logger handler that ``setup_global_logging`` above would
