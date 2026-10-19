@@ -41,6 +41,32 @@ class SecuritySettings(BaseSettings):
     MCP_PATH: str = "/mcp"
     MCP_BASE_URL: str = ""  # Public URL for MCP OAuth callbacks
 
+    # Redirect URIs an MCP OAuth client may receive an authorization code at,
+    # as fastmcp ``allowed_client_redirect_uris`` patterns. fastmcp checks them
+    # at /register, at /authorize (clients registered earlier included), for
+    # CIMD clients, and for a client presenting the Google client_id without
+    # registering. Without them it lets any client register any URI outside a
+    # few unsafe browser schemes, and the unregistered client use one.
+    #
+    # Each entry is a client's documented callback:
+    #   - Claude web, Desktop and mobile: claude.ai, with claude.com announced
+    #     as its future host;
+    #   - ChatGPT: the stable redirect and the per-connector callback form;
+    #   - Claude Code and other native clients: RFC 8252 loopback, any port.
+    #
+    # Env var (JSON list): APP_MCP_ALLOWED_CLIENT_REDIRECT_URIS. An empty list
+    # rejects every client.
+    MCP_ALLOWED_CLIENT_REDIRECT_URIS: list[str] = Field(
+        default_factory=lambda: [
+            "https://claude.ai/api/mcp/auth_callback",
+            "https://claude.com/api/mcp/auth_callback",
+            "https://chatgpt.com/connector_platform_oauth_redirect",
+            "https://chatgpt.com/connector/oauth/*",
+            "http://localhost:*",
+            "http://127.0.0.1:*",
+        ]
+    )
+
     # MCP JWT token TTL in seconds (default 5 minutes).
     MCP_TOKEN_TTL_SECONDS: int = 300
 
@@ -218,6 +244,11 @@ class SecuritySettings(BaseSettings):
     #
     # Workflow: deploy with log_only → observe logs → populate allowlist →
     #           flip to enforce.
+    #
+    # Not deployable as enforce while it refuses a missing Origin: every MCP
+    # client seen in production — the claude.ai connector, ChatGPT and
+    # fleetmule-agent-tgbot — is a server-side caller and sends none. The only
+    # Origin seen is this API's own (ENG-1065).
     MCP_VALIDATE_ORIGIN: Literal["off", "log_only", "enforce"] = "log_only"
 
     # Explicit allowlist of permitted Origin header values.
