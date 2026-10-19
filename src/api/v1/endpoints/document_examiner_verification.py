@@ -20,6 +20,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
+from fleetmule_core.exceptions import ValidationError as CoreValidationError
 from fleetmule_core.integrations.nrcme import (
     NrcmeError,
     NrcmeInvalidRegistryNumberError,
@@ -74,7 +75,13 @@ async def verify_document_medical_examiner(
 ) -> Any:
     """Check the medical card's examiner on the FMCSA National Registry now.
 
-    Always a fresh live lookup. The result is stored once per (document,
+    Always a fresh live lookup. A ``registry_number`` or ``exam_date`` that
+    differs from what was read off the card (or a number typed to confirm a
+    reading flagged for review) is first written back onto the card, with
+    confidence 1.0 and a ``registry_number_corrected`` marker, and committed
+    before the lookup: if the registry then cannot be reached (502) the
+    correction stays and no verification row is stored. A card whose number
+    needs review and a body with no number is a 422 with no lookup. The result is stored once per (document,
     registry number, exam date); a re-check updates that row and adds a new
     file to the already-filed "FMCSA National Registry" document.
     """
@@ -94,6 +101,8 @@ async def verify_document_medical_examiner(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except NrcmeInvalidRegistryNumberError as exc:
         raise HTTPException(status_code=422, detail=exc.user_message) from exc
+    except CoreValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except NrcmeError as exc:
         logger.warning(
             "nrcme_lookup_failed",

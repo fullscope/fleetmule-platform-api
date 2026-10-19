@@ -20,7 +20,9 @@ from __future__ import annotations
 import asyncio
 import copy as copy_module
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime
+from typing import Any
 
 import structlog
 from fleetmule_core.constants.required_documents import (
@@ -60,6 +62,31 @@ class ExaminerVerificationNotApplicable(ValueError):
     """The document cannot be verified (not a medical card, or no number)."""
 
 
+NEEDS_REVIEW_DETAIL = (
+    "The National Registry number on this card couldn't be read clearly. "
+    "Check the card and enter it below."
+)
+
+
+def _registry_number_needs_review(document: EntityDocument) -> bool:
+    """Core's ``registry_number_needs_review``; ``False`` on a core without it.
+
+    Pin-window guard: the module exists at the pin, so the attribute decides.
+    Delete once the pin carries NRCME-CORR-01.
+    """
+    check = getattr(store, "registry_number_needs_review", None)
+    return bool(check(document)) if check is not None else False
+
+
+def _registry_number_correction() -> Callable[..., Awaitable[Any]] | None:
+    """Core's ``correct_registry_number``, or ``None`` on a core without it.
+
+    Without it an override stays one-shot (today's behaviour). Delete once the
+    pin carries NRCME-CORR-01.
+    """
+    return getattr(store, "correct_registry_number", None)
+
+
 def capsolver_configured() -> bool:
     """Whether a lookup could obtain a registry token at all."""
     return bool(nrcme_service._capsolver_api_key())
@@ -74,6 +101,13 @@ def should_auto_verify(document: EntityDocument, *, log: bool = False) -> bool:
     if not store.is_medical_card_document(document):
         return False
     if store.extracted_registry_number(document) is None:
+        return False
+    if _registry_number_needs_review(document):
+        if log:
+            logger.info(
+                "examiner_auto_verify_skipped_needs_review",
+                document_id=document.id,
+            )
         return False
     if not capsolver_configured():
         if log:
@@ -387,6 +421,11 @@ async def verify_document_examiner(
 ) -> MedicalExaminerVerificationRecord:
     """Look the card's examiner up, persist the result and file the PDF.
 
+    A typed number or exam date that differs from the card's reading (or that
+    confirms a reading flagged for review) is first written back onto the card
+    through core's ``correct_registry_number``, which commits before the
+    lookup.
+
     Raises ``ExaminerVerificationNotApplicable`` (422), core's
     ``NrcmeInvalidRegistryNumberError`` (422) or another ``NrcmeError`` (502,
     nothing persisted).
@@ -399,16 +438,37 @@ async def verify_document_examiner(
         raise ExaminerVerificationNotApplicable(
             "Only a driver's or candidate's medical card can be verified."
         )
-    number = (
-        _normalize_override(registry_number)
-        if registry_number
-        else store.extracted_registry_number(document)
-    )
+    # Read before any write: the correction commits and refreshes the card.
+    needs_review = _registry_number_needs_review(document)
+    reading = store.extracted_registry_number(document)
+    typed = _normalize_override(registry_number) if registry_number else None
+    number = typed or reading
     if not number:
         raise ExaminerVerificationNotApplicable(
             "No National Registry number was read from this medical card. "
             "Enter the 10-digit number to check it."
         )
+    if typed is None and needs_review:
+        raise ExaminerVerificationNotApplicable(NEEDS_REVIEW_DETAIL)
+
+    correct = _registry_number_correction()
+    if correct is not None and user is not None:
+        date_differs = exam_date is not None and exam_date != store.extracted_exam_date(
+            document
+        )
+        if (
+            (typed is not None and typed != reading)
+            or date_differs
+            or (typed is not None and needs_review)
+        ):
+            # Commits: the correction stands even if the lookup then fails.
+            document = await correct(
+                db,
+                document=document,
+                registry_number=number,
+                exam_date=exam_date,
+                actor=user,
+            )
     when = exam_date or store.extracted_exam_date(document)
 
     if not force_lookup:
