@@ -62,7 +62,12 @@ class VerifyExaminerRequest(BaseModel):
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="verify_document_medical_examiner",
     responses={
-        422: {"description": "Not a medical card, or no valid registry number."},
+        422: {
+            "description": (
+                "Not a medical card, no valid registry number, or the number "
+                "needs review and none was entered."
+            )
+        },
         502: {"description": "The FMCSA National Registry could not be reached."},
     },
 )
@@ -81,8 +86,8 @@ async def verify_document_medical_examiner(
     confidence 1.0 and a ``registry_number_corrected`` marker, and committed
     before the lookup: if the registry then cannot be reached (502) the
     correction stays and no verification row is stored. A card whose number
-    needs review and a body with no number is a 422 with no lookup. The result is stored once per (document,
-    registry number, exam date); a re-check updates that row and adds a new
+    needs review and a body with no number is a 422 with no lookup. The result
+    is stored once per (document, registry number, exam date); a re-check updates that row and adds a new
     file to the already-filed "FMCSA National Registry" document.
     """
     client_id = client.id

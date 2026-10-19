@@ -7,8 +7,10 @@ and the persistence rules in core's ``medical_examiner_verification_service``;
 this module decides *when* to look up, persists the answer, and files the
 combined verification PDF as the driver's "FMCSA National Registry" document.
 
-Registry failures (``NrcmeError``) propagate before anything is written, so a
-failed lookup is never recorded as "not found".
+Registry failures (``NrcmeError``) propagate before any verification row or PDF
+is written, so a failed lookup is never recorded as "not found". A write-back
+correction of the card's number is the exception: it is committed before the
+lookup and stays when the lookup fails.
 
 The row and its PDF are flushed, then committed together just before the
 driver's examiner alert is synced (see ``_after_persist``); the caller commits
@@ -427,8 +429,9 @@ async def verify_document_examiner(
     lookup.
 
     Raises ``ExaminerVerificationNotApplicable`` (422), core's
-    ``NrcmeInvalidRegistryNumberError`` (422) or another ``NrcmeError`` (502,
-    nothing persisted).
+    ``NrcmeInvalidRegistryNumberError`` (422) or another ``NrcmeError`` (502: no
+    verification row or PDF is persisted, but a write-back correction is
+    already committed).
     """
     if document.client_id != client.id:
         raise ExaminerVerificationNotApplicable(
@@ -461,6 +464,12 @@ async def verify_document_examiner(
             or date_differs
             or (typed is not None and needs_review)
         ):
+            # A card not attached to a driver is a 422 that writes nothing.
+            attached = await Driver.find(db, document.entity_id)
+            if attached is None or attached.client_id != client.id:
+                raise ExaminerVerificationNotApplicable(
+                    "The medical card is not attached to a driver or candidate."
+                )
             # Commits: the correction stands even if the lookup then fails.
             document = await correct(
                 db,
