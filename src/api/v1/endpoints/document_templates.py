@@ -10,6 +10,7 @@ from fleetmule_core.models.document_template import (
     DocumentTemplateCategory,
     DocumentTemplateStatus,
 )
+from fleetmule_core.services import audit_service
 from fleetmule_core.services.docs.templates import (
     template_service,
     visible_templates_stmt,
@@ -23,6 +24,7 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     DocumentTemplateDep,
+    get_admin_user,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission, require_system_permission
@@ -34,10 +36,15 @@ from src.schemas.document_template import (
     GenerateDocumentRequest,
 )
 from src.utils.filenames import sanitize_filename
+from src.utils.uploads import read_upload
 
 logger = structlog.get_logger()
 
-# Top-level admin router: /document-templates
+# Top-level admin router: /document-templates. Reads are gated on
+# ``system.audit.view``; writes on ``admin``/``super_admin``, because
+# ``manager`` holds that key too. /document-templates is outside
+# /api/v1/carriers, so AuditMiddleware never sees these writes: each records
+# its own entry.
 template_router = APIRouter()
 
 # Client-scoped generation router — registered under /carriers/{client_id}/documents
@@ -93,7 +100,7 @@ async def list_templates(
     "/",
     response_model=DocumentTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def upload_template(
     db: AsyncSessionDep,
@@ -112,19 +119,7 @@ async def upload_template(
             detail="Only .docx files are supported",
         )
 
-    file_bytes = await file.read()
-    if not file_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded file is empty",
-        )
-
-    MAX_TEMPLATE_SIZE = 10 * 1024 * 1024  # 10MB
-    if len(file_bytes) > MAX_TEMPLATE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=f"File size exceeds maximum allowed size of {MAX_TEMPLATE_SIZE // (1024 * 1024)}MB",
-        )
+    file_bytes = await read_upload(file, max_bytes=10 * 1024 * 1024)
 
     s3_service = get_s3_service()
     try:
@@ -146,6 +141,15 @@ async def upload_template(
             detail="Template upload failed. Please try again or contact support.",
         ) from exc
 
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="document_template.created",
+        target_type="document_template",
+        target_id=template.id,
+        metadata={"name": template.name, "category": template.category},
+        client_id=template.client_id,
+    )
     return template
 
 
@@ -164,7 +168,7 @@ async def get_template(
 @template_router.patch(
     "/{template_id}",
     response_model=DocumentTemplateRead,
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def update_template(
     db: AsyncSessionDep,
@@ -174,9 +178,23 @@ async def update_template(
 ) -> Any:
     """Update document template metadata."""
     update_data = update_in.model_dump(exclude_unset=True)
+    changed = sorted(f for f, v in update_data.items() if getattr(template, f) != v)
     for field, value in update_data.items():
         setattr(template, field, value)
-    await template.save(db)
+    db.add(template)
+    if changed:
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="document_template.updated",
+            target_type="document_template",
+            target_id=template.id,
+            metadata={"name": template.name, "fields": changed},
+            client_id=template.client_id,
+        )
+    else:
+        await db.commit()
+    await db.refresh(template)
     logger.info("template_updated", template_id=template.id)
     return template
 
@@ -184,7 +202,7 @@ async def update_template(
 @template_router.delete(
     "/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def archive_template(
     db: AsyncSessionDep,
@@ -192,8 +210,18 @@ async def archive_template(
     template: DocumentTemplateDep,
 ) -> None:
     """Soft-delete a template by setting its status to archived."""
-    template.status = DocumentTemplateStatus.archived
-    await template.save(db)
+    if template.status != DocumentTemplateStatus.archived:
+        template.status = DocumentTemplateStatus.archived
+        db.add(template)
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="document_template.archived",
+            target_type="document_template",
+            target_id=template.id,
+            metadata={"name": template.name},
+            client_id=template.client_id,
+        )
     logger.info("template_archived", template_id=template.id)
 
 

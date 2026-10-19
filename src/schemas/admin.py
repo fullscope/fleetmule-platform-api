@@ -6,6 +6,8 @@ from fleetmule_core.utils.phone import normalize_e164
 from pydantic import ConfigDict, field_validator
 from sqlmodel import Field, SQLModel
 
+from src.utils.email_address import normalize_email_field
+
 
 class UserCarrierRef(SQLModel):
     """A carrier a user belongs to, as the admin user table names it."""
@@ -52,6 +54,12 @@ class UserAdminCreate(SQLModel):
     custom_price_cents: int | None = None
     custom_quarterly_price_cents: int | None = None
     custom_annual_price_cents: int | None = None
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, v: object) -> object:
+        # Stored and matched trimmed and lowercased (ENG-1023).
+        return normalize_email_field(v)
 
 
 class UserAdminUpdate(SQLModel):
@@ -176,6 +184,10 @@ class DelinquencyStepInput(SQLModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    # The step this entry edits. Send it back for every step read from the
+    # flow: it is what lets a rename or a reorder keep the same row, and so
+    # keep the accounts that are on it. Omit it for a new step.
+    id: int | None = Field(default=None, ge=1)
     name: str = Field(min_length=1, max_length=80)
     # Exit threshold in signed cents (negative for the usual below-zero
     # thresholds; positive values are also accepted).
@@ -300,3 +312,21 @@ class CarrierAutomationPolicyRead(SQLModel):
 
     carrier_id: int
     system_automations_pausable: bool
+
+
+class PspReopenRequest(SQLModel):
+    """Support request to clear a driver's PSP so it can be ordered again."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    # Credit the charge for the cleared order back to whoever paid it.
+    refund: bool = False
+    # Why — kept on the driver's activity and in the audit log.
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class PspReopenResult(SQLModel):
+    driver_id: int
+    # 0 when no refund was asked for, the order was never charged, or it had
+    # already been refunded.
+    refunded_cents: int = 0

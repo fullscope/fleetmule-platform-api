@@ -207,9 +207,13 @@ class TestFetchSocrata:
         assert call_count == 2
 
     @pytest.mark.asyncio
-    async def test_fetch_handles_http_error_gracefully(self):
-        """An HTTP error should be caught and return whatever was collected so far."""
+    async def test_an_http_error_is_raised_not_read_as_no_records(self):
+        """fm-core raises ``SocrataFetchError`` on an HTTP error: an empty list
+        would read as "FMCSA has no records"."""
         import httpx
+        from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import (
+            SocrataFetchError,
+        )
 
         svc = FMCSASocrataService()
 
@@ -227,9 +231,8 @@ class TestFetchSocrata:
             mock_client.get = fake_get
             mock_client_cls.return_value = mock_client
 
-            result = await svc._fetch_socrata("test.json", {})
-
-        assert result == []
+            with pytest.raises(SocrataFetchError, match="HTTP 500"):
+                await svc._fetch_socrata("test.json", {})
 
     @pytest.mark.asyncio
     async def test_fetch_adds_app_token_header_when_configured(self):

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.user import User
 from pydantic import BaseModel
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
@@ -26,7 +27,13 @@ from src.api.deps import (
     uc_scope_filter,
 )
 from src.events.types import UcEventType
+from src.services.unifiedchat_service.channel_permissions import (
+    allowed_channels_for_inboxes,
+    get_allowed_channels,
+    message_viewable_by,
+)
 from src.services.unifiedchat_service.inbox_channels import (
+    CHANNEL_PHONE,
     PHONE_PROVIDER_RINGCENTRAL,
     get_phone_provider,
 )
@@ -61,14 +68,20 @@ class RingCentralTokensResponse(BaseModel):
 
 
 async def _list_rc_inboxes_for_user(
-    db: AsyncSessionDep, scope: UcCarrierScope
+    db: AsyncSessionDep, scope: UcCarrierScope, user: User
 ) -> list[UcInbox]:
+    """RingCentral inboxes in the caller's scope whose phone channel the
+    caller's role holds — the rule ``list_voice_inboxes_for_user`` applies
+    to Twilio voice."""
     where = uc_scope_filter(UcInbox.carrier_id, scope)
     if where is None:
         return []
     result = await db.exec(select(UcInbox).where(where))
-    rows = list(result.all())
-    return [i for i in rows if get_phone_provider(i) == PHONE_PROVIDER_RINGCENTRAL]
+    rows = [
+        i for i in result.all() if get_phone_provider(i) == PHONE_PROVIDER_RINGCENTRAL
+    ]
+    allowed = await allowed_channels_for_inboxes(db, user, rows)
+    return [i for i in rows if CHANNEL_PHONE in allowed[i.id]]
 
 
 @router.post("/tokens", response_model=RingCentralTokensResponse)
@@ -81,9 +94,10 @@ async def mint_ringcentral_tokens(
 
     The browser uses ``access_token`` + ``server_url`` to register one
     SIP client per inbox (analogous to one Twilio Device per inbox). Only
-    inboxes whose phone provider is ``ringcentral`` are returned.
+    inboxes whose phone provider is ``ringcentral`` and whose phone channel
+    the caller's role holds are returned.
     """
-    inboxes = await _list_rc_inboxes_for_user(db, scope)
+    inboxes = await _list_rc_inboxes_for_user(db, scope, current_user)
 
     tokens: list[RingCentralTokenEntry] = []
     skipped: list[dict[str, Any]] = []
@@ -147,7 +161,11 @@ async def refresh_ringcentral_token(
     scope: UcCarrierScope,
     db: AsyncSessionDep,
 ) -> Any:
-    """Refresh a single inbox's RC token (browser calls this before expiry)."""
+    """Refresh a single inbox's RC token (browser calls this before expiry).
+
+    Same access as the mint: an inbox outside the caller's scope, or whose
+    phone channel the caller's role does not hold, reads as missing.
+    """
     inbox = await UcInbox.find(db, inbox_id)
     if not inbox:
         raise HTTPException(status_code=404, detail="Inbox not found")
@@ -157,6 +175,8 @@ async def refresh_ringcentral_token(
         else scope.include_null
     )
     if not in_scope:
+        raise HTTPException(status_code=404, detail="Inbox not found")
+    if CHANNEL_PHONE not in await get_allowed_channels(db, current_user, inbox):
         raise HTTPException(status_code=404, detail="Inbox not found")
     if get_phone_provider(inbox) != PHONE_PROVIDER_RINGCENTRAL:
         raise HTTPException(
@@ -224,6 +244,9 @@ async def switch_ringcentral_call(
 
     inbox = await UcInbox.find(db, message.inbox_id) if message.inbox_id else None
     if inbox is None or not _inbox_in_scope(inbox, scope):
+        raise HTTPException(status_code=404, detail="Call not found")
+    # Per-role channel access, as the Twilio switch applies it.
+    if not await message_viewable_by(db, current_user, message):
         raise HTTPException(status_code=404, detail="Call not found")
 
     data = dict((message.content_attributes or {}).get("data") or {})

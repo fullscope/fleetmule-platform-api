@@ -2398,7 +2398,7 @@ class TestLinkDocumentOnSigning:
         assert call_kwargs.kwargs["client_id"] == test_client.id
         assert call_kwargs.kwargs["entity_id"] == driver.id
         assert call_kwargs.kwargs["document_type"] == "Pre-employment verification"
-        assert call_kwargs.kwargs["filename"] == "PEV_ACME_Trucking.pdf"
+        assert call_kwargs.kwargs["filename"] == f"PEV_ACME_Trucking_{agreement.id}.pdf"
         assert "entity_type" in call_kwargs.kwargs
 
     @pytest.mark.asyncio
@@ -2445,6 +2445,84 @@ class TestLinkDocumentOnSigning:
         notify.assert_awaited_once()
         expected = "Jane Doe" if owner == "same" else None
         assert notify.await_args.kwargs["candidate_name"] == expected
+
+    @pytest.mark.asyncio
+    async def test_two_forms_from_one_employer_get_their_own_files(
+        self, client: AsyncClient, db
+    ):
+        """The S3 key is built from the filename, so it must differ per form.
+
+        A driver who worked for the same company twice has two PEVs to one
+        employer name. Named after the employer alone, both signed PDFs landed
+        on one key and the second overwrote the first (B5-14).
+        """
+        (
+            test_client,
+            driver,
+            template,
+            agreement,
+            signer,
+        ) = await self._create_signing_fixtures(db)
+        second_agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=driver.id,
+            status="pending",
+        )
+        await second_agreement.save(db)
+        second_signer = EsignSigner(
+            agreement_id=second_agreement.id,
+            name="Jane Doe",
+            email="jane@example.com",
+            status="pending",
+            order=1,
+        )
+        await second_signer.save(db)
+        for linked in (agreement, second_agreement):
+            await PevRequest(
+                driver_id=driver.id,
+                client_id=test_client.id,
+                esign_agreement_id=linked.id,
+                employer_name="ACME Trucking",
+                status="sent",
+            ).save(db)
+
+        payload = {
+            "signer_name": "Jane Doe",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+        mock_upload = MagicMock(return_value=None)
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "fleetmule_core.services.docs.documents.upload_system_document",
+                new=mock_upload,
+            ),
+        ):
+            for linked, linked_signer in (
+                (agreement, signer),
+                (second_agreement, second_signer),
+            ):
+                response = await client.post(
+                    f"/api/v1/public/sign/{linked.uuid}/{linked_signer.token}",
+                    json=payload,
+                )
+                assert response.status_code == 200
+
+        filenames = [c.kwargs["filename"] for c in mock_upload.call_args_list]
+        assert filenames == [
+            f"PEV_ACME_Trucking_{agreement.id}.pdf",
+            f"PEV_ACME_Trucking_{second_agreement.id}.pdf",
+        ]
 
     @pytest.mark.asyncio
     async def test_no_pev_request_skips_document_upload(self, client: AsyncClient, db):
@@ -3863,3 +3941,83 @@ class TestPdfOverlaySignerRoleLeak:
         assert "shared_notes" in rep_field_ids
         # driver_only has overlay role=driver — must NOT appear for rep
         assert "driver_only" not in rep_field_ids
+
+
+class TestHiringChatNoticeOnApplicationSign:
+    """SEC-06: signing schedules the hiring-chat notice, and what is actually
+    sent to Telegram carries no applicant name, phone or email."""
+
+    async def test_sign_posts_notice_without_applicant_pii(
+        self, client: AsyncClient, db
+    ):
+        from unittest.mock import AsyncMock
+
+        from fleetmule_core.models.driver import ApplicationStatus
+
+        carrier = Client(
+            name="Notice Carrier Co",
+            usdot_number="9990061",
+            driver_count=1,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Zelda",
+            last_name="Pnoticeson",
+            phone="+15559876543",
+            email="zelda.pnoticeson@example.com",
+            application_status=ApplicationStatus.in_progress,
+        )
+        await driver.save(db)
+        await driver.get_application(db)
+
+        fake_settings = MagicMock()
+        fake_settings.TELEGRAM_BOT_TOKEN.get_secret_value.return_value = "123:TESTTOKEN"
+        fake_settings.TELEGRAM_HIRING_CHAT_ID = "-100999"
+        fake_settings.FRONTEND_BASE_URL = "https://app.example.com"
+
+        http_post = AsyncMock()
+        http_instance = MagicMock()
+        http_instance.post = http_post
+        http_cm = MagicMock()
+        http_cm.__aenter__ = AsyncMock(return_value=http_instance)
+        http_cm.__aexit__ = AsyncMock(return_value=False)
+
+        mock_pdf = MagicMock()
+        mock_pdf.generate_application_pdf.return_value = b"PDFSTUB"
+
+        with (
+            patch(
+                "fleetmule_core.models.driver_application.DriverApplication.get_progress",
+                return_value=(100, [], []),
+            ),
+            patch("src.settings.settings.get_settings", return_value=fake_settings),
+            patch(
+                "src.api.v1.endpoints.public.httpx.AsyncClient", return_value=http_cm
+            ),
+            patch("fleetmule_core.integrations.email.get_email_service"),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", mock_pdf),
+        ):
+            response = await client.post(
+                f"/api/v1/public/apply/{driver.application_token}/sign",
+                json={"signer_name": "Zelda Pnoticeson"},
+            )
+        assert response.status_code == 200
+
+        http_post.assert_awaited_once()
+        url = http_post.await_args.args[0]
+        body = http_post.await_args.kwargs["json"]
+        assert url.endswith("/sendMessage")
+        assert body["chat_id"] == "-100999"
+        text = body["text"]
+        assert f"Candidate #{driver.id}" in text
+        assert "Notice Carrier Co" in text
+        for pii in (
+            "Zelda",
+            "Pnoticeson",
+            "5559876543",
+            "zelda.pnoticeson@example.com",
+        ):
+            assert pii not in text
+        assert "Phone:" not in text and "Email:" not in text

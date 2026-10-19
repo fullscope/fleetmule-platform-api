@@ -1135,40 +1135,74 @@ class TestIntegrationsSyncEndpoint:
         data = response.json()
         assert "detail" in data
         assert data["detail"] == "Sync failed"
-        assert "Samsara API unreachable" not in data["detail"]
+        assert "unreachable" not in data["detail"]
 
     @pytest.mark.asyncio
-    async def test_sync_integration_datatruck_missing_company_name_names_the_fix(
+    async def test_sync_integration_datatruck_missing_company_name_returns_422(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """A Datatruck integration with no company name is refused with a 400
-        naming the setting, before any sync runs.
+        """A Datatruck integration with no company name answers a fixed, fixable 422.
 
-        Every other sync failure is a 502 with a fixed message, so this is the
-        one cause the caller is told about.
+        sync_fleet raises ValueError for it; the carrier can correct it, so the
+        message says what to do and names no internal settings key.
         """
         carrier = await _make_carrier(db, admin_user, usdot="1700004")
         integration = await _make_integration(
             db, carrier, provider=TelematicsProvider.datatruck
         )
+        # settings has no company_name, so sync_fleet will raise
 
         with patch(
             "src.api.v1.endpoints.integrations.datatruck_sync_service"
         ) as mock_svc_mod:
-            mock_svc_mod.sync_fleet = AsyncMock()
+            mock_svc_mod.sync_fleet = AsyncMock(
+                side_effect=ValueError("company_name missing from integration.settings")
+            )
 
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
-        assert response.status_code == 400, response.text
-        assert "company name" in response.json()["detail"]
-        mock_svc_mod.sync_fleet.assert_not_awaited()
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert "company name" in detail
+        assert "company_name" not in detail
+
+    @pytest.mark.asyncio
+    async def test_sync_integration_datatruck_other_value_error_stays_generic_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """With a company name set, a ValueError is not the fixable case."""
+        carrier = await _make_carrier(db, admin_user, usdot="1700014")
+        integration = await _make_integration(
+            db, carrier, provider=TelematicsProvider.datatruck
+        )
+        integration.settings = {"company_name": "acme"}
+        await integration.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.integrations.datatruck_sync_service"
+        ) as mock_svc_mod:
+            mock_svc_mod.sync_fleet = AsyncMock(
+                side_effect=ValueError("bad payload from upstream")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 502
+        assert response.json()["detail"] == "Sync failed"
 
     @pytest.mark.asyncio
     async def test_sync_integration_without_permission_returns_403(

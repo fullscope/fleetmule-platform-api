@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import get_password_hash
-from tests.conftest import requires_eng907_core
+from tests.conftest import requires_eng907_core, requires_p4r13_core
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1341,6 +1341,166 @@ class TestClearinghouseCheckEndpoints:
             assert resp.status_code == 422, resp.text
             assert "Other Employer" not in resp.text
             enqueue.assert_not_called()
+
+    # -----------------------------------------------------------------------
+    # A2. A full query still open at FMCSA (B3-01)
+    #
+    # Production 2026-10: the 7-day sweep marked full queries still waiting on
+    # the driver as error + pending. They could not be cancelled, and a re-run
+    # filed a second query at FMCSA beside the first.
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _configured_clearinghouse():
+        from contextlib import ExitStack
+        from unittest.mock import MagicMock
+
+        stack = ExitStack()
+        mock_settings = stack.enter_context(patch("src.settings.settings.get_settings"))
+        ch_cfg = MagicMock(email="t@t.com", password="pass", totp_secret="TOTP")
+        mock_settings.return_value.fmcsa_clearinghouse = ch_cfg
+        return stack
+
+    async def _open_full_query(self, db, client_id, *, status):
+        from fleetmule_core.models.driver import (
+            ClearinghouseQueryType,
+            ClearinghouseResult,
+            ClearinghouseStatus,
+            ClearinghouseSubmissionStatus,
+        )
+
+        candidate = await _make_clearinghouse_candidate(db, client_id)
+        candidate.clearinghouse_query_type = ClearinghouseQueryType.full
+        candidate.clearinghouse_submission_status = ClearinghouseSubmissionStatus(
+            status
+        )
+        candidate.clearinghouse_status = ClearinghouseStatus(status)
+        candidate.clearinghouse_result = ClearinghouseResult.pending
+        candidate.clearinghouse_query_id = "q-still-open"
+        await candidate.save(db)
+        return candidate
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["consent_requested", "error"])
+    async def test_full_query_refused_while_one_is_open_at_fmcsa(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        status: str,
+    ):
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100101")
+        candidate = await self._open_full_query(db, c.id, status=status)
+
+        with (
+            self._configured_clearinghouse(),
+            patch(
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="should-not-run",
+            ) as mock_enqueue,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                json={"query_type": "full"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 409
+        assert "still open at FMCSA" in resp.json()["detail"]
+        mock_enqueue.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_retry_refused_for_a_query_we_stopped_tracking(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100102")
+        candidate = await self._open_full_query(db, c.id, status="error")
+
+        with (
+            self._configured_clearinghouse(),
+            patch(
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="should-not-run",
+            ) as mock_enqueue,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 409
+        assert "still open at FMCSA" in resp.json()["detail"]
+        mock_enqueue.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cancel_reaches_fmcsa_for_a_query_we_stopped_tracking(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100103")
+        candidate = await self._open_full_query(db, c.id, status="error")
+
+        with patch(
+            "fleetmule_core.workers.dispatch.enqueue_clearinghouse_cancel",
+            return_value="cancel-task",
+        ) as mock_cancel:
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-cancel",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["portal_cancel_pending"] is True
+        assert mock_cancel.call_args.kwargs["query_id"] == "q-still-open"
+
+        detail = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert detail.json()["clearinghouse_status"] == "cancelling"
+
+    @pytest.mark.asyncio
+    async def test_candidate_read_carries_the_stored_reason(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """B3-02: the reason was stored but never serialised, so every error
+        banner fell back to generic driver-data advice."""
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100104")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        candidate.clearinghouse_error_message = "No remaining query tokens."
+        await candidate.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["clearinghouse_error_message"] == (
+            "No remaining query tokens."
+        )
+
+        # The drivers read is the same schema family — 8379 was reported on both.
+        driver_resp = await client.get(
+            f"/api/v1/carriers/{c.id}/drivers/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert driver_resp.status_code == 200
+        assert driver_resp.json()["clearinghouse_error_message"] == (
+            "No remaining query tokens."
+        )
 
     # -----------------------------------------------------------------------
     # B. GET /{candidate_id}/run-clearinghouse-check/{task_id}/status
@@ -3284,3 +3444,42 @@ class TestCandidateReadsNeedHiringView:
         assert r.status_code == 200
         r = await client.get(f"{base}/{cand.id}", headers=_bearer_for(rec))
         assert r.status_code == 200
+
+
+class TestStageChangedEventPayload:
+    """P4R-13: a manual stage change records the status codes on its event."""
+
+    @requires_p4r13_core
+    @pytest.mark.asyncio
+    async def test_advance_event_carries_old_and_new_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from fleetmule_core.models.domain_event import DomainEvent
+
+        c = await _make_client_with_membership(db, admin_user, usdot="CA100913")
+        candidate = await _make_candidate(
+            db, c.id, first_name="Stage", last_name="Event"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"stage": "background_check"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        events = (
+            await db.exec(
+                select(DomainEvent).where(
+                    DomainEvent.event_type == "candidate_stage_changed",
+                    DomainEvent.client_id == c.id,
+                )
+            )
+        ).all()
+        assert len(events) == 1
+        assert events[0].payload["new_status"] == "background_check"
+        assert events[0].payload["old_status"] == "lead"

@@ -183,10 +183,26 @@ async def _release_claim(db, dedup_key: str) -> None:
         )
 
 
+def _build_dedup_key(service, payload: dict, integration_id: int | None) -> str:
+    """The ledger key for this delivery, scoped to its integration.
+
+    fleetmule-core scopes the key itself from the release whose
+    ``build_dedup_key`` takes ``integration_id``; before it the key was global,
+    and one carrier's delivery deduped another's. Asked of the signature rather
+    than the version, and removed with the pin bump past that release.
+    """
+    import inspect
+
+    if "integration_id" in inspect.signature(service.build_dedup_key).parameters:
+        return service.build_dedup_key(payload, integration_id=integration_id)
+    scope = "-" if integration_id is None else str(integration_id)
+    return f"{scope}:{service.build_dedup_key(payload)}"
+
+
 async def _process(payload: dict, integration_id: int | None) -> dict:
     from fleetmule_core.services import motive_safety_event_service
 
-    dedup_key = motive_safety_event_service.build_dedup_key(payload)
+    dedup_key = _build_dedup_key(motive_safety_event_service, payload, integration_id)
     action = str(payload.get("action") or "")
     external_event_id = motive_safety_event_service.extract_external_event_id(payload)
 

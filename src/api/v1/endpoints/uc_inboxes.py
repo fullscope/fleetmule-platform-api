@@ -25,9 +25,11 @@ from src.schemas.uc_inbox import (
     InboxChannelsUpdate,
     InboxRead,
     InboxReadWithChannels,
+    RingCentralConnectionRead,
 )
 from src.services.unifiedchat_service import email_oauth
 from src.services.unifiedchat_service.calls.initialize import provision_voice_for_inbox
+from src.services.unifiedchat_service.contact_resolver import normalize_email
 from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     CHANNEL_PHONE,
@@ -38,7 +40,16 @@ from src.services.unifiedchat_service.inbox_channels import (
     get_phone_provider,
     set_channel_config,
 )
+from src.services.unifiedchat_service.inbox_identifiers import (
+    InboxIdentifierTaken,
+    assert_identifiers_available,
+    identifier_held_elsewhere,
+    identifiers_of,
+)
 from src.services.unifiedchat_service.providers import resolve_oauth_account_email
+from src.services.unifiedchat_service.ringcentral_calls.connection_status import (
+    check_ringcentral_connection,
+)
 from src.services.unifiedchat_service.ringcentral_calls.subscription import (
     provision_ringcentral_subscription,
 )
@@ -173,6 +184,7 @@ async def create_inbox(
     _merge_channel_defaults(inbox, incoming_defaults)
     _merge_channel_role_permissions(inbox, incoming_role_perms)
     channels_touched = _apply_channel_updates(inbox, incoming_channels)
+    await assert_identifiers_available(db, inbox)
 
     await inbox.save(db)
 
@@ -315,6 +327,17 @@ async def email_oauth_callback(
     account_email = await asyncio.to_thread(
         resolve_oauth_account_email, provider_key, tokens
     )
+    # Nothing is stored for a mailbox another inbox already receives on: the
+    # grant would make this one a second receiver of that carrier's mail.
+    # Re-authorising the mailbox the inbox already has is not a new claim.
+    if (
+        account_email
+        and normalize_email(account_email) != identifiers_of(inbox).email
+        and await identifier_held_elsewhere(
+            db, "email", account_email, inbox_id=inbox.id
+        )
+    ):
+        return _oauth_result_page(False, f"{InboxIdentifierTaken('email').detail}.")
     email_oauth.store_tokens(
         inbox,
         provider_key=provider_key,
@@ -479,6 +502,7 @@ async def update_inbox(
 
     previous_phone = inbox.phone_number
     previous_carrier_id = inbox.carrier_id
+    previous_identifiers = identifiers_of(inbox)
 
     updates = body.model_dump(exclude_unset=True)
     incoming_defaults = updates.pop("channel_defaults", None)
@@ -492,6 +516,7 @@ async def update_inbox(
         setattr(inbox, field, value)
 
     channels_touched = _apply_channel_updates(inbox, incoming_channels)
+    await assert_identifiers_available(db, inbox, before=previous_identifiers)
 
     await inbox.save(db)
     logger.info(
@@ -695,6 +720,7 @@ async def update_inbox_channel(
         # written by the consent callback and cleared by the disconnect route.
         incoming = {k: v for k, v in incoming.items() if k not in _EMAIL_OAUTH_KEYS}
 
+    previous_identifiers = identifiers_of(inbox)
     set_channel_config(inbox, channel, incoming)
 
     # Email channel mutation can change ``inbox.email`` (forwarding address)
@@ -710,6 +736,7 @@ async def update_inbox_channel(
         if isinstance(new_phone, str) and new_phone:
             inbox.phone_number = new_phone
 
+    await assert_identifiers_available(db, inbox, before=previous_identifiers)
     await inbox.save(db)
     logger.info(
         "inbox_channel_updated",
@@ -770,8 +797,14 @@ async def start_email_oauth(
             provider_key=body.provider, state=state
         )
     except email_oauth.EmailOAuthError as exc:
+        logger.warning(
+            "email_oauth_authorize_unavailable",
+            provider=body.provider,
+            reason=str(exc),
+        )
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="This mail provider is not available on this environment",
         ) from exc
 
     logger.info(
@@ -816,6 +849,26 @@ async def disconnect_email_oauth(
         telegram=view.get(CHANNEL_TELEGRAM),
         phone=view.get(CHANNEL_PHONE),
     )
+
+
+@router.get(
+    "/{inbox_id}/channels/phone/ringcentral/status",
+    response_model=RingCentralConnectionRead,
+)
+async def get_ringcentral_connection_status(
+    inbox_id: int,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """Ask RingCentral whether this inbox's saved connection is live.
+
+    Saving the phone channel never fails on a RingCentral problem (see
+    :func:`_provision_if_applicable`), so this is how the settings modal finds
+    out whether the credentials are accepted and the webhook is registered.
+    Each call signs in to RingCentral, so it is fetched on demand, not polled.
+    """
+    inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
+    return await check_ringcentral_connection(inbox)
 
 
 def _merge_channel_defaults(inbox: UcInbox, incoming: dict[str, Any] | None) -> None:

@@ -18,7 +18,31 @@ logger = structlog.get_logger()
 LOCK_KEY = "clearinghouse:consent_poll:lock"
 LOCK_TTL_SECONDS = 800  # ~13 min — must be > time_limit (600s) and < schedule (900s)
 
+# A check still ``dispatched`` this long after it was queued never finished its
+# browser run, so nothing will ever resolve it. Only that state is swept: a full
+# query waiting on driver consent is open at FMCSA and is never given up on here
+# (see ``CONSENT_WAITING_DAYS``).
 STALE_THRESHOLD_DAYS = 7
+
+STUCK_DISPATCH_MESSAGE = (
+    "This Clearinghouse check stopped before it finished, so no result was "
+    "recorded. It may still have filed a query at FMCSA: check the Clearinghouse "
+    "portal for this driver before running it again."
+)
+
+# After this many days waiting on the driver, the query's timeline gets one
+# "still waiting" entry. Nothing about the query changes: it stays
+# consent_requested, keeps being polled, and the recruiter can cancel it.
+CONSENT_WAITING_DAYS = 7
+CONSENT_WAITING_ACTIVITY = "clearinghouse_consent_waiting"
+
+# Each pending query costs a card lookup on the portal, and one that has dropped
+# off the first page of /Query costs a detail-page visit. A cycle that checks too
+# many runs past ``soft_time_limit`` and loses every result it had gathered, and
+# the next cycle does the same. So each cycle checks at most this many, least
+# recently checked first; the rest wait a cycle or two.
+MAX_QUERIES_PER_CYCLE = 30
+LAST_CHECKED_KEY = "clearinghouse:consent_poll:last_checked"
 
 # Stored on the driver the first time an unrecognised card state is seen, and
 # used to make the ERROR log (which drives the clearinghouse-consent-stuck
@@ -36,11 +60,11 @@ def indeterminate_notice(query_id: str) -> str:
     The query id is what makes the dedupe marker incident-scoped rather than
     driver-scoped. Nothing clears ``clearinghouse_error_message`` on re-dispatch
     (``hiring_service.dispatch_clearinghouse_check`` leaves it alone; only the
-    cancel path clears it), so a driver flagged here, swept to error by the
-    7-day sweep and then re-run by a recruiter would carry the old marker into
-    the new query — and the next unparseable state would be deduped away
-    without ever alarming. A re-dispatch mints a new query id, so the marker
-    stops matching and the new incident escalates.
+    cancel path clears it), so a driver flagged here whose query later ended by
+    another route and who was then re-run would carry the old marker into the
+    new query — and the next unparseable state would be deduped away without
+    ever alarming. A re-dispatch mints a new query id, so the marker stops
+    matching and the new incident escalates.
     """
     return INDETERMINATE_NOTICE_TEMPLATE.format(query_id=query_id)[:500]
 
@@ -111,7 +135,7 @@ def poll_clearinghouse_consents():
         return
 
     try:
-        run_async(_poll_clearinghouse_consents())
+        run_async(_poll_clearinghouse_consents(redis_client=r))
     finally:
         try:
             r.delete(LOCK_KEY)
@@ -119,7 +143,7 @@ def poll_clearinghouse_consents():
             logger.debug("redis_lock_delete_failed", lock_key=LOCK_KEY, exc_info=True)
 
 
-async def _poll_clearinghouse_consents() -> None:
+async def _poll_clearinghouse_consents(redis_client=None) -> None:
     from datetime import UTC, datetime, timedelta
 
     from fleetmule_core.integrations.clearinghouse import (
@@ -154,9 +178,12 @@ async def _poll_clearinghouse_consents() -> None:
         if not pending_drivers:
             logger.info("clearinghouse_consent_poll_no_pending_drivers")
         else:
+            total_pending = len(pending_drivers)
+            pending_drivers = _select_cycle_batch(pending_drivers, redis_client, now)
             logger.info(
                 "clearinghouse_consent_poll_started",
                 count=len(pending_drivers),
+                total_pending=total_pending,
             )
 
             # ------------------------------------------------------------------
@@ -216,9 +243,8 @@ async def _poll_clearinghouse_consents() -> None:
                     # would loop into the same block) and do NOT mark the pending
                     # drivers as error (their consent state is intact). Skip the
                     # rest of this cycle; a later cycle (after the storage_state
-                    # bootstrap is re-run) resolves the drivers and runs the
-                    # stale-TTL sweep. Missing one ~15-min sweep is harmless
-                    # given the 7-day stale threshold.
+                    # bootstrap is re-run) resolves the drivers. Missing a cycle
+                    # is harmless: nothing here gives up on a pending consent.
                     logger.error(
                         "clearinghouse_security_check_failed",
                         driver_count=len(pending_drivers),
@@ -233,6 +259,8 @@ async def _poll_clearinghouse_consents() -> None:
                 resolved_count = 0
                 still_pending_count = 0
                 terminal_no_result_count = 0
+                # Seen on the portal this cycle and still waiting on the driver.
+                confirmed_waiting: list[Driver] = []
                 # SMS temporarily disabled — uncomment when ready to enable
                 # sms_service = get_sms_service()
 
@@ -253,6 +281,11 @@ async def _poll_clearinghouse_consents() -> None:
                     if not pending_result or not pending_result.resolved:
                         still_pending_count += 1
 
+                        if pending_result and not getattr(
+                            pending_result, "indeterminate", False
+                        ):
+                            confirmed_waiting.append(driver)
+
                         # Indeterminate: the card was NOT in the still-pending
                         # "warning" state, yet no result text could be scraped.
                         # Persist the screenshot artifact and log distinctly so
@@ -266,8 +299,9 @@ async def _poll_clearinghouse_consents() -> None:
                             # (and re-uploading the same screenshot) on every
                             # cycle is what turned one refused consent into 129
                             # alarm firings; a state we still cannot parse after
-                            # the first cycle is the same single incident, and
-                            # the 7-day stale sweep below is its backstop.
+                            # the first cycle is the same single incident. The
+                            # poll keeps checking it, and the recruiter can
+                            # cancel it.
                             notice = indeterminate_notice(query_id)
                             already_flagged = (
                                 driver.clearinghouse_error_message == notice
@@ -390,6 +424,32 @@ async def _poll_clearinghouse_consents() -> None:
                             # outcome, not an operations failure, so it must not
                             # feed the consent-stuck alarm.
                             terminal_no_result_count += 1
+                            # H-035: a refused / cancelled consent needs a
+                            # human decision. Task + notice, once (keyed).
+                            try:
+                                from src.services.clearinghouse_result_followup import (
+                                    handle_not_completed,
+                                )
+
+                                await handle_not_completed(
+                                    db,
+                                    driver=driver,
+                                    query_type="full",
+                                    reason=(
+                                        "consent_refused"
+                                        if result_str
+                                        == ClearinghouseResult.consent_refused.value
+                                        else "query_cancelled"
+                                    ),
+                                    detail=explanation,
+                                )
+                            except Exception:
+                                await db.rollback()
+                                logger.warning(
+                                    "clearinghouse_consent_followup_failed",
+                                    query_id=query_id,
+                                    exc_info=True,
+                                )
                             logger.info(
                                 "clearinghouse_consent_terminal_no_result",
                                 driver_id=driver.id,
@@ -513,15 +573,15 @@ async def _poll_clearinghouse_consents() -> None:
                                 exc_info=True,
                             )
 
-                        # Enqueue AI review + notification
-                        from src.workers.tasks.screening_ai_review import (
-                            run_screening_ai_review,
-                        )
-
-                        run_screening_ai_review.delay(
-                            driver_id=driver.id,
-                            screening_type="clearinghouse",
-                            send_notification=True,
+                        # Review + notification. A prohibited result takes the
+                        # urgent human-only path (P4R-25) instead of the
+                        # ordinary review notice; same claim as the browser
+                        # path, so a result seen by both is announced once.
+                        await _follow_up_resolved(
+                            db,
+                            driver=driver,
+                            result=result_str,
+                            query_id=query_id,
                         )
 
                         # SMS temporarily disabled — uncomment when ready to enable
@@ -567,24 +627,30 @@ async def _poll_clearinghouse_consents() -> None:
                             exc_info=True,
                         )
 
+                waiting_noted = await _note_long_consent_waits(
+                    db, confirmed_waiting, now
+                )
+
                 logger.info(
                     "clearinghouse_consent_poll_summary",
                     resolved=resolved_count,
                     terminal_no_result=terminal_no_result_count,
                     still_pending=still_pending_count,
+                    long_waits_noted=waiting_noted,
                 )
 
         # ------------------------------------------------------------------
-        # 5. TTL expiry — mark stale drivers as error
+        # 5. Stuck dispatches — a check that never finished its browser run
         # ------------------------------------------------------------------
+        # consent_requested is deliberately NOT swept. That query is open at
+        # FMCSA and only FMCSA closes it (a result, a refusal, a cancellation)
+        # or the recruiter does, through cancel. Sweeping it to ``error`` (the
+        # old behaviour) stopped the poll watching it, so a late consent was
+        # lost; it could not be cancelled, and a re-run filed a second query.
         stale_threshold = now - timedelta(days=STALE_THRESHOLD_DAYS)
         stale_stmt = select(Driver).where(
-            Driver.clearinghouse_submission_status.in_(
-                [
-                    ClearinghouseSubmissionStatus.dispatched,
-                    ClearinghouseSubmissionStatus.consent_requested,
-                ]
-            ),
+            Driver.clearinghouse_submission_status
+            == ClearinghouseSubmissionStatus.dispatched,
             Driver.clearinghouse_queried_at < stale_threshold,
             Driver.clearinghouse_queried_at.is_not(None),
         )
@@ -600,52 +666,33 @@ async def _poll_clearinghouse_consents() -> None:
 
         for driver in stale_drivers:
             try:
-                previous_status = driver.clearinghouse_submission_status
-
                 driver.clearinghouse_submission_status = (
                     ClearinghouseSubmissionStatus.error
                 )
                 driver.clearinghouse_status = ClearinghouseStatus.error
+                driver.clearinghouse_error_message = STUCK_DISPATCH_MESSAGE
                 await driver.save(db)
 
                 activity = CandidateActivity(
                     driver_id=driver.id,
                     type="clearinghouse_expired",
-                    description=(
-                        f"Clearinghouse query expired after {STALE_THRESHOLD_DAYS} days "
-                        f"without resolution. Previous status: "
-                        f"{previous_status}"
-                    ),
+                    description=STUCK_DISPATCH_MESSAGE,
                     metadata_={
-                        "reason": "ttl_expiry",
+                        "reason": "dispatch_never_finished",
                         "threshold_days": STALE_THRESHOLD_DAYS,
                         "query_id": driver.clearinghouse_query_id,
-                        "previous_status": str(previous_status),
+                        "previous_status": str(
+                            ClearinghouseSubmissionStatus.dispatched
+                        ),
                     },
                 )
                 await activity.save(db)
 
-                # How long the query sat unresolved before expiry.
-                queried_at = driver.clearinghouse_queried_at
-                stuck_days: int | None = None
-                if queried_at is not None:
-                    try:
-                        ref = queried_at
-                        if ref.tzinfo is None:
-                            ref = ref.replace(tzinfo=UTC)
-                        stuck_days = (now - ref).days
-                    except Exception:
-                        stuck_days = None
+                stuck_days = _days_since(driver.clearinghouse_queried_at, now)
 
-                logger.warning(
-                    "clearinghouse_driver_expired",
-                    driver_id=driver.id,
-                    queried_at=str(driver.clearinghouse_queried_at),
-                )
-
-                # Distinct, alert-worthy event so ops can be paged (pairs with
-                # the CloudWatch login-blocked alarm pattern). Applicant/driver
-                # is NOT notified — this is an operations signal only.
+                # Distinct, alert-worthy event so ops can be paged: a browser
+                # run that never finished is an operations failure. The
+                # applicant/driver is NOT notified.
                 logger.error(
                     "clearinghouse_consent_stale_expired",
                     driver_id=driver.id,
@@ -662,6 +709,170 @@ async def _poll_clearinghouse_consents() -> None:
                     error=str(exc),
                     exc_info=True,
                 )
+
+
+def _days_since(moment, now) -> int | None:
+    """Whole days from *moment* to *now*, or None when *moment* is not a datetime.
+
+    Stored timestamps can come back naive from some drivers; they are UTC.
+    """
+    from datetime import UTC, datetime
+
+    if not isinstance(moment, datetime):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return (now - moment).days
+
+
+def _select_cycle_batch(drivers: list, redis_client, now) -> list:
+    """The pending drivers this cycle checks: at most ``MAX_QUERIES_PER_CYCLE``.
+
+    Least recently checked first, from a Redis hash of driver id → when it was
+    last picked, so a backlog rotates through every query rather than checking
+    the same first page forever. Picked drivers are stamped before they are
+    checked: a batch that fails still moves to the back of the line instead of
+    starving the rest. Without Redis (or if it errors) the order falls back to
+    driver id, which still caps the cycle.
+    """
+    if len(drivers) <= MAX_QUERIES_PER_CYCLE:
+        return drivers
+
+    last_checked: dict[int, float] = {}
+    if redis_client is not None:
+        try:
+            raw = redis_client.hgetall(LAST_CHECKED_KEY) or {}
+            last_checked = {int(k): float(v) for k, v in raw.items()}
+        except Exception:
+            logger.warning(
+                "clearinghouse_consent_poll_rotation_read_failed", exc_info=True
+            )
+
+    ordered = sorted(drivers, key=lambda d: (last_checked.get(d.id, 0.0), d.id))
+    batch = ordered[:MAX_QUERIES_PER_CYCLE]
+
+    if redis_client is not None:
+        try:
+            stamp = now.timestamp()
+            pending_ids = {d.id for d in drivers}
+            gone = [str(i) for i in last_checked if i not in pending_ids]
+            pipe = redis_client.pipeline()
+            pipe.hset(LAST_CHECKED_KEY, mapping={str(d.id): stamp for d in batch})
+            if gone:
+                pipe.hdel(LAST_CHECKED_KEY, *gone)
+            pipe.execute()
+        except Exception:
+            logger.warning(
+                "clearinghouse_consent_poll_rotation_write_failed", exc_info=True
+            )
+
+    logger.info(
+        "clearinghouse_consent_poll_batch_capped",
+        total_pending=len(drivers),
+        checked_this_cycle=len(batch),
+    )
+    return batch
+
+
+async def _note_long_consent_waits(db, drivers: list, now) -> int:
+    """Add one "still waiting" timeline entry per query waiting a week or more.
+
+    Only for queries the portal showed as still pending this cycle. The entry
+    is keyed to the query id, so a re-run after a cancel gets its own entry.
+    This changes nothing about the query: it stays ``consent_requested`` and
+    keeps being polled. Logged at INFO: a driver who has not consented yet is
+    an ordinary hiring outcome, not an operations failure, so it must not feed
+    an alarm. Best-effort: a failure here never fails the poll.
+    """
+    from fleetmule_core.models.candidate import CandidateActivity
+    from sqlmodel import select
+
+    due = []
+    for driver in drivers:
+        days = _days_since(
+            driver.clearinghouse_requested_at or driver.clearinghouse_queried_at,
+            now,
+        )
+        if days is not None and days >= CONSENT_WAITING_DAYS:
+            due.append((driver, days))
+    if not due:
+        return 0
+
+    try:
+        existing = await db.exec(
+            select(CandidateActivity).where(
+                CandidateActivity.driver_id.in_([d.id for d, _ in due]),
+                CandidateActivity.type == CONSENT_WAITING_ACTIVITY,
+            )
+        )
+        already = {
+            (a.driver_id, (a.metadata_ or {}).get("query_id")) for a in existing.all()
+        }
+    except Exception:
+        logger.warning("clearinghouse_consent_waiting_lookup_failed", exc_info=True)
+        return 0
+
+    noted = 0
+    for driver, days in due:
+        query_id = driver.clearinghouse_query_id
+        if (driver.id, query_id) in already:
+            continue
+        try:
+            activity = CandidateActivity(
+                driver_id=driver.id,
+                type=CONSENT_WAITING_ACTIVITY,
+                description=(
+                    f"Still waiting on the driver's Clearinghouse consent after "
+                    f"{days} days. We keep checking FMCSA automatically. Ask the "
+                    "driver to approve the request on the Clearinghouse portal, "
+                    "or cancel the query."
+                ),
+                metadata_={
+                    "query_id": query_id,
+                    "days_waiting": days,
+                    "method": "consent_poll",
+                },
+            )
+            await activity.save(db)
+            noted += 1
+            logger.info(
+                "clearinghouse_consent_waiting_long",
+                driver_id=driver.id,
+                query_id=query_id,
+                days_waiting=days,
+            )
+        except Exception:
+            logger.warning(
+                "clearinghouse_consent_waiting_note_failed",
+                driver_id=driver.id,
+                exc_info=True,
+            )
+    return noted
+
+
+async def _follow_up_resolved(db, *, driver, result: str, query_id: str) -> None:
+    """Best-effort follow-up for a resolved full query; never fails the poll."""
+    driver_id = driver.id  # read before any rollback expires the row
+    try:
+        from src.services import clearinghouse_result_followup as followup
+        from src.settings.settings import get_settings
+
+        await followup.run_completed_followup(
+            db,
+            driver=driver,
+            query_type="full",
+            result=result,
+            query_ref=str(query_id),
+            redis_url=get_settings().REDIS_URL,
+        )
+    except Exception:
+        await db.rollback()
+        logger.warning(
+            "clearinghouse_consent_result_followup_failed",
+            driver_id=driver_id,
+            query_id=query_id,
+            exc_info=True,
+        )
 
 
 async def _backfill_missing_query_ids(db, service, drivers: list) -> int:

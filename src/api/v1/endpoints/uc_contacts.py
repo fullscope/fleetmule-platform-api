@@ -11,7 +11,7 @@ from fleetmule_core.models.uc_contact_inbox import UcContactInbox
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
-from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.uc_message import ChannelType, UcMessage
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from pydantic import BaseModel
@@ -36,6 +36,13 @@ from src.schemas.uc_contact import (
     ContactUpdate,
 )
 from src.schemas.uc_message import MessageRead
+from src.services.unifiedchat_service.channel_permissions import (
+    assert_can_act_on_contacts,
+    assert_can_send_channel,
+    channel_access,
+    viewable_messages_clause,
+    visible_conversations_clause,
+)
 from src.services.unifiedchat_service.contact_resolver import (
     find_contact_for_carrier,
     find_driver_contact_for_carrier,
@@ -173,6 +180,8 @@ async def create_contact(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Driver does not belong to the specified carrier",
             )
+    # A dedupe match below edits an existing contact.
+    await assert_can_act_on_contacts(db, current_user, body.carrier_id)
 
     norm_email = normalize_email(body.email)
     norm_phone = normalize_phone(body.phone_number)
@@ -346,13 +355,23 @@ async def update_contact(
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Update a contact."""
+    """Update a contact.
+
+    Needs a channel the caller may send on in the contact's carrier — and in
+    the carrier it is moved to — or ``inboxes.manage`` (403).
+    """
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
         )
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
+    await assert_can_act_on_contacts(db, current_user, contact.carrier_id)
+    if (
+        body.carrier_id != contact.carrier_id
+        and body.carrier_id in carrier_scope.carrier_ids
+    ):
+        await assert_can_act_on_contacts(db, current_user, body.carrier_id)
     data = body.model_dump(exclude_unset=True)
 
     # When assigning a client, auto-populate contact fields from the client record
@@ -520,6 +539,44 @@ async def update_contact(
     return contact
 
 
+async def _can_delete_contact(db: AsyncSession, user, carrier_id: int | None) -> bool:
+    """``contacts.delete`` on ``carrier_id``.
+
+    NULL-carrier contacts live in the platform primary inbox and have no
+    carrier role to gate against; only super_admin/admin can reach them (see
+    ``get_uc_carrier_scope().include_null``) and only they may delete them.
+    """
+    if carrier_id is None:
+        return user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    return await has_carrier_permission(db, user, carrier_id, "contacts.delete")
+
+
+async def _assert_can_merge(
+    db: AsyncSession, user, *, source: UcContact, target: UcContact
+) -> None:
+    """Refuse a merge across carriers, or by someone who may not delete.
+
+    The merge moves the source's conversations and messages onto the target,
+    so it stays inside one carrier: a guest (no carrier) may be claimed into
+    a carrier, but a carrier's contact never moves to a guest or to another
+    carrier. It deletes the source, so it needs ``contacts.delete`` on the
+    carrier merged into, as deleting does.
+    """
+    if source.carrier_id is not None and source.carrier_id != target.carrier_id:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Contacts from different carriers cannot be merged",
+        )
+    if not await _can_delete_contact(db, user, target.carrier_id):
+        logger.warning(
+            "rbac.carrier_permission_denied",
+            user_id=user.id,
+            carrier_id=target.carrier_id,
+            permission="contacts.delete",
+        )
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Permission denied")
+
+
 @router.post("/{contact_id}/merge", response_model=ContactMergeResponse)
 async def merge_contacts(
     contact_id: int,
@@ -530,6 +587,10 @@ async def merge_contacts(
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
     """Merge source (guest) contact into target contact.
+
+    Both must belong to the same carrier, or the source be a guest (400
+    otherwise), and the caller needs ``contacts.delete`` on the target's
+    carrier (403).
 
     Semantics:
     - Channel identifiers (email, phone_number, telegram_id,
@@ -567,6 +628,7 @@ async def merge_contacts(
 
     assert_in_uc_scope(carrier_scope, target.carrier_id)
     assert_in_uc_scope(carrier_scope, source.carrier_id)
+    await _assert_can_merge(db, current_user, source=source, target=target)
 
     # Copy missing channel identifiers from source to target so the target
     # keeps its own values but inherits any that were only on the guest.
@@ -767,6 +829,7 @@ async def block_contact(
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
+    await assert_can_act_on_contacts(db, current_user, contact.carrier_id)
 
     contact.is_blocked = True
     await contact.save(db)
@@ -797,6 +860,7 @@ async def unblock_contact(
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
+    await assert_can_act_on_contacts(db, current_user, contact.carrier_id)
 
     contact.is_blocked = False
     await contact.save(db)
@@ -835,20 +899,7 @@ async def delete_contact(
         )
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
-    # NULL-carrier contacts live in the platform primary inbox and have no
-    # carrier role to gate against; only super_admin/admin can reach them
-    # (see get_uc_carrier_scope().include_null) and only they may delete.
-    # Otherwise fall back to the carrier-tier `contacts.delete` permission.
-    if contact.carrier_id is None:
-        allowed = current_user.role in (
-            SystemRoleEnum.super_admin,
-            SystemRoleEnum.admin,
-        )
-    else:
-        allowed = await has_carrier_permission(
-            db, current_user, contact.carrier_id, "contacts.delete"
-        )
-    if not allowed:
+    if not await _can_delete_contact(db, current_user, contact.carrier_id):
         logger.warning(
             "rbac.carrier_permission_denied",
             user_id=current_user.id,
@@ -910,6 +961,18 @@ async def delete_contact(
     )
 
 
+async def _contact_conversation_carriers(
+    db: AsyncSession, contact_id: int
+) -> list[int | None]:
+    """The carriers of the contact's conversations."""
+    result = await db.exec(
+        select(UcConversation.carrier_id)
+        .where(UcConversation.contact_id == contact_id)
+        .distinct()
+    )
+    return list(result.all())
+
+
 @router.get("/{contact_id}/messages", response_model=list[MessageRead])
 async def list_contact_messages(
     contact_id: int,
@@ -919,28 +982,39 @@ async def list_contact_messages(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
-    """Get messages across all conversations for a contact, newest first (paginated)."""
+    """Get messages across all conversations for a contact, newest first (paginated).
+
+    Only the conversations and messages the caller's role may view, by the
+    same per-channel rules as the conversation list and message list.
+    """
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
-    # Get all conversation IDs for this contact
+    access = await channel_access(
+        db, current_user, await _contact_conversation_carriers(db, contact_id)
+    )
+
+    # Get the IDs of this contact's conversations the caller may see
     conv_result = await db.exec(
-        select(UcConversation.id, UcConversation.inbox_id).where(
-            UcConversation.contact_id == contact_id
+        select(UcConversation.id).where(
+            UcConversation.contact_id == contact_id,
+            visible_conversations_clause(access),
         )
     )
-    conv_rows = conv_result.all()
-    if not conv_rows:
+    conv_ids = list(conv_result.all())
+    if not conv_ids:
         return []
 
-    conv_ids = [row.id for row in conv_rows]
-
-    # Fetch a page of messages across all conversations
+    # Fetch a page of messages across those conversations
     msg_result = await db.exec(
         select(UcMessage)
-        .where(UcMessage.conversation_id.in_(conv_ids))
+        .join(UcConversation, UcConversation.id == UcMessage.conversation_id)
+        .where(
+            UcMessage.conversation_id.in_(conv_ids),
+            viewable_messages_clause(access),
+        )
         .order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
         .limit(limit)
         .offset(offset)
@@ -1006,7 +1080,14 @@ async def initiate_contact_call(
         RingCentralInitiateCallService,
     )
 
-    caller_id = body.sender_id or current_user.id
+    # The caller is always the signed-in user. Refused rather than ignored:
+    # the call would otherwise be filed as another operator's.
+    if body.sender_id is not None and body.sender_id != current_user.id:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "sender_id must be your own user id; omit it to call as yourself",
+        )
+    caller_id = current_user.id
     if await is_user_busy(redis, caller_id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1030,6 +1111,7 @@ async def initiate_contact_call(
         or (inbox.carrier_id is None and not carrier_scope.include_null)
     ):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
+    await assert_can_send_channel(db, current_user, inbox, ChannelType.phone_call)
 
     # When the carrier inbox flags ``use_system_default`` for the phone
     # channel, transport (TwiML App SID, from-number) falls back to the
@@ -1077,7 +1159,11 @@ async def initiate_contact_call(
     }
     await dispatcher.dispatch(
         _Evt.MESSAGE_CREATED,
-        {**base_event, "event": _Evt.MESSAGE_CREATED.value},
+        {
+            **base_event,
+            "channel_type": message.channel_type,
+            "event": _Evt.MESSAGE_CREATED.value,
+        },
     )
     await dispatcher.dispatch(
         _Evt.INBOX_UPDATED,

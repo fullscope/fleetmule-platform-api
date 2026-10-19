@@ -87,6 +87,8 @@ class ChatSettings(BaseSettings):
         runs, so without it a comma-separated value raises ``SettingsError``
         out of the source and this function never sees the string.
 
+        ``none`` (any case, trimmed) parses to the empty set, like a blank value.
+
         An entry that is not an integer fails the boot rather than being
         dropped. Skipping it would quietly shrink the allowlist — a carrier out
         of the pilot, with a log line as the only evidence — and a refusal at
@@ -95,7 +97,10 @@ class ChatSettings(BaseSettings):
         if not isinstance(value, str):
             return value
         text = value.strip()
-        if not text:
+        # ``none`` is the inert sentinel: SSM cannot store an empty string, so
+        # the terraform-wired parameter carries ``none`` until a human names a
+        # carrier (P4R-14). It means exactly what empty means - no carrier.
+        if not text or text.lower() == "none":
             return set()
         if text.startswith("["):
             # ``NoDecode`` turned the source's JSON handling off for this
@@ -184,6 +189,15 @@ class ChatSettings(BaseSettings):
     LOGFIRE_ENABLED: bool = False
     LOGFIRE_TOKEN: SecretStr | None = None
     LOGFIRE_INCLUDE_CONTENT: bool = True
+
+    # ── Logfire managed variables (MV-01) ────────────────────────────────
+    # Live model chain + managed evolved-guidance prompt, edited in the Logfire
+    # UI. Off = no Logfire variable calls. The key needs project:read_variables.
+    # Mapped onto AgentsConfig by ``agents_setup``; the same keys are also
+    # accepted inside AGENTS_CONFIG JSON (these dedicated settings win).
+    MANAGED_VARIABLES_ENABLED: bool = False
+    LOGFIRE_VARIABLES_API_KEY: SecretStr | None = None
+    MANAGED_VARIABLES_LABEL: str | None = None
 
     # ── Consolidated agent/model configuration ───────────────────────────
     # Single JSON env var for all agent/model settings.  Fields map 1:1

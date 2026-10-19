@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import create_access_token, get_password_hash
+from tests.conftest import requires_p4r13_core
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -2338,6 +2339,64 @@ class TestHtmlDocumentUpload:
         )
 
     @pytest.mark.asyncio
+    async def test_non_ascii_filename_is_ascii_safe(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A linked e-sign PDF named after an em-dash template downloads (ENG-1170)."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200014"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Pdf",
+            last_name="Download",
+            status=DriverStatus.active,
+        )
+        await driver.save(db)
+
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type="CDL",
+            status=DocumentStatus.pending_review,
+        )
+        await doc.save(db)
+        file_record = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key=f"clients/{c.id}/driver/{driver.id}/CDL/cdl.pdf",
+            filename="FM_Contract_\u2014_Owner-Operator_[Solo]_signed.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+        )
+        await file_record.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = True
+        mock_s3.get_presigned_download_url.return_value = "https://s3.test/signed"
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/files/"
+                f"{file_record.id}/download?disposition=inline",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert (
+            mock_s3.get_presigned_download_url.call_args.kwargs["filename"]
+            == "FM_Contract_-_Owner-Operator_[Solo]_signed.pdf"
+        )
+
+    @pytest.mark.asyncio
     async def test_presign_accepts_html_content_type(
         self,
         client: AsyncClient,
@@ -3254,3 +3313,52 @@ class TestDocumentEntityBelongsToCarrier:
             )
             == "Foreign Person"
         )
+
+
+class TestDocumentUploadedEventPayload:
+    """P4R-13: the ``document_uploaded`` event says which document it was."""
+
+    @requires_p4r13_core
+    @pytest.mark.asyncio
+    async def test_create_document_event_carries_type_code_and_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from fleetmule_core.models.domain_event import DomainEvent
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7000099"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Event",
+            last_name="Payload",
+            status=DriverStatus.active,
+        )
+        await driver.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "entity_type": "driver",
+                "entity_id": driver.id,
+                "document_type": "Medical Card",
+            },
+        )
+
+        assert resp.status_code == 201, resp.text
+        events = (
+            await db.exec(
+                select(DomainEvent).where(
+                    DomainEvent.event_type == "document_uploaded",
+                    DomainEvent.client_id == c.id,
+                )
+            )
+        ).all()
+        assert len(events) == 1
+        assert events[0].payload["document_type"] == "medical_card"
+        assert events[0].payload["document_id"] == resp.json()["id"]

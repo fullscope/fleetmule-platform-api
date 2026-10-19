@@ -72,7 +72,12 @@ from sqlmodel import col, select
 from src.services.document_names import entity_names
 from src.settings import get_settings
 from src.utils.filenames import sanitize_s3_segment
-from src.utils.s3_keys import is_carrier_key, names_other_carrier
+from src.utils.s3_keys import (
+    is_carrier_s3_key,
+    may_download_document_key,
+    names_other_carrier,
+)
+from src.utils.spreadsheet import neutralize_formula
 
 logger = structlog.get_logger(__name__)
 
@@ -714,19 +719,19 @@ async def collect_items(
         )
     # Document-file and claim-attachment keys were taken from request bodies
     # before those were checked, so a stored one can name another carrier's
-    # object; claim attachments have no server-side writer, so theirs must
-    # also sit under this carrier's own upload prefixes.
-    items = [
-        i
-        for i in items
-        if not names_other_carrier(i.s3_key, client.id)
-        and (
-            not i.source.startswith("claim_event_attachment:")
-            or is_carrier_key(i.s3_key, client.id)
-        )
-    ]
+    # object. Each is held to the rule its own download route applies; the
+    # other sources refuse a key that provably names another carrier.
+    items = [i for i in items if await _exportable(db, i, client.id)]
     assign_paths(items)
     return items
+
+
+async def _exportable(db: AsyncSession, item: ExportItem, client_id: int) -> bool:
+    if item.source.startswith("entity_document_file:"):
+        return await may_download_document_key(db, item.s3_key, client_id)
+    if item.source.startswith("claim_event_attachment:"):
+        return is_carrier_s3_key(item.s3_key, client_id)
+    return not names_other_carrier(item.s3_key, client_id)
 
 
 #: Per path segment. Windows refuses to extract past 260 characters in all,
@@ -795,9 +800,8 @@ def _is_missing(exc: ClientError) -> bool:
 
 
 def _cell(value: str) -> str:
-    # Filenames, names and document types are whatever somebody typed, and a
-    # spreadsheet runs a cell starting with one of these as a formula.
-    return f"'{value}" if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+    # Filenames, names and document types are whatever somebody typed.
+    return neutralize_formula(value)
 
 
 def _iso(value: date | None) -> str:

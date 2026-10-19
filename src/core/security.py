@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import secrets
 import string
@@ -26,7 +27,26 @@ password_hash = PasswordHash((Argon2Hasher(),))
 
 
 def verify_password(plain_password, hashed_password) -> bool:
+    # A Google-only account has no stored hash, and pwdlib raises TypeError on
+    # None — a 500 out of the login route instead of the wrong-password 401.
+    if not hashed_password:
+        return False
     return password_hash.verify(plain_password, hashed_password)
+
+
+@functools.cache
+def _dummy_hash() -> str:
+    return password_hash.hash(secrets.token_urlsafe(16))
+
+
+def spend_password_check(plain_password: str) -> None:
+    """Take as long as checking a password against a real stored hash.
+
+    For the login branches that have no hash to check — unknown address,
+    service account, Google-only account — so that response time does not
+    say which addresses are registered.
+    """
+    password_hash.verify(plain_password, _dummy_hash())
 
 
 _MIN_PASSWORD_LENGTH = 8
@@ -129,6 +149,18 @@ def decode_mfa_token(token: str) -> int:
     if payload.get("type") != "mfa":
         raise jwt.InvalidTokenError("Not an MFA token")
     return int(payload["sub"])
+
+
+def email_fingerprint(email: str | None) -> str:
+    """Short SHA-256 of a trimmed, lowercased email.
+
+    The auth routes log what was *typed*, which is sometimes a password pasted
+    into the wrong box, so the raw value never goes to a log. The fingerprint
+    still lets one person's attempts be followed across log lines, and keys
+    the per-account sign-in lock (``services/login_throttle``).
+    """
+    normalized = (email or "").strip().lower()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
 def password_reset_fingerprint(hashed_password: str | None) -> str:

@@ -1,20 +1,28 @@
+import hashlib
 import html
+import math
 import urllib.parse
 from typing import Annotated
 
 import jwt
 import structlog
 from authlib.integrations.starlette_client import OAuth
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Request,
+    status,
+)
 from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from fleetmule_core.models.user import User
 from slowapi import Limiter
-from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
 from src.core import security, two_factor
-from src.db.crud.user import sync_user_with_db
+from src.db.crud.user import find_user_by_email, sync_user_with_db
 from src.deps.feature_flags import require_password_reset_enabled
 from src.schemas.password_reset import (
     ForgotPasswordRequest,
@@ -23,6 +31,7 @@ from src.schemas.password_reset import (
     ResetPasswordResponse,
 )
 from src.schemas.two_factor import LoginVerifyRequest
+from src.services import login_throttle
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -30,10 +39,11 @@ logger = structlog.get_logger(__name__)
 settings = get_settings()
 router = APIRouter()
 
-# Rate limiter keyed on the real client IP.
-# ProxyHeadersMiddleware (registered in main.py) already resolves the true IP
-# from X-Forwarded-For before requests reach the route layer, so
-# ``request.client.host`` always contains the correct client address in prod.
+# Rate limiter keyed on the client IP, per process. ProxyHeadersMiddleware
+# (main.py) sets ``request.client.host`` from X-Forwarded-For — and while
+# PROXY_TRUSTED_HOSTS is "*" that is the leftmost entry, which the client
+# writes itself. So this slows a careless script; the per-account lock in
+# ``services/login_throttle`` is what stops guessing at one account.
 limiter = Limiter(key_func=lambda request: request.client.host)
 
 
@@ -58,6 +68,23 @@ oauth.register(
 )
 
 
+async def _count_attempt(throttle_key: str) -> None:
+    """Count this attempt; 429 once *throttle_key* has used up the window."""
+    wait = await login_throttle.admit(throttle_key)
+    if wait is None:
+        return
+    logger.warning("login_locked", throttle_key=throttle_key, retry_after=wait)
+    minutes = max(1, math.ceil(wait / 60))
+    raise HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=(
+            "Too many failed sign-in attempts. "
+            f"Try again in {minutes} minute{'s' if minutes != 1 else ''}."
+        ),
+        headers={"Retry-After": str(wait)},
+    )
+
+
 @router.post("/login")
 @limiter.limit(lambda: settings.AUTH_RATE_LIMIT_LOGIN)
 async def login(
@@ -66,32 +93,49 @@ async def login(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
 ):
     """Authenticate with email and password, returns JWT tokens."""
-    statement = select(User).where(User.email == form_data.username)
-    result = await db.exec(statement)
-    user = result.one_or_none()
+    # Counted, and refused, before anything is checked: a locked address is not
+    # an oracle for its password, and parallel guesses are each counted.
+    throttle_key = login_throttle.password_key(form_data.username)
+    await _count_attempt(throttle_key)
+
+    user = await find_user_by_email(db, form_data.username)
 
     # A service account (Molly) answers exactly like a wrong password: it has
     # no credential to sign in with, and a distinct response would confirm the
     # account exists. ``getattr`` because the pinned core may predate the
     # column, and a bare attribute access would break every login.
-    if (
-        not user
-        or getattr(user, "is_service", False)
-        or not security.verify_password(form_data.password, user.hashed_password)
-    ):
+    # Every branch spends one hash check, so timing does not tell the cases
+    # apart either.
+    checkable = (
+        user is not None
+        and not getattr(user, "is_service", False)
+        and bool(user.hashed_password)
+    )
+    if checkable:
+        password_ok = security.verify_password(form_data.password, user.hashed_password)
+    else:
+        security.spend_password_check(form_data.password)
+        password_ok = False
+    if not password_ok:
         logger.warning(
-            "login_failed", email=form_data.username, reason="invalid_credentials"
+            "login_failed",
+            email_hash=security.email_fingerprint(form_data.username),
+            reason="invalid_credentials",
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
         )
 
+    assert user is not None  # password_ok implies a user with a hash
+    await login_throttle.clear(throttle_key)
+
     # Issue #1: prevent deactivated users from obtaining a JWT.
+    # A distinct 403 here does confirm the password to whoever typed it. Kept
+    # on purpose: it is the only place a deactivated person learns why they
+    # cannot sign in, and the account it confirms cannot be signed in to.
     if not user.is_active:
-        logger.warning(
-            "login_failed", email=form_data.username, reason="inactive_account"
-        )
+        logger.warning("login_failed", user_id=user.id, reason="inactive_account")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is inactive",
@@ -116,6 +160,15 @@ async def login(
     return {"access_token": access_token, "token_type": "bearer"}
 
 
+# The two ways the 2FA step refuses, with a code a client can branch on: one
+# keeps the user on the code step, the other sends them back to the password.
+_MFA_INVALID_CODE = {"code": "invalid_code", "message": "Invalid authentication code"}
+_MFA_SESSION_EXPIRED = {
+    "code": "mfa_session_expired",
+    "message": "Invalid or expired verification session. Please sign in again.",
+}
+
+
 @router.post("/login/verify")
 @limiter.limit(lambda: settings.AUTH_RATE_LIMIT_LOGIN)
 async def login_verify(
@@ -132,9 +185,11 @@ async def login_verify(
         user_id = security.decode_mfa_token(body.mfa_token)
     except jwt.InvalidTokenError:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired verification session. Please sign in again.",
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=_MFA_SESSION_EXPIRED
         ) from None
+
+    throttle_key = login_throttle.mfa_key(user_id)
+    await _count_attempt(throttle_key)
 
     user = await User.find(db, user_id)
     if (
@@ -145,8 +200,7 @@ async def login_verify(
         or not user.totp_secret
     ):
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired verification session. Please sign in again.",
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=_MFA_SESSION_EXPIRED
         )
 
     # Try TOTP first, then fall back to consuming a one-time backup code.
@@ -163,10 +217,10 @@ async def login_verify(
     if not matched:
         logger.warning("login_mfa_failed", user_id=user.id)
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication code",
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=_MFA_INVALID_CODE
         )
 
+    await login_throttle.clear(throttle_key)
     access_token = security.create_access_token(subject=user.id)
     return {"access_token": access_token, "token_type": "bearer"}
 
@@ -272,6 +326,38 @@ def _password_reset_email_html(first_name: str | None, reset_url: str) -> str:
 </html>"""
 
 
+def _send_password_reset_email(
+    *, user_id: int, to: str, first_name: str | None, token: str, reset_url: str
+) -> None:
+    """Send the reset email. Runs as a background task, so takes plain values."""
+    from fleetmule_core.integrations.email import get_email_service
+
+    try:
+        # Each call mints a brand-new token (embeds its own `exp`), so this
+        # key is effectively unique per request — it exists to stop
+        # `resend_send_missing_idempotency_key` from firing here, not to
+        # dedupe retries (there is nothing stable to dedupe on: a resend on
+        # retry is the intended behavior for "forgot password").
+        token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+        get_email_service().send_notification_email(
+            to=to,
+            subject="Reset your Fleetmule password",
+            html=_password_reset_email_html(first_name, reset_url),
+            idempotency_key=f"pwreset:{user_id}:{token_fingerprint}",
+            # Account-recovery mail never carries List-Unsubscribe.
+            unsubscribable=False,
+        )
+        logger.info("password_reset_email_sent", user_id=user_id)
+    except Exception as exc:
+        # The caller already has its generic 202. The type only: provider
+        # errors quote the recipient.
+        logger.error(
+            "password_reset_email_failed",
+            user_id=user_id,
+            error_type=type(exc).__name__,
+        )
+
+
 @router.post(
     "/forgot-password",
     response_model=ForgotPasswordResponse,
@@ -283,12 +369,12 @@ async def forgot_password(
     request: Request,
     db: AsyncSessionDep,
     body: ForgotPasswordRequest,
+    background_tasks: BackgroundTasks,
 ) -> ForgotPasswordResponse:
     """Always returns 202 with a generic acknowledgement so the caller cannot
     enumerate registered accounts.
     """
-    result = await db.exec(select(User).where(User.email == body.email))
-    user = result.one_or_none()
+    user = await find_user_by_email(db, body.email)
 
     # Skip Google-OAuth-only accounts (no hashed_password) so we do not silently
     # create a password-auth path they never opted into.  Skip inactive accounts
@@ -304,7 +390,7 @@ async def forgot_password(
     ):
         logger.info(
             "password_reset_requested_no_send",
-            email=body.email,
+            email_hash=security.email_fingerprint(body.email),
             has_user=user is not None,
         )
         return ForgotPasswordResponse(detail=_FORGOT_ACK)
@@ -317,28 +403,17 @@ async def forgot_password(
         f"{settings.FRONTEND_BASE_URL}/reset-password"
         f"?token={urllib.parse.quote(token, safe='')}"
     )
-    try:
-        import hashlib
-
-        from fleetmule_core.integrations.email import get_email_service
-
-        # Each call mints a brand-new token (embeds its own `exp`), so this
-        # key is effectively unique per request — it exists to stop
-        # `resend_send_missing_idempotency_key` from firing here, not to
-        # dedupe retries (there is nothing stable to dedupe on: a resend on
-        # retry is the intended behavior for "forgot password").
-        token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
-        get_email_service().send_notification_email(
-            to=user.email,
-            subject="Reset your Fleetmule password",
-            html=_password_reset_email_html(user.first_name, reset_url),
-            idempotency_key=f"pwreset:{user.id}:{token_fingerprint}",
-        )
-        logger.info("password_reset_email_sent", user_id=user.id)
-    except Exception as exc:
-        # Swallow — surfacing a 500 would leak that the address maps to a real
-        # account.
-        logger.error("password_reset_email_failed", user_id=user.id, error=str(exc))
+    # Sent after the response, never inside it: a real account would otherwise
+    # answer only once the provider call returned, and that difference in
+    # timing says which addresses are registered.
+    background_tasks.add_task(
+        _send_password_reset_email,
+        user_id=user.id,
+        to=user.email,
+        first_name=user.first_name,
+        token=token,
+        reset_url=reset_url,
+    )
 
     return ForgotPasswordResponse(detail=_FORGOT_ACK)
 
@@ -377,6 +452,9 @@ async def reset_password(
 
     user.hashed_password = security.get_password_hash(body.new_password)
     await user.save(db)
+    # Someone locked out by failed sign-ins who resets their password must be
+    # able to use it now, not when the window ends.
+    await login_throttle.clear_account(user.id, user.email)
     logger.info("password_reset_completed", user_id=user.id)
 
     return ResetPasswordResponse(detail="Your password has been reset.")

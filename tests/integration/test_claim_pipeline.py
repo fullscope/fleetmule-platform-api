@@ -1927,77 +1927,76 @@ class TestDeleteCaseMatter:
 
 
 # ---------------------------------------------------------------------------
-# Attachment keys come from the request body
+# Attachment keys stay inside the carrier (ENG-1000)
 # ---------------------------------------------------------------------------
 
 
-def _attachment(carrier_id: int) -> dict:
-    return {
-        "filename": "estimate.pdf",
-        "mime_type": "application/pdf",
-        "s3_key": f"clients/{carrier_id}/incidents/1/attachments/claim/estimate.pdf",
-    }
-
-
-class TestClaimEventAttachmentKeys:
-    """A body ``s3_key`` was presigned as given — any object in the bucket."""
+class TestClaimAttachmentKeys:
+    """An attachment's ``s3_key`` comes from the client and is presigned on read,
+    so a key from another carrier's prefix was a read of that carrier's file."""
 
     @pytest.mark.asyncio
-    async def test_create_with_own_carrier_key_presigns_it(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-        _mock_s3,
+    async def test_create_with_another_carriers_key_is_refused(
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token
     ):
-        carrier = await _carrier(db, "CLMKEY01")
+        carrier = await _carrier(db, "KEYCL01")
+        other = await _carrier(db, "KEYCL02")
         await _grant_owner(db, admin_user, carrier)
-        claim = await _claim(db, await _incident(db, carrier))
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc)
 
         resp = await client.post(
-            f"{_base(carrier.id, claim.incident_id, claim.id)}/events",
+            f"{_base(carrier.id, inc.id, claim.id)}/events",
             json={
-                "event_type": "document_received",
-                "attachments": [_attachment(carrier.id)],
+                "event_type": "internal_note",
+                "body": "photos",
+                "attachments": [
+                    {
+                        "filename": "a.jpg",
+                        "mime_type": "image/jpeg",
+                        "size_bytes": 1,
+                        "s3_key": f"clients/{other.id}/incidents/9/attachments/a.jpg",
+                    }
+                ],
+            },
+            headers=_auth(admin_token),
+        )
+
+        assert resp.status_code == 400, resp.text
+        events = (
+            await db.exec(select(ClaimEvent).where(ClaimEvent.claim_id == claim.id))
+        ).all()
+        assert events == []
+
+    @pytest.mark.asyncio
+    async def test_create_with_the_carriers_own_key_is_signed(
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token, _mock_s3
+    ):
+        carrier = await _carrier(db, "KEYCL03")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc)
+        key = f"clients/{carrier.id}/incidents/{inc.id}/attachments/a.jpg"
+
+        resp = await client.post(
+            f"{_base(carrier.id, inc.id, claim.id)}/events",
+            json={
+                "event_type": "internal_note",
+                "body": "photos",
+                "attachments": [
+                    {
+                        "filename": "a.jpg",
+                        "mime_type": "image/jpeg",
+                        "size_bytes": 1,
+                        "s3_key": key,
+                    }
+                ],
             },
             headers=_auth(admin_token),
         )
 
         assert resp.status_code == 201, resp.text
-        presigned = [
-            c.args[0] for c in _mock_s3.get_presigned_download_url.call_args_list
-        ]
-        assert presigned == [_attachment(carrier.id)["s3_key"]]
-
-    @pytest.mark.asyncio
-    async def test_create_with_another_carriers_key_is_refused(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-        _mock_s3,
-    ):
-        carrier = await _carrier(db, "CLMKEY02")
-        other = await _carrier(db, "CLMKEY03")
-        await _grant_owner(db, admin_user, carrier)
-        claim = await _claim(db, await _incident(db, carrier))
-
-        resp = await client.post(
-            f"{_base(carrier.id, claim.incident_id, claim.id)}/events",
-            json={
-                "event_type": "document_received",
-                "attachments": [_attachment(other.id)],
-            },
-            headers=_auth(admin_token),
-        )
-
-        assert resp.status_code == 422, resp.text
-        assert (
-            await db.exec(select(ClaimEvent).where(ClaimEvent.claim_id == claim.id))
-        ).all() == []
-        _mock_s3.get_presigned_download_url.assert_not_called()
+        assert _mock_s3.get_presigned_download_url.call_args.args[0] == key
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2009,49 +2008,107 @@ class TestClaimEventAttachmentKeys:
         ],
     )
     async def test_create_with_a_key_outside_the_carriers_uploads_is_refused(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-        key: str,
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token, key
     ):
-        carrier = await _carrier(db, "CLMKEY04")
+        carrier = await _carrier(db, "KEYCL08")
         await _grant_owner(db, admin_user, carrier)
-        claim = await _claim(db, await _incident(db, carrier))
-        attachment = {
-            **_attachment(carrier.id),
-            "s3_key": key.format(own=carrier.id, other=carrier.id + 1),
-        }
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc)
 
         resp = await client.post(
-            f"{_base(carrier.id, claim.incident_id, claim.id)}/events",
-            json={"event_type": "document_received", "attachments": [attachment]},
+            f"{_base(carrier.id, inc.id, claim.id)}/events",
+            json={
+                "event_type": "internal_note",
+                "body": "photos",
+                "attachments": [
+                    {
+                        "filename": "a.pdf",
+                        "mime_type": "application/pdf",
+                        "size_bytes": 1,
+                        "s3_key": key.format(own=carrier.id, other=carrier.id + 1),
+                    }
+                ],
+            },
             headers=_auth(admin_token),
         )
 
-        assert resp.status_code == 422, resp.text
+        assert resp.status_code == 400, resp.text
+
+    @pytest.mark.asyncio
+    async def test_a_stored_foreign_key_is_listed_without_a_link(
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token, _mock_s3
+    ):
+        from fleetmule_core.models.incident import ClaimEventAttachment
+
+        carrier = await _carrier(db, "KEYCL04")
+        other = await _carrier(db, "KEYCL05")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc)
+        event = await _event(db, claim, admin_user)
+        db.add(
+            ClaimEventAttachment(
+                event_id=event.id,
+                filename="a.jpg",
+                mime_type="image/jpeg",
+                size_bytes=1,
+                s3_key=f"clients/{other.id}/incidents/9/attachments/a.jpg",
+            )
+        )
+        await db.flush()
+        _mock_s3.get_presigned_download_url.return_value = "https://signed/x"
+
+        resp = await client.get(
+            f"{_base(carrier.id, inc.id, claim.id)}/events",
+            headers=_auth(admin_token),
+        )
+
+        assert resp.status_code == 200, resp.text
+        (listed,) = [e for e in resp.json() if e["id"] == event.id]
+        (attachment,) = listed["attachments"]
+        assert attachment["download_url"] is None
+        _mock_s3.get_presigned_download_url.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_update_with_another_carriers_key_keeps_the_old_attachments(
-        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user, admin_token
     ):
-        carrier = await _carrier(db, "CLMKEY05")
-        other = await _carrier(db, "CLMKEY06")
+        from fleetmule_core.models.incident import ClaimEventAttachment
+
+        carrier = await _carrier(db, "KEYCL06")
+        other = await _carrier(db, "KEYCL07")
         await _grant_owner(db, admin_user, carrier)
-        claim = await _claim(db, await _incident(db, carrier))
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc)
         event = await _event(db, claim, admin_user)
-        await ClaimEventAttachment(event_id=event.id, **_attachment(carrier.id)).save(
-            db
+        own = f"clients/{carrier.id}/incidents/{inc.id}/attachments/a.jpg"
+        db.add(
+            ClaimEventAttachment(
+                event_id=event.id,
+                filename="a.jpg",
+                mime_type="image/jpeg",
+                size_bytes=1,
+                s3_key=own,
+            )
         )
+        await db.flush()
 
         resp = await client.patch(
-            f"{_base(carrier.id, claim.incident_id, claim.id)}/events/{event.id}",
-            json={"attachments": [_attachment(other.id)]},
+            f"{_base(carrier.id, inc.id, claim.id)}/events/{event.id}",
+            json={
+                "attachments": [
+                    {
+                        "filename": "b.jpg",
+                        "mime_type": "image/jpeg",
+                        "size_bytes": 1,
+                        "s3_key": f"clients/{other.id}/incidents/9/attachments/b.jpg",
+                    }
+                ]
+            },
             headers=_auth(admin_token),
         )
 
-        assert resp.status_code == 422, resp.text
+        assert resp.status_code == 400, resp.text
         rows = (
             await db.exec(
                 select(ClaimEventAttachment).where(
@@ -2059,38 +2116,4 @@ class TestClaimEventAttachmentKeys:
                 )
             )
         ).all()
-        assert [r.s3_key for r in rows] == [_attachment(carrier.id)["s3_key"]]
-
-    @pytest.mark.asyncio
-    async def test_a_stored_foreign_key_is_never_presigned(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-        _mock_s3,
-    ):
-        """Rows written before the check existed are read through the same rule."""
-        carrier = await _carrier(db, "CLMKEY07")
-        other = await _carrier(db, "CLMKEY08")
-        await _grant_owner(db, admin_user, carrier)
-        claim = await _claim(db, await _incident(db, carrier))
-        event = await _event(db, claim, admin_user)
-        await ClaimEventAttachment(event_id=event.id, **_attachment(other.id)).save(db)
-        await ClaimEventAttachment(event_id=event.id, **_attachment(carrier.id)).save(
-            db
-        )
-        _mock_s3.get_presigned_download_url.return_value = "https://signed"
-
-        resp = await client.get(
-            f"{_base(carrier.id, claim.incident_id, claim.id)}/events",
-            headers=_auth(admin_token),
-        )
-
-        assert resp.status_code == 200, resp.text
-        urls = [a["download_url"] for a in resp.json()[0]["attachments"]]
-        assert urls == [None, "https://signed"]
-        presigned = [
-            c.args[0] for c in _mock_s3.get_presigned_download_url.call_args_list
-        ]
-        assert presigned == [_attachment(carrier.id)["s3_key"]]
+        assert [r.s3_key for r in rows] == [own]

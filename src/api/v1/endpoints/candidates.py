@@ -25,6 +25,7 @@ from fleetmule_core.constants.required_documents import (
 )
 from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
+from fleetmule_core.exceptions import Conflict as DomainConflict
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -50,6 +51,8 @@ from fleetmule_core.models.driver import (
     ClearinghouseSubmissionStatus,
     Driver,
     DriverStatus,
+    DriverType,
+    DrivingMode,
 )
 from fleetmule_core.models.driver_application import (
     Accident,
@@ -76,8 +79,10 @@ from fleetmule_core.services import (
     hiring_service,
 )
 from pydantic import ValidationError
+from sqlalchemy import and_, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession as SQLModelAsyncSession
 from starlette.responses import JSONResponse, StreamingResponse
 
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action, agent_brief
@@ -105,6 +110,7 @@ from src.api.v1.person_date_params import (
     LICENSE_ISSUE_DATE_COLUMN,
     PersonDateRangeParams,
 )
+from src.api.v1.resource_tag_params import TagFilterParams, attach_tags
 from src.deps.rbac import require_carrier_permission
 from src.schemas.application_link import ApplicationLinkRead, ApplicationLinkUpdate
 from src.schemas.billing import BalanceAlert
@@ -115,6 +121,7 @@ from src.schemas.candidate import (
     AccuSourceMvrOrderBody,
     AccuSourceMvrOrderResponse,
     AccuSourceMvrPrefillResponse,
+    AccuSourceTrackingResponse,
     AdvanceResult,
     AiReviewAcceptedResponse,
     CandidateDetailRead,
@@ -211,12 +218,15 @@ from src.schemas.driver_application import (
     ViolationCreate,
 )
 from src.services import attribution_read, duplicate_read
+from src.services.application_progress import persist_progress as _persist_progress
 from src.services.archive_fields import fill_archive_fields, fill_archive_fields_on
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
 from src.utils.integration_fields import refuse_integration_fields
+from src.utils.person_name import user_display_name
 from src.utils.recruiter import resolve_recruiter_assignment
+from src.utils.uploads import read_upload, require_scannable
 
 # Pin-window guard (see api.py's _SCREENING_ACCOUNTS_IN_CORE): the StarPoint
 # package arrives with a later fleetmule-core release. Importing it
@@ -260,8 +270,15 @@ if _LICENSE_CHECK_IN_CORE:
     )
 
     _LICENSE_MISMATCH_ERRORS: tuple[type[Exception], ...] = (_LicenseMismatchError,)
+    try:
+        from fleetmule_core.services.screening_license_check import (
+            record_license_refusal as _record_license_refusal,
+        )
+    except ImportError:  # pragma: no cover - core with the check, without H-062
+        _record_license_refusal = None
 else:  # pragma: no cover - exercised only at a pre-check core pin
     _LICENSE_MISMATCH_ERRORS = ()
+    _record_license_refusal = None
 
 
 def _license_confirmation(confirmed: bool) -> dict[str, bool]:
@@ -270,9 +287,53 @@ def _license_confirmation(confirmed: bool) -> dict[str, bool]:
     return {"license_confirmed": confirmed} if _LICENSE_CHECK_IN_CORE else {}
 
 
-def _raise_license_mismatch(exc: Exception) -> Never:
+async def _raise_license_mismatch(
+    exc: Exception,
+    *,
+    db: AsyncSession,
+    candidate: Any,
+    actor: Any,
+    screening_type: str,
+    provider: str | None = None,
+) -> Never:
     """409 naming both numbers, so a caller can ask a human which is right
-    and order again with ``confirm_license_number=true``."""
+    and order again with ``confirm_license_number=true``.
+
+    The refusal is first recorded as a ``screening_order_refused`` domain event
+    (event catalog H-062) - its own outcome, not an order failure. This route
+    answers 409 and the request's session is closed without a commit, which
+    would roll the event back with the refused order, so it is committed here -
+    in a dedicated short-lived session on the request session's bind, never by
+    committing the request session itself. Committing that one would also commit
+    anything else the request had flushed before the check ran, and answer 409
+    over it. Best-effort: a failure to record never changes the answer.
+    """
+    if _record_license_refusal is not None:
+        try:
+            client_id = candidate.client_id
+            driver_id = candidate.id
+            name = f"{candidate.first_name} {candidate.last_name or ''}".strip()
+            actor_id = getattr(actor, "id", None)
+            # Own session and transaction: only the event is committed.
+            async with SQLModelAsyncSession(
+                bind=db.bind, expire_on_commit=False
+            ) as event_db:
+                await _record_license_refusal(
+                    event_db,
+                    error=exc,
+                    client_id=client_id,
+                    driver_id=driver_id,
+                    screening_type=screening_type,
+                    provider=provider,
+                    actor_user_id=actor_id,
+                    entity_name=name or None,
+                )
+                await event_db.commit()
+        except Exception:
+            logger.exception(
+                "license_refusal_event_failed",
+                candidate_id=getattr(candidate, "id", None),
+            )
     raise HTTPException(
         status_code=409,
         detail={
@@ -336,6 +397,20 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     if "not configured" in msg:
         raise HTTPException(status_code=503, detail=msg) from exc
     raise HTTPException(status_code=400, detail=msg) from exc
+
+
+def _invalid_sms_number(candidate: Driver, exc: Exception) -> HTTPException:
+    """The 422 for a text the provider refused to send to this number."""
+    phone = candidate.phone or "unknown"
+    error = HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=(
+            f"SMS could not be sent — the phone number {phone} appears to be "
+            "invalid. Please update the candidate's phone number."
+        ),
+    )
+    error.__cause__ = exc
+    return error
 
 
 # What a carrier is told to do about a ``geo_blocked`` failure. Core's own
@@ -439,6 +514,59 @@ def _raise_starpoint_operation_error(exc: Exception) -> Never:
         # operator must look before anyone re-orders; never a gateway error.
         raise HTTPException(status_code=409, detail=detail) from exc
     raise HTTPException(status_code=502, detail=detail) from exc
+
+
+async def _record_starpoint_order_failure(
+    db: Any, exc: Exception, candidate: Any, actor_id: int
+) -> None:
+    """Record ``screening_order_failed`` for a Starpoint order the portal broke.
+
+    Only the categories that mean "the order did not go through": the portal
+    unavailable (the 502 below) and rejected credentials. A 429 cooldown, a 409
+    (already ordered / in flight / outcome unknown) and a 400 input problem are
+    the caller's to act on and are not failed orders - recording a double-tap as
+    a failure would open a task telling a recruiter to re-run an order that is
+    in flight.
+    """
+    category = getattr(getattr(exc, "summary", None), "category", None)
+    not_failures = {
+        "login_cooldown",
+        "validation_error",
+        "order_not_found",
+        "already_ordered",
+        "order_outcome_unknown",
+        "already_in_flight",
+    }
+    if category in not_failures:
+        return
+    from src.services.order_failure_events import record_order_failed
+
+    client_id, driver_id = candidate.client_id, candidate.id
+    name = f"{candidate.first_name or ''} {candidate.last_name or ''}".strip()
+
+    class _Ref:
+        pass
+
+    ref = _Ref()
+    ref.client_id, ref.id, ref.first_name, ref.last_name = (
+        client_id,
+        driver_id,
+        name,
+        None,
+    )
+    await db.rollback()
+    await record_order_failed(
+        db,
+        ref,
+        screening_type="mvr",
+        reason_code=(
+            "provider_not_configured"
+            if category == "invalid_credentials"
+            else "provider_error"
+        ),
+        provider="starpoint",
+        actor_user_id=actor_id,
+    )
 
 
 def _starpoint_redis_client() -> Any | None:
@@ -644,21 +772,6 @@ async def _get_active_datatruck_integration(
     return result.one_or_none()
 
 
-async def _persist_progress(candidate, app, db: AsyncSession) -> None:
-    """Recalculate application progress and persist it on the candidate.
-
-    While the driver is still filling in their application on the driver
-    portal, the portal's number is how close they are to applying, and an
-    edit made here must not knock it back to what the carrier's own copy
-    holds — so the higher of the two stands until the portal reports again.
-    """
-    progress, _, _ = app.get_progress()
-    if candidate.portal_progress:
-        progress = max(progress, candidate.portal_progress.get("progress") or 0)
-    candidate.application_progress = progress
-    await candidate.save(db)
-
-
 class ConsentType(StrEnum):
     fcra = "fcra"
     psp = "psp"
@@ -755,6 +868,8 @@ CandidateSortParams = sort_params_for(_CANDIDATE_SORT_COLUMNS)
         "Lists hiring candidates (lead to onboarding), newest first, paged. Hired drivers: list_drivers. Who is stuck and why: list_candidate_readiness.",
         params={
             "archived_only": "True lists only archived candidates (every stage) instead of the live pipeline.",
+            "driver_type": "Only candidates of this type: company, owner_operator, lease or lease_to_own.",
+            "driving_mode": "Only solo or only team candidates. A candidate with neither recorded is left out of both.",
             "recruiter_user_id": "Only candidates assigned to this recruiter (a user id; the user must be a member of the carrier).",
             "size": "Rows per page, 1-100 (default 50). Ask for the next page with page.",
             "stage": "Only one pipeline stage: lead, screening, background_check, offer or onboarding. Ignored with archived_only.",
@@ -773,12 +888,17 @@ async def list_candidates(
     ),
     archived_only: bool = False,
     recruiter_user_id: int | None = None,
+    driver_type: DriverType | None = None,
+    driving_mode: DrivingMode | None = None,
+    tag_filter: TagFilterParams = Depends(),
 ) -> Any:
     """List candidates for a client with pagination and sorting.
 
     By default only non-archived candidates in hiring statuses are returned.
     Pass ``archived_only=true`` to return only archived candidates (all stages).
     Pass ``recruiter_user_id`` to filter to candidates assigned to that recruiter.
+    ``driving_mode`` matches only candidates with solo or team on file; one
+    with none recorded is left out of either.
     """
     stmt = await hiring_service.list_for_client(
         db,
@@ -787,8 +907,13 @@ async def list_candidates(
         search=search,
         archived_only=archived_only,
         recruiter_user_id=recruiter_user_id,
+        driver_type=driver_type,
+        driving_mode=driving_mode,
         **dates.service_kwargs(),
     )
+    tag_clause = tag_filter.clause("driver")
+    if tag_clause is not None:
+        stmt = stmt.where(tag_clause)
     stmt = apply_sorting(
         stmt,
         sort,
@@ -800,7 +925,9 @@ async def list_candidates(
     async def transform(items: list) -> list:
         rows = [d.model_dump() for d in items]
         await fill_archive_fields(db, rows)
-        return [CandidateListItem.model_validate(r) for r in rows]
+        out = [CandidateListItem.model_validate(r) for r in rows]
+        await attach_tags(db, client_id=client.id, target="driver", items=out)
+        return out
 
     return await paginate(db, stmt, transformer=transform)
 
@@ -1255,6 +1382,9 @@ async def get_candidate(
     )
     detail.referral = await attribution_read.build_referral_read(db, candidate)
     detail.ssn_on_file = await driver_service.ssn_on_file(db, candidate.id)
+    await attach_tags(
+        db, client_id=candidate.client_id, target="driver", items=[detail]
+    )
     return detail
 
 
@@ -1649,8 +1779,13 @@ async def send_application(
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
+    except SmsInvalidNumberError as exc:
+        # Core sends the text itself and raises this before it writes
+        # anything, so a refused number is not counted as a send.
+        raise _invalid_sms_number(candidate, exc) from exc
 
-    # Send SMS inline so delivery errors surface as actionable 4xx responses
+    # A core that predates that reports "sms_pending" and leaves the text to
+    # this layer; without this it would be counted and never sent.
     if send_sms and "sms_pending" in result.get("channels", []):
         application_link = apply_url
         sms_service = get_sms_service()
@@ -1666,14 +1801,7 @@ async def send_application(
                     },
                 )
             except SmsInvalidNumberError as exc:
-                phone = candidate.phone or "unknown"
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"SMS could not be sent — the phone number {phone} appears to be "
-                        "invalid. Please update the candidate's phone number."
-                    ),
-                ) from exc
+                raise _invalid_sms_number(candidate, exc) from exc
 
     warnings = result.get("warnings", [])
     return SendApplicationResponse(candidate=candidate, warnings=warnings)
@@ -1720,8 +1848,10 @@ async def send_consents(
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
+    except SmsInvalidNumberError as exc:
+        raise _invalid_sms_number(candidate, exc) from exc
 
-    # Send SMS inline so delivery errors surface as actionable 4xx responses
+    # For a core that still reports "sms_pending" (see send-application).
     if send_sms and "sms_pending" in result.get("channels", []):
         consent_url = result.get("consent_url", "")
         sms_service = get_sms_service()
@@ -1737,14 +1867,7 @@ async def send_consents(
                     },
                 )
             except SmsInvalidNumberError as exc:
-                phone = candidate.phone or "unknown"
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"SMS could not be sent — the phone number {phone} appears to be "
-                        "invalid. Please update the candidate's phone number."
-                    ),
-                ) from exc
+                raise _invalid_sms_number(candidate, exc) from exc
 
     warnings = result.get("warnings", [])
     return SendConsentsResponse(candidate=candidate, warnings=warnings)
@@ -2022,7 +2145,7 @@ async def add_psp_pev_employer(
         type="application_entry_added",
         description=(
             f"PSP employer {ref.carrier_name} (DOT {ref.dot}) added to "
-            f"employment by {current_user.first_name} {current_user.last_name}"
+            f"employment by {user_display_name(current_user)}"
         ),
         metadata_={
             "collection": "employment",
@@ -2156,7 +2279,7 @@ async def update_candidate_application(
         activity = CandidateActivity(
             driver_id=candidate.id,
             type="application_edited",
-            description=f"Application edited by {current_user.first_name} {current_user.last_name} ({len(changes)} field(s) changed)",
+            description=f"Application edited by {user_display_name(current_user)} ({len(changes)} field(s) changed)",
             metadata_={"changes": changes},
             actor_id=str(current_user.id),
         )
@@ -2213,7 +2336,7 @@ async def add_application_entry(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_entry_added",
-        description=f"{collection.value} entry added by {current_user.first_name} {current_user.last_name}",
+        description=f"{collection.value} entry added by {user_display_name(current_user)}",
         metadata_={"collection": collection.value, "entry_id": entry.id},
         actor_id=str(current_user.id),
     )
@@ -2318,7 +2441,7 @@ async def update_application_entry(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_entry_updated",
-        description=f"{collection.value} entry updated by {current_user.first_name} {current_user.last_name}",
+        description=f"{collection.value} entry updated by {user_display_name(current_user)}",
         metadata_={"collection": collection.value, "entry_id": entry_id},
         actor_id=str(current_user.id),
     )
@@ -2431,7 +2554,7 @@ async def delete_application_entry(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_entry_deleted",
-        description=f"{collection.value} entry deleted by {current_user.first_name} {current_user.last_name}",
+        description=f"{collection.value} entry deleted by {user_display_name(current_user)}",
         metadata_={"collection": collection.value, "entry_id": entry_id},
         actor_id=str(current_user.id),
     )
@@ -2746,6 +2869,7 @@ async def run_mvr(
             # prepaid balance.
             charge=(mvr_provider == "tazworks"),
             license_confirmed=confirm_license_number,
+            provider=mvr_provider,
         )
 
     if not _STARPOINT_IN_CORE:
@@ -2768,8 +2892,10 @@ async def run_mvr(
             ),
             charge=False,
             license_confirmed=confirm_license_number,
+            provider="starpoint",
         )
     except _STARPOINT_ERRORS as exc:
+        await _record_starpoint_order_failure(db, exc, candidate, current_user.id)
         _raise_starpoint_operation_error(exc)
     finally:
         if starpoint_redis is not None:
@@ -2810,6 +2936,7 @@ async def order_tazworks_mvr(
         candidate=candidate,
         order_fn=hiring_service.order_tazworks_mvr,
         license_confirmed=confirm_license_number,
+        provider="tazworks",
     )
 
 
@@ -2874,8 +3001,10 @@ async def order_starpoint_mvr(
             ),
             charge=False,
             license_confirmed=confirm_license_number,
+            provider="starpoint",
         )
     except _STARPOINT_ERRORS as exc:
+        await _record_starpoint_order_failure(db, exc, candidate, current_user.id)
         _raise_starpoint_operation_error(exc)
     finally:
         if starpoint_redis is not None:
@@ -3012,8 +3141,22 @@ async def order_accusource_mvr(
             **_license_confirmation(confirm_license_number),
         )
     except _LICENSE_MISMATCH_ERRORS as exc:
-        _raise_license_mismatch(exc)
+        await _raise_license_mismatch(
+            exc,
+            db=db,
+            candidate=candidate,
+            actor=current_user,
+            screening_type="mvr",
+            provider="accusource",
+        )
     except DomainValidationError as exc:
+        from src.services.order_failure_events import (
+            record_order_failed_from_exception,
+        )
+
+        await record_order_failed_from_exception(
+            db, exc, candidate, actor_user_id=current_user.id
+        )
         _raise_domain_error(exc)
 
     extras = getattr(result, "_accusource_order_extras", None) or {}
@@ -3037,6 +3180,7 @@ async def _run_mvr_and_debit(
     order_fn,
     charge: bool = True,
     license_confirmed: bool = False,
+    provider: str | None = None,
 ) -> Any:
     """Shared order + optional prepaid debit for provider-specific MVR endpoints.
 
@@ -3055,8 +3199,25 @@ async def _run_mvr_and_debit(
             **_license_confirmation(license_confirmed),
         )
     except _LICENSE_MISMATCH_ERRORS as exc:
-        _raise_license_mismatch(exc)
+        await _raise_license_mismatch(
+            exc,
+            db=db,
+            candidate=candidate,
+            actor=current_user,
+            screening_type="mvr",
+            provider=provider,
+        )
     except DomainValidationError as exc:
+        # A provider-stage failure carries a tag from core (P4R-12); record it
+        # as ``screening_order_failed`` before answering the error. A plain
+        # validation error (consents, a missing field) carries none.
+        from src.services.order_failure_events import (
+            record_order_failed_from_exception,
+        )
+
+        await record_order_failed_from_exception(
+            db, exc, candidate, actor_user_id=current_user.id
+        )
         _raise_domain_error(exc)
     alert = None
     if charge:
@@ -3130,7 +3291,7 @@ async def run_background_check(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="background_check_initiated",
-        description=f"Background check initiated by {current_user.first_name} {current_user.last_name}",
+        description=f"Background check initiated by {user_display_name(current_user)}",
         metadata_={"report_id": result.get("report_id"), "status": "pending"},
         actor_id=str(current_user.id),
     )
@@ -3159,6 +3320,10 @@ async def query_clearinghouse_check(
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Run an FMCSA Clearinghouse check for this candidate.
+
+    Answers 409 for a full query while an earlier full query is still open at
+    FMCSA (waiting on driver consent): a second one sends the driver a second
+    consent request. Cancel it with cancel_clearinghouse_check first.
 
     Runs as a background job on a dedicated queue. Returns 202 Accepted with
     a task ID that can be polled for status.
@@ -3236,14 +3401,18 @@ async def query_clearinghouse_check(
         )
 
     # Core sets DB status AND enqueues the Celery task in one call.
-    candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
-        db,
-        actor=current_user,
-        client_id=candidate.client_id,
-        candidate=candidate,
-        query_type=query_type,
-        employer_usdot=employer_usdot,
-    )
+    try:
+        candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type,
+            employer_usdot=employer_usdot,
+        )
+    except DomainConflict as exc:
+        # A full query is still open at FMCSA — nothing was written or queued.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if task_id is None:
         raise HTTPException(
@@ -3341,7 +3510,12 @@ async def retry_clearinghouse_check(
     candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
-    """Retry a failed or stale Clearinghouse check. Returns 202 Accepted."""
+    """Retry a failed or stuck Clearinghouse check. Returns 202 Accepted.
+
+    Answers 409 when the check is not retryable, including a full query still
+    open at FMCSA (waiting on driver consent, however long): cancel it with
+    cancel_clearinghouse_check first.
+    """
     # --- Pre-checks (mirror the primary dispatch endpoint's order) ---
 
     # 1. Missing driver fields check (cheapest, no external deps)
@@ -3399,9 +3573,10 @@ async def retry_clearinghouse_check(
             candidate=candidate,
             query_type=query_type_override,
         )
-    except DomainValidationError as exc:
+    except (DomainValidationError, DomainConflict) as exc:
         # Core raises ValidationError for non-retryable state (not missing
-        # fields -- those are now caught by the pre-check above with 400).
+        # fields -- those are now caught by the pre-check above with 400) and
+        # Conflict for a full query still open at FMCSA.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if task_id is None:
@@ -3447,7 +3622,10 @@ async def cancel_clearinghouse_check(
     candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
-    """Cancel an in-flight Clearinghouse check.
+    """Cancel an in-flight Clearinghouse check or a full query open at FMCSA.
+
+    "Open at FMCSA" includes a full query whose tracking stopped (status error,
+    result pending): it is still waiting on the driver there.
 
     Cancels the running background job (best-effort) and resets the
     cancelled query type so it can be re-run. When the query was already
@@ -3663,9 +3841,23 @@ async def refresh_mvr_status(
     if provider == "accusource":
         from fleetmule_core.integrations.accusource.client import AccuSourceClient
 
+        from src.services.accusource_drug_tracking import (
+            mvr_orders_from_profile,
+            orders_verdict,
+        )
+
         normalized, report_url = AccuSourceClient.normalize_mvr_status(
             status_data if isinstance(status_data, dict) else {}
         )
+        # The profile's status says it finished, not how: a profile whose MVR
+        # order was cancelled completes too, and its report is empty. The
+        # order's own status decides.
+        mvr_orders = mvr_orders_from_profile(status_data)
+        verdict = orders_verdict(mvr_orders) if mvr_orders else None
+        if verdict == "cancelled":
+            normalized = "cancelled"
+        elif verdict == "completed" and normalized == "pending":
+            normalized = "report_ready"
         # report_ready = processing finished (PDF may be available); clear =
         # adjudicated pass. Both warrant PDF attach attempts.
         is_complete = normalized in ("clear", "report_ready")
@@ -4693,7 +4885,7 @@ async def _create_medstop_test_request_impl(
             actor_id=current_user.id,
         )
 
-    actor_name = f"{current_user.first_name} {current_user.last_name}".strip()
+    actor_name = user_display_name(current_user)
     result = await create_test_request_for_candidate(
         db,
         client.id,
@@ -5595,7 +5787,10 @@ async def get_quest_drug_ui_url(
             reference_test_id=reference_test_id,
         )
     except QuestEspError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.warning("quest_esp_request_failed", exc_info=True)
+        raise HTTPException(
+            status_code=502, detail="The Quest service returned an error"
+        ) from exc
 
     display_url = (resp.parsed.get("DisplayURL") or "").strip()
     if not display_url:
@@ -5663,6 +5858,7 @@ async def get_quest_drug_document(
     except QuestEspCredentialsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except QuestEspError as exc:
+        logger.warning("quest_esp_request_failed", exc_info=True)
         raise HTTPException(
             status_code=502,
             detail="Document is not available",
@@ -5744,7 +5940,10 @@ async def cancel_quest_drug_test(
     except QuestEspCredentialsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except QuestEspError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.warning("quest_esp_request_failed", exc_info=True)
+        raise HTTPException(
+            status_code=502, detail="The Quest service returned an error"
+        ) from exc
 
     notes["quest_status"] = "CANCELLED"
     notes["terminal_no_result"] = True
@@ -5781,9 +5980,9 @@ async def list_quest_collection_sites(
     client: ClientDep,
     candidate: CandidateDep,
     is_dot: bool = True,
-    state: str | None = None,
-    q: str | None = None,
-    postal_code: str | None = None,
+    state: str | None = Query(None, max_length=64),
+    q: str | None = Query(None, max_length=200),
+    postal_code: str | None = Query(None, max_length=20),
     limit: int = 50,
 ) -> Any:
     """List cached Quest collection sites for the admin site picker.
@@ -5948,7 +6147,7 @@ async def cancel_medstop_test_request(
         candidate,
         comment=(body.comment or "").strip(),
         session_cache=medstop_session_cache_from_settings(settings),
-        actor_name=f"{current_user.first_name} {current_user.last_name}".strip(),
+        actor_name=user_display_name(current_user),
         actor_id=str(current_user.id) if current_user.id is not None else None,
     )
     logger.info(
@@ -6060,6 +6259,101 @@ async def get_medstop_test_tracking(
     )
 
 
+def _has_accusource_drug_order(candidate) -> bool:
+    notes = candidate.drug_test_notes or {}
+    provider = str(notes.get("provider") or "").strip().lower()
+    return provider == "accusource" and bool(notes.get("profile_id"))
+
+
+_NO_ACCUSOURCE_DRUG_ORDER = "This candidate has no AccuSource drug test order."
+
+
+@router.get(
+    "/{candidate_id}/drug-test/accusource/tracking",
+    response_model=AccuSourceTrackingResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_accusource_drug_test_tracking",
+    openapi_extra=agent_brief(
+        brief="Where this candidate's AccuSource drug test stands: order status, collection, lab and MRO progress, and its history. Read-only.",
+        params={
+            "candidate_id": "Id of the candidate whose drug test to check; find it with list_candidates.",
+        },
+    ),
+)
+async def get_accusource_drug_test_tracking(
+    candidate: CandidateDep,
+) -> AccuSourceTrackingResponse:
+    """Where the candidate's AccuSource drug test stands, as last reported.
+
+    Built from what AccuSource has sent (order statuses, the drug vendor's
+    collection, lab and MRO events, the report) and the hourly poll. Calls
+    nothing; ``refresh_accusource_drug_test`` reads AccuSource now.
+    """
+    from src.services import accusource_drug_tracking as drug_tracking
+
+    if not _has_accusource_drug_order(candidate):
+        return AccuSourceTrackingResponse(
+            success=False, message=_NO_ACCUSOURCE_DRUG_ORDER
+        )
+    return AccuSourceTrackingResponse(**drug_tracking.build_snapshot(candidate))
+
+
+@router.post(
+    "/{candidate_id}/drug-test/accusource/refresh",
+    response_model=AccuSourceTrackingResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="refresh_accusource_drug_test",
+    openapi_extra=agent_action(
+        "update_driver",
+        brief="Reads the AccuSource drug order's status now and saves it; attaches the report if the result is in. Orders nothing, costs nothing.",
+        params={
+            "candidate_id": "Id of the candidate whose drug test to refresh; find it with list_candidates.",
+        },
+    ),
+)
+async def refresh_accusource_drug_test(
+    db: AsyncSessionDep,
+    candidate: CandidateDep,
+) -> AccuSourceTrackingResponse:
+    """Read the AccuSource drug order now, and finish the test if it is done.
+
+    The same step the webhooks and the hourly poll take, so a refresh can move
+    the test to results ready (report attached) or record it as cancelled.
+    When AccuSource cannot be read the answer is still 200, with
+    ``refreshed=false``, a message, and the state as last known.
+    """
+    from fleetmule_core.integrations.accusource import (
+        AccuSourceCredentialsError,
+        build_accusource_client,
+    )
+
+    from src.services import accusource_drug_tracking as drug_tracking
+
+    if not _has_accusource_drug_order(candidate):
+        return AccuSourceTrackingResponse(
+            success=False, message=_NO_ACCUSOURCE_DRUG_ORDER
+        )
+
+    pid = str(candidate.drug_test_notes["profile_id"])
+    try:
+        as_client = await build_accusource_client(db, candidate.client_id)
+    except AccuSourceCredentialsError as exc:
+        return AccuSourceTrackingResponse(
+            **{
+                **drug_tracking.build_snapshot(candidate),
+                "refreshed": False,
+                "message": str(exc),
+            }
+        )
+
+    live = await drug_tracking.fetch_drug_orders(as_client, pid)
+    await drug_tracking.reconcile(db, candidate, as_client, source="refresh", live=live)
+    snapshot = drug_tracking.build_snapshot(candidate)
+    snapshot["refreshed"] = live.error is None
+    snapshot["message"] = live.error or ""
+    return AccuSourceTrackingResponse(**snapshot)
+
+
 @router.post(
     "/{candidate_id}/drug-test/schedule",
     response_model=DriverRead,
@@ -6150,6 +6444,50 @@ async def record_drug_test_result(
     )
 
 
+_PSP_ALREADY_RUN = (
+    "PSP has already been run for this candidate and cannot be re-ordered."
+)
+
+# A claim on a PSP order (see run_psp) whose request never came back — the
+# process died mid-call — stops blocking after this long. The provider call
+# itself times out well inside it.
+_PSP_CLAIM_STALE_AFTER = timedelta(minutes=5)
+# The columns the claim writes.
+_PSP_CLAIM_FIELDS = ["psp_ordered_at", "psp_status", "psp_order_id"]
+
+
+def _psp_can_be_ordered(candidate: Driver, now: datetime) -> bool:
+    """Whether a PSP may be ordered for *candidate* (mirrors :func:`_psp_orderable`).
+
+    A PSP is ordered once. The exceptions are the cases where nothing was
+    delivered: an order that came back as an error (not charged), and a claim
+    left behind by a request that died before it reached the provider.
+    """
+    if candidate.psp_ordered_at is None or candidate.psp_status == "error":
+        return True
+    ordered_at = candidate.psp_ordered_at
+    if ordered_at.tzinfo is None:
+        ordered_at = ordered_at.replace(tzinfo=UTC)
+    return (
+        candidate.psp_status == "pending"
+        and candidate.psp_order_id is None
+        and ordered_at < now - _PSP_CLAIM_STALE_AFTER
+    )
+
+
+def _psp_orderable(now: datetime):
+    """The same rule as :func:`_psp_can_be_ordered`, as a SQL condition."""
+    return or_(
+        Driver.psp_ordered_at.is_(None),
+        Driver.psp_status == "error",
+        and_(
+            Driver.psp_status == "pending",
+            Driver.psp_order_id.is_(None),
+            Driver.psp_ordered_at < now - _PSP_CLAIM_STALE_AFTER,
+        ),
+    )
+
+
 @router.post(
     "/{candidate_id}/run-psp",
     response_model=ScreeningRunResult,
@@ -6176,11 +6514,8 @@ async def run_psp(
     ``confirm_license_number=true`` only once they confirm that number is right.
     """
     await ensure_can_charge(db, client.id)
-    if candidate.psp_ordered_at is not None:
-        raise HTTPException(
-            status_code=409,
-            detail="PSP has already been run for this candidate and cannot be re-ordered.",
-        )
+    if not _psp_can_be_ordered(candidate, datetime.now(UTC)):
+        raise HTTPException(status_code=409, detail=_PSP_ALREADY_RUN)
 
     # The order below goes straight to the provider, past core's run_psp, so
     # the licence check that core runs for every MVR is asked for here.
@@ -6193,20 +6528,61 @@ async def run_psp(
                 confirmed=confirm_license_number,
             )
         except _LICENSE_MISMATCH_ERRORS as exc:
-            _raise_license_mismatch(exc)
+            await _raise_license_mismatch(
+                exc,
+                db=db,
+                candidate=candidate,
+                actor=current_user,
+                screening_type="psp",
+            )
 
     from fleetmule_core.services.psp_service import get_psp_service
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
+    # Claim the order before the provider is called. The check above read the
+    # candidate as this request loaded it; two requests a moment apart both pass
+    # it, both order and both get charged. The claim is one conditional UPDATE,
+    # so only one of them can make it.
+    now = datetime.now(UTC)
+    before = (candidate.psp_status, candidate.psp_ordered_at, candidate.psp_order_id)
+    claim = await db.execute(
+        update(Driver)
+        .where(Driver.id == candidate.id, _psp_orderable(now))
+        .values(psp_ordered_at=now, psp_status="pending", psp_order_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    if claim.rowcount != 1:
+        raise HTTPException(status_code=409, detail=_PSP_ALREADY_RUN)
+    # Re-read what the UPDATE wrote. Setting the attributes by hand would leave
+    # the session believing the old values are still stored, and a later change
+    # back to one of them (an error result clears psp_ordered_at) would not be
+    # written.
+    await db.refresh(candidate, attribute_names=_PSP_CLAIM_FIELDS)
+
     psp_svc = get_psp_service()
     try:
         order = await psp_svc.order_psp(candidate)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except Exception as exc:
+        # Nothing was ordered: give the claim back so the PSP can be tried
+        # again, and leave the candidate as it was. (A request cancelled
+        # mid-call cannot do this; its claim goes stale instead.)
+        await db.execute(
+            update(Driver)
+            .where(Driver.id == candidate.id)
+            .values(
+                psp_status=before[0], psp_ordered_at=before[1], psp_order_id=before[2]
+            )
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        await db.refresh(candidate, attribute_names=_PSP_CLAIM_FIELDS)
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        raise
 
     psp_provider = get_settings().psp_default_provider
-    now = datetime.now(UTC)
 
     candidate.psp_provider = psp_provider
     candidate.psp_order_id = order.order_id
@@ -6216,7 +6592,9 @@ async def run_psp(
         if order.status == "clear"
         else ("review" if order.status == "review" else None)
     )
-    candidate.psp_ordered_at = now
+    # An error result is no report and no charge (see the debit below), so it
+    # does not use up the candidate's one PSP: it can be ordered again.
+    candidate.psp_ordered_at = None if order.status == "error" else now
     # PSP is synchronous — completed immediately
     candidate.psp_completed_at = (
         now if order.status not in ("pending", "error") else None
@@ -6310,7 +6688,7 @@ async def run_psp(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="psp_check_initiated",
-        description=f"PSP check initiated by {current_user.first_name} {current_user.last_name}",
+        description=f"PSP check initiated by {user_display_name(current_user)}",
         metadata_={
             "order_id": order.order_id,
             "status": order.status,
@@ -6494,9 +6872,7 @@ async def regenerate_psp_pdf(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="psp_pdf_regenerated",
-        description=(
-            f"PSP PDF regenerated by {current_user.first_name} {current_user.last_name}"
-        ),
+        description=f"PSP PDF regenerated by {user_display_name(current_user)}",
         metadata_={
             "order_id": candidate.psp_order_id,
             "document_id": doc_id,
@@ -6671,9 +7047,7 @@ async def backfill_mvr_pdf(
         activity = CandidateActivity(
             driver_id=candidate.id,
             type="mvr_pdf_backfilled",
-            description=(
-                f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
-            ),
+            description=f"MVR PDF backfilled by {user_display_name(current_user)}",
             metadata_={
                 "order_guid": candidate.mvr_order_id,
                 "document_id": doc_id,
@@ -6793,10 +7167,7 @@ async def backfill_drug_pdf(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="drug_pdf_backfilled",
-        description=(
-            f"Drug test PDF backfilled by "
-            f"{current_user.first_name} {current_user.last_name}"
-        ),
+        description=f"Drug test PDF backfilled by {user_display_name(current_user)}",
         metadata_={
             "profile_id": profile_id,
             "document_id": doc_id,
@@ -7407,11 +7778,12 @@ async def scan_cdl(
         preprocess_image,
     )
 
-    front_bytes = await front.read()
-    if len(front_bytes) > MAX_CDL_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
-    if not front_bytes:
-        raise HTTPException(status_code=400, detail="Front image file is empty")
+    front_bytes = await read_upload(
+        front,
+        max_bytes=MAX_CDL_FILE_SIZE,
+        too_large_detail="File too large (max 10 MB)",
+    )
+    require_scannable(front_bytes, front.content_type)
 
     processed_front = preprocess_image(front_bytes)
 
@@ -7421,10 +7793,14 @@ async def scan_cdl(
     cdl_data = await extract_cdl_data(processed_front)
 
     if back:
-        back_bytes = await back.read()
-        if len(back_bytes) > MAX_CDL_FILE_SIZE:
-            raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+        back_bytes = await read_upload(
+            back,
+            max_bytes=MAX_CDL_FILE_SIZE,
+            too_large_detail="File too large (max 10 MB)",
+            allow_empty=True,
+        )
         if back_bytes:
+            require_scannable(back_bytes, back.content_type)
             processed_back = preprocess_image(back_bytes)
             back_validation = await detect_document_type(processed_back)
             quality_issues.extend(back_validation.quality_issues)

@@ -16,7 +16,7 @@ from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, DriverType, DrivingMode
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.candidate import CandidateActivityRead
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
@@ -49,6 +49,7 @@ from src.api.v1.person_date_params import (
     LICENSE_ISSUE_DATE_COLUMN,
     PersonDateRangeParams,
 )
+from src.api.v1.resource_tag_params import TagFilterParams, attach_tags
 from src.deps.rbac import require_carrier_permission
 from src.schemas.driver import (
     CDLScanResult,
@@ -71,7 +72,9 @@ from src.services.termination_followup_service import (
     create_termination_followup_tasks,
 )
 from src.utils.integration_fields import refuse_integration_fields
+from src.utils.person_name import user_display_name
 from src.utils.recruiter import resolve_recruiter_assignment
+from src.utils.uploads import read_upload, require_scannable
 
 logger = structlog.get_logger()
 
@@ -90,8 +93,9 @@ MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 # what its description tells a caller it accepts.
 _DRIVER_SORT_COLUMNS: dict[str, Any] = {
     "created_at": Driver.created_at,
-    # Name as displayed ("First Last"), case-insensitive; id keeps
-    # drivers sharing a name in a stable order across pages.
+    # First name, then last name, case-insensitive — the list shows a middle
+    # name between them but does not sort on it. id keeps drivers sharing a
+    # name in a stable order across pages.
     "name": (
         func.lower(Driver.first_name),
         func.lower(Driver.last_name),
@@ -131,7 +135,8 @@ DriverSortParams = sort_params_for(_DRIVER_SORT_COLUMNS)
         "Lists employed drivers (active, inactive, terminated), paged, with medical-card, drug-test, MVR and Clearinghouse status. Hiring pipeline: list_candidates.",
         params={
             "archived_only": "True lists only drivers archived as drivers, instead of the live roster.",
-            "driver_type": "Only drivers of this type: company, owner_operator or lease.",
+            "driver_type": "Only drivers of this type: company, owner_operator, lease or lease_to_own.",
+            "driving_mode": "Only solo or only team drivers. A driver with neither recorded is left out of both.",
             "include_archived": "True adds drivers archived as drivers to the live roster. Ignored with archived_only.",
             "recruiter_user_id": "Only drivers assigned to this recruiter (a user id).",
             "size": "Rows per page, 1-100 (default 50). Ask for the next page with page.",
@@ -153,8 +158,10 @@ async def list_drivers(
     driver_status: str | None = Query(None, alias="status"),
     include_archived: bool = False,
     archived_only: bool = False,
-    driver_type: str | None = None,
+    driver_type: DriverType | None = None,
+    driving_mode: DrivingMode | None = None,
     recruiter_user_id: int | None = None,
+    tag_filter: TagFilterParams = Depends(),
 ) -> Any:
     """List drivers for this client with pagination and sorting.
 
@@ -162,6 +169,8 @@ async def list_drivers(
     Pass ``archived_only=true`` to return only archived drivers, or
     ``include_archived=true`` to return all drivers regardless of archive status.
     Pass ``recruiter_user_id`` to filter to drivers assigned to that recruiter.
+    ``driving_mode`` matches only drivers with solo or team on file; one with
+    none recorded is left out of either.
 
     Response items include:
     - ``dot_medical_expiration`` — DOT medical card expiry, from the driver's
@@ -187,9 +196,13 @@ async def list_drivers(
         include_archived=include_archived,
         archived_only=archived_only,
         driver_type=driver_type,
+        driving_mode=driving_mode,
         recruiter_user_id=recruiter_user_id,
         **date_filters,
     )
+    tag_clause = tag_filter.clause("driver")
+    if tag_clause is not None:
+        stmt = stmt.where(tag_clause)
     stmt = apply_sorting(
         stmt,
         sort,
@@ -285,7 +298,9 @@ async def list_drivers(
             d["dot_medical_expiration"] = expiry
             d["medical_card_status"] = _derive_medical_card_status(expiry)
         await fill_archive_fields(db, enriched)
-        return [DriverListItemExtended.model_validate(d) for d in enriched]
+        rows = [DriverListItemExtended.model_validate(d) for d in enriched]
+        await attach_tags(db, client_id=client.id, target="driver", items=rows)
+        return rows
 
     try:
         return await paginate(db, stmt, transformer=transform)
@@ -402,6 +417,7 @@ async def get_driver(
     detail.question_answers = await attribution_read.load_question_answers(db, driver)
     detail.referral = await attribution_read.build_referral_read(db, driver)
     detail.ssn_on_file = await driver_service.ssn_on_file(db, driver.id)
+    await attach_tags(db, client_id=driver.client_id, target="driver", items=[detail])
     # The hiring activity log carries application diffs and rejection reasons;
     # it stays behind the same ``hiring.view`` gate as the candidate routes.
     if await has_carrier_permission(db, current_user, driver.client_id, "hiring.view"):
@@ -805,7 +821,7 @@ async def annual_review_driver(
         actions_taken=actions_text,
         carrier_name=client.name,
         carrier_address=carrier_address,
-        reviewer_name=f"{current_user.first_name} {current_user.last_name}",
+        reviewer_name=user_display_name(current_user),
         review_date=now.strftime("%m/%d/%Y"),
     )
 
@@ -993,11 +1009,12 @@ async def scan_cdl(
         preprocess_image,
     )
 
-    front_bytes = await front.read()
-    if len(front_bytes) > MAX_CDL_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
-    if not front_bytes:
-        raise HTTPException(status_code=400, detail="Front image file is empty")
+    front_bytes = await read_upload(
+        front,
+        max_bytes=MAX_CDL_FILE_SIZE,
+        too_large_detail="File too large (max 10 MB)",
+    )
+    require_scannable(front_bytes, front.content_type)
 
     processed_front = preprocess_image(front_bytes)
 
@@ -1010,10 +1027,14 @@ async def scan_cdl(
 
     # If back is provided, extract and merge supplemental data
     if back:
-        back_bytes = await back.read()
-        if len(back_bytes) > MAX_CDL_FILE_SIZE:
-            raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+        back_bytes = await read_upload(
+            back,
+            max_bytes=MAX_CDL_FILE_SIZE,
+            too_large_detail="File too large (max 10 MB)",
+            allow_empty=True,
+        )
         if back_bytes:
+            require_scannable(back_bytes, back.content_type)
             processed_back = preprocess_image(back_bytes)
             back_validation = await detect_document_type(processed_back)
             quality_issues.extend(back_validation.quality_issues)

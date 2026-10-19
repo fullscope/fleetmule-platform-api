@@ -92,6 +92,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.automation_runner.reap_zombie_runs",
         "schedule": 300.0,  # every 5 minutes
     },
+    "sweep-stale-pending-automation-runs": {
+        # Close `pending` runs nothing will ever execute (publish failed,
+        # message lost in an outage). The zombie reaper above only sees
+        # `running`. Same default queue, same reason (P4R-08).
+        "task": "src.workers.tasks.automation_runner.sweep_stale_pending_runs",
+        "schedule": 300.0,  # every 5 minutes
+    },
     "process-pev-retries": {
         "task": "src.workers.tasks.pev_retry.process_pev_retries",
         "schedule": 300.0,  # every 5 minutes
@@ -114,6 +121,13 @@ app.conf.beat_schedule = {
         # that hides the failures it exists to catch.
         "task": "src.workers.tasks.agent_work_sweep.sweep_agent_work",
         "schedule": crontab(hour=7, minute=30),
+    },
+    "prune-domain-events": {
+        # Retention for domain_events and event-triggered runs (P4R-12). A
+        # ``crontab`` for the reason given above: a 24h float restarts its
+        # countdown with every deploy. Default queue - DB-only batched deletes.
+        "task": "src.workers.tasks.domain_event_relay.prune_domain_events",
+        "schedule": crontab(hour=3, minute=40),
     },
     "scan-permit-renewals-daily": {
         "task": "src.workers.tasks.permit_renewal.scan_and_process_renewals",
@@ -230,6 +244,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.delinquency_scan.scan_delinquency",
         "schedule": crontab(hour=7, minute=0),  # Run daily at 7:00 AM UTC
     },
+    "reconcile-pending-topups": {
+        # Top-ups left pending by a request that died or lost Stripe mid-charge:
+        # credit the ones Stripe did charge, fail the rest. Cheap when there is
+        # nothing pending (one indexed query, no Stripe call).
+        "task": "billing.reconcile_pending_topups",
+        "schedule": crontab(minute="*/5"),
+    },
     "scan-subscriptions-daily": {
         "task": "src.workers.tasks.subscription_scan.scan_subscriptions",
         "schedule": crontab(hour=7, minute=30),  # Run daily at 7:30 AM UTC
@@ -290,6 +311,13 @@ app.conf.beat_schedule = {
     "poll-starpoint-mvr-orders": {
         "task": "src.workers.tasks.starpoint_mvr_poll.poll_starpoint_mvr_orders",
         "schedule": 600.0,
+    },
+    # AccuSource drug tests finish by webhook; this catches the ones whose
+    # final webhook never landed. Each order is read at most hourly (the
+    # task's own spacing), so a pass every 30 minutes is cheap.
+    "poll-accusource-drug-orders": {
+        "task": "src.workers.tasks.accusource_drug_poll.poll_accusource_drug_orders",
+        "schedule": 1800.0,
     },
 }
 
@@ -383,6 +411,8 @@ app.conf.include = [
     "src.workers.tasks.autopilot",
     # Notification dispatch (email, Telegram, automation rules)
     "src.workers.tasks.notification_dispatch",
+    # Security notices to an account's owner, queued by fleetmule-core
+    "src.workers.tasks.account_notices",
     # Carrier document export zips (built on request, swept hourly)
     "src.workers.tasks.document_export",
     # Files staged by MCP clients for upload tools (swept hourly)
@@ -418,6 +448,8 @@ app.conf.include = [
     "src.workers.tasks.carrierok_sms_refresh",
     # Billing — topup receipt PDF generation + email
     "src.workers.tasks.topup_receipt",
+    # Billing — settle top-ups whose charge outcome was never learned
+    "src.workers.tasks.topup_reconcile",
     # Billing — daily delinquency-flow scan
     "src.workers.tasks.delinquency_scan",
     # Billing — daily subscription scan (scheduled auto-upgrades + advance notice)
@@ -434,6 +466,8 @@ app.conf.include = [
     # StarPoint MVR polling — pure httpx, no browser, so it stays on the
     # default queue (never permits/clearinghouse — see the module docstring).
     "src.workers.tasks.starpoint_mvr_poll",
+    # AccuSource drug-test backstop for missed webhooks — httpx + DB only.
+    "src.workers.tasks.accusource_drug_poll",
 ]
 
 # Task-name globs whose work runs the agent stack. Kept as a named tuple rather
@@ -516,6 +550,12 @@ app.conf.task_routes = {
     **{name: {"queue": "celery"} for name in AGENT_QUEUE_EXCEPTIONS},
     **{glob: {"queue": settings.AGENT_QUEUE_NAME} for glob in AGENT_TASK_GLOBS},
 }
+
+
+# Warn at worker start when AGENT_QUEUE_NAME names a queue nobody consumes (P4R-14).
+from src.workers import agent_queue_guard  # noqa: E402
+
+agent_queue_guard.register(app)
 
 
 @setup_logging.connect

@@ -1078,6 +1078,8 @@ class TestAssistantSettings:
             # backlog announced as news is how a signal teaches people to
             # ignore it.
             "event_agents_enabled": False,
+            # P4R-03: declared on the schema, off by default.
+            "agent_tasks_enabled": False,
         }
 
     @pytest.mark.asyncio
@@ -1174,6 +1176,8 @@ class TestAssistantSettings:
             # backlog announced as news is how a signal teaches people to
             # ignore it.
             "event_agents_enabled": False,
+            # P4R-03: declared on the schema, off by default.
+            "agent_tasks_enabled": False,
         }
 
         await db.refresh(test_client)

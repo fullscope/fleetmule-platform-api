@@ -161,8 +161,8 @@ class TestPermissionDenial:
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        # May be accepted or rejected based on email validation
-        assert response.status_code in [200, 400, 422]
+        # PATCH /users/me changes no email address (ENG-1017).
+        assert response.status_code == 400
 
     @pytest.mark.asyncio
     async def test_update_profile_with_very_long_name(

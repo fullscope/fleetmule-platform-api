@@ -74,6 +74,53 @@ _EMPLOYER_NOT_FOUND_RE = re.compile(
 )
 
 
+# Keyed by ClearinghouseResult / ClearinghouseSubmissionStatus values; plain
+# strings so this module keeps importing no core models at load time.
+_RESULT_PHRASES = {
+    "not_prohibited": "driver is not prohibited",
+    "prohibited": "driver is prohibited",
+    "not_found": "no record found in the Clearinghouse",
+}
+
+
+def _submit_activity_description(
+    query_type: str,
+    *,
+    submission_status: str | None,
+    result: str | None,
+    query_id_missing: bool,
+) -> str:
+    """The timeline sentence for a submitted query — what actually happened.
+
+    A full query is never complete when it is submitted: FMCSA sends the driver
+    a consent request and the result comes back days later through the consent
+    poll. "check completed" on every submit (the old wording) was followed, for
+    drivers who never consented, by an expiry entry a week later.
+
+    fleetmule-core migration ``unm0none1x2a`` rewrites old rows to this
+    wording; keep the two in step.
+    """
+    if query_id_missing:
+        return (
+            f"FMCSA Clearinghouse {query_type} query submitted — tracking ID not "
+            "captured, pending automatic reconciliation"
+        )
+    if submission_status == "consent_requested":
+        return (
+            f"FMCSA Clearinghouse {query_type} query submitted — waiting for the "
+            "driver's consent"
+        )
+    if submission_status == "completed":
+        phrase = _RESULT_PHRASES.get(result or "")
+        return f"FMCSA Clearinghouse {query_type} query completed" + (
+            f" — {phrase}" if phrase else ""
+        )
+    return (
+        f"FMCSA Clearinghouse {query_type} query submitted — the result is not "
+        "available yet"
+    )
+
+
 def _sanitize_clearinghouse_error(raw: str | None) -> str:
     """Map a raw Clearinghouse automation error to a safe, user-facing message.
 
@@ -151,7 +198,15 @@ def run_clearinghouse_check(
     )
 
     try:
-        return run_async(_run_check(driver_id, query_type, user_id, employer_usdot))
+        return run_async(
+            _run_check(
+                driver_id,
+                query_type,
+                user_id,
+                employer_usdot,
+                task_id=getattr(self.request, "id", None),
+            )
+        )
     except ClearinghouseSecurityCheckError as exc:
         # Login.gov no longer recognises the device — NON-retryable. Retrying
         # would only burn attempts against the same block (and could re-submit a
@@ -191,6 +246,7 @@ async def _run_check(
     query_type: str,
     user_id: str | None,
     employer_usdot: str | None = None,
+    task_id: str | None = None,
 ) -> dict:
     from datetime import UTC, datetime
 
@@ -347,6 +403,8 @@ async def _run_check(
             if qt == ClearinghouseQueryType.limited:
                 await _refund_limited_ch_if_charged(db, driver)
 
+            await _notify_not_completed(db, driver, query_type, safe_error_msg)
+
             return {"success": False, "error": safe_error_msg}
 
         _result_to_status = {
@@ -463,13 +521,11 @@ async def _run_check(
         activity = CandidateActivity(
             driver_id=driver.id,
             type="clearinghouse_queried",
-            description=(
-                f"FMCSA Clearinghouse {query_type} check completed"
-                if not query_id_missing
-                else (
-                    f"FMCSA Clearinghouse {query_type} query submitted — "
-                    "tracking ID not captured, pending automatic reconciliation"
-                )
+            description=_submit_activity_description(
+                query_type,
+                submission_status=result.submission_status,
+                result=result.result,
+                query_id_missing=query_id_missing,
             ),
             metadata_={
                 "query_type": query_type,
@@ -498,6 +554,11 @@ async def _run_check(
                     driver_id=driver.id,
                     exc_info=True,
                 )
+
+            # Same notification / event / review the consent-poll path sends.
+            await _follow_up_completed(
+                db, driver, qt, query_type, result, task_id=task_id, now=now
+            )
 
         if query_id_missing:
             # NOT a plain success: the submission landed but is untrackable.
@@ -715,6 +776,89 @@ async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) ->
         )
         if qt == ClearinghouseQueryType.limited:
             await _refund_limited_ch_if_charged(db, driver)
+        await _notify_not_completed(
+            db, driver, query_type, _sanitize_clearinghouse_error(error_msg)
+        )
+
+
+async def _notify_not_completed(db, driver, query_type: str, detail: str) -> None:
+    """Task + notification for a query that ended without a result (H-035).
+
+    Best-effort and idempotent (keyed task; notice only on first creation).
+    TODO(P4R-12): also emit ``screening_order_failed`` once that event lands.
+    """
+    from src.services.clearinghouse_result_followup import handle_not_completed
+
+    driver_id = driver.id  # read before any rollback expires the row
+    try:
+        await handle_not_completed(
+            db,
+            driver=driver,
+            query_type=query_type,
+            reason="query_failed",
+            detail=detail,
+        )
+    except Exception:
+        await db.rollback()
+        logger.warning(
+            "clearinghouse_not_completed_followup_failed",
+            driver_id=driver_id,
+            exc_info=True,
+        )
+
+
+async def _follow_up_completed(
+    db, driver, qt, query_type: str, result, *, task_id: str | None, now
+) -> None:
+    """Notify / review a completed browser result so it matches the API path.
+
+    * prohibited: urgent notification + urgent owned task (facts only, human
+      decides; nothing is blocked automatically). A full-query result is also
+      reviewed, without a second notification.
+    * full, not prohibited / not found: the screening review sends the
+      ``clearinghouse_completed`` notification (the review reads the full
+      result only, so a limited result is never routed through it).
+    * limited, not prohibited / not found: ``notify_screening_complete``
+      directly.
+
+    A Redis claim keyed on driver, query type and query id (or task id) keeps a
+    redelivered task from notifying twice.
+    """
+    from src.services import clearinghouse_result_followup as followup
+    from src.settings.settings import get_settings
+
+    driver_id = driver.id  # read before any rollback expires the row
+    try:
+        query_ref = str(result.query_id or task_id or now.isoformat())
+        await followup.run_completed_followup(
+            db,
+            driver=driver,
+            query_type=query_type,
+            result=result.result,
+            query_ref=query_ref,
+            redis_url=get_settings().REDIS_URL,
+        )
+    except Exception:
+        await db.rollback()
+        logger.warning(
+            "clearinghouse_result_followup_failed",
+            driver_id=driver_id,
+            query_type=query_type,
+            exc_info=True,
+        )
+
+        # Nothing used to say that the check itself failed (P4R-12). Codes
+        # only - the raw error text stays in the log above. No order ref: each
+        # failed run is its own occurrence.
+        from src.services.order_failure_events import record_order_failed
+
+        await record_order_failed(
+            db,
+            driver,
+            screening_type="clearinghouse",
+            reason_code="check_failed",
+            provider="fmcsa",
+        )
 
 
 async def _refund_limited_ch_if_charged(db, driver) -> None:

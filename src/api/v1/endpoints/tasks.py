@@ -64,6 +64,8 @@ from src.utils.filenames import (
     sanitize_filename,
     storage_headers,
 )
+from src.utils.person_name import user_display_name
+from src.utils.uploads import read_upload
 
 logger = structlog.get_logger(__name__)
 
@@ -551,7 +553,7 @@ async def create_task(
 
         # Notify each assignee (except the creator self-assigning).
         # Wrapped in try/except: notification is a side-effect and must not abort task creation.
-        assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
+        assigner_name = user_display_name(current_user)
         for assignee_id in task.assignee_ids:
             if assignee_id == current_user.id:
                 continue
@@ -764,7 +766,7 @@ async def update_task(
     # Wrapped in try/except: notification is a side-effect and must not abort task update.
     if "assignee_ids" in changes:
         newly_assigned = set(task.assignee_ids or []) - prior_assignee_ids
-        assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
+        assigner_name = user_display_name(current_user)
         for assignee_id in newly_assigned:
             if assignee_id == current_user.id:
                 continue
@@ -791,10 +793,7 @@ async def update_task(
                 notify_task_completed,
             )
 
-            _completer_name = (
-                f"{current_user.first_name} {current_user.last_name or ''}".strip()
-                or current_user.email
-            )
+            _completer_name = user_display_name(current_user)
             await notify_task_completed(
                 client_id=task.client_id,
                 task_id=task.id,
@@ -934,10 +933,7 @@ async def complete_task(
                 notify_task_completed,
             )
 
-            _completer_name = (
-                f"{current_user.first_name} {current_user.last_name or ''}".strip()
-                or current_user.email
-            )
+            _completer_name = user_display_name(current_user)
             await notify_task_completed(
                 client_id=task.client_id,
                 task_id=task.id,
@@ -1113,20 +1109,9 @@ async def upload_task_attachment(
 ) -> Any:
     """Upload a file attachment to a task (server-side, max 25MB)."""
     await _ensure_task_visible(db, task, current_user, client.id)
-    if file.size and file.size > 25 * 1024 * 1024:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="File too large (max 25MB)",
-        )
-
-    content = await file.read()
-
-    # Size check using actual content (file.size may be absent)
-    if len(content) > 25 * 1024 * 1024:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="File too large (max 25MB)",
-        )
+    content = await read_upload(
+        file, max_bytes=25 * 1024 * 1024, too_large_detail="File too large (max 25MB)"
+    )
 
     # Type the upload from its bytes rather than the client's header, the same
     # way dispute documents do.  Trusting the header let an .html attachment in
@@ -1486,10 +1471,7 @@ async def _notify_subtask_assignee(
     if assignee_id is None or assignee_id == current_user.id:
         return
 
-    assigner_name = (
-        f"{current_user.first_name} {current_user.last_name or ''}".strip()
-        or current_user.email
-    )
+    assigner_name = user_display_name(current_user)
     # Both titles allow 500 chars but land in a VARCHAR(255) ``entity_name``,
     # so cap the composed label before it reaches the insert.
     label = f"{subtask.title} ({task.title})"[:255]

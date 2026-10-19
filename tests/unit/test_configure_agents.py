@@ -10,7 +10,9 @@ from __future__ import annotations
 import sys
 from unittest.mock import MagicMock, patch
 
+import structlog
 from pydantic import SecretStr
+from structlog.testing import capture_logs
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -33,6 +35,10 @@ def _build_settings_stub(
     logfire_enabled: bool = False,
     logfire_token: str | None = None,
     logfire_include_content: bool = True,
+    managed_enabled: bool = False,
+    variables_api_key: str | None = None,
+    managed_label: str | None = None,
+    explicit_enabled: bool = False,
 ) -> MagicMock:
     """Return a minimal settings stub for _configure_agents()."""
     s = MagicMock()
@@ -53,13 +59,28 @@ def _build_settings_stub(
     s.LOGFIRE_ENABLED = logfire_enabled
     s.LOGFIRE_TOKEN = _maybe_secret(logfire_token)
     s.LOGFIRE_INCLUDE_CONTENT = logfire_include_content
+    s.MANAGED_VARIABLES_ENABLED = managed_enabled
+    s.LOGFIRE_VARIABLES_API_KEY = _maybe_secret(variables_api_key)
+    s.MANAGED_VARIABLES_LABEL = managed_label
+    s.model_fields_set = {"MANAGED_VARIABLES_ENABLED"} if explicit_enabled else set()
     return s
 
 
-def _run_configure(settings_stub: MagicMock) -> dict | None:
+_MANAGED = (
+    "managed_variables_enabled",
+    "logfire_variables_api_key",
+    "managed_variables_label",
+)
+
+
+def _run_configure(
+    settings_stub: MagicMock, model_fields: set[str] | None = None
+) -> dict | None:
     """Run configure_agents() and return the kwargs passed to AgentsConfig.
 
     Returns None if AgentsConfig was never constructed (e.g. early exit).
+    ``model_fields`` stands in for the pinned AgentsConfig's declared fields;
+    None leaves the stub without any (no field-existence guard applies).
     """
     captured_kwargs: list[dict] = []
 
@@ -68,6 +89,10 @@ def _run_configure(settings_stub: MagicMock) -> dict | None:
             captured_kwargs.append(kwargs)
 
     fake_config_cls = MagicMock(side_effect=CapturingConfig)
+    if model_fields is None:
+        del fake_config_cls.model_fields
+    else:
+        fake_config_cls.model_fields = model_fields
     fake_configure = MagicMock()
 
     fake_agents_module = MagicMock()
@@ -279,6 +304,19 @@ class TestConfigureAgentsLogfire:
         assert kwargs["logfire_environment"] == "dev"
         assert kwargs["logfire_include_content"] is True
 
+    def test_request_path_is_exempt_from_scrubbing(self):
+        """ENG-1034: the access log's path, already credential-redacted, must
+        not arrive as "[Scrubbed due to 'auth']"."""
+        kwargs = _run_configure(_build_settings_stub())
+        assert kwargs is not None
+        assert tuple(kwargs["logfire_unscrubbed_attributes"]) == ("path",)
+
+    def test_pinned_agents_config_accepts_the_exemption(self):
+        """A fleetmule-agents release without the field must still boot."""
+        from fleetmule_agents.core.config import AgentsConfig
+
+        AgentsConfig(google_api_key="test", logfire_unscrubbed_attributes=("path",))
+
     def test_enabled_with_token_forwarded(self):
         s = _build_settings_stub(
             logfire_enabled=True, logfire_token="lf-token", env="prod"
@@ -306,6 +344,195 @@ class TestConfigureAgentsLogfire:
         assert kwargs is not None
         assert kwargs["logfire_enabled"] is True
         assert kwargs["logfire_service_name"] == "custom-name"
+
+
+# ── Tests: Logfire managed variables (MV-01) ─────────────────────────────────
+
+
+class TestManagedVariables:
+    """APP_MANAGED_VARIABLES_* map onto AgentsConfig only when set."""
+
+    def test_disabled_passes_nothing(self):
+        kwargs = _run_configure(_build_settings_stub(), set(_MANAGED))
+        assert kwargs is not None
+        assert not any(name in kwargs for name in _MANAGED)
+
+    def test_enabled_with_key_and_label_forwarded(self):
+        s = _build_settings_stub(
+            managed_enabled=True,
+            variables_api_key="lf-vars-key",
+            managed_label="production",
+        )
+        kwargs = _run_configure(s, set(_MANAGED))
+        assert kwargs is not None
+        assert kwargs["managed_variables_enabled"] is True
+        assert kwargs["logfire_variables_api_key"] == "lf-vars-key"
+        assert kwargs["managed_variables_label"] == "production"
+
+    def test_blank_key_and_label_not_forwarded(self):
+        s = _build_settings_stub(
+            managed_enabled=True, variables_api_key="  ", managed_label=" "
+        )
+        kwargs = _run_configure(s, set(_MANAGED))
+        assert kwargs is not None
+        assert kwargs["managed_variables_enabled"] is True
+        assert "logfire_variables_api_key" not in kwargs
+        assert "managed_variables_label" not in kwargs
+
+    def test_dedicated_settings_win_over_json(self):
+        s = _build_settings_stub(
+            agents_config={
+                "google_api_key": "test",
+                "managed_variables_label": "staging",
+                "managed_variables_enabled": False,
+            },
+            managed_enabled=True,
+            managed_label="production",
+        )
+        kwargs = _run_configure(s, set(_MANAGED))
+        assert kwargs is not None
+        assert kwargs["managed_variables_enabled"] is True
+        assert kwargs["managed_variables_label"] == "production"
+
+    def test_json_values_pass_through_when_settings_unset(self):
+        s = _build_settings_stub(
+            agents_config={
+                "google_api_key": "test",
+                "managed_variables_enabled": True,
+                "managed_variables_label": "production",
+            },
+        )
+        kwargs = _run_configure(s, set(_MANAGED))
+        assert kwargs is not None
+        assert kwargs["managed_variables_enabled"] is True
+        assert kwargs["managed_variables_label"] == "production"
+
+    def test_explicit_false_setting_beats_json_true(self):
+        s = _build_settings_stub(
+            agents_config={"google_api_key": "test", "managed_variables_enabled": True},
+            managed_enabled=False,
+            explicit_enabled=True,
+        )
+        kwargs = _run_configure(s, set(_MANAGED))
+        assert kwargs is not None
+        assert "managed_variables_enabled" not in kwargs
+
+    def test_unset_setting_leaves_json_true_alone(self):
+        s = _build_settings_stub(
+            agents_config={"google_api_key": "test", "managed_variables_enabled": True},
+        )
+        kwargs = _run_configure(s, set(_MANAGED))
+        assert kwargs is not None
+        assert kwargs["managed_variables_enabled"] is True
+
+    def test_pin_without_fields_drops_them_and_warns_once(self):
+        import src.telemetry as telemetry
+
+        telemetry._managed_pin_warned = False
+        s = _build_settings_stub(managed_enabled=True, variables_api_key="lf-secret")
+        # A fresh logger: setup_logging caches each logger on first use, so the
+        # module's own one, used by an earlier test, never reaches capture_logs.
+        with (
+            capture_logs() as logs,
+            patch.object(telemetry, "logger", structlog.get_logger(telemetry.__name__)),
+        ):
+            first = _run_configure(s, {"google_api_key"})
+            second = _run_configure(s, {"google_api_key"})
+        for kwargs in (first, second):
+            assert kwargs is not None
+            assert not any(name in kwargs for name in _MANAGED)
+        warnings = [
+            e for e in logs if e["event"] == "managed_variables_unsupported_by_pin"
+        ]
+        assert len(warnings) == 1
+        assert "lf-secret" not in repr(logs)
+
+    def test_key_is_never_logged(self):
+        s = _build_settings_stub(managed_enabled=True, variables_api_key="lf-secret")
+        with capture_logs() as logs:
+            kwargs = _run_configure(s, set(_MANAGED))
+        assert kwargs is not None
+        assert kwargs["logfire_variables_api_key"] == "lf-secret"
+        assert "lf-secret" not in repr(logs)
+        assert any(e["event"] == "agents_configured" for e in logs)
+
+
+class TestBootstrapMatchesConfigure:
+    """init_telemetry and configure_agents hand Logfire the same fields.
+
+    The agents observability fingerprint covers ``logfire_*`` plus the managed
+    variable flag and key; if the bootstrap config differed, the later
+    ``configure()`` in an agent task would reconfigure Logfire.
+    """
+
+    _KEYS = (
+        "logfire_enabled",
+        "logfire_token",
+        "logfire_service_name",
+        "logfire_environment",
+        "logfire_include_content",
+        *_MANAGED,
+    )
+
+    def _bootstrap_kwargs(self, stub, monkeypatch) -> dict:
+        import fleetmule_agents.core.config as agents_config_module
+        import fleetmule_agents.core.observability as observability
+
+        import src.telemetry as telemetry
+
+        seen: dict = {}
+
+        class FakeConfig:
+            model_fields = set(_MANAGED)
+
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+
+        monkeypatch.setattr(agents_config_module, "AgentsConfig", FakeConfig)
+        monkeypatch.setattr(observability, "configure_observability", lambda c: None)
+        monkeypatch.setattr(telemetry, "_instrument_celery", lambda: True)
+        monkeypatch.setattr("src.settings.get_settings", lambda: stub)
+        telemetry._reset_for_tests()
+        assert telemetry.init_telemetry("fm-api") is True
+        telemetry._reset_for_tests()
+        return seen
+
+    def _assert_equal(self, stub, monkeypatch):
+        boot = self._bootstrap_kwargs(stub, monkeypatch)
+        cfg = _run_configure(stub, set(_MANAGED))
+        assert cfg is not None
+        pick = lambda d: {k: d.get(k) for k in self._KEYS}  # noqa: E731
+        assert pick(boot) == pick(cfg)
+
+    def test_flag_on_matches(self, monkeypatch):
+        stub = _build_settings_stub(
+            logfire_enabled=True,
+            logfire_token="tok",
+            managed_enabled=True,
+            variables_api_key="lf-vars-key",
+            managed_label="production",
+        )
+        self._assert_equal(stub, monkeypatch)
+        boot = self._bootstrap_kwargs(stub, monkeypatch)
+        assert boot["managed_variables_enabled"] is True
+
+    def test_flag_off_matches(self, monkeypatch):
+        stub = _build_settings_stub(logfire_enabled=True, logfire_token="tok")
+        self._assert_equal(stub, monkeypatch)
+
+    def test_json_only_flag_matches(self, monkeypatch):
+        stub = _build_settings_stub(
+            logfire_enabled=True,
+            agents_config={
+                "google_api_key": "k",
+                "managed_variables_enabled": True,
+                "logfire_variables_api_key": "json-key",
+            },
+        )
+        self._assert_equal(stub, monkeypatch)
+        boot = self._bootstrap_kwargs(stub, monkeypatch)
+        assert boot["managed_variables_enabled"] is True
+        assert boot["logfire_variables_api_key"] == "json-key"
 
 
 # ── Tests: same-leg retries belong to the agents package (CS-17) ─────────────

@@ -33,9 +33,10 @@ from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.schemas.driver import CDLScanResult, DriverCreate
+from fleetmule_core.services.notification_service import notify_document_uploaded
 from httpx import ASGITransport, AsyncClient
 from moto import mock_aws
-from sqlalchemy import JSON
+from sqlalchemy import JSON, event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -171,6 +172,17 @@ requires_eng907_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates ENG-907's release",
 )
 
+#: Whether the pinned ``fleetmule-core`` puts ``document_type`` / ``document_id``
+#: and the stage codes on the ``document_uploaded`` / ``candidate_stage_changed``
+#: events, and records a licence-mismatch refusal as ``screening_order_refused``
+#: (P4R-13). Keyed on the ``notify_document_uploaded`` signature. Delete it in
+#: the commit that moves the pin past that release.
+P4R13_IN_CORE = "document_id" in inspect.signature(notify_document_uploaded).parameters
+requires_p4r13_core = pytest.mark.skipif(
+    not P4R13_IN_CORE,
+    reason="fleetmule-core pin predates P4R-13's event payload enrichment",
+)
+
 #: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which
 #: is what writes ``ResolvedAgentPolicy.autonomy_lowered``. The schema reads
 #: that field through a ``getattr`` fallback so the endpoint keeps working at an
@@ -259,6 +271,21 @@ requires_screening_accounts_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the screening-account vault",
 )
 
+#: Whether the installed ``fleetmule-core`` carries ENG-776's acknowledgment
+#: rules (dispatch-blocking alerts, the 7-day hide window, re-acknowledging with
+#: the last note). Derived here rather than imported from
+#: ``src.schemas.compliance`` (``ACK_RULES_IN_CORE``, the identical check) for
+#: the same import-order reason as ``ENG809_IN_CORE`` above. Delete both with
+#: the pin bump past that release.
+ENG776_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.compliance_service"),
+    "reacknowledge_alert",
+)
+requires_eng776_core = pytest.mark.skipif(
+    not ENG776_IN_CORE,
+    reason="fleetmule-core pin predates ENG-776's acknowledgment rules",
+)
+
 #: Whether the installed ``fleetmule-core`` carries the driver record merge
 #: (``driver_merge_service`` — the duplicate banner's merge button).
 #: ``src/api/v1/api.py`` mounts the merge routes on the identical check.
@@ -269,6 +296,20 @@ DRIVER_MERGE_IN_CORE = (
 requires_driver_merge_core = pytest.mark.skipif(
     not DRIVER_MERGE_IN_CORE,
     reason="fleetmule-core pin predates the driver record merge",
+)
+
+#: Whether the installed ``fleetmule-core`` carries inspection link
+#: acknowledgement. It adds no module, so this is keyed on the function, as
+#: ``INSPECTION_LINK_ACK_IN_CORE`` in ``endpoints/compliance.py`` is (derived
+#: here rather than imported, for the import-order reason above). Delete both
+#: with the pin bump past that release.
+INSPECTION_LINK_ACK_IN_CORE = hasattr(
+    importlib.import_module("fleetmule_core.services.fleet_service"),
+    "set_inspection_link_acknowledgement",
+)
+requires_inspection_link_ack_core = pytest.mark.skipif(
+    not INSPECTION_LINK_ACK_IN_CORE,
+    reason="fleetmule-core pin predates inspection link acknowledgement",
 )
 
 
@@ -495,6 +536,20 @@ async def engine(test_settings: Settings):
     engine = create_async_engine(
         test_settings.DATABASE_URL, connect_args={"check_same_thread": False}
     )
+
+    # pysqlite's legacy transaction handling never emits BEGIN itself, so a
+    # SAVEPOINT (what the ``db`` fixture's ``create_savepoint`` mode relies on)
+    # is not honoured and a session rollback ends up escaping the test's outer
+    # transaction. The documented workaround: take transaction control away
+    # from the driver and emit BEGIN ourselves.
+    @event.listens_for(engine.sync_engine, "connect")
+    def _sqlite_disable_driver_transactions(dbapi_connection, _record):
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine.sync_engine, "begin")
+    def _sqlite_emit_begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
 
@@ -516,15 +571,88 @@ async def db(engine: AsyncEngine):
     async with engine.connect() as connection:
         transaction = await connection.begin()
 
+        # "create_savepoint": the session's own commit()/rollback() only
+        # release or roll back a SAVEPOINT inside the outer transaction. With
+        # the default mode a session.rollback() (production code does one before
+        # recording an order failure) ends the *outer* transaction, the next
+        # commit() then persists for real into the shared in-memory SQLite, and
+        # the rows leak into whatever test runs next.
         async_session = AsyncSession(
             bind=connection,
             expire_on_commit=False,
+            join_transaction_mode="create_savepoint",
         )
 
         yield async_session
 
         await async_session.close()
         await transaction.rollback()
+
+
+class _InMemoryLoginThrottleRedis:
+    """Just enough Redis for ``src.services.login_throttle``.
+
+    Time does not pass: a TTL stays what it was set to. ``eval`` runs the one
+    script that module sends — INCR, EXPIRE on the first count or on a key
+    without an expiry, return ``[count, ttl]`` — rather than interpreting Lua.
+    """
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self.ttls: dict[str, int] = {}
+
+    async def eval(self, script, numkeys, key, window):
+        self.counts[key] = self.counts.get(key, 0) + 1
+        if self.counts[key] == 1 or key not in self.ttls:
+            self.ttls[key] = int(window)
+        return [self.counts[key], self.ttls[key]]
+
+    async def delete(self, key):
+        self.counts.pop(key, None)
+        self.ttls.pop(key, None)
+
+
+@pytest.fixture(autouse=True)
+def login_throttle_store():
+    """Keep the sign-in attempt counter off any Redis the developer has running.
+
+    Same reason as ``_no_real_portal_claims`` below: real keys outlive the
+    test, and a run that failed ten logins for ``test@example.com`` would lock
+    that address for the next quarter hour of runs. Yields the store so a test
+    can read or seed the counts.
+    """
+    store = _InMemoryLoginThrottleRedis()
+    with patch("src.services.login_throttle._redis", return_value=store):
+        yield store
+
+
+class _InMemoryReplayRedis:
+    """Just enough Redis for ``src.utils.webhook_replay``: SET NX and DELETE."""
+
+    def __init__(self) -> None:
+        self.keys: set[str] = set()
+
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.keys:
+            return None
+        self.keys.add(key)
+        return True
+
+    async def delete(self, key):
+        self.keys.discard(key)
+
+
+@pytest.fixture(autouse=True)
+def webhook_replay_store():
+    """Keep webhook delivery claims off any Redis the developer has running.
+
+    A claim lives a week, so a real key would make the next run's identical
+    test delivery a "repeat" and process nothing. Yields the store so a test
+    can read the claims.
+    """
+    store = _InMemoryReplayRedis()
+    with patch("src.utils.webhook_replay._redis", return_value=store):
+        yield store
 
 
 @pytest.fixture(autouse=True)

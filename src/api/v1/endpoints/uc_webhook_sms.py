@@ -25,7 +25,8 @@ async def receive_sms(request: Request, db: AsyncSession = Depends(get_uc_db)):
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    inbox_token = await resolve_inbox_auth_token(db, payload)
+    # The token of the inbox the message is delivered to, and no other.
+    inbox_token = await resolve_inbox_auth_token(db, payload, number_field="To")
     if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_webhook_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")

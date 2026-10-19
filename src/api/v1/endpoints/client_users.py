@@ -21,6 +21,12 @@ from src.schemas.client_users import ClientUserInvite, ClientUserRead
 
 log = structlog.get_logger()
 
+_OWNER_ROLE_NAME = "carrier_owner"
+_OWNER_ROLE_ASSIGN_MESSAGE = (
+    "The Owner role can't be assigned here. Use “Transfer Ownership” in "
+    "the carrier's Advanced settings to change who owns this carrier."
+)
+
 router = APIRouter()
 
 _ADMIN_SYSTEM_ROLES = (SystemRoleEnum.super_admin, SystemRoleEnum.admin)

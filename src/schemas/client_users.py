@@ -1,6 +1,9 @@
 from datetime import datetime
 
+from pydantic import field_validator
 from sqlmodel import SQLModel
+
+from src.utils.email_address import normalize_email_field
 
 
 class ClientUserRead(SQLModel):
@@ -25,3 +28,9 @@ class ClientUserInvite(SQLModel):
     email: str
     # RBAC v2: carrier-tier role key (e.g. "recruiter", "driver_ops").
     carrier_role: str = "recruiter"
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, v: object) -> object:
+        # Stored and matched trimmed and lowercased (ENG-1023).
+        return normalize_email_field(v)

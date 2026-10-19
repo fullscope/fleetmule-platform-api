@@ -694,7 +694,9 @@ class TestVoiceReview:
         self, db: AsyncSession
     ):
         """The ticket's case: an Uzbek voice note nobody could follow, which
-        sounds like an accident, in a group with no clear owner."""
+        sounds like an accident, in a group with no clear owner. It is raised,
+        and with no real owner it stays unassigned: the resolver's fallback
+        would page one person with every such review."""
         conv, msg = await _voice_conversation(db)
         # Two members and nothing to pick between them: the ambiguity the group
         # rule drops a task for, so only the safety exemption can raise this.
@@ -722,8 +724,10 @@ class TestVoiceReview:
         assert task.status == TaskStatus.todo
         assert task.due_date == datetime.now(UTC).date()
         # An ambiguous owner: raised anyway, because a possible accident is
-        # not the kind of task the group rule exists to drop.
+        # not the kind of task the group rule exists to drop, and left
+        # unassigned (no model-proposed member to honour).
         assert task.assignee_ids == []
+        assert task.assignment_reason is None
         assert task.title == (
             "Possible safety issue: listen to Akbar's voice message in Wenz Drivers"
         )
@@ -1228,7 +1232,9 @@ class TestRecordingsArrive:
         message = SimpleNamespace(
             id=7,
             carrier_id=CARRIER_ID,
+            inbox_id=11,
             conversation_id=3,
+            channel_type="phone_call",
             status="delivered",
             content_attributes={"data": {"voicemail": True}},
         )
@@ -1247,6 +1253,9 @@ class TestRecordingsArrive:
         assert payload["conversation_id"] == 3
         # The analysis listener ignores an update without content attributes.
         assert payload["content_attributes"] == {"data": {"voicemail": True}}
+        # The socket's per-role channel filter reads these two.
+        assert payload["inbox_id"] == 11
+        assert payload["channel_type"] == "phone_call"
         redis.aclose.assert_awaited_once()
 
 

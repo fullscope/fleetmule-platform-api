@@ -12,6 +12,13 @@ from src.services.unifiedchat_service.builders.contact_inbox_builder import (
 )
 
 
+def _no_other_carriers() -> MagicMock:
+    """The primary inbox's shared-sender check: no carrier knows the sender."""
+    result = MagicMock()
+    result.all.return_value = []
+    return result
+
+
 def mock_db() -> AsyncMock:
     db = AsyncMock()
     db.exec = AsyncMock()
@@ -81,7 +88,7 @@ class TestContactInboxBuilderFindOrCreate:
         id_result = MagicMock()
         id_result.first.return_value = existing_contact
 
-        db.exec.side_effect = [ci_result, id_result]
+        db.exec.side_effect = [_no_other_carriers(), ci_result, id_result]
 
         with patch.object(UcContactInbox, "save", new_callable=AsyncMock):
             builder = ContactInboxBuilder(db=db, inbox_id=10, source_id="src1")
@@ -102,7 +109,7 @@ class TestContactInboxBuilderFindOrCreate:
         email_result = MagicMock()
         email_result.first.return_value = existing_contact
 
-        db.exec.side_effect = [ci_result, email_result]
+        db.exec.side_effect = [_no_other_carriers(), ci_result, email_result]
 
         with patch.object(UcContactInbox, "save", new_callable=AsyncMock):
             builder = ContactInboxBuilder(db=db, inbox_id=10, source_id="src1")
@@ -122,7 +129,7 @@ class TestContactInboxBuilderFindOrCreate:
         phone_result = MagicMock()
         phone_result.first.return_value = existing_contact
 
-        db.exec.side_effect = [ci_result, phone_result]
+        db.exec.side_effect = [_no_other_carriers(), ci_result, phone_result]
 
         with patch.object(UcContactInbox, "save", new_callable=AsyncMock):
             builder = ContactInboxBuilder(db=db, inbox_id=10, source_id="src1")
