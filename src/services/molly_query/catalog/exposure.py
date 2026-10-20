@@ -26,6 +26,7 @@ Permission keys are carrier-tier keys from ``fleetmule_core.rbac.seed``.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -882,6 +883,15 @@ _exclude(
     "reviewed for Molly Query yet; the document reads still show them",
     "medical_examiner_verifications",
 )
+# Only when the installed core carries them: an exclusion naming a table the
+# registry lacks is refused as unknown, and the pin may predate the release.
+if importlib.util.find_spec("fleetmule_core.services.corrective_action_service"):
+    _exclude(
+        "corrective actions arrived with the core release after 1.5.2 and are not "
+        "reviewed for Molly Query yet; list_corrective_actions, "
+        "get_corrective_action and get_safety_report read them",
+        "corrective_actions corrective_action_events corrective_action_documents",
+    )
 _exclude(
     "user accounts, roles and auth state",
     "users user_carrier_roles user_client_memberships carrier_roles "

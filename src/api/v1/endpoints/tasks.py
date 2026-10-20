@@ -1,3 +1,4 @@
+import importlib.util
 import re
 import uuid
 from datetime import UTC, datetime
@@ -84,6 +85,16 @@ async def _inject_subtask_counts(db: AsyncSessionDep, task: Task) -> None:
 LINKED_DISPUTE = "dispute"
 # A candidate is linked as a driver — candidates are drivers in a hiring stage.
 LINKED_DRIVER = "driver"
+LINKED_CORRECTIVE_ACTION = "corrective_action"
+
+#: Corrective actions (and crash disputes) arrive with a fleetmule-core release
+#: this repo may not pin yet; until it does, no task links to one.
+_CORRECTIVE_ACTIONS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.corrective_action_service")
+    is not None
+)
+if _CORRECTIVE_ACTIONS_IN_CORE:
+    from fleetmule_core.models.corrective_action import CorrectiveAction
 
 
 async def _assert_dispute_link_owned(
@@ -187,6 +198,12 @@ async def _inject_linked_entity_labels(
         for t in tasks
         if t.linked_entity_type == LINKED_DISPUTE and t.linked_entity_id is not None
     }
+    action_ids = {
+        t.linked_entity_id
+        for t in tasks
+        if t.linked_entity_type == LINKED_CORRECTIVE_ACTION
+        and t.linked_entity_id is not None
+    }
 
     driver_names: dict[int, str] = {}
     if driver_ids:
@@ -205,15 +222,42 @@ async def _inject_linked_entity_labels(
 
     dispute_labels: dict[int, str] = {}
     if dispute_ids:
+        # A crash dispute has no violation code; it is named by its report.
+        crash_report = getattr(Dispute, "crash_report_number", None)
+        columns = [Dispute.id, Dispute.violation_code]
+        if crash_report is not None:
+            columns.append(crash_report)
         rows = await db.execute(
-            select(Dispute.id, Dispute.violation_code).where(
+            select(*columns).where(
                 Dispute.client_id == client_id,
                 Dispute.id.in_(dispute_ids),
             )
         )
-        for did, code in rows.all():
-            if did is not None and code:
+        for did, code, *crash in rows.all():
+            if did is None:
+                continue
+            if code:
                 dispute_labels[did] = code
+            elif crash and crash[0]:
+                dispute_labels[did] = f"Crash {crash[0]}"
+
+    action_labels: dict[int, str] = {}
+    if action_ids and _CORRECTIVE_ACTIONS_IN_CORE:
+        rows = await db.execute(
+            select(
+                CorrectiveAction.id,
+                CorrectiveAction.subject_type,
+                CorrectiveAction.subject_report_number,
+                CorrectiveAction.subject_violation_code,
+            ).where(
+                CorrectiveAction.client_id == client_id,
+                CorrectiveAction.id.in_(action_ids),
+            )
+        )
+        for aid, kind, report, code in rows.all():
+            subject = code if kind == "violation" and code else report
+            if aid is not None and subject:
+                action_labels[aid] = f"{str(kind).capitalize()} {subject}"
 
     for task in tasks:
         if task.linked_entity_id is None:
@@ -222,6 +266,8 @@ async def _inject_linked_entity_labels(
             label = driver_names.get(task.linked_entity_id)
         elif task.linked_entity_type == LINKED_DISPUTE:
             label = dispute_labels.get(task.linked_entity_id)
+        elif task.linked_entity_type == LINKED_CORRECTIVE_ACTION:
+            label = action_labels.get(task.linked_entity_id)
         else:
             label = None
         if label:

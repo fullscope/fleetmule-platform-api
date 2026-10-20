@@ -9,6 +9,7 @@ existing compliance routes. Covers:
 - Dispute event/audit trail
 """
 
+import importlib.util
 import uuid
 from typing import Any
 
@@ -31,7 +32,7 @@ from fleetmule_core.models.dispute import (
     DisputeStatus,
     Lawyer,
 )
-from fleetmule_core.models.fmcsa import FmcsaInspection, FmcsaViolation
+from fleetmule_core.models.fmcsa import FmcsaCrash, FmcsaInspection, FmcsaViolation
 from fleetmule_core.schemas.dispute import (
     DisputeCreate,
     DisputeDetailRead,
@@ -48,6 +49,7 @@ from fleetmule_core.schemas.dispute import (
     LawyerUpdate,
 )
 from fleetmule_core.services import audit_service, dispute_service
+from sqlalchemy import false
 from sqlmodel import select
 
 from src.api.agent_action import agent_action, agent_brief
@@ -66,6 +68,16 @@ from src.utils.filenames import (
 from src.utils.uploads import read_upload
 
 _MAX_DISPUTE_DOC_BYTES = 25 * 1024 * 1024  # 25 MB
+
+#: A dispute can name a crash only from the fleetmule-core release carrying
+#: corrective actions (``Dispute.crash_id``). At an older pin there are no crash
+#: disputes, so the crash filter matches nothing and the detail has no crash.
+_CRASH_DISPUTES_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.corrective_action_service")
+    is not None
+)
+if _CRASH_DISPUTES_IN_CORE:
+    from fleetmule_core.schemas.dispute import FmcsaCrashRead
 
 logger = structlog.get_logger(__name__)
 
@@ -296,10 +308,11 @@ async def _get_violation_for_carrier(
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
     operation_id="list_disputes",
     openapi_extra=agent_brief(
-        "Lists the carrier's violation disputes (DataQs-style challenges tracked in Fleetmule), newest first, filterable. Details and history: get_dispute.",
+        "Lists the carrier's violation and crash disputes (DataQs-style challenges tracked in Fleetmule), newest first, filterable. Details and history: get_dispute.",
         params={
             "status_filter": "Only disputes in this status: open, under_review, awaiting_response, escalated, resolved, rejected or withdrawn.",
             "violation_id": "Only disputes about this violation; find the id with get_violations.",
+            "crash_id": "Only disputes about this crash; find the id with get_crashes.",
             "inspection_id": "Only disputes about violations of this inspection; find the id with get_inspections.",
             "lawyer_id": "Only disputes escalated to this lawyer; find the id with list_lawyers.",
             "size": "Page size, 1-100 (default 50).",
@@ -315,8 +328,14 @@ async def list_disputes(
     violation_id: int | None = None,
     inspection_id: int | None = None,
     lawyer_id: int | None = None,
+    crash_id: int | None = None,
 ) -> Any:
     stmt = select(Dispute).where(Dispute.client_id == client.id)
+    if crash_id is not None:
+        crash_column = getattr(Dispute, "crash_id", None)
+        stmt = stmt.where(
+            crash_column == crash_id if crash_column is not None else false()
+        )
     if status_filter is not None:
         stmt = stmt.where(Dispute.status == status_filter)
     if violation_id is not None:
@@ -432,7 +451,7 @@ async def open_dispute(
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
     operation_id="get_dispute",
     openapi_extra=agent_brief(
-        "One dispute in full: status, resolution, lawyer, linked violation and inspection, event history and documents. Many at once: list_disputes.",
+        "One dispute in full: status, resolution, lawyer, linked violation and inspection (or crash), event history and documents. Many at once: list_disputes.",
         params={
             "dispute_id": "Id of the dispute; find it with list_disputes.",
         },
@@ -487,6 +506,22 @@ async def get_dispute(
         )
         inspection = inspection_result.one_or_none()
 
+    crash_extra: dict[str, Any] = {}
+    crash_id = getattr(dispute, "crash_id", None)
+    if _CRASH_DISPUTES_IN_CORE and crash_id is not None:
+        crash = (
+            await db.exec(
+                select(FmcsaCrash).where(
+                    FmcsaCrash.id == crash_id, FmcsaCrash.client_id == client.id
+                )
+            )
+        ).one_or_none()
+        crash_extra["crash"] = (
+            FmcsaCrashRead.model_validate(crash, from_attributes=True)
+            if crash
+            else None
+        )
+
     dispute_data = DisputeRead.model_validate(
         dispute, from_attributes=True
     ).model_dump()
@@ -514,6 +549,7 @@ async def get_dispute(
         inspection=FmcsaInspectionRead.model_validate(inspection, from_attributes=True)
         if inspection
         else None,
+        **crash_extra,
     )
 
 
@@ -635,6 +671,13 @@ async def resolve_dispute(
     body: DisputeResolveRequest,
 ) -> Any:
     dispute = await _get_dispute_or_404(db, client.id, dispute_id)
+    # A crash determination arrives with the core release carrying crash
+    # disputes; at an older pin the request schema has no such field.
+    determination = (
+        {"crash_determination": body.crash_determination}
+        if _CRASH_DISPUTES_IN_CORE
+        else {}
+    )
     try:
         dispute = await dispute_service.resolve_dispute(
             db,
@@ -642,6 +685,7 @@ async def resolve_dispute(
             actor=current_user,
             resolution=body.resolution,
             notes=body.notes,
+            **determination,
         )
     except dispute_service.InvalidDisputeTransition as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e

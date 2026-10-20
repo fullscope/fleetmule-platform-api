@@ -256,6 +256,19 @@ requires_portal_login_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the portal-login service",
 )
 
+#: Whether the installed ``fleetmule-core`` carries corrective actions on FMCSA
+#: records (and crash disputes, which arrive with them). Same shape and reason
+#: as ``PORTAL_LOGIN_IN_CORE``; ``src/api/v1/api.py`` computes the identical
+#: check as ``CORRECTIVE_ACTIONS_IN_CORE`` to decide the mount.
+CORRECTIVE_ACTIONS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.corrective_action_service")
+    is not None
+)
+requires_corrective_actions_core = pytest.mark.skipif(
+    not CORRECTIVE_ACTIONS_IN_CORE,
+    reason="fleetmule-core pin predates corrective actions",
+)
+
 #: Whether the installed ``fleetmule-core`` carries a carrier's own
 #: screening-vendor account vault (``CarrierScreeningAccount`` /
 #: ``screening_account_service`` — StarPoint MVR, tickets 1-3). Same shape as

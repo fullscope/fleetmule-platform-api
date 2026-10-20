@@ -12890,7 +12890,7 @@
       "agent_domains": [
         "compliance"
       ],
-      "brief": "One dispute in full: status, resolution, lawyer, linked violation and inspection, event history and documents. Many at once: list_disputes.",
+      "brief": "One dispute in full: status, resolution, lawyer, linked violation and inspection (or crash), event history and documents. Many at once: list_disputes.",
       "method": "GET",
       "operation_id": "get_dispute",
       "parameters_json_schema": {
@@ -19205,7 +19205,7 @@
       "agent_domains": [
         "compliance"
       ],
-      "brief": "Lists the carrier's violation disputes (DataQs-style challenges tracked in Fleetmule), newest first, filterable. Details and history: get_dispute.",
+      "brief": "Lists the carrier's violation and crash disputes (DataQs-style challenges tracked in Fleetmule), newest first, filterable. Details and history: get_dispute.",
       "method": "GET",
       "operation_id": "list_disputes",
       "parameters_json_schema": {
@@ -19214,6 +19214,19 @@
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "crash_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only disputes about this crash; find the id with get_crashes.",
+            "title": "Crash Id",
+            "x-param-in": "query"
           },
           "env": {
             "anyOf": [

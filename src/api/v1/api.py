@@ -186,6 +186,17 @@ _TELEMATICS_IN_CORE = (
 if _TELEMATICS_IN_CORE:
     from src.api.v1.endpoints import telematics  # noqa: E402
 
+#: Same three-merge window, same reasoning, for corrective actions on FMCSA
+#: records, the audit-readiness report and crash DataQ requests. The reads are
+#: tagged, so the committed manifest must not list them until the pin carries
+#: the service; the writes are untagged either way.
+CORRECTIVE_ACTIONS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.corrective_action_service")
+    is not None
+)
+if CORRECTIVE_ACTIONS_IN_CORE:
+    from src.api.v1.endpoints import compliance_corrective_actions  # noqa: E402
+
 api_router = APIRouter()
 
 # ``agent:*`` tags classify routes for the Telegram bot's per-domain
@@ -654,6 +665,20 @@ api_router.include_router(
     prefix="/carriers/{client_id}/compliance",
     tags=["compliance", "agent:compliance"],
 )
+# corrective actions + audit-readiness report: reads tagged so Molly can report
+# on them; every write (recording a review, close-out, a crash DataQ) is a
+# person's, so that router carries no agent:* tag.
+if CORRECTIVE_ACTIONS_IN_CORE:
+    api_router.include_router(
+        compliance_corrective_actions.router,
+        prefix="/carriers/{client_id}/compliance",
+        tags=["compliance", "agent:compliance"],
+    )
+    api_router.include_router(
+        compliance_corrective_actions.write_router,
+        prefix="/carriers/{client_id}/compliance",
+        tags=["compliance"],
+    )
 # insurance_contacts: insurance is a compliance + fleet concern
 api_router.include_router(
     insurance_contacts.router,

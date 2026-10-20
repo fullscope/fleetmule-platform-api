@@ -583,6 +583,24 @@ acknowledge: it copies somebody's note under the clicker's name. All of it is
 behind `ACK_RULES_IN_CORE` until the pin carries the release; at the pin bump,
 regenerate `docs/molly-query/COLUMN-REVIEW.md` (two new columns).
 
+Corrective actions on FMCSA records, the audit-readiness report and crash
+DataQ requests (`endpoints/compliance_corrective_actions.py`) are two routers
+under `/carriers/{client_id}/compliance`: the reads (`list_corrective_actions`,
+`get_corrective_action`, the evidence download, `get_safety_report`) tagged
+`agent:compliance`, every write untagged — recording a review is a person's
+decision for now. `GET /crashes/reviews` (the web crash table's batch of each
+crash's actions and DataQ request) is untagged too: it answers what those two
+tools already do one crash at a time. Gated on
+`compliance.corrective_actions.view` / `.manage`
+(`compliance.disputes.manage` for `open_crash_dispute`). A crash DataQ closes
+through `resolve_dispute` with `crash_determination` beside the resolution —
+there is no `not_preventable` resolution, because an older core could not load
+the row; the route passes it only when core has the field. Both mount behind
+`CORRECTIVE_ACTIONS_IN_CORE` until the pin carries the release; the tests carry
+`requires_corrective_actions_core`, and Molly Query excludes the three tables
+only when they exist. At the pin bump, regenerate the agent manifest and
+`docs/molly-query/COLUMN-REVIEW.md`.
+
 Pre-qualification questions (`/carriers/{client_id}/lead-prequal`) are
 untagged: the wording every applicant is asked is a recruiter's call, and Molly
 reads the answers on the candidate reads. `POST /public/apply/start` announces
